@@ -42,6 +42,11 @@ pub struct Menu {
     state_item: Option<Retained<AnyObject>>,
     copy_item: Option<Retained<AnyObject>>,
     button: Option<Retained<AnyObject>>,
+    idle_icon: Option<Retained<AnyObject>>,
+    recording_icon: Option<Retained<AnyObject>>,
+    current_is_recording: Option<bool>,
+    audio_controls: Vec<Retained<AnyObject>>,
+    audio_busy: Option<bool>,
     language: String,
     /// Name of the first active trigger key, shown in the idle status line;
     /// `None` when no key starts a recording (all off, or `--no-hotkeys`).
@@ -58,6 +63,34 @@ fn menu(title: &str) -> Retained<AnyObject> {
         let result: Retained<AnyObject> = msg_send![allocated,initWithTitle:&*ns(title)];
         let _: () = msg_send![&*result,setAutoenablesItems:false];
         result
+    }
+}
+fn status_icon(name: &str, symbol: &str) -> Option<Retained<AnyObject>> {
+    use std::path::PathBuf;
+    let mut paths = Vec::new();
+    unsafe {
+        let main: Retained<AnyObject> = msg_send![class(c"NSBundle"), mainBundle];
+        let root: Option<Retained<NSString>> = msg_send![&*main, resourcePath];
+        if let Some(root) = root {
+            let root = PathBuf::from(root.to_string());
+            paths.extend([root.join("resources/icons"), root.join("icons")]);
+        }
+        if let Some(root) = std::env::var_os("VOCAL_MORE_RESOURCE_ROOT") {
+            paths.push(PathBuf::from(root).join("resources/icons"));
+        }
+        paths.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../resources/icons"));
+        let image: Option<Retained<AnyObject>> = paths.into_iter()
+            .map(|path| path.join(format!("{name}.png")))
+            .find(|path| path.is_file())
+            .and_then(|path| {
+                let allocated: objc2::rc::Allocated<AnyObject> = msg_send![class(c"NSImage"), alloc];
+                msg_send![allocated, initWithContentsOfFile: &*ns(path.to_str()?)]
+            })
+            .or_else(|| msg_send![class(c"NSImage"), imageWithSystemSymbolName: &*ns(symbol), accessibilityDescription: &*ns("Vocal More")]);
+        if let Some(image) = &image {
+            let _: () = msg_send![&**image, setTemplate: true];
+        }
+        image
     }
 }
 impl Menu {
@@ -90,6 +123,11 @@ impl Menu {
             state_item: None,
             copy_item: None,
             button,
+            idle_icon: status_icon("icon_idle", "waveform"),
+            recording_icon: status_icon("icon_recording", "mic.fill"),
+            current_is_recording: None,
+            audio_controls: Vec::new(),
+            audio_busy: None,
             language: "zh".into(),
             trigger: Some("Fn".into()),
             hotkeys_enabled,
@@ -182,14 +220,9 @@ impl Menu {
                 .and_then(|key| key["display_name"].as_str())
                 .map(str::to_owned)
         };
-        self.has_issue = snapshot["api_key_set"] != true
-            || snapshot["environment_checks"]
-                .as_array()
-                .is_some_and(|checks| checks.iter().any(|check| check["status"] != "ok"));
-        let audio_busy = snapshot["state"] != "idle"
-            || snapshot["audio_input_status"]["phase"]
-                .as_str()
-                .is_some_and(|phase| ["starting", "active", "stopping"].contains(&phase));
+        self.update_issue(snapshot);
+        self.audio_controls.clear();
+        self.audio_busy = None;
         let menu = menu("Vocal More");
         // Status first: what is happening and how to start, in one line.
         self.state_item = Some(self.add(
@@ -256,22 +289,24 @@ impl Menu {
             ("normal", "正常说话", "Normal Voice"),
             ("noisy", "嘈杂环境", "Noisy Room"),
         ] {
-            self.add(
+            let item = self.add(
                 &voice_scenes,
                 self.t(zh, en),
-                (!audio_busy).then_some("platform_apply_audio_preset"),
+                Some("platform_apply_audio_preset"),
                 json!({"preset":id}),
                 active_preset == Some(id),
             );
+            self.audio_controls.push(item);
         }
         Self::separator(&voice_scenes);
-        self.add(
+        let calibration = self.add(
             &voice_scenes,
             self.t("8 秒低声校准…", "8s Whisper Calibration…"),
-            (!audio_busy).then_some("platform_show_settings"),
+            Some("platform_show_settings"),
             json!({"tab":"audio","open_calibration":true}),
             false,
         );
+        self.audio_controls.push(calibration);
         let modes = self.sub(&menu, self.t("录音模式", "Recording Mode"));
         // Same wording as the settings window.
         for (id, zh, en) in [
@@ -470,7 +505,31 @@ impl Menu {
                 let _: () = msg_send![&**status,setMenu:&*menu];
             }
         }
-        self.set_status(snapshot["state"].as_str().unwrap_or("idle"));
+        self.update_status(snapshot);
+    }
+    fn update_issue(&mut self, snapshot: &Value) {
+        self.has_issue = snapshot["api_key_set"] != true
+            || snapshot["environment_checks"]
+                .as_array()
+                .is_some_and(|checks| checks.iter().any(|check| check["status"] != "ok"));
+    }
+    pub fn update_status(&mut self, snapshot: &Value) {
+        self.update_issue(snapshot);
+        let state = snapshot["state"].as_str().unwrap_or("idle");
+        let busy = state != "idle"
+            || matches!(
+                snapshot["audio_input_status"]["phase"].as_str(),
+                Some("starting" | "active" | "stopping")
+            );
+        if self.audio_busy != Some(busy) {
+            self.audio_busy = Some(busy);
+            for item in &self.audio_controls {
+                unsafe {
+                    let _: () = msg_send![&**item, setEnabled: !busy];
+                }
+            }
+        }
+        self.set_status(state);
     }
     fn t<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
         if self.language == "en" { en } else { zh }
@@ -521,42 +580,15 @@ impl Menu {
         if let Some(button) = &self.button {
             unsafe {
                 let _: () = msg_send![&**button,setToolTip:&*ns(&title)];
-                let name = if matches!(state, "starting" | "recording") {
-                    "icon_recording"
-                } else {
-                    "icon_idle"
-                };
-                let main: Retained<AnyObject> = msg_send![class(c"NSBundle"), mainBundle];
-                let root: Option<Retained<NSString>> = msg_send![&*main, resourcePath];
-                let mut paths = Vec::new();
-                if let Some(root) = root {
-                    paths.push(
-                        std::path::PathBuf::from(root.to_string())
-                            .join("resources/icons")
-                            .join(format!("{name}.png")),
-                    );
-                    paths.push(
-                        std::path::PathBuf::from(root.to_string())
-                            .join("icons")
-                            .join(format!("{name}.png")),
-                    );
-                }
-                if let Some(root) = std::env::var_os("VOCAL_MORE_RESOURCE_ROOT") {
-                    paths.push(
-                        std::path::PathBuf::from(root)
-                            .join("resources/icons")
-                            .join(format!("{name}.png")),
-                    );
-                }
-                paths.push(
-                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../../resources/icons")
-                        .join(format!("{name}.png")),
-                );
-                let image:Option<Retained<AnyObject>>=paths.iter().find(|p|p.is_file()).and_then(|path|path.to_str()).and_then(|path| {let allocated:objc2::rc::Allocated<AnyObject>=msg_send![class(c"NSImage"),alloc];msg_send![allocated,initWithContentsOfFile:&*ns(path)]}).or_else(||msg_send![class(c"NSImage"),imageWithSystemSymbolName:&*ns(if matches!(state,"starting"|"recording"){"mic.fill"}else{"waveform"}),accessibilityDescription:&*ns("Vocal More")]);
-                if let Some(image) = image {
-                    let _: () = msg_send![&*image,setTemplate:true];
-                    let _: () = msg_send![&**button,setImage:&*image];
+                let recording = matches!(state, "starting" | "recording");
+                if self.current_is_recording != Some(recording) {
+                    self.current_is_recording = Some(recording);
+                    let image = if recording {
+                        &self.recording_icon
+                    } else {
+                        &self.idle_icon
+                    };
+                    let _: () = msg_send![&**button, setImage: image.as_deref()];
                 }
             }
         }

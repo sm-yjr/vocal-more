@@ -13,7 +13,7 @@ pub struct Scene {
     pub description: String,
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Scenes {
     pub entries: Vec<Scene>,
     pub active_id: Option<Uuid>,

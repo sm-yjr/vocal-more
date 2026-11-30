@@ -66,7 +66,7 @@ impl RequestError {
     }
     fn params(&self) -> Value {
         json!({"request_id":self.request.id,"_ui_epoch":self.request.epoch,
-            "method":self.request.method,"params":self.request.params,"message":self.message})
+            "method":self.request.method,"durable":durable_request(&self.request),"message":self.message})
     }
 }
 impl std::fmt::Display for RequestError {
@@ -95,8 +95,7 @@ pub fn durable_request(request: &Request) -> bool {
     durable_method(&request.method, &request.params)
 }
 
-/// Also classifies an RPC error already queued for the UI when quit begins.
-pub fn durable_method(method: &str, params: &Value) -> bool {
+fn durable_method(method: &str, params: &Value) -> bool {
     if method == "ui_action" {
         return matches!(
             params["action"].as_str(),
@@ -307,12 +306,16 @@ impl CommandSink {
     pub fn take_quit_request(&self) -> bool {
         self.shared.quit_requested.swap(false, Ordering::AcqRel)
     }
-    pub fn emit(&self, method: &str, params: Value) {
-        let _ = self.events.try_send(UiEvent::Backend {
-            queued_at: std::time::Instant::now(),
-            method: method.into(),
-            params,
-        });
+    pub fn emit(&self, method: &str, params: Value) -> bool {
+        !self.shared.closing.load(Ordering::Acquire)
+            && self
+                .events
+                .try_send(UiEvent::Backend {
+                    queued_at: std::time::Instant::now(),
+                    method: method.into(),
+                    params,
+                })
+                .is_ok()
     }
     pub fn take_overflow(&self) -> Option<Value> {
         let (error, count) = {
@@ -328,7 +331,7 @@ impl CommandSink {
                 (error, Some(std::mem::take(&mut overflow.untracked_count)))
             }
         };
-        // JSON copying happens after releasing the tiny callback-facing lock.
+        // Build the reply after releasing the callback-facing lock.
         let mut params = error.into_params();
         if let Some(count) = count {
             params["rejected_count"] = json!(count);
@@ -541,8 +544,8 @@ struct SessionEpochs {
 }
 const SESSION_EPOCH_CAPACITY: usize = 128;
 impl SessionEpochs {
-    fn remember_start(&mut self, request: &Request, result: &Value) {
-        if session_start(&request.method, &request.params)
+    fn remember_start(&mut self, starts_session: bool, epoch: u64, result: &Value) {
+        if starts_session
             && let Some(generation) = result["generation"].as_u64()
             && result["recording_id"].is_string()
             && !self.entries.iter().any(|(known, _)| *known == generation)
@@ -550,7 +553,7 @@ impl SessionEpochs {
             if self.entries.len() == SESSION_EPOCH_CAPACITY {
                 self.entries.pop_front();
             }
-            self.entries.push_back((generation, request.epoch));
+            self.entries.push_back((generation, epoch));
         }
     }
     fn annotate(&self, data: &mut Value) {
@@ -607,24 +610,26 @@ fn run_driver(
                 request = commands.recv() => {
                     let Ok(request) = request else { break };
                     vocal_more_core::diagnostics::record(vocal_more_core::diagnostics::Stage::MainToBackend, request.forwarded_at.elapsed());
+                    let durable = durable_request(&request);
+                    let starts_session = session_start(&request.method, &request.params);
                     let result = {
                         let _span = vocal_more_core::diagnostics::Span::new(vocal_more_core::diagnostics::Stage::BackendRequest);
-                        app.call(&request.method, request.params.clone()).await
+                        app.call(&request.method, request.params).await
                     };
-                    let durable_failed = durable_request(&request) && result.is_err();
+                    let durable_failed = durable && result.is_err();
                     let (method, params) = match result {
                         Ok(mut result) => {
-                            epochs.remember_start(&request, &result);
+                            epochs.remember_start(starts_session, request.epoch, &result);
                             epochs.annotate(&mut result);
                             if request.method == "claim_paste"
                                 && result.get("generation").is_none()
                                 && let Some(object) = result.as_object_mut()
                             { object.insert("_ui_epoch".into(), json!(request.epoch)); }
                             ("rpc_response", json!({"request_id":request.id,"_ui_epoch":request.epoch,
-                                "method":request.method,"params":request.params,"result":result}))
+                                "method":request.method,"durable":durable,"result":result}))
                         },
                         Err(error) => ("rpc_error", json!({"request_id":request.id,
-                            "_ui_epoch":request.epoch,"method":request.method,"params":request.params,"message":error.to_string()})),
+                            "_ui_epoch":request.epoch,"method":request.method,"durable":durable,"message":error.to_string()})),
                     };
                     let response_lost = sink.events.send(UiEvent::Backend { queued_at: std::time::Instant::now(), method:method.into(), params }).await.is_err();
                     if response_lost && durable_failed {
@@ -852,17 +857,9 @@ mod tests {
     fn provenance_is_bounded_and_snapshot_recovery_does_not_relabel_old_pastes() {
         let mut epochs = SessionEpochs::default();
         for generation in 1..=SESSION_EPOCH_CAPACITY as u64 + 1 {
-            let request = Request {
-                id: generation,
-                admitted_at: std::time::Instant::now(),
-                forwarded_at: std::time::Instant::now(),
-                epoch: generation * 2,
-                method: "start".into(),
-                params: json!({}),
-                permit: None,
-            };
             epochs.remember_start(
-                &request,
+                true,
+                generation * 2,
                 &json!({"generation":generation,"recording_id":"fixture"}),
             );
         }
@@ -877,15 +874,8 @@ mod tests {
         assert_eq!(snapshot["last_result"]["_ui_epoch"], 256);
         // A repeated response with the same generation cannot rebind it.
         epochs.remember_start(
-            &Request {
-                id: 200,
-                admitted_at: std::time::Instant::now(),
-                forwarded_at: std::time::Instant::now(),
-                epoch: 999,
-                method: "hotkey_pressed".into(),
-                params: json!({}),
-                permit: None,
-            },
+            true,
+            999,
             &json!({"generation":128,"recording_id":"fixture"}),
         );
         epochs.annotate(&mut snapshot);

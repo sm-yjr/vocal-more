@@ -17,11 +17,14 @@ use gpui_kit::{ActivationPolicy, App};
 use objc2::{
     AnyThread, MainThreadMarker, msg_send,
     rc::Retained,
-    runtime::{AnyClass, AnyObject, Bool, Imp, Sel},
+    runtime::{AnyClass, AnyObject, Bool, Imp, ProtocolObject, Sel},
     sel,
 };
-use objc2_app_kit::{NSApplication, NSImage};
-use objc2_foundation::{NSData, NSString};
+use objc2_app_kit::{
+    NSApplication, NSImage, NSRunningApplication, NSWorkspace, NSWorkspaceApplicationKey,
+    NSWorkspaceDidDeactivateApplicationNotification,
+};
+use objc2_foundation::{NSData, NSNotification, NSNotificationCenter, NSObjectProtocol, NSString};
 pub use screen::{MAX_JPEG_BYTES, capture_screen};
 use serde_json::{Value, json};
 use std::{
@@ -73,6 +76,44 @@ extern "C-unwind" fn reopen(
     original(delegate, selector, app, Bool::NO)
 }
 
+const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+struct PermissionObserver {
+    center: Retained<NSNotificationCenter>,
+    token: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+}
+impl PermissionObserver {
+    fn new(commands: CommandSink) -> Self {
+        let center = NSWorkspace::sharedWorkspace().notificationCenter();
+        let callback = block2::RcBlock::new(move |notification: ptr::NonNull<NSNotification>| {
+            let settings_closed = unsafe { notification.as_ref() }
+                .userInfo()
+                .and_then(|info| info.objectForKey(unsafe { NSWorkspaceApplicationKey }))
+                .and_then(|app| app.downcast::<NSRunningApplication>().ok())
+                .and_then(|app| app.bundleIdentifier())
+                .is_some_and(|id| id.to_string() == "com.apple.systempreferences");
+            if settings_closed {
+                hotkeys::invalidate_status(&commands, true);
+                commands.request("refresh_environment", json!({}));
+            }
+        });
+        let token = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceDidDeactivateApplicationNotification),
+                None,
+                None,
+                &callback,
+            )
+        };
+        Self { center, token }
+    }
+}
+impl Drop for PermissionObserver {
+    fn drop(&mut self) {
+        unsafe { self.center.removeObserver(self.token.as_ref()) };
+    }
+}
+
 pub struct Platform {
     _main_thread: MainThreadMarker,
     commands: CommandSink,
@@ -85,7 +126,11 @@ pub struct Platform {
     applied_app_icon: Option<String>,
     applied_icon_visibility: Option<String>,
     config: Value,
-    last_watchdog: Instant,
+    last_status_poll: Instant,
+    last_status: Option<Value>,
+    status_dirty: bool,
+    refresh_permissions: bool,
+    permission_observer: Option<PermissionObserver>,
     closed: bool,
 }
 impl Platform {
@@ -96,15 +141,15 @@ impl Platform {
         no_hotkeys: bool,
     ) -> Result<Self> {
         let hotkeys = hotkeys::Hotkeys::new(commands.clone(), config, no_hotkeys);
-        let accessibility = accessibility::AccessibilityWorker::new(commands.clone());
         let menu = menu::Menu::new(mtm, commands.clone(), !no_hotkeys);
         let playback = playback::Playback::new(commands.clone());
         let updater = updater::Updater::new(mtm, config);
+        let permission_observer = PermissionObserver::new(commands.clone());
         Ok(Self {
             _main_thread: mtm,
             commands,
             hotkeys: Some(hotkeys),
-            accessibility: Some(accessibility),
+            accessibility: None,
             clipboard: paste::Clipboard::default(),
             menu,
             playback,
@@ -112,7 +157,11 @@ impl Platform {
             applied_app_icon: None,
             applied_icon_visibility: None,
             config: config.clone(),
-            last_watchdog: Instant::now(),
+            last_status_poll: Instant::now(),
+            last_status: None,
+            status_dirty: true,
+            refresh_permissions: false,
+            permission_observer: Some(permission_observer),
             closed: false,
         })
     }
@@ -121,7 +170,7 @@ impl Platform {
             "night" | "wave" | "minimal" => icon_id,
             _ => "default",
         };
-        if self.applied_app_icon.as_deref() == Some(icon_id) {
+        if self.applied_app_icon.as_deref().unwrap_or("default") == icon_id {
             return;
         }
         let data = NSData::with_bytes(crate::assets::app_icon_bytes(icon_id));
@@ -174,12 +223,16 @@ impl Platform {
             hotkeys.configure(config);
         }
         self.updater.update(config);
+        self.invalidate_status(false);
     }
-    pub fn update_snapshot(&mut self, snapshot: &Value) {
-        if snapshot["config"].is_object() {
-            self.update_config(&snapshot["config"]);
-        }
+    pub fn update_menu(&mut self, snapshot: &Value) {
         self.menu.update(snapshot);
+    }
+    pub fn update_menu_status(&mut self, snapshot: &Value) {
+        self.menu.update_status(snapshot);
+    }
+    pub fn updater_channel(&self) -> Value {
+        self.updater.status()["channel"].take()
     }
     pub fn paste_is_delivering(&self) -> bool {
         self.clipboard.is_delivering()
@@ -192,9 +245,6 @@ impl Platform {
             Ok(value) => value.map(Ok),
             Err(error) => Some(Err(error)),
         }
-    }
-    pub fn set_status(&mut self, state: &str) {
-        self.menu.set_status(state);
     }
     pub fn set_has_result(&mut self, has_result: bool) {
         self.menu.set_has_result(has_result);
@@ -243,29 +293,44 @@ impl Platform {
         if let Some(h) = &mut self.hotkeys {
             h.capture(true);
         }
+        self.invalidate_status(false);
     }
     pub fn end_hotkey_capture(&mut self) {
         if let Some(h) = &mut self.hotkeys {
             h.capture(false);
         }
+        self.invalidate_status(false);
     }
-    pub fn capture_focused(&self, request_id: Value) -> Result<()> {
+    pub fn capture_focused(&mut self, request_id: Value) -> Result<()> {
         self.ax()?.capture(request_id)
     }
-    pub fn capture_context(&self, request_id: Value) -> Result<()> {
+    pub fn capture_context(&mut self, request_id: Value) -> Result<()> {
         self.ax()?.capture_context(request_id)
     }
-    pub fn retain_observation(&self, id: &str, snapshot: &Value) -> Result<()> {
+    pub fn retain_observation(&mut self, id: &str, snapshot: &Value) -> Result<()> {
         self.ax()?.retain(id, snapshot)
     }
-    pub fn observe(&self, id: &str) -> Result<()> {
-        self.ax()?.observe(id)
+    pub fn observe(&mut self, id: &str) -> Result<()> {
+        self.observe_seq(id, None)
+    }
+    pub fn observe_seq(&mut self, id: &str, poll_seq: Option<u64>) -> Result<()> {
+        self.ax()?.observe(id, poll_seq)
     }
     pub fn end_observation(&self, id: &str) -> Result<()> {
-        self.ax()?.end(id)
+        if self.closed {
+            bail!("平台读取服务已关闭");
+        }
+        self.accessibility
+            .as_ref()
+            .map_or(Ok(()), |worker| worker.end(id))
     }
-    fn ax(&self) -> Result<&accessibility::AccessibilityWorker> {
-        self.accessibility.as_ref().context("平台读取服务已关闭")
+    fn ax(&mut self) -> Result<&accessibility::AccessibilityWorker> {
+        if self.closed {
+            bail!("平台读取服务已关闭");
+        }
+        Ok(self
+            .accessibility
+            .get_or_insert_with(|| accessibility::AccessibilityWorker::new(self.commands.clone())))
     }
     pub fn paste_guarded(
         &mut self,
@@ -345,37 +410,66 @@ impl Platform {
         self.playback.stop_preview();
     }
     pub fn check_updates(&mut self) -> Result<()> {
-        if !self.updater.check() {
+        if self.closed {
+            return Ok(());
+        }
+        let available = self.updater.check();
+        self.status_dirty = true;
+        if !available {
             open_url("https://github.com/sm-yjr/vocal-more/releases/latest")?;
         }
         Ok(())
     }
-    pub fn tick(&mut self) {
+    pub fn tick(&mut self, idle: bool) {
         if self.closed {
             return;
         }
         self.clipboard.tick();
         self.playback.tick();
-        if self.last_watchdog.elapsed() >= Duration::from_secs(2) {
-            self.last_watchdog = Instant::now();
-            if let Some(h) = &mut self.hotkeys {
-                h.tick();
+        self.status_dirty |= idle && self.updater.tick();
+        let poll_due = self.last_status_poll.elapsed() >= STATUS_POLL_INTERVAL;
+        if poll_due || self.status_dirty {
+            if let Some(hotkeys) = &mut self.hotkeys {
+                if poll_due || self.refresh_permissions {
+                    hotkeys.tick();
+                } else {
+                    hotkeys.sync_guard();
+                }
             }
-            self.commands.request("platform_status", self.status());
+            self.last_status_poll = Instant::now();
+            self.refresh_permissions = false;
+            let status = self.status();
+            self.status_dirty = false;
+            if (poll_due || self.last_status.as_ref() != Some(&status))
+                && self
+                    .commands
+                    .request_checked("platform_status", status.clone())
+                    .is_ok()
+            {
+                self.last_status = Some(status);
+            }
         }
     }
-    /// Idle listeners need a two-second watchdog. A pending clipboard restore
-    /// or active playback shortens this deadline even when all windows hide.
-    pub fn next_tick_delay(&self) -> Duration {
+    pub fn invalidate_status(&mut self, refresh_permissions: bool) {
+        self.status_dirty = true;
+        self.refresh_permissions |= refresh_permissions;
+    }
+    pub fn next_tick_delay(&self, idle: bool) -> Duration {
+        let status = if self.status_dirty {
+            Duration::from_millis(1)
+        } else {
+            STATUS_POLL_INTERVAL.saturating_sub(self.last_status_poll.elapsed())
+        };
         [
-            Some(Duration::from_secs(2).saturating_sub(self.last_watchdog.elapsed())),
+            Some(status),
             self.clipboard.next_tick_delay(),
             self.playback.next_tick_delay(),
+            idle.then(|| self.updater.next_tick_delay()).flatten(),
         ]
         .into_iter()
         .flatten()
         .min()
-        .unwrap_or(Duration::from_secs(2))
+        .unwrap_or(STATUS_POLL_INTERVAL)
         .max(Duration::from_millis(1))
     }
     /// Perform a native action on the main AppKit thread; returns false for
@@ -394,7 +488,10 @@ impl Platform {
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
             )?,
             "microphone_permission_required" => self.request_microphone_permission(),
-            "request_accessibility_permission" => request_accessibility_permission(),
+            "request_accessibility_permission" => {
+                request_accessibility_permission();
+                self.invalidate_status(true);
+            }
             "request_screen_permission" => unsafe {
                 ffi::CGRequestScreenCaptureAccess();
             },
@@ -432,6 +529,7 @@ impl Platform {
         let commands = self.commands.clone();
         let callback = block2::RcBlock::new(move |_allowed: objc2::runtime::Bool| {
             commands.request("refresh_environment", json!({}));
+            hotkeys::invalidate_status(&commands, false);
         });
         unsafe {
             let _: () = msg_send![class(c"AVCaptureDevice"),requestAccessForMediaType:&*ns("soun"),completionHandler:&*callback];
@@ -442,11 +540,13 @@ impl Platform {
             return;
         }
         self.closed = true;
+        self.updater.close();
         if self.clipboard.cancel_delivery().is_err() {
             self.clipboard.mark_failed();
         }
         self.playback.close();
         self.menu.close();
+        self.permission_observer.take();
         self.hotkeys.take();
         self.accessibility.take();
     }

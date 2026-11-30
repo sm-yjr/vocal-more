@@ -126,12 +126,12 @@ fn take_head_chars(text: &str, limit: usize) -> String {
 }
 
 fn take_tail_chars(text: &str, limit: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= limit {
-        text.to_string()
-    } else {
-        chars[chars.len() - limit..].iter().collect()
-    }
+    let start = text
+        .char_indices()
+        .rev()
+        .nth(limit)
+        .map_or(0, |(i, ch)| i + ch.len_utf8());
+    text[start..].into()
 }
 
 /// Parse a pre-dictation Accessibility snapshot into a bounded `CursorContext`.
@@ -180,25 +180,34 @@ pub fn parse_cursor_context(
             ),
         )
     } else if let Some(full) = snapshot["value"].as_str() {
-        let chars: Vec<char> = full.chars().collect();
-        let start = snapshot["selection_start"]
-            .as_u64()
-            .map(|v| (v as usize).min(chars.len()))
-            .unwrap_or(chars.len());
-        let len = snapshot["selection_length"]
-            .as_u64()
-            .map(|v| (v as usize).min(chars.len().saturating_sub(start)))
-            .unwrap_or(0);
-        let end = start + len;
-        let before_start = start.saturating_sub(MAX_BEFORE_CURSOR_CHARS);
-        let after_end = (end + MAX_AFTER_CURSOR_CHARS).min(chars.len());
-        let before: String = chars[before_start..start].iter().collect();
-        let selected: String = chars[start..end].iter().collect();
-        let after: String = chars[end..after_end].iter().collect();
+        let start_chars = snapshot["selection_start"].as_u64().unwrap_or(u64::MAX) as usize;
+        let start = full
+            .char_indices()
+            .nth(start_chars)
+            .map_or(full.len(), |(i, _)| i);
+        let selection_chars = snapshot["selection_length"].as_u64().unwrap_or(0) as usize;
+        let end = start
+            + full[start..]
+                .char_indices()
+                .nth(selection_chars)
+                .map_or(full.len() - start, |(i, _)| i);
+        let before_start = full[..start]
+            .char_indices()
+            .rev()
+            .nth(MAX_BEFORE_CURSOR_CHARS)
+            .map_or(0, |(i, ch)| i + ch.len_utf8());
+        let after_end = end
+            + full[end..]
+                .char_indices()
+                .nth(MAX_AFTER_CURSOR_CHARS)
+                .map_or(full.len() - end, |(i, _)| i);
+        let before = &full[before_start..start];
+        let selected = &full[start..end];
+        let after = &full[end..after_end];
         (
-            take_tail_chars(&collapse_whitespace(&before), MAX_BEFORE_CURSOR_CHARS),
-            take_head_chars(&collapse_whitespace(&after), MAX_AFTER_CURSOR_CHARS),
-            take_head_chars(&collapse_whitespace(&selected), MAX_SELECTED_CHARS),
+            take_tail_chars(&collapse_whitespace(before), MAX_BEFORE_CURSOR_CHARS),
+            take_head_chars(&collapse_whitespace(after), MAX_AFTER_CURSOR_CHARS),
+            take_head_chars(&collapse_whitespace(selected), MAX_SELECTED_CHARS),
         )
     } else {
         (String::new(), String::new(), String::new())
@@ -238,40 +247,13 @@ static TECH_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 fn is_common_code_noise(token: &str) -> bool {
-    matches!(
-        token.to_ascii_lowercase().as_str(),
-        "true"
-            | "false"
-            | "null"
-            | "none"
-            | "todo"
-            | "fixme"
-            | "http"
-            | "https"
-            | "utf-8"
-            | "json"
-            | "yaml"
-            | "html"
-            | "self"
-            | "this"
-            | "that"
-            | "from"
-            | "with"
-            | "into"
-            | "return"
-            | "const"
-            | "let"
-            | "var"
-            | "function"
-            | "class"
-            | "struct"
-            | "impl"
-            | "pub"
-            | "async"
-            | "await"
-            | "import"
-            | "export"
-    )
+    [
+        "true", "false", "null", "none", "todo", "fixme", "http", "https", "utf-8", "json", "yaml",
+        "html", "self", "this", "that", "from", "with", "into", "return", "const", "let", "var",
+        "function", "class", "struct", "impl", "pub", "async", "await", "import", "export",
+    ]
+    .iter()
+    .any(|word| token.eq_ignore_ascii_case(word))
 }
 
 /// Extract technical identifiers, filenames, acronyms, and backtick symbols

@@ -115,6 +115,7 @@ impl Host {
             response.params["method"] == method,
             "RPC method correlation changed"
         );
+        ensure!(response.params["durable"].is_boolean() && response.params.get("params").is_none());
         Ok(response)
     }
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -346,7 +347,6 @@ fn dictionary_and_history_actions_round_trip_through_the_bridge() -> Result<()> 
     );
     host.action("deleteRecording", json!({"id":id}))?;
     host.event("recording_deleted", |params| params["id"] == id)?;
-    assert!(!wav.exists());
     assert!(
         host.action("getRecordings", json!({}))?
             .as_array()
@@ -354,6 +354,8 @@ fn dictionary_and_history_actions_round_trip_through_the_bridge() -> Result<()> 
             .is_empty()
     );
     host.close()?;
+    // Shutdown waits for the async history publisher to finish the on-disk deletion.
+    assert!(!wav.exists());
     host.report("dictionary_history",json!({"dictionary_add_remove":true,"list_storage_readback":true,"playback_path_is_real_wav":true,"copy_text_event":true,"missing_retry_rejected":true,"compression_event":true,"recording_deleted_on_disk":true}))?;
     Ok(())
 }

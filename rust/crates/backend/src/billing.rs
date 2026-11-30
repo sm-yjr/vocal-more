@@ -13,12 +13,30 @@ fn number(v: &Value) -> f64 {
 fn integer(v: &Value) -> u64 {
     number(v) as u64
 }
-fn rounded(value: f64, places: i32) -> f64 {
-    // Format the original binary float directly; multiplying by 10^n first
-    // loses the low bit near half-way values (Python round uses exact digits).
-    format!("{:.*}", places as usize, value.max(0.0))
-        .parse()
-        .unwrap_or(0.0)
+fn rounded(value: f64, places: u32) -> f64 {
+    let value = value.max(0.0);
+    let scale = 10_u64.pow(places);
+    if value >= (1_u64 << 52) as f64 / scale as f64 {
+        // Keep general formatting for magnitudes outside exact integer conversion.
+        return format!("{:.*}", places as usize, value)
+            .parse()
+            .unwrap_or(0.0);
+    }
+    let bits = value.to_bits();
+    let exponent = (bits >> 52) as i32;
+    let shift = 1075 - exponent;
+    if shift >= 128 {
+        return 0.0;
+    }
+    // Round the binary significand times 10^places exactly, including ties.
+    let significand = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
+    let scaled = u128::from(significand) * u128::from(scale);
+    let floor = scaled >> shift;
+    let remainder = scaled - (floor << shift);
+    let half = 1_u128 << (shift - 1);
+    let units =
+        floor + u128::from(remainder > half || (remainder == half && !floor.is_multiple_of(2)));
+    units as f64 / scale as f64
 }
 fn details(value: &Value) -> Value {
     Value::Object(

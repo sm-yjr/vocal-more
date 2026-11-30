@@ -7,11 +7,13 @@
 #include <string.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <time.h>
 
-struct vm_audio_stream { pthread_t owner; int mode; int stopped; int prepared; int blocks; uint32_t frames; };
+struct vm_audio_stream { pthread_t owner; int mode; int stopped; int prepared; int blocks; uint32_t frames; int saved_route; int saved_channels; vm_audio_wake *wake; };
 static _Atomic int released = 0;
 static _Atomic int entered = 0;
 static _Atomic int creates = 0, destroys = 0, starts = 0, prepares = 0, reads = 0, route = 0;
+static _Atomic int enumerations = 0, channel_changes = 0;
 void vm_test_release(void) { atomic_store(&released, 1); }
 int vm_test_entered(void) { return atomic_load(&entered); }
 int vm_test_creates(void) { return atomic_load(&creates); }
@@ -19,6 +21,8 @@ int vm_test_destroys(void) { return atomic_load(&destroys); }
 int vm_test_starts(void) { return atomic_load(&starts); }
 int vm_test_prepares(void) { return atomic_load(&prepares); }
 int vm_test_reads(void) { return atomic_load(&reads); }
+int vm_test_enumerations(void) { return atomic_load(&enumerations); }
+void vm_test_switch_channels(void) { atomic_fetch_add(&channel_changes, 1); }
 void vm_test_switch_route(void) { atomic_fetch_add(&route, 1); }
 static void block_until_released(void) {
     atomic_store(&entered, 1);
@@ -42,12 +46,83 @@ vm_audio_stream *vm_audio_create_configured(int32_t rate, uint32_t frames, uint3
     s->frames = frames; return s;
 }
 int32_t vm_audio_list_devices(char *buffer, size_t capacity) {
+    atomic_fetch_add(&enumerations, 1);
     char value[256];
     snprintf(value, sizeof(value), "[{\"name\":\"fixture mic\",\"uid\":\"route-%d\",\"index\":42,\"is_default\":true,\"max_input_channels\":3}]", atomic_load(&route));
     if (capacity <= strlen(value)) return -1;
     snprintf(buffer,capacity,"%s",value); return 0;
 }
 int32_t vm_audio_microphone_authorization(void) { return 3; }
+#ifdef VM_TEST_MILESTONE3
+static _Atomic int dsp_updates = 0, wake_returns = 0, broken_listener = 0;
+int vm_test_dsp_updates(void) { return atomic_load(&dsp_updates); }
+int vm_test_wake_returns(void) { return atomic_load(&wake_returns); }
+void vm_test_break_listener(void) { atomic_store(&broken_listener, 1); }
+uint64_t vm_audio_route_epoch(void) {
+    return atomic_load(&broken_listener) ? 0 : 1 + (uint64_t)atomic_load(&route);
+}
+bool vm_audio_route_matches(vm_audio_stream *s) {
+    check(s);
+    return s->saved_route == atomic_load(&route) &&
+           s->saved_channels == atomic_load(&channel_changes);
+}
+
+struct vm_audio_wake {
+    pthread_mutex_t lock;
+    pthread_cond_t ready;
+    _Atomic int refs;
+    int pending;
+};
+
+static vm_audio_wake *new_wake(void) {
+    vm_audio_wake *wake = calloc(1, sizeof(*wake));
+    pthread_mutex_init(&wake->lock, NULL);
+    pthread_cond_init(&wake->ready, NULL);
+    atomic_init(&wake->refs, 1);
+    return wake;
+}
+
+vm_audio_wake *vm_audio_wake_create(vm_audio_stream *s) {
+    check(s);
+    atomic_fetch_add(&s->wake->refs, 1);
+    return s->wake;
+}
+
+void vm_audio_wake_signal(vm_audio_wake *wake) {
+    pthread_mutex_lock(&wake->lock);
+    wake->pending = 1;
+    pthread_cond_signal(&wake->ready);
+    pthread_mutex_unlock(&wake->lock);
+}
+
+void vm_audio_wake_destroy(vm_audio_wake *wake) {
+    if (wake && atomic_fetch_sub(&wake->refs, 1) == 1) {
+        pthread_cond_destroy(&wake->ready);
+        pthread_mutex_destroy(&wake->lock);
+        free(wake);
+    }
+}
+
+void vm_audio_set_dsp(vm_audio_stream *s, float gain, bool hp, float hz, bool limiter) {
+    check(s);
+    atomic_fetch_add(&dsp_updates, 1);
+}
+
+void vm_audio_enable_pcm_rms(vm_audio_stream *s) { check(s); }
+
+static void await_wake(vm_audio_wake *wake) {
+    struct timespec deadline;
+    timespec_get(&deadline, TIME_UTC);
+    deadline.tv_sec++;
+    pthread_mutex_lock(&wake->lock);
+    while (!wake->pending &&
+           pthread_cond_timedwait(&wake->ready, &wake->lock, &deadline) == 0) {}
+    if (wake->pending) atomic_fetch_add(&wake_returns, 1);
+    wake->pending = 0;
+    pthread_mutex_unlock(&wake->lock);
+}
+#endif
+
 int32_t vm_audio_start(vm_audio_stream *s, char *error, size_t size) {
     check(s); if (s->mode == 2) block_until_released();
 #ifdef VM_TEST_WARM
@@ -63,10 +138,16 @@ int32_t vm_audio_prepare(vm_audio_stream *s, char *error, size_t size) {
     atomic_fetch_add(&prepares, 1);
     if (s->mode == 7) block_until_released();
     if (s->mode == 8) usleep(180000);
+    s->saved_route = atomic_load(&route);
+    s->saved_channels = atomic_load(&channel_changes);
     s->prepared = 1; return 0;
 }
 int32_t vm_audio_resume(vm_audio_stream *s, char *error, size_t size) {
     check(s); if (!s->prepared) abort();
+#ifdef VM_TEST_MILESTONE3
+    vm_audio_wake_destroy(s->wake);
+    s->wake = new_wake();
+#endif
     atomic_fetch_add(&starts, 1); s->stopped = 0; s->blocks = 0; return 0;
 }
 int32_t vm_audio_pause(vm_audio_stream *s, char *error, size_t size) {
@@ -82,13 +163,34 @@ int32_t vm_audio_read(vm_audio_stream *s, int16_t *dst, uint32_t capacity,
     check(s); if (s->stopped) return 2;
     atomic_fetch_add(&reads, 1);
     if (capacity != s->frames) abort();
+#ifdef VM_TEST_MILESTONE3
+    if (s->mode == 9 && s->blocks > 0) {
+        await_wake(s->wake);
+        return 0;
+    }
+#endif
     usleep(10000); if (s->mode == 5) return 0;
     *frames = capacity; *rms = 0.01f;
     for (uint32_t i = 0; i < capacity; ++i) dst[i] = 42 + (s->mode == 8 ? s->blocks : 0);
+#ifdef VM_TEST_MILESTONE3
+    // Distinguishable level verifies that the owner consumes the native RMS
+    // only when the read stays intact. Split reads require local calculation.
+    if (capacity > 640) {
+        for (uint32_t i = 640; i < capacity; ++i) dst[i] = 4096;
+    }
+#endif
     s->blocks++;
     return 1;
 }
-void vm_audio_destroy(vm_audio_stream *s) { check(s); if (s->mode == 6) abort(); atomic_fetch_add(&destroys, 1); free(s); }
+void vm_audio_destroy(vm_audio_stream *s) {
+    check(s);
+    if (s->mode == 6) abort();
+#ifdef VM_TEST_MILESTONE3
+    vm_audio_wake_destroy(s->wake);
+#endif
+    atomic_fetch_add(&destroys, 1);
+    free(s);
+}
 uint64_t vm_audio_dropped_blocks(vm_audio_stream *s) { check(s); return 0; }
 uint64_t vm_audio_runtime_fault_count(vm_audio_stream *s) { check(s); return 0; }
 
@@ -96,3 +198,19 @@ double vm_audio_source_sample_rate(vm_audio_stream *s) { check(s); return 48000;
 bool vm_audio_agc_enabled(vm_audio_stream *s) { check(s); return false; }
 uint64_t vm_audio_first_tap_latency_ns(vm_audio_stream *s) { check(s); return 1000000; }
 uint64_t vm_audio_first_pcm_latency_ns(vm_audio_stream *s) { check(s); return 2000000; }
+
+static _Atomic int transliterations = 0;
+int vm_test_transliterations(void) { return atomic_load(&transliterations); }
+int32_t vm_platform_transliterate(const char *input, char *output, size_t capacity) {
+    atomic_fetch_add(&transliterations, 1);
+    // Fixture maps repeated UTF-8 CJK characters to ASCII syllables.
+    const char *character = "\xe4\xb8\xad";
+    size_t length = strlen(input);
+    if (length >= capacity || length % 3 != 0) return -1;
+    for (size_t i = 0; i < length; i += 3) {
+        if (memcmp(input + i, character, 3) != 0) return -1;
+        memcpy(output + i, "zho", 3);
+    }
+    output[length] = '\0';
+    return 0;
+}

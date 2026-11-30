@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::{
     ffi::{CString, c_char, c_void},
     path::{Path, PathBuf},
+    ptr::NonNull,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -66,7 +67,7 @@ impl Default for DeviceOptions {
             voice_processing: false,
             input_device: None,
             capture_channels: 1,
-            block_frames: 1280,
+            block_frames: crate::BLOCK_FRAMES as u32,
         }
     }
 }
@@ -172,6 +173,138 @@ type Read = unsafe extern "C" fn(
 type Destroy = unsafe extern "C" fn(*mut c_void);
 type Counter = unsafe extern "C" fn(*mut c_void) -> u64;
 
+#[derive(Clone, Copy)]
+struct WakeApi {
+    create: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    signal: Destroy,
+    destroy: Destroy,
+}
+
+struct WakeToken {
+    raw: NonNull<c_void>,
+    api: WakeApi,
+}
+
+// SAFETY: the token owns its notification independently of the stream.
+// The ABI permits signal on another thread; the slot serializes signal/drop.
+unsafe impl Send for WakeToken {}
+
+impl Drop for WakeToken {
+    fn drop(&mut self) {
+        unsafe { (self.api.destroy)(self.raw.as_ptr()) };
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct SessionWake(Arc<Mutex<Option<WakeToken>>>);
+
+impl SessionWake {
+    pub(crate) fn signal(&self) {
+        if let Some(wake) = self.0.lock().unwrap().as_ref() {
+            unsafe { (wake.api.signal)(wake.raw.as_ptr()) };
+        }
+    }
+
+    fn attach(&self, handle: &Handle<'_>) {
+        if let Some(api) = handle.symbols.wake
+            && let Some(raw) = NonNull::new(unsafe { (api.create)(handle.raw) })
+        {
+            *self.0.lock().unwrap() = Some(WakeToken { raw, api });
+        }
+    }
+}
+
+#[derive(Default)]
+struct Controls {
+    dsp: Option<Dsp>,
+    wake: Option<SessionWake>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct NativeObservation {
+    dropped: u64,
+    faults: u64,
+    source_rate: Option<f64>,
+    agc: Option<bool>,
+    first_tap: Option<u64>,
+    first_pcm: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveDiagnostics {
+    voice_processing: bool,
+    automatic_gain: bool,
+    warm_reused: bool,
+    native_start_ms: f64,
+}
+
+#[derive(Clone, Copy)]
+struct SessionDiagnostics {
+    phase: &'static str,
+    active: Option<ActiveDiagnostics>,
+    observation: Option<NativeObservation>,
+}
+
+impl SessionDiagnostics {
+    fn value(self) -> Value {
+        let mut value = json!({"phase": self.phase});
+        if let Some(active) = self.active {
+            value = json!({
+                "phase": self.phase,
+                "start_verified": true,
+                "voice_processing_enabled_observed": active.voice_processing,
+                "diagnostics_fresh": true,
+                "native_backend": "objective_cpp",
+                "warm_reused": active.warm_reused,
+                "startup_timing_ms": {"native_start": active.native_start_ms},
+                "gain_control_verified": !active.voice_processing ||
+                    self.observation.and_then(|o| o.agc) == Some(active.automatic_gain),
+                "requested_gain_mode": if active.automatic_gain { "automatic" } else { "manual" },
+            });
+        }
+        if let Some(observation) = self.observation {
+            value["queue_dropped_blocks"] = json!(observation.dropped);
+            value["runtime_fault_count"] = json!(observation.faults);
+            if let Some(rate) = observation.source_rate {
+                value["source_sample_rate_hz"] = json!(rate);
+            }
+            if let Some(agc) = observation.agc {
+                value["agc_enabled_observed"] = json!(agc);
+            }
+            if let Some(ns) = observation.first_tap {
+                value["startup_timing_ms"]["first_tap"] = json!(ns as f64 / 1_000_000.0);
+            }
+            if let Some(ns) = observation.first_pcm {
+                value["startup_timing_ms"]["first_pcm"] = json!(ns as f64 / 1_000_000.0);
+                value["first_pcm_observed"] = json!(ns > 0);
+            }
+        }
+        value
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct NativeDiagnostics {
+    current: Option<SessionDiagnostics>,
+    last: Option<SessionDiagnostics>,
+    warm_prepared: Option<bool>,
+}
+
+impl NativeDiagnostics {
+    fn value(self) -> Value {
+        let mut value = self
+            .current
+            .map_or_else(|| json!({}), SessionDiagnostics::value);
+        if self.current.is_some() {
+            value["last_session"] = self.last.map_or(Value::Null, SessionDiagnostics::value);
+        }
+        if let Some(warm) = self.warm_prepared {
+            value["warm_prepared"] = json!(warm);
+        }
+        value
+    }
+}
+
 struct NativeSymbols {
     // ABI destroy can intentionally retain a handle if callbacks cannot stop.
     // Pin its code for the process lifetime, including after Host is dropped.
@@ -182,8 +315,12 @@ struct NativeSymbols {
     authorization: Option<Authorization>,
     transliterate: Option<Transliterate>,
     set_dsp: Option<SetDsp>,
-    pending_dsp: Mutex<Option<Dsp>>,
-    diagnostics: Mutex<Value>,
+    controls: Mutex<Controls>,
+    diagnostics: Mutex<NativeDiagnostics>,
+    route_epoch: Option<unsafe extern "C" fn() -> u64>,
+    route_matches: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
+    wake: Option<WakeApi>,
+    enable_pcm_rms: Option<Destroy>,
     source_rate: Option<unsafe extern "C" fn(*mut c_void) -> f64>,
     agc: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
     first_tap: Option<Counter>,
@@ -241,8 +378,18 @@ impl NativeAudio {
                     .get::<SetDsp>(b"vm_audio_set_dsp\0")
                     .ok()
                     .map(|v| *v),
-                pending_dsp: Mutex::new(None),
-                diagnostics: Mutex::new(json!({})),
+                controls: Mutex::default(),
+                diagnostics: Mutex::default(),
+                route_epoch: library.get(b"vm_audio_route_epoch\0").ok().map(|v| *v),
+                route_matches: library.get(b"vm_audio_route_matches\0").ok().map(|v| *v),
+                wake: (|| {
+                    Some(WakeApi {
+                        create: *library.get(b"vm_audio_wake_create\0").ok()?,
+                        signal: *library.get(b"vm_audio_wake_signal\0").ok()?,
+                        destroy: *library.get(b"vm_audio_wake_destroy\0").ok()?,
+                    })
+                })(),
+                enable_pcm_rms: library.get(b"vm_audio_enable_pcm_rms\0").ok().map(|v| *v),
                 source_rate: library
                     .get::<unsafe extern "C" fn(*mut c_void) -> f64>(
                         b"vm_audio_source_sample_rate\0",
@@ -312,7 +459,8 @@ impl NativeAudio {
     }
 
     pub fn diagnostics(&self) -> Value {
-        self.0.diagnostics.lock().unwrap().clone()
+        let snapshot = *self.0.diagnostics.lock().unwrap();
+        snapshot.value()
     }
     pub fn busy(&self) -> bool {
         self.0.busy.load(Ordering::Acquire)
@@ -322,7 +470,11 @@ impl NativeAudio {
     pub fn preview_dsp(&self, dsp: Dsp) -> Result<()> {
         dsp.validate()?;
         ensure!(self.0.set_dsp.is_some(), "native DSP extension unavailable");
-        *self.0.pending_dsp.lock().unwrap() = Some(dsp);
+        let mut controls = self.0.controls.lock().unwrap();
+        controls.dsp = Some(dsp);
+        if let Some(wake) = &controls.wake {
+            wake.signal();
+        }
         Ok(())
     }
     pub fn list_devices(&self) -> Result<serde_json::Value> {
@@ -342,18 +494,30 @@ impl NativeAudio {
         Ok(status)
     }
     pub fn transliterate(&self, text: &str) -> Option<String> {
+        if text.is_ascii() {
+            return Some(text.to_owned());
+        }
         if text.len() > 4096 {
             return None;
         }
         let call = self.0.transliterate?;
         let input = CString::new(text).ok()?;
-        let mut output = vec![0u8; 32 * 1024];
-        // SAFETY: bounded UTF-8 string and writable buffer live for this call.
-        if unsafe { call(input.as_ptr(), output.as_mut_ptr().cast(), output.len()) } != 0 {
-            return None;
+        let mut stack = [0u8; 512];
+        // The native ABI uses the same failure code for insufficient capacity
+        // and transform errors, so retry once with the original capacity.
+        let transform = |output: &mut [u8]| {
+            // SAFETY: input and the writable output buffer live through the call.
+            (unsafe { call(input.as_ptr(), output.as_mut_ptr().cast(), output.len()) } == 0)
+                .then(|| output.iter().position(|b| *b == 0))
+                .flatten()
+        };
+        if let Some(end) = transform(&mut stack) {
+            return std::str::from_utf8(&stack[..end]).ok().map(str::to_owned);
         }
-        let end = output.iter().position(|b| *b == 0)?;
-        String::from_utf8(output[..end].to_vec()).ok()
+        let mut output = vec![0u8; 32 * 1024];
+        let end = transform(&mut output)?;
+        output.truncate(end);
+        String::from_utf8(output).ok()
     }
     pub fn quarantined(&self) -> bool {
         self.0.quarantined.load(Ordering::Acquire)
@@ -362,14 +526,17 @@ impl NativeAudio {
         &self.0.path
     }
 
-    fn claim(&self) -> Result<NativeLease> {
+    fn claim(&self, wake: SessionWake) -> Result<NativeLease> {
         self.0
             .busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| {
                 anyhow::anyhow!("previous native audio call or cleanup is still in flight")
             })?;
-        *self.0.pending_dsp.lock().unwrap() = None;
+        *self.0.controls.lock().unwrap() = Controls {
+            dsp: None,
+            wake: Some(wake),
+        };
         Ok(NativeLease(self.0.clone()))
     }
 }
@@ -395,13 +562,51 @@ impl NativeSymbols {
     }
     fn begin_session(&self) {
         let mut state = self.diagnostics.lock().unwrap();
-        let last = state.get("last_session").cloned().unwrap_or(Value::Null);
-        *state = json!({"phase":"starting","last_session":last});
+        state.current = Some(SessionDiagnostics {
+            phase: "starting",
+            active: None,
+            observation: None,
+        });
+        state.warm_prepared = None;
+    }
+
+    fn set_warm(&self, warm: bool) {
+        self.diagnostics.lock().unwrap().warm_prepared = Some(warm);
+    }
+
+    fn snapshot(&self, raw: *mut c_void) -> NativeObservation {
+        // SAFETY: the native owner calls this while the handle is alive.
+        unsafe {
+            NativeObservation {
+                dropped: (self.dropped)(raw),
+                faults: (self.faults)(raw),
+                source_rate: self.source_rate.map(|read| read(raw)),
+                agc: self.agc.map(|read| read(raw)),
+                first_tap: self.first_tap.map(|read| read(raw)),
+                first_pcm: self.first_pcm.map(|read| read(raw)),
+            }
+        }
+    }
+
+    fn finish_session(&self, success: bool, observation: Option<NativeObservation>) {
+        let mut state = self.diagnostics.lock().unwrap();
+        if let Some(mut current) = state.current
+            && matches!(current.phase, "active" | "starting")
+        {
+            current.observation = observation;
+            state.last = Some(current);
+            current.phase = if success { "inactive" } else { "failed" };
+            state.current = Some(current);
+        }
     }
 }
 struct NativeLease(Arc<NativeSymbols>);
 impl Drop for NativeLease {
     fn drop(&mut self) {
+        let controls = std::mem::take(&mut *self.0.controls.lock().unwrap());
+        if let Some(wake) = controls.wake {
+            wake.0.lock().unwrap().take();
+        }
         if !self.0.quarantined.load(Ordering::Acquire) {
             self.0.busy.store(false, Ordering::Release);
         }
@@ -410,6 +615,7 @@ impl Drop for NativeLease {
 struct Handle<'a> {
     raw: *mut c_void,
     symbols: &'a NativeSymbols,
+    track_session: bool,
 }
 impl Drop for Handle<'_> {
     fn drop(&mut self) {
@@ -418,46 +624,15 @@ impl Drop for Handle<'_> {
         // and its code pinned until process exit, avoiding another active graph.
         let mut error = [0 as c_char; 512];
         let stopped = unsafe { (self.symbols.stop)(self.raw, error.as_mut_ptr(), error.len()) };
-        observe_native(self.symbols, self.raw);
-        finish_diagnostics(self.symbols, stopped == 0);
+        if self.track_session {
+            self.symbols
+                .finish_session(stopped == 0, Some(self.symbols.snapshot(self.raw)));
+        }
         if stopped == 0 {
             unsafe { (self.symbols.destroy)(self.raw) }
         } else {
             self.symbols.quarantined.store(true, Ordering::Release);
             self.symbols.busy.store(true, Ordering::Release);
-        }
-    }
-}
-
-fn finish_diagnostics(symbols: &NativeSymbols, success: bool) {
-    let mut status = symbols.diagnostics.lock().unwrap();
-    if status["phase"] == "active" || status["phase"] == "starting" {
-        let mut last = status.clone();
-        last.as_object_mut().unwrap().remove("last_session");
-        status["last_session"] = last;
-    }
-    status["phase"] = json!(if success { "inactive" } else { "failed" });
-}
-
-// Called exclusively by the owner while its opaque native handle is alive.
-fn observe_native(symbols: &NativeSymbols, raw: *mut c_void) {
-    let mut state = symbols.diagnostics.lock().unwrap();
-    unsafe {
-        state["queue_dropped_blocks"] = json!((symbols.dropped)(raw));
-        state["runtime_fault_count"] = json!((symbols.faults)(raw));
-        if let Some(read) = symbols.source_rate {
-            state["source_sample_rate_hz"] = json!(read(raw));
-        }
-        if let Some(read) = symbols.agc {
-            state["agc_enabled_observed"] = json!(read(raw));
-        }
-        if let Some(read) = symbols.first_tap {
-            state["startup_timing_ms"]["first_tap"] = json!(read(raw) as f64 / 1_000_000.0);
-        }
-        if let Some(read) = symbols.first_pcm {
-            let elapsed = read(raw);
-            state["startup_timing_ms"]["first_pcm"] = json!(elapsed as f64 / 1_000_000.0);
-            state["first_pcm_observed"] = json!(elapsed > 0);
         }
     }
 }
@@ -468,6 +643,7 @@ pub(crate) fn spawn(
     stop: CancellationToken,
     cancel: CancellationToken,
     native: Option<NativeAudio>,
+    wake: SessionWake,
 ) -> Result<()> {
     match source {
         Source::Stream => {}
@@ -493,9 +669,10 @@ pub(crate) fn spawn(
             };
             dsp.validate()?;
             let native = native.context("native input requires --native-library")?;
-            let lease = native.claim()?;
+            let lease = native.claim(wake.clone())?;
             native.1.capture(worker::Capture {
                 lease,
+                wake,
                 dsp,
                 device,
                 tx,
@@ -544,7 +721,7 @@ fn replay(
             break;
         }
         let duration = Duration::from_secs_f64(pcm.len() as f64 / (crate::SAMPLE_RATE * 2) as f64);
-        tx.blocking_send(Input::Pcm(Bytes::from(pcm)))
+        tx.blocking_send(Input::Pcm(Bytes::from(pcm), None))
             .context("session closed")?;
         if paced {
             runtime.block_on(async {
@@ -611,7 +788,26 @@ fn create_handle<'a>(
         }
     };
     ensure!(!raw.is_null(), "native audio create failed");
-    Ok(Handle { raw, symbols })
+    if let Some(enable) = symbols.enable_pcm_rms {
+        unsafe { enable(raw) };
+    }
+    Ok(Handle {
+        raw,
+        symbols,
+        track_session: false,
+    })
+}
+
+#[cfg(target_endian = "little")]
+struct NativePcm(Vec<i16>);
+
+#[cfg(target_endian = "little")]
+impl AsRef<[u8]> for NativePcm {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: i16 has no padding, and u8 permits the native PCM alignment.
+        // The buffer remains owned by Bytes and is immutable after handoff.
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), self.0.len() * 2) }
+    }
 }
 
 fn capture(handle: &Handle<'_>, request: &worker::Capture, resume: bool) -> Result<bool> {
@@ -621,6 +817,7 @@ fn capture(handle: &Handle<'_>, request: &worker::Capture, resume: bool) -> Resu
         tx,
         stop,
         cancel,
+        wake,
         ..
     } = request;
     let device = device.as_ref();
@@ -643,38 +840,30 @@ fn capture(handle: &Handle<'_>, request: &worker::Capture, resume: bool) -> Resu
     if cancel.is_cancelled() {
         return Ok(false);
     }
-    {
-        let mut state = symbols.diagnostics.lock().unwrap();
-        state["phase"] = json!("active");
-        state["start_verified"] = json!(true);
-        state["voice_processing_enabled_observed"] =
-            json!(device.is_none_or(|d| d.voice_processing));
-        state["diagnostics_fresh"] = json!(true);
-        state["native_backend"] = json!("objective_cpp");
-        state["warm_reused"] = json!(resume);
-        state["startup_timing_ms"] = json!({"native_start":started.elapsed().as_secs_f64()*1000.0});
-    }
-    observe_native(symbols, handle.raw);
-    {
-        let mut state = symbols.diagnostics.lock().unwrap();
-        let voice = device.is_none_or(|d| d.voice_processing);
-        state["gain_control_verified"] =
-            json!(!voice || state["agc_enabled_observed"].as_bool() == Some(dsp.automatic_gain));
-        state["requested_gain_mode"] = json!(if dsp.automatic_gain {
-            "automatic"
-        } else {
-            "manual"
-        });
-    }
+    wake.attach(handle);
+    let active = ActiveDiagnostics {
+        voice_processing: device.is_none_or(|d| d.voice_processing),
+        automatic_gain: dsp.automatic_gain,
+        warm_reused: resume,
+        native_start_ms: started.elapsed().as_secs_f64() * 1000.0,
+    };
+    let observation = symbols.snapshot(handle.raw);
+    symbols.diagnostics.lock().unwrap().current = Some(SessionDiagnostics {
+        phase: "active",
+        active: Some(active),
+        observation: Some(observation),
+    });
     tx.blocking_send(Input::Ready).context("session closed")?;
     let mut stopping = false;
     let mut dsp_changed = false;
-    let mut pcm = vec![0i16; device.map_or(crate::BLOCK_FRAMES, |d| d.block_frames as usize)];
+    let mut first_pcm = true;
+    let capacity = device.map_or(crate::BLOCK_FRAMES, |d| d.block_frames as usize);
+    let mut pcm = vec![0i16; capacity];
     loop {
         if cancel.is_cancelled() {
             return Ok(false);
         }
-        if let Some(dsp) = symbols.pending_dsp.lock().unwrap().take()
+        if let Some(dsp) = symbols.controls.lock().unwrap().dsp.take()
             && let Some(update) = symbols.set_dsp
         {
             dsp_changed = true;
@@ -716,20 +905,41 @@ fn capture(handle: &Handle<'_>, request: &worker::Capture, resume: bool) -> Resu
         match code {
             0 => continue,
             1 => {
-                observe_native(symbols, handle.raw);
+                let frames = frames as usize;
                 ensure!(
-                    frames as usize <= pcm.len(),
+                    frames > 0 && frames <= capacity,
                     "native audio returned invalid frame count"
                 );
-                let mut bytes = Vec::with_capacity(frames as usize * 2);
-                for sample in &pcm[..frames as usize] {
-                    bytes.extend_from_slice(&sample.to_le_bytes());
-                }
                 if cancel.is_cancelled() {
                     return Ok(false);
                 }
-                for chunk in bytes.chunks(crate::BLOCK_BYTES) {
-                    tx.blocking_send(Input::Pcm(Bytes::copy_from_slice(chunk)))
+                if first_pcm {
+                    let observation = symbols.snapshot(handle.raw);
+                    if let Some(current) = &mut symbols.diagnostics.lock().unwrap().current {
+                        current.observation = Some(observation);
+                    }
+                    first_pcm = false;
+                }
+                #[cfg(target_endian = "little")]
+                let bytes = {
+                    pcm.truncate(frames);
+                    Bytes::from_owner(NativePcm(std::mem::replace(&mut pcm, vec![0; capacity])))
+                };
+                #[cfg(target_endian = "big")]
+                let bytes = Bytes::from(
+                    pcm[..frames]
+                        .iter()
+                        .flat_map(|sample| sample.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                );
+                let rms = (symbols.enable_pcm_rms.is_some()
+                    && bytes.len() <= crate::BLOCK_BYTES
+                    && rms.is_finite()
+                    && (0.0..=1.0).contains(&rms))
+                .then_some(f64::from(rms));
+                for start in (0..bytes.len()).step_by(crate::BLOCK_BYTES) {
+                    let chunk = bytes.slice(start..(start + crate::BLOCK_BYTES).min(bytes.len()));
+                    tx.blocking_send(Input::Pcm(chunk, rms))
                         .context("session closed")?;
                 }
             }

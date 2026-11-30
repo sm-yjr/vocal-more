@@ -80,8 +80,16 @@ fn is_cjk(ch: char) -> bool {
 }
 
 fn starts_with_assistant_prefix(candidate: &str, reference: &str) -> bool {
-    let cand = candidate.trim().to_lowercase();
-    let ref_lower = reference.trim().to_lowercase();
+    fn lower_prefix(text: &str) -> String {
+        let text = text.trim_start();
+        let end = text
+            .char_indices()
+            .nth(32)
+            .map_or(text.len(), |(end, _)| end);
+        text[..end].to_lowercase()
+    }
+    let cand = lower_prefix(candidate);
+    let ref_lower = lower_prefix(reference);
     ASSISTANT_PREFIXES
         .iter()
         .any(|prefix| cand.starts_with(prefix) && !ref_lower.starts_with(prefix))
@@ -137,13 +145,14 @@ pub fn is_short_audio_hallucination(text: &str, audio_seconds: f64) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let lower = trimmed.to_lowercase();
-    if audio_seconds < 1.2
-        && SILENCE_HALLUCINATIONS
+    if audio_seconds < 1.2 {
+        let lower = trimmed.to_lowercase();
+        if SILENCE_HALLUCINATIONS
             .iter()
             .any(|phrase| lower.contains(phrase))
-    {
-        return true;
+        {
+            return true;
+        }
     }
     // Physically impossible to articulate >= 28 meaningful characters in < 0.65s.
     audio_seconds < 0.65 && meaningful_len(trimmed) >= 28
@@ -153,6 +162,22 @@ pub fn is_short_audio_hallucination(text: &str, audio_seconds: f64) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn bounded_prefix_and_duration_cutoffs_match_guard_rules() {
+        for prefix in ASSISTANT_PREFIXES {
+            let text = format!("  {}{}", prefix.to_uppercase(), "余".repeat(80));
+            assert!(starts_with_assistant_prefix(&text, "原始录音"));
+            assert!(!starts_with_assistant_prefix(
+                &text,
+                &format!("{prefix}原始录音")
+            ));
+        }
+        assert!(is_short_audio_hallucination("AMARA.ORG", 1.199));
+        assert!(!is_short_audio_hallucination("AMARA.ORG", 1.2));
+        assert!(is_short_audio_hallucination(&"字".repeat(28), 0.649));
+        assert!(!is_short_audio_hallucination(&"字".repeat(28), 0.65));
+    }
 
     #[test]
     fn catches_assistant_reply_to_dictated_question() {

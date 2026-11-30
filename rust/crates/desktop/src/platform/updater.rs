@@ -7,7 +7,10 @@ use objc2::{
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 use serde_json::Value;
-use std::cell::Cell;
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
 
 /// Every build reads one signed feed. Beta items carry `<sparkle:channel>beta`
 /// and are offered only when the updater allows that channel, so beta installs
@@ -15,6 +18,7 @@ use std::cell::Cell;
 const FEED: &str =
     "https://github.com/sm-yjr/vocal-more/releases/download/sparkle-feed/appcast.xml";
 const BETA: &str = "beta";
+const LOAD_DELAY: Duration = Duration::from_secs(4);
 struct DelegateIvars {
     beta: Cell<bool>,
 }
@@ -52,6 +56,7 @@ impl Delegate {
 }
 pub struct Updater {
     controller: Option<Retained<AnyObject>>,
+    load_deadline: Option<Instant>,
     delegate: Retained<Delegate>,
     channel: String,
     error: Option<String>,
@@ -67,44 +72,67 @@ impl Updater {
         };
         let channel = effective_channel(configured, &release).to_owned();
         let delegate = Delegate::new(mtm, channel == BETA);
-        let mut this = Self {
+        Self {
             controller: None,
+            load_deadline: Some(Instant::now() + LOAD_DELAY),
             delegate,
             channel,
             error: None,
-        };
+        }
+    }
+    pub fn next_tick_delay(&self) -> Option<Duration> {
+        self.load_deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+    pub fn tick(&mut self) -> bool {
+        if self
+            .load_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.initialize();
+            true
+        } else {
+            false
+        }
+    }
+    pub fn close(&mut self) {
+        self.load_deadline = None;
+    }
+    fn initialize(&mut self) {
+        if self.load_deadline.take().is_none() {
+            return;
+        }
         unsafe {
             let main: Retained<AnyObject> = msg_send![class(c"NSBundle"), mainBundle];
             let path: Option<Retained<NSString>> = msg_send![&*main, privateFrameworksPath];
             let Some(path) = path else {
-                return this;
+                return;
             };
             let path = format!("{}/Sparkle.framework", path);
             if !std::path::Path::new(&path).is_dir() {
-                return this;
+                return;
             }
             let bundle: Option<Retained<AnyObject>> =
                 msg_send![class(c"NSBundle"),bundleWithPath:&*ns(&path)];
             let Some(bundle) = bundle else {
-                this.error = Some("无法加载 Sparkle.framework".into());
-                return this;
+                self.error = Some("无法加载 Sparkle.framework".into());
+                return;
             };
             let ok: bool = msg_send![&*bundle, load];
             if !ok {
-                this.error = Some("无法加载 Sparkle.framework".into());
-                return this;
+                self.error = Some("无法加载 Sparkle.framework".into());
+                return;
             }
             let Some(controller_class) = AnyClass::get(c"SPUStandardUpdaterController") else {
-                this.error = Some("Sparkle updater class unavailable".into());
-                return this;
+                self.error = Some("Sparkle updater class unavailable".into());
+                return;
             };
             let allocated: objc2::rc::Allocated<AnyObject> = msg_send![controller_class, alloc];
-            this.controller = msg_send![allocated,initWithStartingUpdater:true,updaterDelegate:&*this.delegate,userDriverDelegate:std::ptr::null::<AnyObject>()];
-            if this.controller.is_none() {
-                this.error = Some("Sparkle updater could not be initialized".into());
+            self.controller = msg_send![allocated,initWithStartingUpdater:true,updaterDelegate:&*self.delegate,userDriverDelegate:std::ptr::null::<AnyObject>()];
+            if self.controller.is_none() {
+                self.error = Some("Sparkle updater could not be initialized".into());
             }
         }
-        this
     }
     pub fn update(&mut self, config: &Value) {
         let Some(channel) = config["update_channel"]
@@ -125,7 +153,8 @@ impl Updater {
             }
         }
     }
-    pub fn check(&self) -> bool {
+    pub fn check(&mut self) -> bool {
+        self.initialize();
         if let Some(controller) = &self.controller {
             unsafe {
                 let _: () = msg_send![&**controller,checkForUpdates:std::ptr::null::<AnyObject>()];

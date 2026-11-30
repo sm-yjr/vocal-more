@@ -46,24 +46,22 @@ def app_info(release: Version, *, development: bool = False) -> dict:
     }
 
 
-def stage_app(destination: Path, binary: Path, backend: Path, native: Path, *, development: bool = False) -> Path:
+def stage_app(destination: Path, binary: Path, native: Path, *, development: bool = False) -> Path:
     destination = destination.absolute()
     if destination.suffix != ".app" or destination.is_symlink():
         raise ValueError("destination must be a real .app path")
-    for source in (binary, backend, native, ROOT / "LICENSE", ROOT / "packaging/macos/VocalMore.icns"):
+    for source in (binary, native, ROOT / "LICENSE", ROOT / "packaging/macos/VocalMore.icns"):
         if not source.is_file():
             raise FileNotFoundError(source)
     version = project_version()
     if destination.exists():
         shutil.rmtree(destination)
     contents = destination / "Contents"
-    for name in ("MacOS", "Resources/rust-backend", "Frameworks"):
+    for name in ("MacOS", "Resources", "Frameworks"):
         (contents / name).mkdir(parents=True)
     shutil.copy2(binary, contents / "MacOS/Vocal More")
-    shutil.copy2(backend, contents / "Resources/rust-backend/vocal-more-backend")
     shutil.copy2(native, contents / "Frameworks/libvocal_more_audio.dylib")
-    for filename in ("MacOS/Vocal More", "Resources/rust-backend/vocal-more-backend"):
-        (contents / filename).chmod(0o755)
+    (contents / "MacOS/Vocal More").chmod(0o755)
     shutil.copy2(ROOT / "LICENSE", contents / "Resources/LICENSE.txt")
     shutil.copy2(ROOT / "packaging/macos/VocalMore.icns", contents / "Resources/VocalMore.icns")
     # Component design attribution is separate from the project's GPL license.
@@ -78,11 +76,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", type=Path, required=True)
     parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--backend", type=Path, required=True)
     parser.add_argument("--native", type=Path, required=True)
     parser.add_argument("--development", action="store_true")
     args = parser.parse_args()
-    print(stage_app(args.app, args.binary, args.backend, args.native, development=args.development))
+    print(stage_app(args.app, args.binary, args.native, development=args.development))
 
 
 if __name__ == "__main__":

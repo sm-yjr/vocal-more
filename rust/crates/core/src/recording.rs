@@ -4,9 +4,10 @@ use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     fs::{self, File},
@@ -39,6 +40,7 @@ struct StoreInner {
     dir: PathBuf,
     // An OS lock is released on process death, allowing crash recovery.
     _lock: std::fs::File,
+    pending: Mutex<HashMap<Uuid, tokio::sync::watch::Receiver<()>>>,
 }
 
 #[derive(Clone)]
@@ -46,6 +48,16 @@ pub struct RecordingStore(Arc<StoreInner>);
 
 impl RecordingStore {
     pub async fn open(dir: impl AsRef<Path>) -> Result<Self> {
+        let (store, _, _) = Self::open_indexed(dir, |_| Ok(((), HashSet::new()))).await?;
+        Ok(store)
+    }
+
+    /// Load the application index under the directory lock and recover only
+    /// WAVs the index has not already accounted for.
+    pub async fn open_indexed<T>(
+        dir: impl AsRef<Path>,
+        load_index: impl FnOnce(&Path) -> Result<(T, HashSet<String>)>,
+    ) -> Result<(Self, T, Vec<Recording>)> {
         let dir = dir.as_ref();
         fs::create_dir_all(dir)
             .await
@@ -85,9 +97,32 @@ impl RecordingStore {
                 "unsupported Rust store format"
             );
         }
-        let store = Self(Arc::new(StoreInner { dir, _lock: lock }));
-        store.recover().await?;
-        Ok(store)
+        let store = Self(Arc::new(StoreInner {
+            dir,
+            _lock: lock,
+            pending: Mutex::default(),
+        }));
+        let (index, accounted) = load_index(store.directory())?;
+        let recovered = store.recover(&accounted).await?;
+        Ok((store, index, recovered))
+    }
+
+    pub(crate) fn begin_commit(&self, id: Uuid) -> tokio::sync::watch::Sender<()> {
+        let (sender, receiver) = tokio::sync::watch::channel(());
+        self.0.pending.lock().unwrap().insert(id, receiver);
+        sender
+    }
+
+    pub(crate) fn end_commit(&self, id: Uuid) {
+        self.0.pending.lock().unwrap().remove(&id);
+    }
+
+    /// Wait for a terminal sidecar write before removing a recording's files.
+    pub async fn wait_for_commit(&self, id: Uuid) {
+        let pending = self.0.pending.lock().unwrap().get(&id).cloned();
+        if let Some(mut receipt) = pending {
+            let _ = receipt.changed().await;
+        }
     }
 
     pub fn directory(&self) -> &Path {
@@ -134,6 +169,10 @@ impl RecordingStore {
     }
 
     pub async fn list(&self) -> Result<Vec<Recording>> {
+        self.list_unindexed(&HashSet::new()).await
+    }
+
+    pub async fn list_unindexed(&self, accounted: &HashSet<String>) -> Result<Vec<Recording>> {
         let mut result = Vec::new();
         let mut entries = fs::read_dir(&self.0.dir).await?;
         while let Some(entry) = entries.next_entry().await? {
@@ -142,7 +181,7 @@ impl RecordingStore {
                 && path
                     .file_stem()
                     .and_then(|x| x.to_str())
-                    .is_some_and(|x| Uuid::parse_str(x).is_ok())
+                    .is_some_and(|x| !accounted.contains(x) && Uuid::parse_str(x).is_ok())
             {
                 let record = self.read_metadata(&path).await?;
                 result.push(record);
@@ -205,22 +244,83 @@ impl RecordingStore {
         Ok(())
     }
 
-    async fn recover(&self) -> Result<()> {
-        let mut entries = fs::read_dir(&self.0.dir).await?;
+    async fn recover(&self, accounted: &HashSet<String>) -> Result<Vec<Recording>> {
+        let quarantine = self.directory().join(".recovery-quarantine");
+        if fs::symlink_metadata(&quarantine)
+            .await
+            .is_ok_and(|m| m.is_dir())
+        {
+            let mut files = fs::read_dir(&quarantine).await?;
+            while let Some(entry) = files.next_entry().await? {
+                let meta = fs::symlink_metadata(entry.path()).await?;
+                if meta.is_file()
+                    && meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age >= Duration::from_secs(30 * 86_400))
+                {
+                    fs::remove_file(entry.path()).await?;
+                }
+            }
+        }
+        let mut recovered = Vec::new();
+        let mut sealed = Vec::new();
+        let mut entries = fs::read_dir(self.directory()).await?;
         while let Some(entry) = entries.next_entry().await? {
-            let name = entry.file_name().to_string_lossy().to_string();
-            let Some(id) = name
-                .strip_suffix(".wav.part")
-                .and_then(|s| Uuid::parse_str(s).ok())
-            else {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(".tmp") && entry.file_type().await?.is_dir() {
+                fs::remove_dir_all(entry.path()).await?;
+                continue;
+            }
+            // Legacy history preparation files are never committed state.
+            if name.starts_with(".history-prepared-") && name.ends_with(".tmp") {
+                if entry.file_type().await?.is_file() {
+                    fs::remove_file(entry.path()).await?;
+                }
+                continue;
+            }
+            if let Some(stem) = name.strip_suffix(".flac") {
+                if let Ok(id) = Uuid::parse_str(stem)
+                    && !accounted.contains(stem)
+                    && entry.file_type().await?.is_file()
+                    && entry.metadata().await?.len() == 0
+                {
+                    fs::remove_file(entry.path()).await?;
+                    self.remove_orphan_metadata(id).await?;
+                }
+                continue;
+            }
+            let (stem, partial) = if let Some(stem) = name.strip_suffix(".wav.part") {
+                (stem, true)
+            } else if let Some(stem) = name.strip_suffix(".wav") {
+                (stem, false)
+            } else {
                 continue;
             };
+            let Ok(id) = Uuid::parse_str(stem) else {
+                continue;
+            };
+            if !entry.file_type().await?.is_file() {
+                continue;
+            }
             let path = entry.path();
+            if !partial {
+                if !accounted.contains(stem) {
+                    sealed.push((id, path));
+                }
+                continue;
+            }
             let mut file = File::options().read(true).write(true).open(&path).await?;
             let length = file.metadata().await?.len();
-            // A crash or full disk between create_new and the initial header
-            // write can leave an empty/partial file. Preserve it separately so
-            // one unfinished recording cannot prevent every future launch.
+            if length == 0 {
+                drop(file);
+                fs::remove_file(&path).await?;
+                self.remove_orphan_metadata(id).await?;
+                continue;
+            }
+            // Preserve a malformed partial for manual recovery.
             if length < HEADER_BYTES {
                 drop(file);
                 self.quarantine_partial(&path, id).await?;
@@ -240,25 +340,7 @@ impl RecordingStore {
             file.write_all(&wav_header(pcm_bytes)?).await?;
             file.sync_all().await?;
             drop(file);
-            let metadata = self.0.dir.join(format!("{id}.json"));
-            let mut record = if metadata.exists() {
-                self.read_metadata(&metadata).await?
-            } else {
-                Recording {
-                    schema_version: 1,
-                    id,
-                    generation: 0,
-                    created_unix_ms: 0,
-                    status: "recording".into(),
-                    pcm_bytes: 0,
-                    sample_rate: crate::SAMPLE_RATE,
-                    channels: 1,
-                    filename: String::new(),
-                    model: String::new(),
-                    transcript: String::new(),
-                    error: None,
-                }
-            };
+            let mut record = self.recovery_metadata(id, &path).await?;
             record.pcm_bytes = pcm_bytes;
             record.filename = format!("{id}.wav");
             record.status = "interrupted".into();
@@ -271,23 +353,85 @@ impl RecordingStore {
             );
             fs::rename(path, finished).await?;
             self.save_metadata(&record).await?;
+            if !accounted.contains(&id.to_string()) {
+                recovered.push(record);
+            }
         }
-        // Covers death between WAV rename and final metadata commit.
-        for mut record in self.list().await? {
+        // A sole final WAV may predate the index, or have been sealed just
+        // before a crash. Its legacy recording sidecar is sufficient evidence.
+        let repaired: HashSet<_> = recovered.iter().map(|r| r.id).collect();
+        for (id, path) in sealed {
+            if repaired.contains(&id) {
+                continue;
+            }
+            let meta = fs::metadata(&path).await?;
+            if meta.len() == 0 {
+                fs::remove_file(&path).await?;
+                self.remove_orphan_metadata(id).await?;
+                continue;
+            }
+            let mut record = self.recovery_metadata(id, &path).await?;
             if record.status == "recording" {
-                let final_name = format!("{}.wav", record.id);
-                let path = self.0.dir.join(&final_name);
-                if path.exists() {
-                    record.pcm_bytes = fs::metadata(path).await?.len().saturating_sub(HEADER_BYTES);
-                    record.filename = final_name;
-                    record.status = "interrupted".into();
-                    record.transcript.clear();
-                    record.error = Some("audio saved; completion metadata was interrupted".into());
-                    self.save_metadata(&record).await?;
+                let mut file = File::open(&path).await?;
+                let mut header = [0u8; HEADER_BYTES as usize];
+                if meta.len() < HEADER_BYTES || file.read_exact(&mut header).await.is_err() {
+                    continue;
                 }
+                let pcm_bytes = meta.len() - HEADER_BYTES;
+                if !wav_header(pcm_bytes).is_ok_and(|expected| header == expected) {
+                    continue;
+                }
+                record.pcm_bytes = pcm_bytes;
+                record.filename = format!("{id}.wav");
+                record.status = "interrupted".into();
+                record.transcript.clear();
+                record.error = Some("audio saved; completion metadata was interrupted".into());
+                self.save_metadata(&record).await?;
+            }
+            recovered.push(record);
+        }
+        recovered.sort_unstable_by_key(|r| (r.created_unix_ms, r.id));
+        Ok(recovered)
+    }
+
+    async fn remove_orphan_metadata(&self, id: Uuid) -> Result<()> {
+        if !self.directory().join(format!("{id}.wav")).exists()
+            && !self.directory().join(format!("{id}.flac")).exists()
+        {
+            match fs::remove_file(self.directory().join(format!("{id}.json"))).await {
+                Ok(()) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
             }
         }
         Ok(())
+    }
+
+    async fn recovery_metadata(&self, id: Uuid, audio: &Path) -> Result<Recording> {
+        let metadata = self.directory().join(format!("{id}.json"));
+        if metadata.exists() {
+            return self.read_metadata(&metadata).await;
+        }
+        let created_unix_ms = fs::metadata(audio)
+            .await?
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        Ok(Recording {
+            schema_version: 1,
+            id,
+            generation: 0,
+            created_unix_ms,
+            status: "recording".into(),
+            pcm_bytes: 0,
+            sample_rate: crate::SAMPLE_RATE,
+            channels: 1,
+            filename: String::new(),
+            model: String::new(),
+            transcript: String::new(),
+            error: None,
+        })
     }
 }
 
@@ -342,8 +486,7 @@ impl RecordingWriter {
         Ok(())
     }
 
-    /// Seal accepted audio while the provider finalizes its response. Final
-    /// metadata is still committed before publishing a terminal session state.
+    /// Seal accepted audio while the provider finalizes its response.
     pub async fn seal_audio(&mut self) -> Result<()> {
         if self.sealed {
             return Ok(());
@@ -483,7 +626,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_partial_audio_is_preserved_without_blocking_restart() -> Result<()> {
+    async fn recovery_discards_empty_orphans_and_preserves_nonempty_invalid_partials() -> Result<()>
+    {
         let temp = tempfile::tempdir()?;
         let store = RecordingStore::open(temp.path()).await?;
         let mut writer = store.create(1, "healthy").await?;
@@ -491,7 +635,9 @@ mod tests {
         let healthy = writer
             .finish("completed", "healthy text".into(), None)
             .await?;
-        let invalid = [Vec::new(), b"RIFF".to_vec(), vec![0_u8; 64]];
+        let empty = temp.path().join(format!("{}.wav.part", Uuid::new_v4()));
+        fs::write(&empty, []).await?;
+        let invalid = [b"RIFF".to_vec(), vec![0_u8; 64]];
         for bytes in &invalid {
             fs::write(
                 temp.path().join(format!("{}.wav.part", Uuid::new_v4())),
@@ -502,6 +648,7 @@ mod tests {
         drop(store);
 
         let recovered = RecordingStore::open(temp.path()).await?;
+        assert!(!empty.exists());
         let records = recovered.list().await?;
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].id, healthy.id);

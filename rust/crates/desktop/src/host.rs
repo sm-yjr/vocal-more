@@ -2,7 +2,7 @@
 //! Main-thread presentation and platform policy. Business state stays in the
 //! backend; stale screen frames and paste work never cross session boundaries.
 use crate::{
-    bridge::{BackendDriver, CommandSink, Request, UiEvent, durable_method, durable_request},
+    bridge::{BackendDriver, CommandSink, Request, UiEvent, durable_request},
     capsule::Capsule,
     delivery::{Delivery, PasteLane},
     options::DesktopOptions,
@@ -102,11 +102,16 @@ struct ScreenSession {
     epoch: u64,
     generation: Option<u64>,
     initial: Option<String>,
-    last_fingerprint: Option<[u8; platform::screen::FINGERPRINT_LEN]>,
     started: Instant,
     last_capture: Instant,
 }
 impl ScreenSession {
+    fn capture_deadline(&self, state: &str, now: Instant) -> Option<Instant> {
+        (self.generation.is_some()
+            && now.duration_since(self.started) < Duration::from_secs(230)
+            && matches!(state, "starting" | "recording"))
+        .then(|| self.last_capture + Duration::from_secs(2))
+    }
     fn matches_frame(&self, frame: &Value) -> bool {
         frame["request"].as_u64() == Some(self.request)
             && frame["epoch"].as_u64() == Some(self.epoch)
@@ -116,6 +121,11 @@ impl ScreenSession {
         self.initial.take().map(|jpeg| (generation, jpeg))
     }
 }
+struct ScreenFlight {
+    request: u64,
+    serial: u64,
+    submitted: Instant,
+}
 struct ScreenJob {
     serial: u64,
     request: u64,
@@ -123,36 +133,69 @@ struct ScreenJob {
     generation: Option<u64>,
     initial: bool,
 }
+#[derive(Default)]
+struct ScreenDedup {
+    request: Option<u64>,
+    last_fingerprint: Option<[u8; platform::screen::FINGERPRINT_LEN]>,
+}
+impl ScreenDedup {
+    fn previous(&mut self, request: u64) -> Option<&[u8; platform::screen::FINGERPRINT_LEN]> {
+        if self.request != Some(request) {
+            self.request = Some(request);
+            self.last_fingerprint = None;
+        }
+        self.last_fingerprint.as_ref()
+    }
+
+    fn deliver(
+        &mut self,
+        fingerprint: Option<[u8; platform::screen::FINGERPRINT_LEN]>,
+        handoff: impl FnOnce() -> bool,
+    ) {
+        if handoff() {
+            self.last_fingerprint = fingerprint;
+        }
+    }
+}
 struct ScreenWorker {
-    sender: Option<std::sync::mpsc::SyncSender<ScreenJob>>,
+    sender: std::sync::mpsc::SyncSender<ScreenJob>,
 }
 impl ScreenWorker {
     fn new(commands: CommandSink) -> Self {
         let (sender, receiver) = std::sync::mpsc::sync_channel::<ScreenJob>(1);
-        std::thread::Builder::new().name("vocal-more-screen-context".into()).spawn(move || {
-            while let Ok(job)=receiver.recv() {
-                let result=platform::capture_screen(job.initial);
-                let params=match result {
-                    Ok(frame)=>json!({"serial":job.serial,"request":job.request,"epoch":job.epoch,"generation":job.generation,
-                        "initial":job.initial,"jpeg_base64":STANDARD.encode(frame.jpeg),
-                        "fingerprint":frame.fingerprint.as_slice()}),
-                    Err(error)=>json!({"serial":job.serial,"request":job.request,"epoch":job.epoch,"generation":job.generation,
-                        "initial":job.initial,"error":error.to_string()}),
-                };
-                commands.request("platform_event",json!({"method":"screen_frame","params":params}));
-            }
-        }).expect("screen worker creation failed");
-        Self {
-            sender: Some(sender),
-        }
+        std::thread::Builder::new()
+            .name("vocal-more-screen-context".into())
+            .spawn(move || {
+                let mut dedup = ScreenDedup::default();
+                while let Ok(job) = receiver.recv() {
+                    let previous = dedup.previous(job.request);
+                    let result = platform::screen::capture_changed_screen(job.initial, previous);
+                    let mut params = json!({
+                        "serial": job.serial, "request": job.request, "epoch": job.epoch,
+                        "generation": job.generation, "initial": job.initial,
+                    });
+                    match result {
+                        Ok(Some(frame)) => {
+                            params["jpeg_base64"] = Value::String(STANDARD.encode(frame.jpeg));
+                            dedup.deliver(frame.fingerprint, || {
+                                commands.emit("screen_frame", params)
+                            });
+                        }
+                        Ok(None) => {
+                            commands.emit("screen_frame", params);
+                        }
+                        Err(error) => {
+                            params["error"] = Value::String(error.to_string());
+                            commands.emit("screen_frame", params);
+                        }
+                    }
+                }
+            })
+            .expect("screen worker creation failed");
+        Self { sender }
     }
     fn submit(&self, job: ScreenJob) -> bool {
-        self.sender
-            .as_ref()
-            .is_some_and(|sender| sender.try_send(job).is_ok())
-    }
-    fn close(&mut self) {
-        self.sender.take();
+        self.sender.try_send(job).is_ok()
     }
 }
 
@@ -160,7 +203,7 @@ pub struct DesktopHost {
     driver: BackendDriver,
     events: async_channel::Receiver<UiEvent>,
     commands: CommandSink,
-    capsule: Capsule,
+    capsule: Option<Capsule>,
     platform: Option<Platform>,
     dock_menu_english: Option<bool>,
     termination: platform::TerminationGate,
@@ -178,11 +221,10 @@ pub struct DesktopHost {
     prompt_hint: String,
     cursor_context: Option<CursorContextSession>,
     screen: Option<ScreenSession>,
-    screen_worker: ScreenWorker,
+    screen_worker: Option<ScreenWorker>,
     screen_serial: u64,
     // A frame dropped by a full UI queue must not block capture forever.
-    screen_inflight: Option<(u64, Instant)>,
-    watchdog: Instant,
+    screen_inflight: Option<ScreenFlight>,
     wake: async_channel::Sender<()>,
     closing: bool,
     shutdown_failed_requests: usize,
@@ -199,11 +241,6 @@ impl DesktopHost {
         } = options;
         let (driver, commands, events) = BackendDriver::start(backend)?;
         let (wake, wake_rx) = async_channel::bounded(1);
-        let capsule = Capsule::new(
-            MainThreadMarker::new().context("desktop must run on the macOS main thread")?,
-            commands.clone(),
-        )?;
-        let screen_worker = ScreenWorker::new(commands.clone());
         let termination = platform::TerminationGate::install(
             MainThreadMarker::new().context("desktop must run on the macOS main thread")?,
             commands.clone(),
@@ -213,7 +250,7 @@ impl DesktopHost {
                 driver,
                 events: events.clone(),
                 commands,
-                capsule,
+                capsule: None,
                 platform: None,
                 dock_menu_english: None,
                 termination,
@@ -231,23 +268,45 @@ impl DesktopHost {
                 prompt_hint: String::new(),
                 cursor_context: None,
                 screen: None,
-                screen_worker,
+                screen_worker: None,
                 screen_serial: 0,
                 screen_inflight: None,
-                watchdog: Instant::now(),
                 wake,
                 closing: false,
                 shutdown_failed_requests: 0,
             };
             cx.spawn(async move |host, cx| {
-                let mut batch = 0;
-                while let Ok(event) = events.recv().await {
-                    if host.update(cx, |host, cx| host.event(event, cx)).is_err() {
+                'drain: while let Ok(first) = events.recv().await {
+                    let mut audio_level = None;
+                    let mut drained = 0;
+                    let ready = std::iter::once(first)
+                        .chain(std::iter::from_fn(|| events.try_recv().ok()))
+                        .take(128);
+                    for event in ready {
+                        drained += 1;
+                        if matches!(&event, UiEvent::Backend { method, .. } if method == "audio_level") {
+                            audio_level = Some(event);
+                            continue;
+                        }
+                        if host.update(cx, |host, cx| {
+                            // Only merge adjacent waveform samples. Flush
+                            // before state changes and every calibration sample.
+                            if let Some(UiEvent::Backend { params, .. }) = audio_level.take()
+                                && !host.closing
+                            {
+                                host.backend_event("audio_level", params, cx);
+                            }
+                            host.event(event, cx);
+                        }).is_err() {
+                            break 'drain;
+                        }
+                    }
+                    if let Some(event) = audio_level
+                        && host.update(cx, |host, cx| host.event(event, cx)).is_err()
+                    {
                         break;
                     }
-                    batch += 1;
-                    if batch == 128 {
-                        batch = 0;
+                    if drained == 128 {
                         futures_lite::future::yield_now().await;
                     }
                 }
@@ -286,7 +345,7 @@ impl DesktopHost {
             else {
                 return;
             };
-            let _ = host.update(cx, |host, _| {
+            host.update(cx, |host, _| {
                 if let Some(platform) = &mut host.platform
                     && let Err(error) = platform.action("platform_export_diagnostics", &json!({}))
                 {
@@ -386,6 +445,9 @@ impl DesktopHost {
         }
     }
     fn request(&mut self, mut request: Request, cx: &mut Context<Self>) {
+        if request.method == "cancel" {
+            let _ = self.wake.try_send(());
+        }
         if matches!(
             request.method.as_str(),
             "hotkey_pressed" | "hotkey_released" | "toggle_recording"
@@ -409,7 +471,7 @@ impl DesktopHost {
         }
         if request.method == "platform_event" {
             let method = request.params["method"].as_str().unwrap_or("").to_owned();
-            self.backend_event(&method, request.params["params"].clone(), cx);
+            self.backend_event(&method, request.params["params"].take(), cx);
             return;
         }
         if matches!(request.method.as_str(), "platform_quit" | "quit") {
@@ -466,17 +528,19 @@ impl DesktopHost {
             }
             return;
         }
+        let durable = durable_request(&request);
         let action = self
             .platform
             .as_mut()
             .map(|platform| platform.action(&request.method, &request.params));
         match action {
             Some(Ok(true)) => {
+                let _ = self.wake.try_send(());
                 self.backend_event(
                     "rpc_response",
                     json!({
                         "request_id":request.id,"_ui_epoch":request.epoch,
-                        "method":request.method,"params":request.params,"result":{"ok":true}
+                        "method":request.method,"durable":durable,"result":{"ok":true}
                     }),
                     cx,
                 );
@@ -487,7 +551,7 @@ impl DesktopHost {
                     "rpc_error",
                     json!({
                         "request_id":request.id,"_ui_epoch":request.epoch,
-                        "method":request.method,"params":request.params,"message":error.to_string()
+                        "method":request.method,"durable":durable,"message":error.to_string()
                     }),
                     cx,
                 );
@@ -501,7 +565,7 @@ impl DesktopHost {
         ) && self.snapshot["state"] == "idle"
         {
             if self.snapshot["config"]["cursor_context_enabled"] == true
-                && let Some(platform) = &self.platform
+                && let Some(platform) = &mut self.platform
             {
                 self.cursor_context = Some(CursorContextSession {
                     request: request.id,
@@ -520,7 +584,6 @@ impl DesktopHost {
                     epoch: request.epoch,
                     generation: None,
                     initial: None,
-                    last_fingerprint: None,
                     started: now,
                     last_capture: now,
                 });
@@ -533,7 +596,9 @@ impl DesktopHost {
             self.screen = None;
             self.pastes.clear();
             self.deliveries.clear();
-            self.capsule.hide();
+            if let Some(capsule) = &mut self.capsule {
+                capsule.hide();
+            }
         }
         self.driver.send(request);
     }
@@ -541,7 +606,7 @@ impl DesktopHost {
         self.snapshot["config"]["enable_polish"] == true
             && self.snapshot["config"]["llm"]["polish_mode"] == "prompt"
     }
-    fn backend_event(&mut self, method: &str, params: Value, cx: &mut Context<Self>) {
+    fn backend_event(&mut self, method: &str, mut params: Value, cx: &mut Context<Self>) {
         let _ui_span = match method {
             "state_changed" => Some(vocal_more_core::diagnostics::Span::new(
                 vocal_more_core::diagnostics::Stage::StateUiUpdate,
@@ -559,8 +624,10 @@ impl DesktopHost {
                     params["state"].as_str().unwrap_or("idle"),
                     params["generation"].as_u64().unwrap_or(0),
                 );
-                self.capsule.set_language(language(&self.snapshot));
-                self.capsule.set_placement(&self.snapshot["config"]);
+                if let Some(capsule) = &mut self.capsule {
+                    capsule.set_language(language(&self.snapshot));
+                    capsule.set_placement(&self.snapshot["config"]);
+                }
                 match Platform::new(
                     MainThreadMarker::new().unwrap(),
                     self.commands.clone(),
@@ -569,13 +636,13 @@ impl DesktopHost {
                 ) {
                     Ok(mut platform) => {
                         platform.set_has_result(!self.last_text.is_empty());
-                        platform.update_snapshot(&self.snapshot);
+                        platform.update_menu(&self.snapshot);
                         self.platform = Some(platform);
                     }
                     Err(error) => self.notify(&error.to_string()),
                 }
                 self.apply_ui_preferences(cx);
-                self.platform_status();
+                let _ = self.wake.try_send(());
                 if self.show_settings_on_start {
                     self.open_settings("", false, cx);
                 }
@@ -637,13 +704,17 @@ impl DesktopHost {
                         } else {
                             "pushToTalk"
                         };
-                        self.capsule
-                            .show(mode, self.prompt_enabled(), &self.prompt_hint);
-                        if let Some((_, _, start)) = self.hotkey_start.take() {
-                            vocal_more_core::diagnostics::record(
-                                vocal_more_core::diagnostics::Stage::CapsuleShow,
-                                start.elapsed(),
-                            );
+                        let hotkey_start = self.hotkey_start.take();
+                        let prompt_enabled = self.prompt_enabled();
+                        self.initialize_capsule();
+                        if let Some(capsule) = &mut self.capsule {
+                            capsule.show(mode, prompt_enabled, &self.prompt_hint);
+                            if let Some((_, _, start)) = hotkey_start {
+                                vocal_more_core::diagnostics::record(
+                                    vocal_more_core::diagnostics::Stage::CapsuleShow,
+                                    start.elapsed(),
+                                );
+                            }
                         }
                     } else if state == "idle" {
                         if self.screen.as_ref().is_some_and(|screen| {
@@ -658,11 +729,13 @@ impl DesktopHost {
                         }) {
                             self.cursor_context = None;
                         }
-                        if !self.capsule.is_failure() {
-                            self.capsule.update_state("hidden");
+                        if let Some(capsule) = &mut self.capsule
+                            && !capsule.is_failure()
+                        {
+                            capsule.update_state("hidden");
                         }
-                    } else {
-                        self.capsule.update_state(if state == "cancelling" {
+                    } else if let Some(capsule) = &mut self.capsule {
+                        capsule.update_state(if state == "cancelling" {
                             "processing"
                         } else {
                             state
@@ -673,7 +746,7 @@ impl DesktopHost {
                     // A session transition changes only the status item. Full
                     // menu reconstruction and hotkey/updater configuration
                     // belong to config/device updates, outside this hot path.
-                    platform.set_status(state);
+                    platform.update_menu_status(&self.snapshot);
                 }
                 self.update_activity(cx);
                 let _ = self.wake.try_send(());
@@ -683,39 +756,53 @@ impl DesktopHost {
                     && current(&self.snapshot, &params)
                     && self.event_epoch(&params)
                 {
-                    self.capsule
-                        .latch_hands_free(self.prompt_enabled(), &self.prompt_hint);
+                    let prompt_enabled = self.prompt_enabled();
+                    self.initialize_capsule();
+                    if let Some(capsule) = &mut self.capsule {
+                        capsule.latch_hands_free(prompt_enabled, &self.prompt_hint);
+                    }
                 }
             }
             "audio_level" => {
-                if current(&self.snapshot, &params) && self.event_epoch(&params) {
-                    self.capsule
-                        .update_audio_level(params["waveform_level"].as_f64().unwrap_or(0.));
+                if current(&self.snapshot, &params)
+                    && self.event_epoch(&params)
+                    && let Some(capsule) = &mut self.capsule
+                {
+                    capsule.update_audio_level(params["waveform_level"].as_f64().unwrap_or(0.));
                 }
             }
             "partial_result" => {
-                if current(&self.snapshot, &params) && self.event_epoch(&params) {
-                    self.capsule
-                        .update_streaming_text(params["text"].as_str().unwrap_or(""));
+                if current(&self.snapshot, &params)
+                    && self.event_epoch(&params)
+                    && let Some(capsule) = &mut self.capsule
+                {
+                    capsule.update_streaming_text(params["text"].as_str().unwrap_or(""));
                 }
             }
             "processing_stage" => {
-                if current(&self.snapshot, &params) && self.event_epoch(&params) {
-                    self.capsule
+                if current(&self.snapshot, &params)
+                    && self.event_epoch(&params)
+                    && let Some(capsule) = &mut self.capsule
+                {
+                    capsule
                         .set_processing_stage(params["stage"].as_str().unwrap_or("transcribing"));
                 }
             }
             "prompt_hint" => {
                 if current(&self.snapshot, &params) && self.event_epoch(&params) {
                     self.prompt_hint = params["hint"].as_str().unwrap_or("").into();
-                    self.capsule.update_prompt_hint(&self.prompt_hint);
+                    if let Some(capsule) = &mut self.capsule {
+                        capsule.update_prompt_hint(&self.prompt_hint);
+                    }
                 }
             }
             "connection_status" => {
-                if params.get("generation").is_none()
-                    || (current(&self.snapshot, &params) && self.event_epoch(&params))
+                if (params.get("generation").is_none()
+                    || (current(&self.snapshot, &params) && self.event_epoch(&params)))
+                    && let Some(capsule) = &mut self.capsule
                 {
-                    self.capsule.show_connection(&params);
+                    capsule.show_connection(&params);
+                    let _ = self.wake.try_send(());
                 }
             }
             "final_result" => {
@@ -753,7 +840,8 @@ impl DesktopHost {
                         self.send("cancel", json!({}), None);
                         self.deliveries.clear();
                         self.pastes.clear();
-                        self.capsule.show_failure(error);
+                        self.show_capsule_failure(error);
+                        let _ = self.wake.try_send(());
                     } else {
                         self.next_delivery();
                     }
@@ -765,7 +853,7 @@ impl DesktopHost {
                 if let Some(platform) = &mut self.platform
                     && let Some(id) = params["observation_id"].as_str()
                 {
-                    let _ = platform.observe(id);
+                    let _ = platform.observe_seq(id, params["poll_seq"].as_u64());
                 }
             }
             "observation_ended" => {
@@ -775,17 +863,27 @@ impl DesktopHost {
                     let _ = platform.end_observation(id);
                 }
             }
-            "screen_frame" => self.screen_frame(&params),
+            "screen_frame" => self.screen_frame(&mut params),
+            "platform_status_invalidated" => {
+                if let Some(platform) = &mut self.platform {
+                    platform.invalidate_status(params["refresh_permissions"] == true);
+                    let _ = self.wake.try_send(());
+                }
+            }
             "config_changed" => {
                 self.snapshot["config"] = params["config"].clone();
                 self.snapshot["api_key_set"] = params["api_key_set"].clone();
-                self.capsule.set_language(language(&self.snapshot));
-                self.capsule.set_placement(&self.snapshot["config"]);
+                if let Some(capsule) = &mut self.capsule {
+                    capsule.set_language(language(&self.snapshot));
+                    capsule.set_placement(&self.snapshot["config"]);
+                }
                 if self.snapshot["config"]["screen_context_enabled"] != true {
                     self.screen = None;
                 }
                 if let Some(platform) = &mut self.platform {
-                    platform.update_snapshot(&self.snapshot);
+                    platform.update_config(&self.snapshot["config"]);
+                    platform.update_menu(&self.snapshot);
+                    let _ = self.wake.try_send(());
                 }
                 self.apply_ui_preferences(cx);
             }
@@ -793,19 +891,19 @@ impl DesktopHost {
                 self.snapshot["devices"] = params["devices"].clone();
                 self.snapshot["audio_input_status"] = params["audio_input_status"].clone();
                 if let Some(platform) = &mut self.platform {
-                    platform.update_snapshot(&self.snapshot);
+                    platform.update_menu(&self.snapshot);
                 }
             }
             "audio_input_status" => {
                 self.snapshot["audio_input_status"] = params.clone();
                 if let Some(platform) = &mut self.platform {
-                    platform.update_snapshot(&self.snapshot);
+                    platform.update_menu_status(&self.snapshot);
                 }
             }
             "environment_changed" => {
                 self.snapshot["environment_checks"] = params.clone();
                 if let Some(platform) = &mut self.platform {
-                    platform.update_snapshot(&self.snapshot);
+                    platform.update_menu_status(&self.snapshot);
                 }
             }
             "dictionary_changed" => self.snapshot["dictionary"] = params.clone(),
@@ -854,6 +952,7 @@ impl DesktopHost {
                 }
             }
             "play_recording" => {
+                let _ = self.wake.try_send(());
                 if let Some(platform) = &mut self.platform
                     && let (Some(id), Some(path)) = (params["id"].as_str(), params["path"].as_str())
                     && let Err(error) = platform.play(id, &PathBuf::from(path))
@@ -880,6 +979,7 @@ impl DesktopHost {
                 if !allowed {
                     return;
                 }
+                let _ = self.wake.try_send(());
                 if let Some(platform) = &mut self.platform
                     && let Some(data) = params["wav_base64"].as_str()
                     && let Err(error) = platform.play_preview(data)
@@ -924,8 +1024,9 @@ impl DesktopHost {
                     && current(&self.snapshot, &params)
                     && self.event_epoch(&params)
                 {
-                    self.capsule
-                        .show_failure(params["message"].as_str().unwrap_or("Dictation failed"));
+                    self.show_capsule_failure(
+                        params["message"].as_str().unwrap_or("Dictation failed"),
+                    );
                     let _ = self.wake.try_send(());
                 } else if method == "warning"
                     && params.get("generation").is_some()
@@ -933,18 +1034,22 @@ impl DesktopHost {
                     && self.event_epoch(&params)
                     && (message.to_lowercase().contains("polish") || message.contains("润色"))
                 {
-                    self.capsule
-                        .show_warning(if language(&self.snapshot) == "zh" {
+                    self.initialize_capsule();
+                    if let Some(capsule) = &mut self.capsule {
+                        capsule.show_warning(if language(&self.snapshot) == "zh" {
                             "润色未完成，已保留原始识别文本。"
                         } else {
                             "Polishing failed; original transcript preserved."
                         });
+                    }
                     let _ = self.wake.try_send(());
                 }
                 self.notify(message);
             }
             "backend_disconnected" => {
-                self.capsule.hide();
+                if let Some(capsule) = &mut self.capsule {
+                    capsule.hide();
+                }
                 self.screen = None;
                 self.pastes.clear();
                 self.deliveries.clear();
@@ -1065,6 +1170,7 @@ impl DesktopHost {
         {
             screen.generation = result["generation"].as_u64();
             screen.started = Instant::now();
+            let _ = self.wake.try_send(());
             if screen.generation.is_some()
                 && let Some(platform) = &self.platform
             {
@@ -1174,26 +1280,32 @@ impl DesktopHost {
         let Some(screen) = &self.screen else {
             return;
         };
-        if self
-            .screen_inflight
-            .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(10))
-        {
+        if self.screen_inflight.as_ref().is_some_and(|flight| {
+            flight.request == screen.request && flight.submitted.elapsed() < Duration::from_secs(10)
+        }) {
             return;
         }
         self.screen_serial += 1;
         let serial = self.screen_serial;
-        if self.screen_worker.submit(ScreenJob {
+        let worker = self
+            .screen_worker
+            .get_or_insert_with(|| ScreenWorker::new(self.commands.clone()));
+        if worker.submit(ScreenJob {
             serial,
             request: screen.request,
             epoch: screen.epoch,
             generation: screen.generation,
             initial,
         }) {
-            self.screen_inflight = Some((serial, Instant::now()));
+            self.screen_inflight = Some(ScreenFlight {
+                request: screen.request,
+                serial,
+                submitted: Instant::now(),
+            });
         }
     }
-    fn screen_frame(&mut self, params: &Value) {
-        if params["serial"].as_u64() != self.screen_inflight.map(|(serial, _)| serial) {
+    fn screen_frame(&mut self, params: &mut Value) {
+        if params["serial"].as_u64() != self.screen_inflight.as_ref().map(|flight| flight.serial) {
             return;
         }
         self.screen_inflight = None;
@@ -1215,36 +1327,15 @@ impl DesktopHost {
             self.notify(&message);
             return;
         }
-        let fingerprint = params["fingerprint"].as_array().and_then(|arr| {
-            if arr.len() != platform::screen::FINGERPRINT_LEN {
-                return None;
-            }
-            let mut buf = [0u8; platform::screen::FINGERPRINT_LEN];
-            for (idx, val) in arr.iter().enumerate() {
-                buf[idx] = val.as_u64()? as u8;
-            }
-            Some(buf)
-        });
+        let Value::String(jpeg) = params["jpeg_base64"].take() else {
+            return; // The worker found an unchanged frame.
+        };
         if params["initial"] == true {
-            screen.initial = params["jpeg_base64"].as_str().map(str::to_owned);
-            screen.last_fingerprint = fingerprint;
+            screen.initial = Some(jpeg);
             self.send_initial_frame();
         } else if params["generation"].as_u64() == screen.generation {
-            if let (Some(prev), Some(curr)) = (&screen.last_fingerprint, &fingerprint)
-                && platform::screen::frames_visually_similar(prev, curr)
-            {
-                return;
-            }
-            if fingerprint.is_some() {
-                screen.last_fingerprint = fingerprint;
-            }
             let generation = screen.generation;
-            let jpeg = params["jpeg_base64"].clone();
-            self.send(
-                "append_screen_frame",
-                json!({"generation":generation,"jpeg_base64":jpeg}),
-                None,
-            );
+            self.append_screen_frame(generation, jpeg);
         }
     }
     fn send_initial_frame(&mut self) {
@@ -1257,11 +1348,12 @@ impl DesktopHost {
         let Some((generation, jpeg)) = screen.take_initial() else {
             return;
         };
-        self.send(
-            "append_screen_frame",
-            json!({"generation":generation,"jpeg_base64":jpeg}),
-            None,
-        );
+        self.append_screen_frame(Some(generation), jpeg);
+    }
+    fn append_screen_frame(&mut self, generation: Option<u64>, jpeg: String) {
+        let mut params = json!({"generation":generation});
+        params["jpeg_base64"] = Value::String(jpeg);
+        self.send("append_screen_frame", params, None);
     }
     fn apply_ui_preferences(&mut self, cx: &mut Context<Self>) {
         let prefs = UiPreferences::from_config(&self.snapshot["config"]);
@@ -1330,27 +1422,38 @@ impl DesktopHost {
         }
     }
     fn forward_settings(&mut self, method: &str, params: &Value, cx: &mut Context<Self>) {
-        let mut params = params.clone();
-        if matches!(method, "initialized" | "config_changed" | "resync") {
-            self.display_channel(&mut params["config"]);
+        let Some((window, view)) = &self.settings else {
+            return;
+        };
+        if !settings_handles(method) {
+            return;
         }
-        if method == "rpc_response" && params["method"] == "snapshot" {
-            self.display_channel(&mut params["result"]["config"]);
-        }
-        if let Some((window, view)) = &self.settings {
-            let view = view.clone();
-            let _ = window.update(cx, |_, window, cx| {
-                view.update(cx, |settings, cx| {
-                    settings.on_event(method, &params, window, cx)
-                })
-            });
-        }
+        let mut display_params;
+        let params = if matches!(method, "config_changed" | "resync" | "snapshot")
+            || method == "rpc_response" && params["method"] == "snapshot"
+        {
+            display_params = params.clone();
+            if method == "rpc_response" {
+                self.display_channel(&mut display_params["result"]["config"]);
+            } else {
+                self.display_channel(&mut display_params["config"]);
+            }
+            &display_params
+        } else {
+            params
+        };
+        let view = view.clone();
+        let _ = window.update(cx, |_, window, cx| {
+            view.update(cx, |settings, cx| {
+                settings.on_event(method, params, window, cx)
+            })
+        });
     }
     fn display_channel(&self, config: &mut Value) {
         if config["update_channel"].is_null()
             && let Some(platform) = &self.platform
         {
-            config["update_channel"] = platform.status()["updater"]["channel"].clone();
+            config["update_channel"] = platform.updater_channel();
         }
     }
     fn window_closed(&mut self, id: WindowId, cx: &mut Context<Self>) {
@@ -1368,12 +1471,6 @@ impl DesktopHost {
             if let Err(error) = flushed {
                 self.notify(&error.to_string());
             }
-        }
-    }
-    fn platform_status(&mut self) {
-        if let Some(platform) = &self.platform {
-            let status = platform.status();
-            self.send("platform_status", status, None);
         }
     }
     fn notify(&self, message: &str) {
@@ -1402,20 +1499,51 @@ impl DesktopHost {
             self.activity.take();
         }
     }
-    fn tick_interval(&self) -> Duration {
-        let mut ui = if self.capsule.needs_tick() {
-            Duration::from_secs_f64(1. / 60.)
+    fn initialize_capsule(&mut self) {
+        if self.capsule.is_some() {
+            return;
+        }
+        match Capsule::new(MainThreadMarker::new().unwrap(), self.commands.clone()) {
+            Ok(mut capsule) => {
+                capsule.set_language(language(&self.snapshot));
+                capsule.set_placement(&self.snapshot["config"]);
+                self.capsule = Some(capsule);
+            }
+            Err(error) => self.notify(&error.to_string()),
+        }
+    }
+    fn show_capsule_failure(&mut self, message: &str) -> bool {
+        self.initialize_capsule();
+        if let Some(capsule) = &mut self.capsule {
+            capsule.show_failure(message);
+            true
         } else {
-            Duration::from_secs(2)
-        };
+            false
+        }
+    }
+    fn screen_deadline(&self, now: Instant) -> Option<Instant> {
+        self.screen
+            .as_ref()?
+            .capture_deadline(self.snapshot["state"].as_str()?, now)
+    }
+    fn tick_interval(&self) -> Duration {
+        let now = Instant::now();
+        let mut ui = self
+            .capsule
+            .as_ref()
+            .and_then(|capsule| capsule.next_tick_delay(now))
+            .unwrap_or(Duration::from_secs(30));
+        if let Some(deadline) = self.screen_deadline(now) {
+            ui = ui.min(deadline.saturating_duration_since(now));
+        }
         for work in self.pastes.values() {
             if let Some(deadline) = work.waiting_for_ax {
-                ui = ui.min(deadline.saturating_duration_since(Instant::now()));
+                ui = ui.min(deadline.saturating_duration_since(now));
             }
         }
-        self.platform
-            .as_ref()
-            .map_or(ui, |platform| ui.min(platform.next_tick_delay()))
+        self.platform.as_ref().map_or(ui, |platform| {
+            ui.min(platform.next_tick_delay(self.activity.is_none()))
+        })
     }
     fn tick(&mut self, cx: &mut Context<Self>) {
         if self.closing {
@@ -1435,7 +1563,9 @@ impl DesktopHost {
         for token in expired {
             self.prepare_paste(&token, Value::Null);
         }
-        self.capsule.tick();
+        if let Some(capsule) = &mut self.capsule {
+            capsule.tick();
+        }
         let delivery = self.platform.as_mut().and_then(Platform::poll_paste);
         if let Some(result) = delivery {
             if !matches!(result, Ok(true)) {
@@ -1448,24 +1578,16 @@ impl DesktopHost {
                 self.complete_delivery(&delivery);
             }
         }
-        if let Some(platform) = &mut self.platform {
-            platform.tick();
-        }
         self.update_activity(cx);
-        if self.watchdog.elapsed() >= Duration::from_secs(2) {
-            self.watchdog = Instant::now();
-            self.platform_status();
+        if let Some(platform) = &mut self.platform {
+            platform.tick(self.activity.is_none());
         }
-        if let Some(screen) = &mut self.screen
-            && screen.generation.is_some()
-            && screen.started.elapsed() < Duration::from_secs(230)
-            && screen.last_capture.elapsed() >= Duration::from_secs(2)
-            && matches!(
-                self.snapshot["state"].as_str(),
-                Some("starting" | "recording")
-            )
+        if self
+            .screen_deadline(now)
+            .is_some_and(|deadline| deadline <= now)
+            && let Some(screen) = &mut self.screen
         {
-            screen.last_capture = Instant::now();
+            screen.last_capture = now;
             self.capture_screen(false);
         }
         if let Some(error) = self.commands.take_overflow() {
@@ -1497,7 +1619,7 @@ impl DesktopHost {
             }
         }
         while let Some(error) = self.commands.take_overflow() {
-            if durable_method(error["method"].as_str().unwrap_or(""), &error["params"]) {
+            if error["durable"] == true {
                 self.shutdown_failed_requests = self.shutdown_failed_requests.saturating_add(1);
             }
             self.notify(
@@ -1508,10 +1630,12 @@ impl DesktopHost {
         }
         self.closing = true;
         self.screen = None;
-        self.screen_worker.close();
+        self.screen_worker.take();
         self.pastes.clear();
         self.deliveries.clear();
-        self.capsule.close();
+        if let Some(capsule) = &mut self.capsule {
+            capsule.close();
+        }
         self.native_delivery.take();
         if let Err(error) = self.driver.close_with_requests(durable) {
             self.notify(&error.to_string());
@@ -1526,7 +1650,7 @@ impl DesktopHost {
     fn retain_shutdown_error(&mut self, event: &UiEvent) {
         if let UiEvent::Backend { method, params, .. } = event
             && method == "rpc_error"
-            && durable_method(params["method"].as_str().unwrap_or(""), &params["params"])
+            && params["durable"] == true
         {
             self.shutdown_failed_requests = self.shutdown_failed_requests.saturating_add(1);
         }
@@ -1574,8 +1698,7 @@ impl DesktopHost {
                             .is_some_and(Platform::shutdown_failed),
                 ) {
                     host.notify(&message);
-                    host.capsule.show_failure(&message);
-                    true
+                    host.show_capsule_failure(&message)
                 } else {
                     false
                 }
@@ -1592,21 +1715,20 @@ impl DesktopHost {
                 // four-second failure notice alive before final termination.
                 loop {
                     match host.update(cx, |host, _| {
-                        host.capsule.tick();
-                        host.capsule.needs_tick()
+                        let capsule = host.capsule.as_mut()?;
+                        capsule.tick();
+                        capsule.next_tick_delay(Instant::now())
                     }) {
-                        Ok(true) => {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(16))
-                                .await
-                        }
-                        Ok(false) => break,
+                        Ok(Some(delay)) => cx.background_executor().timer(delay).await,
+                        Ok(None) => break,
                         Err(_) => return,
                     }
                 }
             }
             let _ = host.update(cx, |host, cx| {
-                host.capsule.close();
+                if let Some(mut capsule) = host.capsule.take() {
+                    capsule.close();
+                }
                 if let Err(error) = host.termination.finish() {
                     host.notify(&error.to_string());
                     cx.quit();
@@ -1642,6 +1764,55 @@ fn shutdown_notice(language: &str, failed_requests: usize, cleanup_failed: bool)
     }
     Some(message)
 }
+fn settings_handles(method: &str) -> bool {
+    matches!(
+        method,
+        "resync"
+            | "snapshot"
+            | "config_changed"
+            | "api_key_revealed"
+            | "rpc_response"
+            | "rpc_error"
+            | "request_failed"
+            | "devices_changed"
+            | "audio_input_status"
+            | "state_changed"
+            | "environment_changed"
+            | "dictionary_changed"
+            | "dictionary_learning_changed"
+            | "recordings_changed"
+            | "recording_deleted"
+            | "recording_compaction_started"
+            | "recording_compaction_complete"
+            | "recording_compaction_failed"
+            | "recordingPlaybackStarted"
+            | "recording_playback_started"
+            | "stop_recording"
+            | "recording_playback_ended"
+            | "recordingPlaybackEnded"
+            | "recording_playback_error"
+            | "copiedFeedback"
+            | "copied_feedback"
+            | "retry_started"
+            | "retry_completed"
+            | "retry_failed"
+            | "mic_test_started"
+            | "mic_test_level"
+            | "mic_test_complete"
+            | "mic_test_error"
+            | "mic_test_playback"
+            | "mic_test_playback_ended"
+            | "micTestPlaybackEnded"
+            | "mic_test_playback_error"
+            | "model_check_started"
+            | "model_check_complete"
+            | "hotkey_capture"
+            | "settings_focus"
+            | "select_tab"
+            | "backend_disconnected"
+    )
+}
+
 fn language(snapshot: &Value) -> &str {
     snapshot["config"]["ui"]["language"]
         .as_str()
@@ -1674,11 +1845,52 @@ mod tests {
             epoch: 3,
             generation: None,
             initial: None,
-            last_fingerprint: None,
             started: now,
             last_capture: now,
         }
     }
+    #[test]
+    fn active_screen_requests_a_two_second_wake_even_without_other_platform_work() {
+        let mut session = screen();
+        assert_eq!(session.capture_deadline("starting", session.started), None);
+        session.generation = Some(8);
+        assert_eq!(
+            session.capture_deadline("recording", session.started),
+            Some(session.started + Duration::from_secs(2))
+        );
+        assert_eq!(
+            session.capture_deadline("processing", session.started),
+            None
+        );
+        assert_eq!(
+            session.capture_deadline("recording", session.started + Duration::from_secs(230)),
+            None
+        );
+    }
+
+    #[test]
+    fn failed_first_frame_handoff_leaves_fingerprint_unset() {
+        let mut dedup = ScreenDedup::default();
+        assert_eq!(dedup.previous(1), None);
+        dedup.deliver(Some([7; platform::screen::FINGERPRINT_LEN]), || false);
+        assert_eq!(dedup.previous(1), None);
+        dedup.deliver(Some([7; platform::screen::FINGERPRINT_LEN]), || true);
+        assert_eq!(
+            dedup.previous(1),
+            Some(&[7; platform::screen::FINGERPRINT_LEN])
+        );
+    }
+
+    #[test]
+    fn identical_screen_is_fresh_after_a_new_start() {
+        let mut dedup = ScreenDedup::default();
+        let fingerprint = [7; platform::screen::FINGERPRINT_LEN];
+        assert_eq!(dedup.previous(1), None);
+        dedup.deliver(Some(fingerprint), || true);
+        assert_eq!(dedup.previous(1), Some(&fingerprint));
+        assert_eq!(dedup.previous(2), None);
+    }
+
     #[test]
     fn old_initial_frame_cannot_attach_to_new_start_even_with_equal_epoch() {
         let session = screen();

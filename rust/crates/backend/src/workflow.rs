@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::{
-    billing, dictionary, guard,
+    billing, guard,
     http::{Completion, TextCallback},
     provider::Provider,
     text,
@@ -117,7 +117,8 @@ pub async fn finish(
         !guard::is_short_audio_hallucination(&raw, seconds),
         "No clear speech detected"
     );
-    let mut final_text = dictionary::normalize_text(&raw, &provider.entries);
+    let normalized = provider.compiled_dict.normalize(&raw);
+    let mut polished_text = None;
     let mut bills = completion_billing(&completion, seconds);
     // Dual-track routing: single-pass models (inline Omni, native ASR, or
     // hybrid_asr in default minimal dictation) skip the second LLM hop.
@@ -125,14 +126,17 @@ pub async fn finish(
     // settings route the accurate ASR transcript through the polish LLM.
     if provider.needs_second_stage_polish() && streamed.is_empty() {
         stage("polishing");
-        match provider.polish(&raw, cancel, partial).await {
+        match provider
+            .polish_normalized(&normalized, cancel, partial)
+            .await
+        {
             Ok(polished) => {
                 if let Some(reason) =
                     guard::detect_answer_drift(&polished.text, &raw, &provider.config)
                 {
                     warnings.push(reason.warning().into());
                 } else {
-                    final_text = polished.text;
+                    polished_text = Some(polished.text);
                 }
                 bills.push(billing::polish(
                     &polished.model,
@@ -146,7 +150,7 @@ pub async fn finish(
             }
         }
     }
-    final_text = text::bilingual(&final_text);
+    let mut final_text = text::bilingual(polished_text.as_deref().unwrap_or(&normalized));
     if provider.config.get("llm.polish_mode") == "prompt"
         && provider.config.get("enable_polish") == true
     {
@@ -159,7 +163,7 @@ pub async fn finish(
     } else {
         match prefix_tail(&raw, streamed) {
             Some(tail) => {
-                let tail = text::bilingual(&dictionary::normalize_text(tail, &provider.entries));
+                let tail = text::bilingual(&provider.compiled_dict.normalize(tail));
                 (!tail.trim().is_empty()).then(|| format!(" {}", tail.trim()))
             }
             None => {

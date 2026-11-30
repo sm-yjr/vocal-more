@@ -211,13 +211,14 @@ fn full_backend_and_ui_queues_retain_every_checked_rejection_id() -> Result<()> 
         host.driver.send(request);
     }
     assert_eq!(host.events.len(), UI_QUEUE_CAPACITY);
-    for (value, id) in expected.into_iter().enumerate() {
+    for id in expected {
         let error = host
             .sink
             .take_overflow()
             .context("a rejected pending ID was lost while UI queue was full")?;
         assert_eq!(error["request_id"], id);
-        assert_eq!(error["params"]["correlation"], value);
+        assert_eq!(error["durable"], false);
+        assert!(error.get("params").is_none());
         assert!(
             error["message"]
                 .as_str()

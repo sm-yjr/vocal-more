@@ -273,15 +273,13 @@ async fn empty_polish_response_preserves_transcription_and_paste() -> Result<()>
             let body = if sse { event(value) } else { value.to_string() };
             let (endpoint, server) = http_fixture(200, body, sse).await?;
             let mut provider = provider(&endpoint);
-            provider
-                .config
+            std::sync::Arc::make_mut(&mut provider.config)
                 .apply_update("asr.model", &json!("fun-asr-realtime"))?;
-            provider
-                .config
+            std::sync::Arc::make_mut(&mut provider.config)
                 .apply_update("enable_polish", &json!(true))?;
-            provider.config.apply_update("auto_paste", &json!(true))?;
-            provider
-                .config
+            std::sync::Arc::make_mut(&mut provider.config)
+                .apply_update("auto_paste", &json!(true))?;
+            std::sync::Arc::make_mut(&mut provider.config)
                 .apply_update("llm.polish_mode", &json!("dictation"))?;
             let raw = "必须保留的原始听写。";
             let result = workflow::finish(

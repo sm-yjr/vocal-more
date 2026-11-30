@@ -6,7 +6,10 @@ use crate::{
 };
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex},
+};
 
 #[derive(Clone)]
 pub struct Config(pub Value);
@@ -93,7 +96,22 @@ impl Config {
     }
 
     pub fn scenes(&self) -> Scenes {
-        serde_json::from_value(self.get("asr.scenes").clone()).unwrap_or_default()
+        self.shared_scenes().as_ref().clone()
+    }
+
+    pub(crate) fn shared_scenes(&self) -> Arc<Scenes> {
+        type SceneCache = Mutex<Option<(Value, Arc<Scenes>)>>;
+        static CACHE: LazyLock<SceneCache> = LazyLock::new(Mutex::default);
+        let value = self.get("asr.scenes");
+        let mut cache = CACHE.lock().unwrap();
+        if let Some((source, scenes)) = &*cache
+            && source == value
+        {
+            return scenes.clone();
+        }
+        let scenes = Arc::new(serde_json::from_value(value.clone()).unwrap_or_default());
+        *cache = Some((value.clone(), Arc::clone(&scenes)));
+        scenes
     }
 
     pub fn public(&self) -> Value {
@@ -556,7 +574,7 @@ impl ConfigRepository {
     }
     pub fn update_form(&mut self, value: &Value) -> Result<()> {
         let mut next = self.config.clone();
-        next.apply_form(value)?;
+        next.apply_form_inner(value, false)?;
         persistence::write_yaml(&self.path, &next.0)?;
         self.config = next;
         Ok(())

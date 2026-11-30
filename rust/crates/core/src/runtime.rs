@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::{
-    audio::{self, NativeAudio, Source},
+    audio::{self, NativeAudio, SessionWake, Source},
     protocol::{self, RealtimeConfig, Transcript},
     recording::{Recording, RecordingStore, RecordingWriter},
 };
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
+use futures_util::SinkExt;
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     future::pending,
     sync::{
         Arc, Mutex,
@@ -16,12 +19,15 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{broadcast, mpsc, watch},
     task::JoinHandle,
     time::{Instant, timeout},
 };
+use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+pub const SPEECH_RMS_THRESHOLD: f64 = 0.008;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -78,6 +84,8 @@ pub struct Status {
     pub partial_text: String,
     pub raw_transcript: String,
     pub audio_rms: f64,
+    #[serde(skip)]
+    pub last_speech_at: Option<std::time::Instant>,
     pub usage: serde_json::Value,
     pub error: Option<String>,
 }
@@ -93,13 +101,90 @@ pub struct StartRequest {
 
 pub(crate) enum Input {
     Ready,
-    Pcm(Bytes),
+    Pcm(Bytes, Option<f64>),
     Finish,
     Fault(String),
 }
+pub const MAX_SCREEN_JPEG_BYTES: usize = 190 * 1024;
+
+#[derive(Debug)]
+pub struct ScreenImage(ScreenImageData);
+
+#[derive(Debug)]
+enum ScreenImageData {
+    Jpeg(Bytes),
+    Base64(Arc<str>),
+}
+
+impl ScreenImage {
+    pub fn from_jpeg(jpeg: Bytes) -> Result<Self> {
+        ensure!(
+            jpeg.len() <= MAX_SCREEN_JPEG_BYTES && jpeg.starts_with(&[0xff, 0xd8, 0xff]),
+            "screen frame must be a JPEG no larger than 190 KiB"
+        );
+        Ok(Self(ScreenImageData::Jpeg(jpeg)))
+    }
+
+    pub fn from_base64(encoded: &str) -> Result<Self> {
+        let bytes = encoded.as_bytes();
+        ensure!(
+            bytes.starts_with(b"/9j/"),
+            "screen frame must have a JPEG header"
+        );
+        ensure!(
+            bytes.len().is_multiple_of(4),
+            "invalid screen frame Base64 length"
+        );
+        let padding = if bytes.ends_with(b"==") {
+            2
+        } else {
+            usize::from(bytes.ends_with(b"="))
+        };
+        let decoded_len = bytes.len() / 4 * 3 - padding;
+        ensure!(
+            decoded_len <= MAX_SCREEN_JPEG_BYTES,
+            "screen frame exceeds 190 KiB"
+        );
+        let sextet = |byte| match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        };
+        let data = &bytes[..bytes.len() - padding];
+        ensure!(
+            data.iter().all(|&byte| sextet(byte).is_some()),
+            "invalid screen frame Base64 alphabet or padding"
+        );
+        let last = sextet(data[data.len() - 1]).expect("validated Base64 alphabet");
+        ensure!(
+            last & ((1 << (padding * 2)) - 1) == 0,
+            "invalid screen frame Base64 padding bits"
+        );
+        Ok(Self(ScreenImageData::Base64(Arc::from(encoded))))
+    }
+
+    pub fn base64(&self) -> Cow<'_, str> {
+        match &self.0 {
+            ScreenImageData::Base64(encoded) => Cow::Borrowed(encoded),
+            ScreenImageData::Jpeg(jpeg) => Cow::Owned(STANDARD.encode(jpeg)),
+        }
+    }
+}
+
+impl TryFrom<Bytes> for ScreenImage {
+    type Error = anyhow::Error;
+
+    fn try_from(jpeg: Bytes) -> Result<Self> {
+        Self::from_jpeg(jpeg)
+    }
+}
+
 pub enum NetworkInput {
     Pcm(Bytes),
-    Image(Bytes),
+    Image(ScreenImage),
     Context(serde_json::Value),
     Finish,
 }
@@ -132,7 +217,9 @@ pub struct NetworkReporter {
 
 impl NetworkReporter {
     pub fn ready(&self) {
-        self.ready.store(true, Ordering::Release);
+        if self.ready.swap(true, Ordering::AcqRel) {
+            return;
+        }
         self.state.send_modify(|s| {
             s.asr_ready = true;
             if s.startup_timing_ms.asr_ready_ms.is_none() {
@@ -161,17 +248,39 @@ impl NetworkReporter {
     }
     pub fn partial(&self, text: &str) {
         if self.publishes_text() && text.len() <= 256 * 1024 {
-            self.state.send_modify(|s| s.partial_text = text.into());
+            self.state.send_if_modified(|s| {
+                if !self.publishes_text() || s.partial_text == text {
+                    return false;
+                }
+                s.partial_text = text.into();
+                true
+            });
         }
     }
     pub fn transcript(&self, text: &str) {
         if self.publishes_text() && text.len() <= 256 * 1024 {
-            self.state.send_modify(|s| s.raw_transcript = text.into());
+            self.state.send_if_modified(|s| {
+                if !self.publishes_text() || s.raw_transcript == text {
+                    return false;
+                }
+                s.raw_transcript = text.into();
+                true
+            });
         }
     }
     pub fn usage(&self, usage: serde_json::Value) {
+        self.usage_ref(&usage);
+    }
+
+    pub fn usage_ref(&self, usage: &serde_json::Value) {
         if self.publishes_text() {
-            self.state.send_modify(|s| s.usage = usage);
+            self.state.send_if_modified(|s| {
+                if !self.publishes_text() || &s.usage == usage {
+                    return false;
+                }
+                s.usage.clone_from(usage);
+                true
+            });
         }
     }
 }
@@ -180,10 +289,11 @@ struct Active {
     generation: u64,
     source: Source,
     input: mpsc::Sender<Input>,
-    visual: mpsc::Sender<Bytes>,
+    visual: mpsc::Sender<ScreenImage>,
     context: mpsc::Sender<serde_json::Value>,
     cancel: CancellationToken,
     stop: CancellationToken,
+    wake: SessionWake,
     // The acceptance barrier makes "cancel accepted" mutually exclusive with
     // publishing a successful terminal commit.
     committing: Arc<Mutex<bool>>,
@@ -194,12 +304,26 @@ struct Active {
     finishing: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct CommitOutcome {
+    pub generation: u64,
+    pub recording_id: Uuid,
+    pub error: Option<String>,
+}
+
+type DurableTask = JoinHandle<Option<String>>;
+type DurableTasks = Arc<Mutex<Vec<DurableTask>>>;
+
 pub struct Host {
     store: RecordingStore,
     native: Option<NativeAudio>,
     api_key: Option<Arc<str>>,
     next_generation: u64,
     active: Option<Active>,
+    durable: DurableTasks,
+    commit_failures: broadcast::Sender<CommitOutcome>,
+    durable_errors: Vec<String>,
+    draining_commit: Option<DurableTask>,
 }
 
 impl Drop for Host {
@@ -213,6 +337,7 @@ impl Drop for Host {
                 active.cancel.cancel();
             }
             active.stop.cancel();
+            active.wake.signal();
         }
     }
 }
@@ -229,12 +354,46 @@ impl Host {
             api_key: api_key.map(Arc::from),
             next_generation: 0,
             active: None,
+            durable: Arc::default(),
+            commit_failures: broadcast::channel(64).0,
+            durable_errors: Vec::new(),
+            draining_commit: None,
         }
     }
 
     pub fn store(&self) -> &RecordingStore {
         &self.store
     }
+    pub fn subscribe_commits(&self) -> broadcast::Receiver<CommitOutcome> {
+        self.commit_failures.subscribe()
+    }
+
+    async fn drain_commits(&mut self, all: bool) {
+        loop {
+            if self.draining_commit.is_none() {
+                let mut tasks = self.durable.lock().unwrap();
+                self.draining_commit = tasks
+                    .iter()
+                    .position(|task| all || task.is_finished())
+                    .map(|index| tasks.swap_remove(index));
+            }
+            let Some(task) = &mut self.draining_commit else {
+                break;
+            };
+            if !all && !task.is_finished() {
+                break;
+            }
+            match task.await {
+                Ok(Some(error)) => self.durable_errors.push(error),
+                Err(error) => self
+                    .durable_errors
+                    .push(format!("recording commit worker failed: {error}")),
+                Ok(None) => {}
+            }
+            self.draining_commit = None;
+        }
+    }
+
     pub fn native_loaded(&self) -> bool {
         self.native.is_some()
     }
@@ -304,6 +463,7 @@ impl Host {
                 .await
                 .context("previous session worker failed")?;
         }
+        self.drain_commits(false).await;
         self.next_generation = self
             .next_generation
             .checked_add(1)
@@ -328,6 +488,7 @@ impl Host {
         let (context_tx, context_rx) = mpsc::channel(2);
         let cancel = CancellationToken::new();
         let stop = CancellationToken::new();
+        let wake = SessionWake::default();
         let committing = Arc::new(Mutex::new(false));
         let asr_ready = Arc::new(AtomicBool::new(false));
         let input_high_watermark = Arc::new(AtomicUsize::new(0));
@@ -344,11 +505,15 @@ impl Host {
             context_rx,
             cancel: cancel.clone(),
             stop: stop.clone(),
+            wake: wake.clone(),
             committing: committing.clone(),
             asr_ready: asr_ready.clone(),
             input_high_watermark: input_high_watermark.clone(),
             state: state_tx,
             writer,
+            store: self.store.clone(),
+            durable: self.durable.clone(),
+            commit_failures: self.commit_failures.clone(),
         };
         let task = tokio::spawn(context.run());
         self.active = Some(Active {
@@ -359,6 +524,7 @@ impl Host {
             context: context_tx,
             cancel,
             stop,
+            wake,
             committing,
             input_high_watermark,
             asr_ready,
@@ -396,7 +562,7 @@ impl Host {
         ensure!(!active.finishing, "session input is already finished");
         active
             .input
-            .try_send(Input::Pcm(pcm))
+            .try_send(Input::Pcm(pcm, None))
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => anyhow::anyhow!(
                     "input queue full; block was not accepted; retry with backpressure"
@@ -410,11 +576,12 @@ impl Host {
         Ok(())
     }
 
-    pub fn append_image(&mut self, generation: u64, jpeg: Bytes) -> Result<()> {
-        ensure!(
-            !jpeg.is_empty() && jpeg.len() <= 190 * 1024 && jpeg.starts_with(&[0xff, 0xd8, 0xff]),
-            "screen frame must be a JPEG no larger than 190 KiB"
-        );
+    pub fn append_image(
+        &mut self,
+        generation: u64,
+        jpeg: impl TryInto<ScreenImage, Error: Into<anyhow::Error>>,
+    ) -> Result<()> {
+        let jpeg = jpeg.try_into().map_err(Into::into)?;
         let active = self.active_for(generation)?;
         ensure!(!active.finishing, "session input is already finished");
         active.visual.try_send(jpeg).map_err(|error| match error {
@@ -449,6 +616,7 @@ impl Host {
                 .context("input queue full or closed; finish was not accepted")?;
         } else {
             active.stop.cancel();
+            active.wake.signal();
         }
         active.finishing = true;
         Ok(())
@@ -470,11 +638,31 @@ impl Host {
         );
         active.cancel.cancel();
         active.stop.cancel();
+        active.wake.signal();
+        Ok(())
+    }
+
+    pub async fn flush_commits(&mut self) -> Result<()> {
+        self.drain_commits(true).await;
+        ensure!(
+            self.durable_errors.is_empty(),
+            "{}",
+            self.durable_errors.join("; ")
+        );
         Ok(())
     }
 
     pub async fn shutdown(&mut self) -> Result<()> {
-        let Some(active) = self.active.take() else {
+        let session = self.stop_session().await;
+        let commits = self.flush_commits().await;
+        match (session, commits) {
+            (Err(session), Err(commit)) => bail!("{session}; {commit}"),
+            (session, commits) => session.and(commits),
+        }
+    }
+
+    async fn stop_session(&mut self) -> Result<()> {
+        let Some(active) = self.active.as_mut() else {
             return Ok(());
         };
         {
@@ -487,17 +675,19 @@ impl Host {
             }
         }
         active.stop.cancel();
-        let mut task = active.task;
-        match timeout(Duration::from_secs(5), &mut task).await {
-            Ok(result) => result.context("session worker failed during shutdown")?,
+        active.wake.signal();
+        let result = match timeout(Duration::from_secs(5), &mut active.task).await {
+            Ok(result) => result.context("session worker failed during shutdown"),
             Err(_) => {
-                task.abort();
-                bail!(
+                active.task.abort();
+                let _ = (&mut active.task).await;
+                Err(anyhow::anyhow!(
                     "shutdown deadline exceeded; unfinished recording remains recoverable on next launch"
-                )
+                ))
             }
-        }
-        Ok(())
+        };
+        self.active = None;
+        result
     }
 }
 
@@ -510,20 +700,24 @@ struct Session {
     native: Option<NativeAudio>,
     input_tx: mpsc::Sender<Input>,
     input_rx: mpsc::Receiver<Input>,
-    visual_rx: mpsc::Receiver<Bytes>,
+    visual_rx: mpsc::Receiver<ScreenImage>,
     context_rx: mpsc::Receiver<serde_json::Value>,
     cancel: CancellationToken,
     stop: CancellationToken,
+    wake: SessionWake,
     committing: Arc<Mutex<bool>>,
     asr_ready: Arc<AtomicBool>,
     input_high_watermark: Arc<AtomicUsize>,
     state: watch::Sender<Status>,
     writer: RecordingWriter,
+    store: RecordingStore,
+    durable: DurableTasks,
+    commit_failures: broadcast::Sender<CommitOutcome>,
 }
 
 impl Session {
     async fn run(mut self) {
-        let source_cancel = CancellationToken::new();
+        let source_cancel = self.cancel.child_token();
         let network_cancel = self.cancel.child_token();
         let (network_tx, network_rx) = mpsc::channel(crate::AUDIO_QUEUE_BLOCKS);
         let recover_network_failure = self.external.is_some();
@@ -570,6 +764,7 @@ impl Session {
                 self.stop.clone(),
                 source_cancel.clone(),
                 self.native.clone(),
+                self.wake.clone(),
             )?;
             self.drive(
                 &network_tx,
@@ -583,6 +778,7 @@ impl Session {
         // Stop admissions and wake any producer waiting on the bounded queue.
         source_cancel.cancel();
         self.stop.cancel();
+        self.wake.signal();
         self.input_rx.close();
         self.visual_rx.close();
         self.context_rx.close();
@@ -595,20 +791,28 @@ impl Session {
         // Accepted queued PCM is retained even if the transport failed. This is
         // a bounded drain (160 blocks), never an unbounded retry or network call.
         while let Ok(input) = self.input_rx.try_recv() {
-            if let Input::Pcm(pcm) = input
+            if let Input::Pcm(pcm, _) = input
                 && let Err(error) = self.writer.append(&pcm).await
             {
                 outcome = Err(error);
                 break;
             }
         }
+        let seal = self.writer.seal_audio().await;
         let cancelled = {
             let mut committing = self.committing.lock().expect("commit barrier");
             *committing = true;
             self.cancel.is_cancelled()
         };
         self.cancel.cancel();
-        let (phase, status, text, error) = if cancelled {
+        let (phase, status, text, error) = if let Err(error) = seal {
+            self.state.send_modify(|s| {
+                s.phase = Phase::Failed;
+                s.error = Some(format!("recording seal failed: {error}"));
+                s.pcm_bytes = self.writer.pcm_bytes();
+            });
+            return;
+        } else if cancelled {
             (Phase::Cancelled, "cancelled", String::new(), None)
         } else {
             match outcome {
@@ -621,33 +825,41 @@ impl Session {
                 ),
             }
         };
-        self.state.send_modify(|s| {
-            s.phase = Phase::Committing;
-            s.pcm_bytes = self.writer.pcm_bytes();
-            // Internal preparation only; public terminal text stays empty until
-            // finish() durably commits. The application must not publish early.
-            s.recording = self.writer.sealed_record().map(|mut record| {
-                record.status = status.into();
-                record.transcript = text.clone();
-                record.error = error.clone();
-                Arc::new(record)
+        let mut record = self.writer.sealed_record().expect("sealed recording");
+        record.status = status.into();
+        record.transcript.clone_from(&text);
+        record.error.clone_from(&error);
+        let id = record.id;
+        let generation = record.generation;
+        let pcm_bytes = record.pcm_bytes;
+        let receipt = self.store.begin_commit(id);
+        let store = self.store;
+        let failures = self.commit_failures;
+        let writer = self.writer;
+        let commit_text = text.clone();
+        let commit_error = error.clone();
+        let task = tokio::spawn(async move {
+            let _commit_span =
+                crate::diagnostics::Span::new(crate::diagnostics::Stage::DurableCommit);
+            let result = writer.finish(status, commit_text, commit_error).await;
+            store.end_commit(id);
+            drop(receipt);
+            let error = result.err().map(|error| error.to_string());
+            let _ = failures.send(CommitOutcome {
+                generation,
+                recording_id: id,
+                error: error.clone(),
             });
+            error.map(|error| format!("recording {id} commit failed: {error}"))
         });
-        let _commit_span = crate::diagnostics::Span::new(crate::diagnostics::Stage::DurableCommit);
-        match self.writer.finish(status, text, error.clone()).await {
-            Ok(record) => self.state.send_modify(|s| {
-                s.recording = Some(Arc::new(record.clone()));
-                s.phase = phase;
-                s.pcm_bytes = record.pcm_bytes;
-                s.transcript = record.transcript;
-                s.error = error;
-            }),
-            Err(error) => self.state.send_modify(|s| {
-                s.phase = Phase::Failed;
-                s.transcript.clear();
-                s.error = Some(format!("recording commit failed: {error}"));
-            }),
-        }
+        self.durable.lock().unwrap().push(task);
+        self.state.send_modify(|s| {
+            s.phase = phase;
+            s.recording = Some(Arc::new(record));
+            s.pcm_bytes = pcm_bytes;
+            s.transcript = text;
+            s.error = error;
+        });
     }
 
     async fn drive(
@@ -671,7 +883,7 @@ impl Session {
         loop {
             enum Event {
                 Input(Option<Input>),
-                Image(Option<Bytes>),
+                Image(Option<ScreenImage>),
                 Context(Option<serde_json::Value>),
                 Network(Result<String>),
                 Stop,
@@ -744,7 +956,7 @@ impl Session {
                         }
                     });
                 }
-                Event::Input(Some(Input::Pcm(pcm))) => {
+                Event::Input(Some(Input::Pcm(pcm, native_rms))) => {
                     audio_deadline = Instant::now() + SOURCE_START_TIMEOUT;
                     ensure!(
                         pcm.len() <= crate::BLOCK_BYTES && pcm.len().is_multiple_of(2),
@@ -752,82 +964,82 @@ impl Session {
                     );
                     self.input_high_watermark
                         .fetch_max(self.input_rx.len(), Ordering::Relaxed);
-                    let energy = pcm
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|p| (i16::from_le_bytes([p[0], p[1]]) as f64 / 32768.0).powi(2))
-                        .sum::<f64>();
-                    let rms = (energy / (pcm.len() / 2).max(1) as f64).sqrt();
+                    let rms = native_rms.unwrap_or_else(|| {
+                        let energy = pcm
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|p| (i16::from_le_bytes(*p) as f64 / 32768.0).powi(2))
+                            .sum::<f64>();
+                        (energy / (pcm.len() / 2).max(1) as f64).sqrt()
+                    });
+                    let observed_at = std::time::Instant::now();
+                    let observed_elapsed = self.started_at.elapsed();
+                    let projected = self.writer.pcm_bytes() + pcm.len() as u64;
+                    let network_result = if network.is_none() {
+                        Ok(())
+                    } else if cloud_audio_limit.is_some_and(|limit| projected > limit) {
+                        Err(anyhow::anyhow!(
+                            "cloud model audio context limit reached; audio saved; split into shorter sessions"
+                        ))
+                    } else if matches!(self.source, Source::Wav { .. }) {
+                        self.send_network(network_tx, NetworkInput::Pcm(pcm.clone()))
+                            .await
+                    } else {
+                        network_tx
+                            .try_send(NetworkInput::Pcm(pcm.clone()))
+                            .map_err(|error| {
+                                if matches!(error, mpsc::error::TrySendError::Closed(_)) {
+                                    anyhow::anyhow!("ASR channel closed")
+                                } else {
+                                    anyhow::anyhow!(
+                                        "ASR queue full; recording stopped with recoverable audio"
+                                    )
+                                }
+                            })
+                    };
+                    let queue_depth = crate::AUDIO_QUEUE_BLOCKS - network_tx.capacity();
+                    self.writer.append(&pcm).await?;
                     self.state.send_modify(|s| {
                         s.audio_rms = rms;
+                        if rms >= SPEECH_RMS_THRESHOLD {
+                            s.last_speech_at = Some(observed_at);
+                        }
+                        s.pcm_bytes = self.writer.pcm_bytes();
+                        s.asr_queue_high_watermark = s.asr_queue_high_watermark.max(queue_depth);
                         if s.startup_timing_ms.first_pcm_ms.is_none() {
                             crate::diagnostics::record(
                                 crate::diagnostics::Stage::FirstPcm,
-                                self.started_at.elapsed(),
+                                observed_elapsed,
                             );
+                            s.startup_timing_ms.first_pcm_ms =
+                                Some(observed_elapsed.as_secs_f64() * 1000.0);
                         }
-                        s.startup_timing_ms
-                            .first_pcm_ms
-                            .get_or_insert(self.started_at.elapsed().as_secs_f64() * 1000.0);
                         if s.phase == Phase::Starting {
                             s.phase = Phase::Recording;
                         }
                     });
-                    // Audio readiness describes the observed input, not disk
-                    // fsync completion. The bounded source queue retains input
-                    // while first-use archive creation runs on the I/O pool.
-                    self.writer.append(&pcm).await?;
-                    self.state
-                        .send_modify(|s| s.pcm_bytes = self.writer.pcm_bytes());
-                    if network.is_some() {
-                        ensure!(
-                            cloud_audio_limit.is_none_or(|limit| self.writer.pcm_bytes() <= limit),
-                            "cloud model audio context limit reached; audio saved; split into shorter sessions"
-                        );
-                        if matches!(self.source, Source::Wav { .. }) {
-                            self.send_network(network_tx, NetworkInput::Pcm(pcm))
-                                .await?;
-                        } else if let Err(error) = network_tx.try_send(NetworkInput::Pcm(pcm)) {
-                            if matches!(error, mpsc::error::TrySendError::Closed(_)) {
-                                // Disk creation may overlap a provider failure.
-                                // Preserve that failure rather than replacing it
-                                // with the sender's secondary channel error.
-                                let result =
-                                    network.take().unwrap().await.context("ASR worker failed")?;
-                                let failure = result.err().unwrap_or_else(|| {
-                                    anyhow::anyhow!(
-                                        "provider completed before audio input finished"
-                                    )
-                                });
-                                if recover_network_failure {
-                                    self.state.send_modify(|s| {
-                                        s.error = Some(format!("realtime degraded: {failure}"))
-                                    });
-                                    network_error = Some(failure);
-                                    continue;
-                                }
-                                return Err(failure);
-                            }
-                            if recover_network_failure {
-                                if let Some(task) = network.take() {
-                                    task.abort();
-                                }
-                                network_error = Some(anyhow::anyhow!(
-                                    "ASR queue full or closed; retry from archived audio"
-                                ));
-                                self.state.send_modify(|s| {
-                                    s.error = Some("realtime degraded; audio retained".into())
-                                });
-                            } else {
-                                return Err(error).context("ASR queue full or closed; recording stopped with recoverable audio");
-                            }
+                    if let Err(mut error) = network_result {
+                        if network_tx.is_closed()
+                            && let Some(task) = network.take()
+                        {
+                            error = match task.await.context("ASR worker failed")? {
+                                Err(failure) => failure,
+                                Ok(_) => anyhow::anyhow!(
+                                    "provider completed before audio input finished"
+                                ),
+                            };
+                        }
+                        if !recover_network_failure || self.cancel.is_cancelled() {
+                            return Err(error);
+                        }
+                        if let Some(task) = network.take() {
+                            task.abort();
                         }
                         self.state.send_modify(|s| {
-                            s.asr_queue_high_watermark = s
-                                .asr_queue_high_watermark
-                                .max(crate::AUDIO_QUEUE_BLOCKS - network_tx.capacity())
+                            s.error = Some(format!("realtime degraded: {error}"));
                         });
+                        network_error = Some(error);
                     }
                 }
                 Event::Image(Some(jpeg)) => {
@@ -921,7 +1133,6 @@ async fn run_network(
                 match event {
                     Event::Timeout => bail!("realtime response completion deadline exceeded"),
                     Event::Heartbeat => {
-                        use futures_util::SinkExt;
                         timeout(SEND_TIMEOUT, socket.send(tokio_tungstenite::tungstenite::Message::Ping(Bytes::new()))).await.context("heartbeat timeout")??;
                     },
                     Event::Input(Some(NetworkInput::Pcm(pcm))) => {
@@ -930,7 +1141,7 @@ async fn run_network(
                             let count = remaining.len().min(crate::NETWORK_FRAME_BYTES - pending_pcm.len());
                             pending_pcm.extend_from_slice(&remaining[..count]); remaining = &remaining[count..];
                             if pending_pcm.len() == crate::NETWORK_FRAME_BYTES {
-                                timeout(SEND_TIMEOUT, protocol::send(&mut socket, protocol::append_event(&pending_pcm))).await.context("audio send timeout")??;
+                                timeout(SEND_TIMEOUT, socket.send(Message::Text(protocol::append_event_text(&pending_pcm).into()))).await.context("audio send timeout")??;
                                 pending_pcm.clear();
                             }
                         }
@@ -941,12 +1152,14 @@ async fn run_network(
                     Event::Input(Some(NetworkInput::Context(_))) => {},
                     Event::Input(Some(NetworkInput::Finish)) => {
                         if !pending_pcm.is_empty() {
-                            timeout(SEND_TIMEOUT, protocol::send(&mut socket, protocol::append_event(&pending_pcm))).await.context("tail audio send timeout")??;
+                            timeout(SEND_TIMEOUT, socket.send(Message::Text(protocol::append_event_text(&pending_pcm).into()))).await.context("tail audio send timeout")??;
                             pending_pcm.clear();
                         }
                         timeout(SEND_TIMEOUT, async {
-                            protocol::send(&mut socket, protocol::command("input_audio_buffer.commit")).await?;
-                            protocol::send(&mut socket, protocol::command("response.create")).await
+                            for command in ["input_audio_buffer.commit", "response.create"] {
+                                socket.feed(Message::Text(protocol::command(command).to_string().into())).await?;
+                            }
+                            socket.flush().await
                         }).await.context("commit send timeout")??;
                         committed = true;
                         completion_deadline = Some(Instant::now() + COMPLETION_TIMEOUT);
@@ -955,7 +1168,9 @@ async fn run_network(
                     Event::Server(value) => {
                         if transcript.consume(&value, committed)? {
                             // Consumed sessions are never reused with prior audio/context.
-                            let _ = timeout(Duration::from_millis(500), socket.close(None)).await;
+                            tokio::spawn(async move {
+                                let _ = timeout(Duration::from_millis(500), socket.close(None)).await;
+                            });
                             return Ok(transcript.text().to_owned())
                         }
                     },
@@ -966,19 +1181,106 @@ async fn run_network(
 }
 
 pub async fn wait_terminal(host: &Host, deadline: Duration) -> Result<Status> {
-    timeout(deadline, async {
-        loop {
-            let status = host.status();
-            if status.phase.terminal() {
-                return status;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .context("session did not reach terminal state")
+    let Some(mut status) = host.subscribe() else {
+        return Ok(host.status());
+    };
+    timeout(deadline, status.wait_for(|s| s.phase.terminal()))
+        .await
+        .context("session did not reach terminal state")?
+        .context("session worker stopped before publishing a terminal state")?;
+    Ok(host.status())
 }
 
 pub async fn records(host: &Host) -> Result<Vec<Recording>> {
     host.store.list().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn terminal_status_keeps_sealed_audio_when_metadata_commit_fails() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut host = Host::new(RecordingStore::open(dir.path()).await?, None, None);
+        let mut commits = host.subscribe_commits();
+        let start = host.start(StartRequest::default()).await?;
+        let id = start.recording_id.unwrap();
+        host.append(start.generation, Bytes::from_static(&[1, 0, 2, 0]))?;
+        let mut status = host.subscribe().unwrap();
+        timeout(
+            Duration::from_secs(3),
+            status.wait_for(|s| s.pcm_bytes == 4),
+        )
+        .await??;
+        let failure_path = dir.path().join(format!("{id}.json.tmp"));
+        let metadata = dir.path().join(format!("{id}.json"));
+        let original = dir.path().join(format!("{id}.json.backup"));
+        let blocked_commit = if cfg!(unix) {
+            std::fs::rename(&metadata, &original)?;
+            std::fs::create_dir(&metadata)?;
+            ensure!(
+                std::process::Command::new("mkfifo")
+                    .arg(&failure_path)
+                    .status()?
+                    .success(),
+                "could not create commit fixture FIFO"
+            );
+            let (release, wait) = std::sync::mpsc::channel();
+            let fifo = failure_path.clone();
+            let reader = tokio::task::spawn_blocking(move || {
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+                std::fs::read(fifo)
+            });
+            Some((release, reader))
+        } else {
+            std::fs::create_dir(&failure_path)?;
+            None
+        };
+        host.finish(start.generation)?;
+        let result = wait_terminal(&host, Duration::from_secs(3)).await?;
+        assert_eq!(result.phase, Phase::Completed);
+        let recording = result.recording.unwrap();
+        assert_eq!(recording.id, id);
+        assert_eq!(
+            std::fs::metadata(dir.path().join(&recording.filename))?.len(),
+            48
+        );
+
+        let next = host.start(StartRequest::default()).await?;
+        if let Some((release, reader)) = blocked_commit {
+            assert!(commits.try_recv().is_err());
+            assert!(
+                timeout(Duration::from_millis(25), host.flush_commits())
+                    .await
+                    .is_err()
+            );
+            release.send(())?;
+            assert!(!reader.await??.is_empty());
+        }
+        let failure = timeout(Duration::from_secs(3), commits.recv()).await??;
+        assert_eq!(failure.generation, start.generation);
+        assert_eq!(failure.recording_id, id);
+        assert!(failure.error.is_some());
+        assert_eq!(host.status().recording_id, next.recording_id);
+        assert!(
+            host.shutdown()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(&id.to_string())
+        );
+        if cfg!(unix) {
+            std::fs::remove_file(&failure_path)?;
+            std::fs::remove_dir(&metadata)?;
+            std::fs::rename(original, metadata)?;
+        } else {
+            std::fs::remove_dir(&failure_path)?;
+        }
+        drop(host);
+        let recovered = RecordingStore::open(dir.path()).await?.get(id).await?;
+        assert_eq!(recovered.status, "interrupted");
+        assert_eq!(recovered.pcm_bytes, 4);
+        Ok(())
+    }
 }

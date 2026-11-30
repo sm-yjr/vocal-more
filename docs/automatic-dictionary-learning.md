@@ -19,46 +19,20 @@ dictation and edit context to DashScope.
 
 1. `DictationWorkflow` captures the focused editable Accessibility element
    immediately before `Cmd+V`.
-2. A dedicated observer polls that exact element for up to 15 seconds and
-   scopes changes to the text span introduced by the current paste.
-3. Intermediate edits are coalesced: the final state wins. The final diff is
-   split into at most five independently classifiable candidates, which are
-   queued atomically as sibling jobs. Returning to the pasted baseline creates
-   no job.
-4. Leaving the field commits the latest state. If focus remains in the field at
-   the deadline, the last relevant edit must have been stable for at least
-   500 ms. If the user switches apps before the observer's first post-paste
-   poll, the baseline is reconstructed from the pre-paste selection and the
-   retained Accessibility element. Starting another paste captures the previous
-   edit before insertion, even if the previous observer has not begun polling.
-   Accessibility UTF-16 ranges are converted before Python text slicing.
-5. Secure fields, excluded bundle IDs, clears, and large rewrites stop or
-   discard the observation. Edits to pre-existing text outside the pasted span
-   are ignored.
-6. Plausible edits are written to
-   `~/.vocal-more/dictionary-learning.sqlite3`.
-7. A single background worker calls `qwen3.7-plus` using the user's configured
-   DashScope API key.
-8. Local validation requires a minimal reusable name, technical term, or
-   abbreviation whose alias-to-term replacement explains the entire candidate
-   edit, including unchanged affixes. Ordinary rewrites and numeric identifier
-   changes are rejected even when the model reports high confidence.
-9. Model confidence is diagnostic only. Eligible `add` candidates with a case
-   correction or exact system romanization match can activate immediately.
-   Other eligible candidates need the same mapping in two independent
-   dictations. A recording contributes at most one confirmation; without a
-   recording ID, the observation ID is used. Conflicting corrections and
-   explicitly rejected/undone mappings cannot activate automatically.
-   Internal `review` status stores candidates awaiting further evidence and
-   does not require a review screen.
-10. A macOS notification is shown only when automatic learning actually creates
-    a term or adds at least one alias. Duplicate results and manually approved
-    review items do not report an automatic-learning success.
+2. A dedicated observer polls that exact element (supporting standard text controls and editable `AXWebArea` editors while staying fail-closed on secure/password fields and AX timeouts) and scopes changes to the text span introduced by the current paste.
+3. Intermediate edits are coalesced: the final state wins. The observation window uses a 15-second base window with early idle commit after 2.5 seconds of quiet stability once a real edit exists, and active-edit grace extensions up to a 30-second cap. Unsettled IME pinyin composition fragments are withheld until finalized. The final diff is split using identifier- and boundary-aware hunk merging into at most five independently classifiable candidates, which are queued atomically as sibling jobs. Returning to the pasted baseline or clearing the field creates no job.
+4. Leaving the field (verified focus transfer) commits the latest state; transient AX read failures do not trigger false focus-loss commits. If the user switches apps before the observer's first post-paste poll, the baseline is reconstructed from the pre-paste selection and the retained Accessibility element. Starting another paste captures the previous edit before insertion, even if the previous observer has not begun polling. Accessibility UTF-16 ranges are converted before text slicing.
+5. Secure fields, excluded bundle IDs, clears, and large rewrites stop or discard the observation. Edits to pre-existing text outside the pasted span are ignored.
+6. Plausible edits are written to `~/.vocal-more/dictionary-learning.sqlite3` along with bounded non-sensitive metadata (`app_name`).
+7. A single background worker runs cheap local pre-filters (spoken filler deletions, pure numeric/date/version changes, and already-present dictionary mappings on new jobs only) and calls `deepseek-v4.1-flash-1017` via DashScope's OpenAI-compatible endpoint with structured candidate context (explicit `changed_before`/`changed_after`, `raw_asr_text`, `app_name`, and up to 8 related existing dictionary terms).
+8. Local validation requires a minimal reusable name, technical term, or abbreviation whose alias-to-term replacement explains the entire candidate edit (tolerating exterior whitespace/prose punctuation around the edit while preserving significant technical symbols such as `C++`/`C#`/`.NET`). Chinese-Arabic numeric equivalence (`千问三点八` → `Qwen3.8`, `K八s` → `K8s`) is allowed, while version/numeric identifier changes (`qwen3.5` → `qwen3.7`) and ordinary rewrites are rejected even when the model reports high confidence.
+9. Model confidence is diagnostic only. Common Chinese homophone swaps (such as `登录`/`登陆`, `权利`/`权力`) are blocked from automatic activation even after repeated occurrences. Eligible non-conflicting `add` candidates with English case/separator normalization (`shadcn ui` → `Shadcn/ui`, `vocal more` → `Vocal More`), Chinese-Arabic numeric stem matches (`Qwen三点八` → `Qwen3.8`), exact romanization matches, or syllable-aligned Chinese fuzzy/near-homophone matches can activate immediately. Other eligible candidates (such as cross-language transliterations like `克劳德` → `Claude`) need the same mapping in two independent dictations. Pending review cards are deduplicated and automatically closed once the mapping is applied or rejected.
+10. A macOS notification is shown for both single-candidate and multi-candidate observations when automatic learning actually creates a term or adds at least one alias. Duplicate results and manually approved review items do not report an automatic-learning success.
 
 The model request is fixed:
 
 ```text
-model: qwen3.7-plus
+model: deepseek-v4.1-flash-1017
 temperature: 0
 max_tokens: 256
 stream: false

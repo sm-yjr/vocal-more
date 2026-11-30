@@ -8,7 +8,7 @@ use objc2::{
 };
 use std::ptr;
 
-pub const MAX_JPEG_BYTES: usize = 190 * 1024;
+pub use vocal_more_core::runtime::MAX_SCREEN_JPEG_BYTES as MAX_JPEG_BYTES;
 /// Minimum active window intersection size (in display points) worth cropping to;
 /// smaller popups or toolbars fall back to their full containing display.
 const MIN_WINDOW_CROP_WIDTH: f64 = 240.0;
@@ -23,7 +23,7 @@ const K_CF_NUMBER_SINT64_TYPE: isize = 4;
 #[derive(Clone, Debug)]
 pub struct CapturedFrame {
     pub jpeg: Vec<u8>,
-    pub fingerprint: [u8; FINGERPRINT_LEN],
+    pub fingerprint: Option<[u8; FINGERPRINT_LEN]>,
 }
 
 /// Captures the active window (cropped to its containing display for 2x-4x higher
@@ -31,6 +31,13 @@ pub struct CapturedFrame {
 /// display. Pixels and JPEG bytes stay in memory only.
 /// Invoke from the bounded platform lane, never from the audio/event-tap lane.
 pub fn capture_screen(request_permission: bool) -> Result<CapturedFrame> {
+    capture_changed_screen(request_permission, None)?.context("未能读取当前屏幕画面")
+}
+
+pub fn capture_changed_screen(
+    request_permission: bool,
+    previous: Option<&[u8; FINGERPRINT_LEN]>,
+) -> Result<Option<CapturedFrame>> {
     autoreleasepool(|_| unsafe {
         if !ffi::CGPreflightScreenCaptureAccess() {
             if request_permission {
@@ -47,88 +54,137 @@ pub fn capture_screen(request_permission: bool) -> Result<CapturedFrame> {
             scaled_dimensions(source_width, source_height).context("屏幕截图尺寸无效")?;
         let space = ffi::Owned::from_create(ffi::CGColorSpaceCreateDeviceRGB())
             .context("无法创建屏幕色彩空间")?;
-        let fingerprint =
-            compute_fingerprint(image.as_ptr(), space.as_ptr()).unwrap_or([0u8; FINGERPRINT_LEN]);
-
-        for size_scale in [1.0, 0.82, 0.68] {
-            let w = (width as f64 * size_scale).round().max(1.0) as usize;
-            let h = (height as f64 * size_scale).round().max(1.0) as usize;
-            let context = ffi::Owned::from_create(ffi::CGBitmapContextCreate(
-                ptr::null_mut(),
-                w,
-                h,
-                8,
-                w * 4,
-                space.as_ptr(),
-                1,
-            ))
-            .context("无法创建屏幕图像缓冲区")?;
-            ffi::CGContextSetInterpolationQuality(context.as_ptr(), 3);
-            ffi::CGContextDrawImage(
-                context.as_ptr(),
-                ffi::Rect {
-                    origin: ffi::Point { x: 0.0, y: 0.0 },
-                    size: ffi::Size {
-                        width: w as f64,
-                        height: h as f64,
-                    },
-                },
-                image.as_ptr(),
-            );
-            let scaled = ffi::Owned::from_create(ffi::CGBitmapContextCreateImage(context.as_ptr()))
-                .context("无法缩放屏幕图像")?;
-            for quality in [0.76, 0.62, 0.48, 0.34] {
-                let data = ffi::Owned::from_create(ffi::CFDataCreateMutable(ptr::null(), 0))
-                    .context("无法创建 JPEG 缓冲区")?;
-                let destination = ffi::Owned::from_create(ffi::CGImageDestinationCreateWithData(
-                    data.as_ptr(),
-                    (&*ns("public.jpeg") as *const objc2_foundation::NSString).cast(),
-                    1,
-                    ptr::null(),
-                ))
-                .context("无法创建 JPEG 编码器")?;
-                let number: Retained<AnyObject> =
-                    msg_send![class(c"NSNumber"),numberWithDouble:quality];
-                let key = ffi::kCGImageDestinationLossyCompressionQuality;
-                let value = Retained::as_ptr(&number).cast();
-                let properties = ffi::Owned::from_create(ffi::CFDictionaryCreate(
-                    ptr::null(),
-                    &key,
-                    &value,
-                    1,
-                    ffi::kCFTypeDictionaryKeyCallBacks.as_ptr().cast(),
-                    ffi::kCFTypeDictionaryValueCallBacks.as_ptr().cast(),
-                ))
-                .context("无法创建 JPEG 参数")?;
-                ffi::CGImageDestinationAddImage(
-                    destination.as_ptr(),
-                    scaled.as_ptr(),
-                    properties.as_ptr(),
-                );
-                if !ffi::CGImageDestinationFinalize(destination.as_ptr()) {
-                    bail!("屏幕帧 JPEG 编码失败");
-                }
-                let length = usize::try_from(ffi::CFDataGetLength(data.as_ptr()))
-                    .context("屏幕帧长度无效")?;
-                if (3..=MAX_JPEG_BYTES).contains(&length) {
-                    let encoded =
-                        std::slice::from_raw_parts(ffi::CFDataGetBytePtr(data.as_ptr()), length);
-                    if encoded.starts_with(&[0xff, 0xd8, 0xff]) {
-                        return Ok(CapturedFrame {
-                            jpeg: encoded.to_vec(),
-                            fingerprint,
-                        });
-                    }
-                }
-            }
+        let fingerprint = compute_fingerprint(image.as_ptr(), space.as_ptr());
+        if previous
+            .zip(fingerprint.as_ref())
+            .is_some_and(|(a, b)| frames_visually_similar(a, b))
+        {
+            return Ok(None);
         }
-        bail!("屏幕内容过于复杂，无法压缩到模型的 190 KiB 限制")
+        let jpeg = fit_jpeg(|scale, quality| {
+            let jpeg = encode_jpeg(
+                image.as_ptr(),
+                space.as_ptr(),
+                width,
+                height,
+                scale,
+                quality,
+            )?;
+            let size = jpeg_len(&jpeg);
+            Ok((jpeg, size))
+        })?;
+        let length = jpeg_len(&jpeg);
+        anyhow::ensure!(length >= 3, "屏幕帧 JPEG 编码失败");
+        let bytes = std::slice::from_raw_parts(ffi::CFDataGetBytePtr(jpeg.as_ptr()), length);
+        anyhow::ensure!(
+            bytes.starts_with(&[0xff, 0xd8, 0xff]),
+            "屏幕帧 JPEG 编码失败"
+        );
+        Ok(Some(CapturedFrame {
+            jpeg: bytes.to_vec(),
+            fingerprint,
+        }))
     })
+}
+
+fn jpeg_len(data: &ffi::Owned) -> usize {
+    unsafe { ffi::CFDataGetLength(data.as_ptr()) as usize }
+}
+
+fn fit_jpeg<T>(mut encode: impl FnMut(f64, f64) -> Result<(T, usize)>) -> Result<T> {
+    const DEFAULT_QUALITY: f64 = 0.76;
+    let (first, bytes) = encode(1.0, DEFAULT_QUALITY)?;
+    if bytes <= MAX_JPEG_BYTES {
+        return Ok(first);
+    }
+    drop(first);
+    let ratio = MAX_JPEG_BYTES as f64 / bytes as f64;
+    // JPEG size roughly tracks pixel area and changes with quality. Share
+    // the reduction between them, with headroom for high-detail screens.
+    let scale = (0.94 * ratio.powf(0.35)).clamp(0.30, 0.95);
+    let quality = (DEFAULT_QUALITY * ratio.powf(0.30)).clamp(0.42, 0.72);
+    let (second, bytes) = encode(scale, quality)?;
+    if bytes <= MAX_JPEG_BYTES {
+        return Ok(second);
+    }
+    drop(second);
+    let fallback_scale = scale * (0.75 * (MAX_JPEG_BYTES as f64 / bytes as f64).sqrt());
+    let (fallback, bytes) = encode(fallback_scale, 0.34)?;
+    anyhow::ensure!(
+        bytes <= MAX_JPEG_BYTES,
+        "屏幕内容过于复杂，无法压缩到模型的 190 KiB 限制"
+    );
+    Ok(fallback)
+}
+
+fn encode_jpeg(
+    image: ffi::Ref,
+    space: ffi::Ref,
+    width: usize,
+    height: usize,
+    scale: f64,
+    quality: f64,
+) -> Result<ffi::Owned> {
+    let w = (width as f64 * scale).round().max(1.0) as usize;
+    let h = (height as f64 * scale).round().max(1.0) as usize;
+    unsafe {
+        let context = ffi::Owned::from_create(ffi::CGBitmapContextCreate(
+            ptr::null_mut(),
+            w,
+            h,
+            8,
+            w * 4,
+            space,
+            1,
+        ))
+        .context("无法创建屏幕图像缓冲区")?;
+        ffi::CGContextSetInterpolationQuality(context.as_ptr(), 3);
+        ffi::CGContextDrawImage(
+            context.as_ptr(),
+            ffi::Rect {
+                origin: ffi::Point { x: 0.0, y: 0.0 },
+                size: ffi::Size {
+                    width: w as f64,
+                    height: h as f64,
+                },
+            },
+            image,
+        );
+        let scaled = ffi::Owned::from_create(ffi::CGBitmapContextCreateImage(context.as_ptr()))
+            .context("无法缩放屏幕图像")?;
+        let data = ffi::Owned::from_create(ffi::CFDataCreateMutable(ptr::null(), 0))
+            .context("无法创建 JPEG 缓冲区")?;
+        let destination = ffi::Owned::from_create(ffi::CGImageDestinationCreateWithData(
+            data.as_ptr(),
+            (&*ns("public.jpeg") as *const objc2_foundation::NSString).cast(),
+            1,
+            ptr::null(),
+        ))
+        .context("无法创建 JPEG 编码器")?;
+        let number: Retained<AnyObject> = msg_send![class(c"NSNumber"),numberWithDouble:quality];
+        let key = ffi::kCGImageDestinationLossyCompressionQuality;
+        let value = Retained::as_ptr(&number).cast();
+        let properties = ffi::Owned::from_create(ffi::CFDictionaryCreate(
+            ptr::null(),
+            &key,
+            &value,
+            1,
+            ffi::kCFTypeDictionaryKeyCallBacks.as_ptr().cast(),
+            ffi::kCFTypeDictionaryValueCallBacks.as_ptr().cast(),
+        ))
+        .context("无法创建 JPEG 参数")?;
+        ffi::CGImageDestinationAddImage(destination.as_ptr(), scaled.as_ptr(), properties.as_ptr());
+        anyhow::ensure!(
+            ffi::CGImageDestinationFinalize(destination.as_ptr()),
+            "屏幕帧 JPEG 编码失败"
+        );
+        Ok(data)
+    }
 }
 
 /// Returns true when two 16x16 luma fingerprints are visually nearly identical
 /// (e.g. static screen or a blinking cursor), so periodic uploads can be skipped.
-pub fn frames_visually_similar(a: &[u8; FINGERPRINT_LEN], b: &[u8; FINGERPRINT_LEN]) -> bool {
+fn frames_visually_similar(a: &[u8; FINGERPRINT_LEN], b: &[u8; FINGERPRINT_LEN]) -> bool {
     let mut total_diff = 0_u32;
     let mut changed_cells = 0_usize;
     for (&lhs, &rhs) in a.iter().zip(b.iter()) {
@@ -143,7 +199,7 @@ pub fn frames_visually_similar(a: &[u8; FINGERPRINT_LEN], b: &[u8; FINGERPRINT_L
 }
 
 unsafe fn compute_fingerprint(image: ffi::Ref, space: ffi::Ref) -> Option<[u8; FINGERPRINT_LEN]> {
-    let mut rgba = vec![0u8; FINGERPRINT_DIM * FINGERPRINT_DIM * 4];
+    let mut rgba = [0u8; FINGERPRINT_DIM * FINGERPRINT_DIM * 4];
     let ctx = unsafe {
         ffi::Owned::from_create(ffi::CGBitmapContextCreate(
             rgba.as_mut_ptr().cast(),
@@ -169,8 +225,9 @@ unsafe fn compute_fingerprint(image: ffi::Ref, space: ffi::Ref) -> Option<[u8; F
             image,
         );
     }
+    drop(ctx);
     let mut luma = [0u8; FINGERPRINT_LEN];
-    for (idx, px) in rgba.chunks_exact(4).enumerate() {
+    for (idx, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
         // Rec. 601 integer luma approximation
         let y = ((77 * px[0] as u32) + (150 * px[1] as u32) + (29 * px[2] as u32)) >> 8;
         luma[idx] = y as u8;
@@ -382,6 +439,25 @@ mod tests {
             origin: ffi::Point { x, y },
             size: ffi::Size { width, height },
         }
+    }
+
+    #[test]
+    fn oversized_prediction_uses_one_smaller_fallback() {
+        let mut attempts = Vec::new();
+        let result = fit_jpeg(|scale, quality| {
+            attempts.push((scale, quality));
+            let bytes =
+                [MAX_JPEG_BYTES * 2, MAX_JPEG_BYTES + 1, MAX_JPEG_BYTES][attempts.len() - 1];
+            Ok((attempts.len(), bytes))
+        })
+        .unwrap();
+        assert_eq!(result, 3);
+        assert_eq!(attempts[0], (1.0, 0.76));
+        assert!(
+            attempts
+                .windows(2)
+                .all(|pair| pair[1].0 < pair[0].0 && pair[1].1 < pair[0].1)
+        );
     }
 
     #[test]

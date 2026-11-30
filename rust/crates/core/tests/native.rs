@@ -25,6 +25,13 @@ impl Gate {
                 .unwrap()()
         }
     }
+    fn notify(&self, name: &str) {
+        unsafe {
+            self.0
+                .get::<unsafe extern "C" fn()>(name.as_bytes())
+                .unwrap()()
+        }
+    }
     fn release(&self) {
         // SAFETY: test-only zero-argument functions from our compiled fixture.
         unsafe {
@@ -52,6 +59,14 @@ fn fixture(dir: &Path) -> Result<(NativeAudio, Gate)> {
     fixture_mode(dir, false)
 }
 fn fixture_mode(dir: &Path, warm: bool) -> Result<(NativeAudio, Gate)> {
+    fixture_with_flags(dir, if warm { &["-DVM_TEST_WARM"] } else { &[] })
+}
+
+fn milestone_fixture(dir: &Path) -> Result<(NativeAudio, Gate)> {
+    fixture_with_flags(dir, &["-DVM_TEST_WARM", "-DVM_TEST_MILESTONE3"])
+}
+
+fn fixture_with_flags(dir: &Path, flags: &[&str]) -> Result<(NativeAudio, Gate)> {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let path = dir.join("fixture.dylib");
     let output = Command::new("cc")
@@ -62,11 +77,7 @@ fn fixture_mode(dir: &Path, warm: bool) -> Result<(NativeAudio, Gate)> {
         })
         .args(["-fPIC", "-pthread", "-O1", "-I"])
         .arg(manifest.join("../../../native/audio/include"))
-        .arg(if warm {
-            "-DVM_TEST_WARM"
-        } else {
-            "-DVM_TEST_LEGACY"
-        })
+        .args(flags)
         .arg(manifest.join("tests/native_fixture.c"))
         .arg("-o")
         .arg(&path)
@@ -114,12 +125,9 @@ async fn prepared_graph_is_silent_and_reuse_resets_audio_and_invalidates_changed
         until(&host, |h| !h.status().native_busy).await?;
         assert_eq!(native.diagnostics()["last_session"]["warm_reused"], true);
         assert_eq!(native.diagnostics()["warm_prepared"], true);
-        let record = store
-            .list()
-            .await?
-            .into_iter()
-            .find(|r| Some(r.id) == status.recording_id)
-            .unwrap();
+        let record = status
+            .recording
+            .expect("sealed recording available at terminal state");
         let mut wav = hound::WavReader::open(store.directory().join(&record.filename))?;
         // Each new session starts at block 42, followed by 43, 44... . No tail
         // from the previous paused graph may leak into the next recording.
@@ -142,6 +150,7 @@ async fn prepared_graph_is_silent_and_reuse_resets_audio_and_invalidates_changed
     }
     assert_eq!(gate.count("vm_test_creates"), 1);
     assert_eq!(gate.count("vm_test_destroys"), 0);
+    assert!(gate.count("vm_test_enumerations") >= 3);
     gate.switch_route();
     let generation = host.start(request(8.0)).await?.generation;
     until(&host, |h| h.status().pcm_bytes > 0).await?;
@@ -289,8 +298,10 @@ async fn microphone_captures_before_slow_asr_ready_and_keeps_the_first_blocks() 
                     match value {
                         NetworkInput::Pcm(pcm) => {
                             assert!(
-                                pcm.chunks_exact(2)
-                                    .all(|p| i16::from_le_bytes([p[0], p[1]]) == 42)
+                                pcm.as_chunks::<2>()
+                                    .0
+                                    .iter()
+                                    .all(|p| i16::from_le_bytes(*p) == 42)
                             );
                             bytes += pcm.len();
                         }
@@ -349,6 +360,7 @@ async fn configured_device_and_larger_native_blocks_reach_bounded_core() -> Resu
                 device: vocal_more_core::audio::DeviceOptions {
                     input_device: Some("fixture mic".into()),
                     capture_channels: 3,
+                    block_frames: 1280,
                     ..Default::default()
                 },
             },
@@ -356,6 +368,7 @@ async fn configured_device_and_larger_native_blocks_reach_bounded_core() -> Resu
         })
         .await?;
     until(&host, |h| h.status().pcm_bytes >= 5120).await?;
+    assert_eq!(host.status().audio_rms, 42.0 / 32768.0);
     host.finish(status.generation)?;
     let status = wait_terminal(&host, Duration::from_secs(2)).await?;
     assert_eq!(status.phase, Phase::Completed, "{status:?}");
@@ -370,6 +383,162 @@ async fn configured_device_and_larger_native_blocks_reach_bounded_core() -> Resu
         measured["last_session"]["startup_timing_ms"]["first_pcm"],
         2.0
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn route_epoch_skips_enumeration_and_detects_channel_changes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (native, gate) = milestone_fixture(temp.path())?;
+    let mut host = Host::new(
+        RecordingStore::open(temp.path().join("store")).await?,
+        Some(native.clone()),
+        None,
+    );
+    assert!(native.prepare_idle(&request(1.0).source)?);
+    until(&host, |_| native.diagnostics()["warm_prepared"] == true).await?;
+
+    for (change, expected_creates) in [
+        (None, 1),
+        (Some("vm_test_switch_channels"), 2),
+        (Some("vm_test_switch_route"), 3),
+        (Some("vm_test_break_listener"), 4),
+        (None, 4),
+    ] {
+        if let Some(change) = change {
+            gate.notify(change);
+        }
+        let generation = host.start(request(1.0)).await?.generation;
+        until(&host, |h| h.status().pcm_bytes > 0).await?;
+        assert_eq!(gate.count("vm_test_creates"), expected_creates);
+        if expected_creates < 4 {
+            assert_eq!(gate.count("vm_test_enumerations"), 0);
+        } else {
+            assert!(gate.count("vm_test_enumerations") > 0);
+        }
+        host.finish(generation)?;
+        assert_eq!(
+            wait_terminal(&host, Duration::from_secs(2)).await?.phase,
+            Phase::Completed
+        );
+        until(&host, |h| !h.status().native_busy).await?;
+    }
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn preview_stop_and_cancel_wake_the_blocked_native_read() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (native, gate) = milestone_fixture(temp.path())?;
+    let mut host = Host::new(
+        RecordingStore::open(temp.path().join("store")).await?,
+        Some(native.clone()),
+        None,
+    );
+    let generation = host.start(request(9.0)).await?.generation;
+    until(&host, |_| gate.count("vm_test_reads") >= 2).await?;
+    native.preview_dsp(Dsp::default())?;
+    until(&host, |_| {
+        gate.count("vm_test_dsp_updates") == 1 && gate.count("vm_test_reads") >= 3
+    })
+    .await?;
+    assert_eq!(gate.count("vm_test_wake_returns"), 1);
+    host.finish(generation)?;
+    assert_eq!(
+        wait_terminal(&host, Duration::from_millis(500))
+            .await?
+            .phase,
+        Phase::Completed
+    );
+    assert_eq!(gate.count("vm_test_wake_returns"), 2);
+    until(&host, |h| !h.status().native_busy).await?;
+    assert_eq!(native.diagnostics()["warm_prepared"], false);
+
+    let reads = gate.count("vm_test_reads");
+    let generation = host.start(request(9.0)).await?.generation;
+    until(&host, |_| gate.count("vm_test_reads") >= reads + 2).await?;
+    host.cancel(generation)?;
+    assert_eq!(
+        wait_terminal(&host, Duration::from_millis(500))
+            .await?
+            .phase,
+        Phase::Cancelled
+    );
+    until(&host, |h| !h.status().native_busy).await?;
+    assert_eq!(gate.count("vm_test_wake_returns"), 3);
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rms_uses_native_measurement_only_for_complete_reads() -> Result<()> {
+    use vocal_more_core::{BLOCK_BYTES, BLOCK_FRAMES, SAMPLE_RATE, audio::DeviceOptions};
+
+    let temp = tempfile::tempdir()?;
+    let (native, _) = milestone_fixture(temp.path())?;
+    let mut host = Host::new(
+        RecordingStore::open(temp.path().join("store")).await?,
+        Some(native),
+        None,
+    );
+    assert_eq!(DeviceOptions::default().block_frames as usize, BLOCK_FRAMES);
+    let generation = host.start(request(1.0)).await?.generation;
+    until(&host, |h| h.status().pcm_bytes > 0).await?;
+    assert!((host.status().audio_rms - 0.01).abs() < 1e-8);
+    host.finish(generation)?;
+    wait_terminal(&host, Duration::from_secs(2)).await?;
+    until(&host, |h| !h.status().native_busy).await?;
+
+    let generation = host
+        .start(StartRequest {
+            source: Source::ConfiguredNative {
+                dsp: Dsp::default(),
+                device: DeviceOptions {
+                    input_device: Some("fixture mic".into()),
+                    capture_channels: 3,
+                    block_frames: 1280,
+                    ..Default::default()
+                },
+            },
+            asr: None,
+        })
+        .await?
+        .generation;
+    until(&host, |h| {
+        h.status().pcm_bytes >= (BLOCK_BYTES * 2) as u64 && h.status().audio_rms == 0.125
+    })
+    .await?;
+    host.finish(generation)?;
+    wait_terminal(&host, Duration::from_secs(2)).await?;
+    until(&host, |h| !h.status().native_busy).await?;
+
+    let path = temp.path().join("levels.wav");
+    let mut wav = hound::WavWriter::create(
+        &path,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: SAMPLE_RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )?;
+    for _ in 0..BLOCK_FRAMES {
+        wav.write_sample(-8192i16)?;
+    }
+    wav.finalize()?;
+    host.start(StartRequest {
+        source: Source::Wav { path, paced: false },
+        asr: None,
+    })
+    .await?;
+    assert_eq!(
+        wait_terminal(&host, Duration::from_secs(2))
+            .await?
+            .audio_rms,
+        0.25
+    );
+    host.shutdown().await?;
     Ok(())
 }
 
@@ -459,5 +628,24 @@ async fn failed_cleanup_blocks_new_capture_without_destroying_an_unproven_handle
         Phase::Completed
     );
     host.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn transliteration_uses_ascii_stack_and_overflow_paths() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (native, gate) = fixture(temp.path())?;
+    assert_eq!(
+        native.transliterate("GitHub 123").as_deref(),
+        Some("GitHub 123")
+    );
+    assert_eq!(gate.count("vm_test_transliterations"), 0);
+    assert_eq!(native.transliterate("中").as_deref(), Some("zho"));
+    assert_eq!(gate.count("vm_test_transliterations"), 1);
+    assert_eq!(
+        native.transliterate(&"中".repeat(200)),
+        Some("zho".repeat(200))
+    );
+    assert_eq!(gate.count("vm_test_transliterations"), 3);
     Ok(())
 }

@@ -6,8 +6,8 @@
 use super::{
     Control, Settings,
     components::{
-        Tone, badge, banner, card, localized_learning_reason, localized_learning_status,
-        readable_unix_timestamp, status_dot,
+        PAGE_SIZE, Tone, badge, banner, card, localized_learning_reason, localized_learning_status,
+        localized_learning_term_type, readable_unix_timestamp, status_dot,
     },
     pages::titled,
     schema::{self, get},
@@ -77,6 +77,16 @@ pub(super) struct State {
     pub sub_tab: DictionaryTab,
     pub search: Entity<InputState>,
     pub sort_alpha: bool,
+    term_query: String,
+    term_indices: Vec<usize>,
+    term_limit: usize,
+    suggestion_limit: usize,
+    review_records: Vec<usize>,
+    applied_records: Vec<usize>,
+    history_records: Vec<usize>,
+    clearable_count: usize,
+    batch_entries: Vec<(String, Vec<String>)>,
+    batch_counts: (usize, usize),
     pub batch_open: bool,
     pub batch_input: Entity<TextareaState>,
     pub term_editor: Option<TermEditor>,
@@ -93,10 +103,22 @@ impl State {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Settings>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx));
         let batch_input = cx.new(|cx| TextareaState::new(window, cx));
-        cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify())
-            .detach();
-        cx.subscribe(&batch_input, |_, _, event: &InputEvent, cx| {
+        cx.subscribe(&search, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
+                let query = input.read(cx).value().trim().to_lowercase();
+                if this.dict.term_query != query {
+                    this.dict.term_query = query;
+                    this.dict.term_limit = PAGE_SIZE;
+                    this.refresh_dictionary_terms();
+                }
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&batch_input, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.dict.batch_entries = parse_batch_lines(&input.read(cx).value());
+                this.refresh_dictionary_preview();
                 cx.notify();
             }
         })
@@ -105,6 +127,16 @@ impl State {
             sub_tab: DictionaryTab::Terms,
             search,
             sort_alpha: false,
+            term_query: String::new(),
+            term_indices: Vec::new(),
+            term_limit: PAGE_SIZE,
+            suggestion_limit: PAGE_SIZE,
+            review_records: Vec::new(),
+            applied_records: Vec::new(),
+            history_records: Vec::new(),
+            clearable_count: 0,
+            batch_entries: Vec::new(),
+            batch_counts: (0, 0),
             batch_open: false,
             batch_input,
             term_editor: None,
@@ -321,6 +353,69 @@ fn is_clearable_history_record(record: &Value) -> bool {
 }
 
 impl Settings {
+    pub(super) fn refresh_dictionary_terms(&mut self) {
+        let entries = self.snapshot["dictionary"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let query = &self.dict.term_query;
+        let mut matches = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let term = entry["term"].as_str().unwrap_or_default();
+                let key = if self.dict.sort_alpha || !query.is_empty() {
+                    term.to_lowercase()
+                } else {
+                    String::new()
+                };
+                (query.is_empty()
+                    || key.contains(query)
+                    || entry_aliases(entry)
+                        .iter()
+                        .any(|alias| alias.to_lowercase().contains(query)))
+                .then_some((index, key))
+            })
+            .collect::<Vec<_>>();
+        if self.dict.sort_alpha {
+            matches.sort_by(|(_, a), (_, b)| a.cmp(b));
+        }
+        self.dict.term_indices.clear();
+        self.dict
+            .term_indices
+            .extend(matches.into_iter().map(|(index, _)| index));
+    }
+
+    pub(super) fn refresh_dictionary_suggestions(&mut self) {
+        let dict = &mut self.dict;
+        dict.review_records.clear();
+        dict.applied_records.clear();
+        dict.history_records.clear();
+        dict.clearable_count = 0;
+        if let Some(records) = self.snapshot["dictionary_learning_records"].as_array() {
+            for (index, record) in records.iter().enumerate() {
+                let group = if is_actionable_review(record) {
+                    &mut dict.review_records
+                } else if is_applied_record(record) {
+                    &mut dict.applied_records
+                } else {
+                    &mut dict.history_records
+                };
+                group.push(index);
+                dict.clearable_count += usize::from(is_clearable_history_record(record));
+            }
+        }
+    }
+
+    pub(super) fn pending_learning_count(&self) -> usize {
+        self.dict.review_records.len()
+    }
+
+    pub(super) fn refresh_dictionary_preview(&mut self) {
+        self.dict.batch_counts =
+            preview_batch_counts(&self.dict.batch_entries, self.array("dictionary"));
+    }
+
     pub(super) fn show_dictionary_notice(
         &mut self,
         message: impl Into<String>,
@@ -709,6 +804,18 @@ impl Settings {
                     self.show_dictionary_notice(message, Tone::Warning, window, cx);
                 }
             }
+            "rejectAllDictionaryLearning" => {
+                let rejected = result["rejected"].as_u64().unwrap_or(0);
+                if self.dict.review_editor.is_some() && rejected > 0 {
+                    self.dict.review_editor = None;
+                }
+                let message = if self.english() {
+                    format!("Ignored {rejected} pending suggestions")
+                } else {
+                    format!("已忽略 {rejected} 条待审核建议")
+                };
+                self.show_dictionary_notice(message, Tone::Success, window, cx);
+            }
             "clearDictionaryLearningHistory" => {
                 let cleared = result["cleared"].as_u64().unwrap_or(0);
                 let message = if self.english() {
@@ -743,76 +850,146 @@ impl Settings {
 
     pub(super) fn dictionary_page(&self, cx: &mut Context<Self>) -> Div {
         let entries = self.array("dictionary");
-        let records = self.array("dictionary_learning_records");
-        let review_count = records
-            .iter()
-            .filter(|record| is_actionable_review(record))
-            .count();
+        let review_count = self.dict.review_records.len();
         let excluded_count = self.current_excluded_ids(cx).len();
         let learning_on = get(self.config(), "dictionary_learning.enabled") == true;
+        let auto_paste_on = get(self.config(), "auto_paste") != false;
+        let api_key_set = get(self.config(), "_api_key_set") == true;
+        let accessibility_missing = self
+            .array("environment_checks")
+            .iter()
+            .any(|check| check["key"] == "accessibility" && check["status"] == "error");
+        let applied_count = self.dict.applied_records.len();
+
+        let (top_tone, top_subtitle, show_ax_button) = if !learning_on {
+            (
+                Tone::Neutral,
+                self.text(
+                    "本地观察粘贴后的手动修正，自动跳过密码框与隐私排除应用。",
+                    "Observes local post-paste edits; skips password fields and excluded apps.",
+                )
+                .to_owned(),
+                false,
+            )
+        } else if !api_key_set {
+            (
+                Tone::Warning,
+                self.text(
+                    "尚未配置 DashScope API Key，自动学习暂不会运行。",
+                    "DashScope API key is not configured; automatic learning is paused.",
+                )
+                .to_owned(),
+                false,
+            )
+        } else if !auto_paste_on {
+            (
+                Tone::Warning,
+                self.text(
+                    "自动粘贴已关闭；开启自动粘贴后才会观察粘贴后的手动修正。",
+                    "Auto-paste is off; enable auto-paste to observe post-paste edits.",
+                )
+                .to_owned(),
+                false,
+            )
+        } else if accessibility_missing {
+            (
+                Tone::Warning,
+                self.text(
+                    "需授予辅助功能权限才能观察粘贴后的手动修正。",
+                    "Accessibility permission is required to observe post-paste edits.",
+                )
+                .to_owned(),
+                true,
+            )
+        } else {
+            let summary = if applied_count > 0 || review_count > 0 {
+                if self.english() {
+                    format!(
+                        "Active · {applied_count} learned, {review_count} waiting for review. Skips password fields & excluded apps."
+                    )
+                } else {
+                    format!(
+                        "运行中 · 已学 {applied_count} 条，{review_count} 条待审核；自动跳过密码框与排除应用。"
+                    )
+                }
+            } else {
+                self.text(
+                    "运行中 · 本地观察粘贴后的手动修正，同音与格式纠错自动生效，自动跳过密码框。",
+                    "Active · Observes post-paste edits locally; phonetic & formatting fixes apply automatically.",
+                )
+                .to_owned()
+            };
+            (Tone::Success, summary, false)
+        };
 
         // 1. Compact shared Auto-Learning control strip
-        let top_bar = card(cx).py_2p5().px_4().gap_0().child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .justify_between()
-                .items_center()
-                .gap_3()
-                .when(self.narrow, |row| row.flex_col().items_start().gap_2())
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_0p5()
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(status_dot(
-                                    if learning_on {
-                                        Tone::Success
-                                    } else {
-                                        Tone::Neutral
-                                    },
-                                    cx,
-                                ))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(self.text("启用自动学习", "Enable automatic learning")),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .whitespace_normal()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(self.text(
-                                    "本地观察粘贴后的手动修正，自动跳过密码框与隐私排除应用。",
-                                    "Observes local post-paste edits; skips password fields and excluded apps.",
-                                )),
-                        ),
-                )
-                .child(
-                    div().flex_shrink_0().child(
-                        Switch::new("dictionary_learning.enabled")
-                            .accessibility_label(
-                                self.text("自动学习词典", "Automatic dictionary learning"),
+        let top_bar =
+            card(cx).py_2p5().px_4().gap_0().child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .when(self.narrow, |row| row.flex_col().items_start().gap_2())
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(status_dot(top_tone, cx))
+                                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(
+                                        self.text("启用自动学习", "Enable automatic learning"),
+                                    )),
                             )
-                            .checked(learning_on)
-                            .on_change(cx.listener(|this, checked, window, cx| {
-                                this.set_config(
-                                    "dictionary_learning.enabled",
-                                    json!(checked),
-                                    window,
-                                    cx,
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .whitespace_normal()
+                                    .text_color(if matches!(top_tone, Tone::Warning) {
+                                        cx.theme().warning
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .child(top_subtitle),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_2()
+                            .when(show_ax_button, |row| {
+                                row.child(
+                                    Button::new("dict-learning-open-accessibility")
+                                        .xsmall()
+                                        .label(self.text("前往授权", "Grant access"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.action("openAccessibilitySettings", json!({}), cx);
+                                        })),
                                 )
-                            })),
+                            })
+                            .child(
+                                Switch::new("dictionary_learning.enabled")
+                                    .accessibility_label(
+                                        self.text("自动学习词典", "Automatic dictionary learning"),
+                                    )
+                                    .checked(learning_on)
+                                    .on_change(cx.listener(|this, checked, window, cx| {
+                                        this.set_config(
+                                            "dictionary_learning.enabled",
+                                            json!(checked),
+                                            window,
+                                            cx,
+                                        )
+                                    })),
+                            ),
                     ),
-                ),
-        );
+            );
 
         // 2. Segmented control bar (Terms / Suggestions / Privacy & File)
         let segment = |id: &'static str,
@@ -923,7 +1100,6 @@ impl Settings {
     fn dictionary_terms_view(&self, cx: &mut Context<Self>) -> Div {
         let entries = self.array("dictionary");
         let query_raw = self.dict.search.read(cx).value().to_string();
-        let query = query_raw.trim().to_lowercase();
         let draft_term = self.term.read(cx).value().trim().to_owned();
         let draft_exists = !draft_term.is_empty()
             && entries
@@ -978,6 +1154,8 @@ impl Settings {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dict.sort_alpha = !this.dict.sort_alpha;
+                                this.dict.term_limit = PAGE_SIZE;
+                                this.refresh_dictionary_terms();
                                 cx.notify();
                             })),
                     )
@@ -1045,10 +1223,8 @@ impl Settings {
 
         // Collapsible batch import card
         if self.dict.batch_open {
-            let batch_text = self.dict.batch_input.read(cx).value().to_string();
-            let parsed = parse_batch_lines(&batch_text);
-            let (new_count, updated_count) = preview_batch_counts(&parsed, entries);
-            let total_parsed = parsed.len();
+            let (new_count, updated_count) = self.dict.batch_counts;
+            let total_parsed = self.dict.batch_entries.len();
             let can_import = new_count > 0 || updated_count > 0;
             let preview = if total_parsed == 0 {
                 self.text(
@@ -1101,13 +1277,8 @@ impl Settings {
                                 .disabled(!can_import)
                                 .label(self.text("导入词条", "Import terms"))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    let raw = this.dict.batch_input.read(cx).value().to_string();
-                                    let parsed = parse_batch_lines(&raw);
-                                    if parsed.is_empty() {
-                                        return;
-                                    }
-                                    let payload: Vec<Value> = parsed
-                                        .into_iter()
+                                    let payload: Vec<Value> = this.dict.batch_entries
+                                        .iter()
                                         .map(|(term, aliases)| {
                                             json!({"term": term, "aliases": aliases})
                                         })
@@ -1205,31 +1376,7 @@ impl Settings {
         // Main Terms card: inline quick-add at top + filtered/sorted list below
         let mut terms_card = card(cx).gap_3().child(quick_add);
 
-        let mut visible: Vec<(usize, &Value)> = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                if query.is_empty() {
-                    return true;
-                }
-                let term = entry["term"].as_str().unwrap_or_default().to_lowercase();
-                if term.contains(&query) {
-                    return true;
-                }
-                entry_aliases(entry)
-                    .iter()
-                    .any(|alias| alias.to_lowercase().contains(&query))
-            })
-            .collect();
-        if self.dict.sort_alpha {
-            visible.sort_by(|(_, a), (_, b)| {
-                a["term"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_lowercase()
-                    .cmp(&b["term"].as_str().unwrap_or_default().to_lowercase())
-            });
-        }
+        let visible = &self.dict.term_indices;
 
         if entries.is_empty() {
             terms_card = terms_card.child(
@@ -1312,7 +1459,8 @@ impl Settings {
                 .border_t_1()
                 .border_color(cx.theme().border.opacity(0.7));
 
-            for (row_idx, (orig_index, entry)) in visible.into_iter().enumerate() {
+            for (row_idx, &orig_index) in visible.iter().take(self.dict.term_limit).enumerate() {
+                let entry = &entries[orig_index];
                 let term = entry["term"].as_str().unwrap_or_default().to_owned();
                 let aliases = entry_aliases(entry);
                 let is_editing = self
@@ -1376,7 +1524,7 @@ impl Settings {
                                 .gap_1()
                                 .flex_shrink_0()
                                 .child(
-                                    Button::new(("edit-term", orig_index))
+                                    Button::new(("edit-term", row_idx))
                                         .xsmall()
                                         .ghost()
                                         .icon(IconName::Pencil)
@@ -1391,7 +1539,7 @@ impl Settings {
                                         })),
                                 )
                                 .child(
-                                    Button::new(("remove-term", orig_index))
+                                    Button::new(("remove-term", row_idx))
                                         .xsmall()
                                         .ghost()
                                         .label(self.text("移除", "Remove"))
@@ -1404,6 +1552,16 @@ impl Settings {
                                         })),
                                 ),
                         ),
+                );
+            }
+            if visible.len() > self.dict.term_limit {
+                list = list.child(
+                    Button::new("dictionary-terms-load-more")
+                        .label(self.text("加载更多", "Load more"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dict.term_limit += PAGE_SIZE;
+                            cx.notify();
+                        })),
                 );
             }
             terms_card = terms_card.child(list);
@@ -1568,26 +1726,10 @@ impl Settings {
     fn dictionary_suggestions_view(&self, cx: &mut Context<Self>) -> Div {
         let records = self.array("dictionary_learning_records");
         let learning_on = get(self.config(), "dictionary_learning.enabled") == true;
-        let review_records: Vec<(usize, &Value)> = records
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| is_actionable_review(r))
-            .collect();
-        let applied_records: Vec<(usize, &Value)> = records
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| is_applied_record(r))
-            .collect();
-        let history_records: Vec<(usize, &Value)> = records
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| !is_actionable_review(r) && !is_applied_record(r))
-            .collect();
-        let clearable_count = records
-            .iter()
-            .filter(|r| is_clearable_history_record(r))
-            .count();
-
+        let review_records = &self.dict.review_records;
+        let applied_records = &self.dict.applied_records;
+        let history_records = &self.dict.history_records;
+        let clearable_count = self.dict.clearable_count;
         let active_filter = if self.dict.learning_filter_explicit {
             self.dict.learning_filter
         } else if !review_records.is_empty() {
@@ -1621,6 +1763,7 @@ impl Settings {
                             ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dict.learning_filter = LearningFilter::Review;
+                                this.dict.suggestion_limit = PAGE_SIZE;
                                 this.dict.learning_filter_explicit = true;
                                 cx.notify();
                             })),
@@ -1637,6 +1780,7 @@ impl Settings {
                             ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dict.learning_filter = LearningFilter::Applied;
+                                this.dict.suggestion_limit = PAGE_SIZE;
                                 this.dict.learning_filter_explicit = true;
                                 cx.notify();
                             })),
@@ -1653,13 +1797,32 @@ impl Settings {
                             ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dict.learning_filter = LearningFilter::History;
+                                this.dict.suggestion_limit = PAGE_SIZE;
                                 this.dict.learning_filter_explicit = true;
                                 cx.notify();
                             })),
                     ),
             );
 
-        if active_filter == LearningFilter::History && clearable_count > 0 {
+        if active_filter == LearningFilter::Review && review_records.len() >= 2 {
+            let review_ids: Vec<String> = review_records
+                .iter()
+                .filter_map(|&index| records[index]["id"].as_str().map(str::to_owned))
+                .collect();
+            filter_bar = filter_bar.child(
+                Button::new("dict-learning-reject-all")
+                    .xsmall()
+                    .ghost()
+                    .label(self.text("全部忽略", "Ignore all"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.action(
+                            "rejectAllDictionaryLearning",
+                            json!({"ids": review_ids}),
+                            cx,
+                        );
+                    })),
+            );
+        } else if active_filter == LearningFilter::History && clearable_count > 0 {
             filter_bar = filter_bar.child(
                 Button::new("dict-learning-clear-history")
                     .xsmall()
@@ -1724,7 +1887,14 @@ impl Settings {
                         .child(hint),
                 );
         } else {
-            for (row_idx, (orig_index, record)) in selected_rows.into_iter().enumerate() {
+            let now = std::time::SystemTime::now();
+            let has_more = selected_rows.len() > self.dict.suggestion_limit;
+            for (row_idx, &orig_index) in selected_rows
+                .iter()
+                .take(self.dict.suggestion_limit)
+                .enumerate()
+            {
+                let record = &records[orig_index];
                 let id = record["id"].as_str().unwrap_or_default().to_owned();
                 let term = record["term"]
                     .as_str()
@@ -1734,6 +1904,13 @@ impl Settings {
                 let aliases = schema::display_value(&record["aliases"]);
                 let status = record["status"].as_str().unwrap_or("pending");
                 let reason_code = record["reason_code"].as_str().unwrap_or_default();
+                let term_type = record["term_type"].as_str().unwrap_or_default();
+                let app_name = record["app_name"].as_str().unwrap_or_default().trim();
+                let confirmation_count = record["confirmation_count"].as_u64().unwrap_or(0);
+                let conflict_target = record["conflict_target"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim();
                 let error_text = record["error"]
                     .as_str()
                     .unwrap_or_default()
@@ -1742,6 +1919,7 @@ impl Settings {
                 let apply_origin = record["apply_origin"].as_str().unwrap_or("automatic");
                 let time_label = readable_unix_timestamp(
                     record["created_at"].as_f64().unwrap_or_default(),
+                    now,
                     self.english(),
                 );
                 let (status_label, status_tone) = localized_learning_status(status, self.english());
@@ -1770,6 +1948,9 @@ impl Settings {
                         cx,
                     ));
                 }
+                if let Some(type_label) = localized_learning_term_type(term_type, self.english()) {
+                    header = header.child(badge(type_label, Tone::Neutral, cx));
+                }
                 header = header.child(badge(status_label, status_tone, cx));
                 if is_applied_record(record) {
                     header = header.child(badge(
@@ -1784,8 +1965,36 @@ impl Settings {
                 }
 
                 let mut details = Vec::new();
-                if let Some(reason) = localized_learning_reason(reason_code, self.english()) {
+                if status == "review"
+                    && reason_code == "awaiting_independent_correction"
+                    && confirmation_count > 0
+                {
+                    details.push(if self.english() {
+                        format!(
+                            "Observed {confirmation_count}/2 times; approve now or wait for another matching edit"
+                        )
+                    } else {
+                        format!("已观察 {confirmation_count}/2 次；可手动立即加入，或在下次同类修正后自动加入")
+                    });
+                } else if status == "review"
+                    && reason_code == "conflicting_corrections"
+                    && !conflict_target.is_empty()
+                {
+                    details.push(if self.english() {
+                        format!("Alias previously mapped to \"{conflict_target}\"; review needed")
+                    } else {
+                        format!("该别名曾对应「{conflict_target}」，需人工确认")
+                    });
+                } else if let Some(reason) = localized_learning_reason(reason_code, self.english())
+                {
                     details.push(reason.to_owned());
+                }
+                if !app_name.is_empty() {
+                    details.push(if self.english() {
+                        format!("from {app_name}")
+                    } else {
+                        format!("来自 {app_name}")
+                    });
                 }
                 if !error_text.is_empty() && status == "failed" {
                     details.push(error_text);
@@ -1955,6 +2164,16 @@ impl Settings {
                 }
 
                 list_card = list_card.child(row_block);
+            }
+            if has_more {
+                list_card = list_card.child(
+                    Button::new("dictionary-suggestions-load-more")
+                        .label(self.text("加载更多", "Load more"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dict.suggestion_limit += PAGE_SIZE;
+                            cx.notify();
+                        })),
+                );
             }
         }
 

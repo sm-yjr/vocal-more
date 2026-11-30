@@ -5,6 +5,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::{Arc, LazyLock};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -89,17 +90,24 @@ impl RealtimeConfig {
 pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub fn tls_config() -> Result<rustls::ClientConfig> {
-    // Select a provider per client: an embedded core must not change a future
-    // GPUI host's process-global Rustls provider through feature unification.
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    Ok(
-        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+    Ok((*shared_tls_config()?).clone())
+}
+
+pub fn shared_tls_config() -> Result<Arc<rustls::ClientConfig>> {
+    static CONFIG: LazyLock<Result<Arc<rustls::ClientConfig>, String>> = LazyLock::new(|| {
+        // Keep the embedded application's crypto provider independent of the host.
+        let roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
-        .with_safe_default_protocol_versions()?
+        .with_safe_default_protocol_versions()
+        .map_err(|error| error.to_string())?
         .with_root_certificates(roots)
-        .with_no_client_auth(),
-    )
+        .with_no_client_auth();
+        Ok(Arc::new(config))
+    });
+    CONFIG.clone().map_err(anyhow::Error::msg)
 }
 
 pub async fn connect(config: &RealtimeConfig, api_key: Option<&str>) -> Result<Socket> {
@@ -132,7 +140,7 @@ pub async fn connect_url_with_proxy(
     let mut request = url.as_str().into_client_request()?;
     let mut connector = None;
     if url.scheme() == "wss" {
-        connector = Some(Connector::Rustls(std::sync::Arc::new(tls_config()?)));
+        connector = Some(Connector::Rustls(shared_tls_config()?));
         let key = api_key
             .filter(|s| !s.is_empty())
             .context("DASHSCOPE_API_KEY is required for cloud endpoints")?;
@@ -147,7 +155,7 @@ pub async fn connect_url_with_proxy(
     let wire_config = WebSocketConfig::default()
         .max_message_size(Some(MAX_EVENT_BYTES))
         .max_frame_size(Some(MAX_EVENT_BYTES))
-        .write_buffer_size(0)
+        .write_buffer_size(8 * 1024)
         .max_write_buffer_size(512 * 1024);
     let host = url
         .host_str()
@@ -227,14 +235,23 @@ async fn connect_http_tunnel(
         .context("HTTP proxy request failed")?;
 
     let mut response = Vec::with_capacity(512);
-    let mut byte = [0_u8; 1];
+    let mut chunk = [0_u8; 1024];
     while response.len() < 16 * 1024 {
-        ensure!(
-            stream.read_exact(&mut byte).await.is_ok(),
-            "HTTP proxy closed the tunnel response"
-        );
-        response.push(byte[0]);
-        if response.ends_with(b"\r\n\r\n") {
+        let capacity = chunk.len().min(16 * 1024 - response.len());
+        // Peek before consuming so the TLS stream starts exactly after the header.
+        let size = stream.peek(&mut chunk[..capacity]).await?;
+        ensure!(size > 0, "HTTP proxy closed the tunnel response");
+        let previous = response.len();
+        response.extend_from_slice(&chunk[..size]);
+        let search_start = previous.saturating_sub(3);
+        let end = response[search_start..]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|offset| search_start + offset + 4);
+        let consume = end.map_or(size, |end| end - previous);
+        stream.read_exact(&mut chunk[..consume]).await?;
+        if let Some(end) = end {
+            response.truncate(end);
             break;
         }
     }
@@ -272,6 +289,22 @@ pub fn command(kind: &str) -> Value {
 
 pub fn append_event(pcm: &[u8]) -> Value {
     json!({"event_id": event_id(), "type": "input_audio_buffer.append", "audio": STANDARD.encode(pcm)})
+}
+
+pub fn append_event_text(pcm: &[u8]) -> String {
+    use std::fmt::Write;
+    const PREFIX: &str = r#"{"event_id":"event_"#;
+    const AUDIO: &str = r#"","type":"input_audio_buffer.append","audio":""#;
+    const END: &str = r#""}"#;
+    let encoded_len = base64::encoded_len(pcm.len(), true).unwrap();
+    let mut frame =
+        String::with_capacity(PREFIX.len() + 32 + AUDIO.len() + encoded_len + END.len());
+    frame.push_str(PREFIX);
+    write!(frame, "{}", uuid::Uuid::new_v4().simple()).unwrap();
+    frame.push_str(AUDIO);
+    STANDARD.encode_string(pcm, &mut frame);
+    frame.push_str(END);
+    frame
 }
 
 pub async fn send(socket: &mut Socket, value: Value) -> Result<()> {
@@ -398,9 +431,10 @@ mod tests {
                 }
                 assert!(request.starts_with(b"CONNECT example.com:443 HTTP/1.1\r\n"));
                 stream
-                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\nX-Proxy: fixture\r\n\r")
                     .await
                     .unwrap();
+                stream.write_all(b"\nproxied").await.unwrap();
                 let mut marker = [0_u8; 4];
                 stream.read_exact(&mut marker).await.unwrap();
                 marker
@@ -408,6 +442,9 @@ mod tests {
 
             let mut stream =
                 connect_proxy(&format!("http://{address}"), "example.com", 443).await?;
+            let mut payload = [0; 7];
+            stream.read_exact(&mut payload).await?;
+            assert_eq!(&payload, b"proxied");
             stream.write_all(b"ping").await?;
             assert_eq!(proxy.await?, *b"ping");
         }
@@ -448,7 +485,7 @@ mod tests {
     #[test]
     fn explicit_tls_provider_constructs_a_verified_client_without_global_state() -> Result<()> {
         let server = rustls::pki_types::ServerName::try_from("localhost")?;
-        let client = rustls::ClientConnection::new(std::sync::Arc::new(tls_config()?), server)?;
+        let client = rustls::ClientConnection::new(shared_tls_config()?, server)?;
         assert!(client.is_handshaking());
         Ok(())
     }
@@ -507,5 +544,22 @@ mod tests {
         assert_eq!(config.cloud_audio_limit_bytes(), Some(19_200_000));
         config.endpoint = "ws://127.0.0.1/realtime".into();
         assert_eq!(config.cloud_audio_limit_bytes(), None);
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[test]
+    fn serialized_append_frame_round_trips_and_tls_config_is_shared() -> Result<()> {
+        for pcm in [&[][..], &[0, 1], &[0, 1, 254], &[0, 1, 254, 255]] {
+            let frame: Value = serde_json::from_str(&append_event_text(pcm))?;
+            assert_eq!(frame["type"], "input_audio_buffer.append");
+            assert_eq!(frame["audio"], append_event(pcm)["audio"]);
+            assert_eq!(frame["event_id"].as_str().unwrap().len(), 38);
+        }
+        assert!(Arc::ptr_eq(&shared_tls_config()?, &shared_tls_config()?));
+        Ok(())
     }
 }

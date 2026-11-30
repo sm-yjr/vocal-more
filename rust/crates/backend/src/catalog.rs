@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use serde_json::Value;
-use std::sync::LazyLock;
+use std::{collections::HashMap, sync::LazyLock};
 
 /// Versioned product constants. Generated from the Python reference only by a
 /// developer tool; embedded in the executable, with no Python runtime dependency.
@@ -9,16 +9,22 @@ pub static CONTRACT: LazyLock<Value> = LazyLock::new(|| {
         .expect("validated product contract")
 });
 
-pub fn asr_model(id: &str) -> Option<&'static Value> {
-    CONTRACT["all_asr_models"]
-        .as_array()?
+fn model_index(key: &str) -> HashMap<&'static str, &'static Value> {
+    CONTRACT[key]
+        .as_array()
+        .expect("validated model list")
         .iter()
-        .find(|m| m["id"] == id)
+        .map(|model| (model["id"].as_str().expect("validated model ID"), model))
+        .collect()
+}
+
+pub fn asr_model(id: &str) -> Option<&'static Value> {
+    static MODELS: LazyLock<HashMap<&str, &Value>> =
+        LazyLock::new(|| model_index("all_asr_models"));
+    MODELS.get(id).copied()
 }
 
 pub fn llm_model(id: &str) -> Option<&'static Value> {
-    CONTRACT["llm_models"]
-        .as_array()?
-        .iter()
-        .find(|m| m["id"] == id)
+    static MODELS: LazyLock<HashMap<&str, &Value>> = LazyLock::new(|| model_index("llm_models"));
+    MODELS.get(id).copied()
 }

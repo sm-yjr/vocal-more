@@ -4,11 +4,11 @@ use crate::{
     catalog::asr_model,
     config::Config,
     context::{self, CursorContext},
-    dictionary::{self, Entry},
+    dictionary::{self, CompiledDictionary, Entry},
+    http::HttpClientPool,
     text::{self, PromptKind},
 };
 use anyhow::{Context, Result, bail, ensure};
-use base64::Engine;
 use bytes::Bytes;
 use futures_util::SinkExt;
 use serde_json::{Value, json};
@@ -23,10 +23,11 @@ use tokio::{
     task::JoinSet,
     time::{Instant, timeout},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use vocal_more_core::{
     protocol::{self, Socket},
-    runtime::{ExternalAsr, NetworkInput, NetworkReporter},
+    runtime::{ExternalAsr, NetworkInput, NetworkReporter, ScreenImage},
 };
 
 pub const MAX_TEXT_BYTES: usize = 256 * 1024;
@@ -86,13 +87,15 @@ impl Endpoints {
 
 #[derive(Clone)]
 pub struct Provider {
-    pub config: Config,
-    pub entries: Vec<Entry>,
-    pub context: String,
-    pub(crate) scene: String,
-    pub(crate) cursor_context: Option<CursorContext>,
-    pub(crate) recent_turns: Vec<String>,
-    pub endpoints: Endpoints,
+    pub config: Arc<Config>,
+    pub entries: Arc<[Entry]>,
+    pub context: Arc<str>,
+    pub(crate) compiled_dict: Arc<CompiledDictionary>,
+    pub(crate) http_pool: Arc<HttpClientPool>,
+    pub(crate) scene: Arc<str>,
+    pub(crate) cursor_context: Option<Arc<CursorContext>>,
+    pub(crate) recent_turns: Arc<Vec<String>>,
+    pub endpoints: Arc<Endpoints>,
     screen_context: bool,
     key: Arc<str>,
 }
@@ -105,6 +108,25 @@ impl Provider {
         endpoints: Endpoints,
         environment_key: Option<&str>,
     ) -> Self {
+        let compiled = Arc::new(CompiledDictionary::new(&entries));
+        Self::with_dictionary(
+            config,
+            entries.into(),
+            compiled,
+            context,
+            endpoints,
+            environment_key,
+        )
+    }
+
+    pub(crate) fn with_dictionary(
+        config: Config,
+        entries: Arc<[Entry]>,
+        compiled_dict: Arc<CompiledDictionary>,
+        context: &str,
+        endpoints: Endpoints,
+        environment_key: Option<&str>,
+    ) -> Self {
         let key = config
             .get("api_key")
             .as_str()
@@ -113,13 +135,15 @@ impl Provider {
             .unwrap_or("")
             .to_owned();
         Self {
-            config,
+            config: Arc::new(config),
             entries,
-            context: context.trim().to_string(),
-            scene: String::new(),
+            compiled_dict,
+            http_pool: HttpClientPool::shared(),
+            context: Arc::from(context.trim()),
+            scene: Arc::from(""),
             cursor_context: None,
-            recent_turns: Vec::new(),
-            endpoints,
+            recent_turns: Arc::default(),
+            endpoints: Arc::new(endpoints),
             screen_context: false,
             key: Arc::from(key),
         }
@@ -203,10 +227,10 @@ impl Provider {
         Ok(())
     }
     pub fn set_cursor_context(&mut self, cursor: Option<CursorContext>) {
-        self.cursor_context = cursor;
+        self.cursor_context = cursor.map(Arc::new);
     }
     pub fn set_recent_turns(&mut self, turns: Vec<String>) {
-        self.recent_turns = turns;
+        self.recent_turns = Arc::new(turns);
     }
     fn apply_context_update(&mut self, value: Value) -> bool {
         if let Some(obj) = value.as_object()
@@ -214,21 +238,23 @@ impl Provider {
         {
             let mut updated = false;
             if let Ok(ctx) = serde_json::from_value::<CursorContext>(obj["cursor"].clone()) {
-                self.cursor_context = Some(ctx);
+                self.cursor_context = Some(Arc::new(ctx));
                 updated = true;
             }
             if let Some(turns) = obj.get("recent_turns").and_then(Value::as_array) {
-                self.recent_turns = turns
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect();
+                self.recent_turns = Arc::new(
+                    turns
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect(),
+                );
                 updated = true;
             }
             return updated;
         }
         if let Ok(ctx) = serde_json::from_value::<CursorContext>(value) {
-            self.cursor_context = Some(ctx);
+            self.cursor_context = Some(Arc::new(ctx));
             return true;
         }
         false
@@ -253,7 +279,7 @@ impl Provider {
 
         // 1. Dictionary canonical terms (top 35 get super hotword weight 50 on 3.1 ASR)
         if use_dict {
-            for entry in &self.entries {
+            for entry in self.entries.iter() {
                 let term = entry.term.trim();
                 if vocabulary.len() >= 2000 {
                     break;
@@ -317,7 +343,7 @@ impl Provider {
         context::build_recognition_context_turns(
             &self.scene,
             &self.context,
-            self.cursor_context.as_ref(),
+            self.cursor_context.as_deref(),
             &self.recent_turns,
         )
     }
@@ -370,10 +396,10 @@ impl Provider {
 
     pub(crate) fn prompt(&self, kind: PromptKind) -> String {
         let appendix = context::build_prompt_context_appendix(
-            self.cursor_context.as_ref(),
+            self.cursor_context.as_deref(),
             &self.recent_turns,
         );
-        let full_context = [self.context.as_str(), appendix.as_str()]
+        let full_context = [self.context.as_ref(), appendix.as_str()]
             .into_iter()
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
@@ -502,7 +528,7 @@ impl Provider {
         cancel: &CancellationToken,
     ) -> Result<()> {
         let mut provider = self.clone();
-        provider.config.apply_update("asr.model", &json!(model))?;
+        Arc::make_mut(&mut provider.config).apply_update("asr.model", &json!(model))?;
         ensure!(
             provider.model_info()["transport"] == "realtime_ws",
             "model does not use realtime transport"
@@ -582,7 +608,10 @@ impl Provider {
         {
             self.realtime_segmented(input, cancel, reporter).await
         } else {
-            Ok(self.realtime_once(input, cancel, reporter).await?.text)
+            Ok(self
+                .realtime_once(input, cancel, reporter, false, None)
+                .await?
+                .text)
         }
     }
 
@@ -604,13 +633,15 @@ impl Provider {
         let mut index = 0_usize;
         let mut segment_bytes = 0_u64;
         let mut trailing_silence_bytes = 0_u64;
-        let mut overlap_ring: Vec<u8> = Vec::with_capacity(if vad_rollover_enabled {
+        let mut overlap_ring = VecDeque::with_capacity(if vad_rollover_enabled {
             ROLLOVER_OVERLAP_BYTES
         } else {
             0
         });
         let mut latest_segment_tail: Option<(usize, String)> = None;
         let mut input_finished = false;
+        let rollover_window_start = rollover_bytes.saturating_sub(ROLLOVER_SILENCE_WINDOW_BYTES);
+        let mut warm_socket = None;
         let (mut segment_tx, segment_rx) = mpsc::channel(vocal_more_core::AUDIO_QUEUE_BLOCKS);
         let provider = self.clone();
         let segment_cancel = cancel.clone();
@@ -620,7 +651,7 @@ impl Provider {
                 0,
                 false,
                 provider
-                    .realtime_once(segment_rx, segment_cancel, segment_reporter)
+                    .realtime_once(segment_rx, segment_cancel, segment_reporter, true, None)
                     .await,
             )
         });
@@ -637,9 +668,8 @@ impl Provider {
                     if !trimmed.is_empty()
                         && latest_segment_tail.as_ref().is_none_or(|(index, _)| completed_index > *index)
                     {
-                        let chars: Vec<char> = trimmed.chars().collect();
-                        let start = chars.len().saturating_sub(200);
-                        latest_segment_tail = Some((completed_index, chars[start..].iter().collect()));
+                        let start = trimmed.char_indices().rev().nth(199).map_or(0, |(start, _)| start);
+                        latest_segment_tail = Some((completed_index, trimmed[start..].into()));
                     }
                     results.insert(completed_index, (has_overlap, result));
                     if input_finished && segments.is_empty() {
@@ -650,6 +680,7 @@ impl Provider {
                     match next {
                         Some(NetworkInput::Pcm(pcm)) => {
                             let is_silent = vad_rollover_enabled
+                                && segment_bytes >= rollover_window_start
                                 && pcm_rms_i16(&pcm) < ROLLOVER_SILENCE_RMS_THRESHOLD;
                             if is_silent {
                                 trailing_silence_bytes =
@@ -675,20 +706,21 @@ impl Provider {
                                 trailing_silence_bytes = 0;
                                 let mut provider = self.clone();
                                 if let Some((_, tail)) = &latest_segment_tail {
-                                    provider.recent_turns.push(tail.clone());
+                                    Arc::make_mut(&mut provider.recent_turns).push(tail.clone());
                                 }
                                 let has_overlap = hard_cut && !soft_cut && !overlap_ring.is_empty();
                                 let segment_cancel = cancel.clone();
                                 let segment_reporter = reporter.segment(index);
                                 let segment_index = index;
+                                let warm = warm_socket.take();
                                 segments.spawn(async move {
-                                    (segment_index, has_overlap, provider.realtime_once(next_rx, segment_cancel, segment_reporter).await)
+                                    (segment_index, has_overlap, provider.realtime_once(next_rx, segment_cancel, segment_reporter, true, warm).await)
                                 });
                                 // On a forced hard cut (continuous speech with no pause),
                                 // replay the last 1.5s into the next segment so words at the
                                 // boundary are never chopped in half.
                                 if has_overlap {
-                                    let overlap = Bytes::copy_from_slice(&overlap_ring);
+                                    let overlap = Bytes::copy_from_slice(overlap_ring.make_contiguous());
                                     segment_bytes += overlap.len() as u64;
                                     segment_tx.send(NetworkInput::Pcm(overlap)).await
                                         .context("realtime segment overlap queue closed")?;
@@ -700,6 +732,16 @@ impl Provider {
                                 push_overlap(&mut overlap_ring, &pcm, ROLLOVER_OVERLAP_BYTES);
                             }
                             segment_bytes += pcm.len() as u64;
+                            // Preconnect only the transport. Admission still uses the latest
+                            // context at rollover, and Finish drops any unused preconnection.
+                            if vad_rollover_enabled && warm_socket.is_none()
+                                && segment_bytes >= rollover_window_start.saturating_sub(32_000)
+                            {
+                                let provider = self.clone();
+                                warm_socket = Some(AbortOnDropHandle::new(tokio::spawn(async move {
+                                    provider.connect_realtime().await
+                                })));
+                            }
                             segment_tx.send(NetworkInput::Pcm(pcm)).await
                                 .context("realtime segment audio queue closed")?;
                         }
@@ -715,6 +757,7 @@ impl Provider {
                             segment_tx.send(NetworkInput::Finish).await
                                 .context("realtime final segment closed")?;
                             input_finished = true;
+                            drop(warm_socket.take());
                         }
                         None => bail!("audio source closed before commit"),
                     }
@@ -739,31 +782,62 @@ impl Provider {
         Ok(text)
     }
 
+    async fn connect_realtime(&self) -> Result<Socket> {
+        let recognition = self.model_info()["protocol"] == "audio_recognition";
+        let recognition_url = self.recognition_url();
+        let endpoint = if recognition {
+            recognition_url.as_str()
+        } else {
+            self.endpoints.realtime.as_deref().unwrap_or_else(|| {
+                self.config
+                    .get("asr.realtime_url")
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("wss://dashscope.aliyuncs.com/api-ws/v1/realtime")
+            })
+        };
+        let mut url = url::Url::parse(endpoint)?;
+        if !recognition {
+            url.query_pairs_mut().append_pair("model", self.model());
+        }
+        let proxy = self
+            .config
+            .get("network.proxy_url")
+            .as_str()
+            .filter(|value| !value.is_empty());
+        timeout(
+            CONNECT_TIMEOUT,
+            protocol::connect_url_with_proxy(url, self.api_key()?, proxy),
+        )
+        .await
+        .context("ASR connection timed out")?
+    }
+
     async fn realtime_once(
         mut self,
         mut input: mpsc::Receiver<NetworkInput>,
         cancel: CancellationToken,
         reporter: NetworkReporter,
+        retry_admission: bool,
+        mut warm: Option<AbortOnDropHandle<Result<Socket>>>,
     ) -> Result<RealtimeResult> {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => bail!("ASR cancelled"),
             result = async {
                 let recognition = self.model_info()["protocol"] == "audio_recognition";
-                let recognition_url = self.recognition_url();
-                let endpoint = if recognition { recognition_url.as_str() } else {
-                    self.endpoints.realtime.as_deref().unwrap_or_else(|| {
-                        self.config.get("asr.realtime_url").as_str().filter(|s| !s.is_empty()).unwrap_or("wss://dashscope.aliyuncs.com/api-ws/v1/realtime")
-                    })
-                };
-                let mut url = url::Url::parse(endpoint)?;
-                if !recognition { url.query_pairs_mut().append_pair("model",self.model()); }
-                let proxy = self.config.get("network.proxy_url").as_str().filter(|value| !value.is_empty());
-                let mut socket = timeout(CONNECT_TIMEOUT, protocol::connect_url_with_proxy(url,self.api_key()?,proxy)).await.context("ASR connection timed out")??;
                 // Drain any cursor context that arrived while TLS/WS handshake was
                 // in flight so it can enrich the initial run-task / session.update
                 // (including dynamic hotwords) with zero added startup latency.
                 let mut prebuffered: VecDeque<NetworkInput> = VecDeque::new();
+                let mut retry = retry_admission;
+                let (mut socket, task) = loop {
+                    let admitted = async {
+                        let mut socket = if let Some(warm) = warm.take() {
+                            warm.await.context("ASR preconnection worker failed")??
+                        } else {
+                            self.connect_realtime().await?
+                        };
                 while let Ok(item) = input.try_recv() {
                     match item {
                         NetworkInput::Context(value) => {
@@ -784,10 +858,18 @@ impl Provider {
                     }
                     Ok::<_,anyhow::Error>(())
                 }).await.context("ASR session admission timed out")??;
+                        Ok::<_, anyhow::Error>((socket, task))
+                    }.await;
+                    match admitted {
+                        Ok(session) => break session,
+                        Err(_) if retry => retry = false,
+                        Err(error) => return Err(error),
+                    }
+                };
                 reporter.ready();
                 let mut accumulator = RealtimeText::new(self.wants_response(),recognition);
                 let mut pending_pcm = Vec::with_capacity(3200);
-                let mut pending_image: Option<Bytes> = None;
+                let mut pending_image: Option<ScreenImage> = None;
                 let mut audio_event_sent = false;
                 let mut committed = false; let mut total_bytes = 0_u64;
                 let mut completion_deadline = None;
@@ -859,12 +941,15 @@ impl Provider {
                             }
                             if recognition { send_json(&mut socket,json!({"header":{"action":"finish-task","task_id":task,"streaming":"duplex"},"payload":{"input":{}}})).await?; }
                             else {
-                                send_json(&mut socket,protocol::command("input_audio_buffer.commit")).await?;
-                                if self.wants_response() {
-                                    let mut create = protocol::command("response.create");
-                                    if self.model_info()["protocol"] == "realtime_conversation" { create["response"] = json!({"modalities":["text"]}); }
-                                    send_json(&mut socket,create).await?;
-                                }
+                                timeout(SEND_TIMEOUT, async {
+                                    socket.feed(Message::Text(protocol::command("input_audio_buffer.commit").to_string().into())).await?;
+                                    if self.wants_response() {
+                                        let mut create = protocol::command("response.create");
+                                        if self.model_info()["protocol"] == "realtime_conversation" { create["response"] = json!({"modalities":["text"]}); }
+                                        socket.feed(Message::Text(create.to_string().into())).await?;
+                                    }
+                                    socket.flush().await
+                                }).await.context("ASR commit timed out")??;
                             }
                             committed = true;
                             let extra_minutes = ((total_bytes as f64 / 32000.0) - 60.0).max(0.0) / 60.0;
@@ -874,14 +959,18 @@ impl Provider {
                         Event::Input(None) => bail!("audio source closed before commit"),
                         Event::Server(event) => {
                             if recognition && event["header"].get("task_id").is_some_and(|id| id != &json!(task)) { continue; }
-                            accumulator.consume(&event,committed)?;
-                            reporter.partial(&accumulator.partial);
-                            reporter.transcript(&accumulator.raw);
-                            if !accumulator.usage.is_null() { reporter.usage(accumulator.usage.clone()); }
+                            let changes = accumulator.consume(&event, committed)?;
+                            if changes.partial { reporter.partial(&accumulator.partial); }
+                            if changes.raw { reporter.transcript(&accumulator.raw); }
+                            if changes.usage && !accumulator.usage.is_null() {
+                                reporter.usage_ref(&accumulator.usage);
+                            }
                             if committed && accumulator.completed {
                                 let result = accumulator.result().to_owned();
-                                let _timing = vocal_more_core::diagnostics::Timing::new("provider_close");
-                                let _ = timeout(Duration::from_millis(250),socket.close(None)).await;
+                                tokio::spawn(async move {
+                                    let _timing = vocal_more_core::diagnostics::Timing::new("provider_close");
+                                    let _ = timeout(Duration::from_millis(250), socket.close(None)).await;
+                                });
                                 return Ok(RealtimeResult {
                                     text: result,
                                     raw: accumulator.raw,
@@ -938,20 +1027,11 @@ fn pcm_rms_i16(pcm: &[u8]) -> f32 {
     (sum_sq / samples.len() as f64).sqrt() as f32
 }
 
-fn push_overlap(ring: &mut Vec<u8>, pcm: &[u8], cap: usize) {
-    if cap == 0 || pcm.is_empty() {
-        return;
-    }
-    if pcm.len() >= cap {
-        ring.clear();
-        ring.extend_from_slice(&pcm[pcm.len() - cap..]);
-    } else {
-        ring.extend_from_slice(pcm);
-        if ring.len() > cap {
-            let excess = ring.len() - cap;
-            ring.drain(..excess);
-        }
-    }
+fn push_overlap(ring: &mut VecDeque<u8>, pcm: &[u8], cap: usize) {
+    let pcm = &pcm[pcm.len().saturating_sub(cap)..];
+    let excess = (ring.len() + pcm.len()).saturating_sub(cap);
+    ring.drain(..excess);
+    ring.extend(pcm);
 }
 
 fn should_rollover(current_bytes: u64, incoming_bytes: usize, limit_bytes: u64) -> bool {
@@ -988,12 +1068,14 @@ fn append_segment_text(acc: &mut String, next: &str, has_overlap: bool) {
         acc.push_str(next);
         return;
     }
-    let acc_tokens: Vec<char> = acc
+    let mut acc_tail: Vec<char> = acc
         .chars()
+        .rev()
         .filter(|ch| is_boundary_meaningful(*ch))
-        .flat_map(char::to_lowercase)
+        .flat_map(|ch| ch.to_lowercase().rev())
+        .take(28)
         .collect();
-    let acc_tail = &acc_tokens[acc_tokens.len().saturating_sub(28)..];
+    acc_tail.reverse();
 
     let mut next_tokens: Vec<(char, usize)> = Vec::new();
     for (idx, ch) in next.char_indices() {
@@ -1102,10 +1184,10 @@ mod tests {
         let loud: Vec<u8> = (0..320).flat_map(|_| 4000_i16.to_le_bytes()).collect();
         assert!((pcm_rms_i16(&loud) - 4000.0).abs() < 1.0);
 
-        let mut ring = Vec::new();
+        let mut ring = std::collections::VecDeque::new();
         push_overlap(&mut ring, &[1, 2, 3, 4], 6);
         push_overlap(&mut ring, &[5, 6, 7, 8], 6);
-        assert_eq!(ring, vec![3, 4, 5, 6, 7, 8]);
+        assert_eq!(ring.into_iter().collect::<Vec<_>>(), [3, 4, 5, 6, 7, 8]);
     }
 
     #[test]
@@ -1161,12 +1243,18 @@ async fn send_pcm(socket: &mut Socket, pcm: &[u8], binary: bool) -> Result<()> {
         .context("ASR PCM send timed out")?
         .context("ASR PCM connection closed")
     } else {
-        send_json(socket, protocol::append_event(pcm)).await
+        timeout(
+            SEND_TIMEOUT,
+            socket.send(Message::Text(protocol::append_event_text(pcm).into())),
+        )
+        .await
+        .context("ASR PCM send timed out")?
+        .context("ASR PCM connection closed")
     }
 }
 async fn send_image(
     socket: &mut Socket,
-    jpeg: &[u8],
+    jpeg: &ScreenImage,
     recognition: bool,
     supported: bool,
 ) -> Result<()> {
@@ -1174,19 +1262,23 @@ async fn send_image(
         supported && !recognition,
         "screen context is unsupported by this model"
     );
-    ensure!(
-        !jpeg.is_empty() && jpeg.len() <= 190 * 1024 && jpeg.starts_with(&[0xff, 0xd8, 0xff]),
-        "screen frame must be a JPEG no larger than 190 KiB"
-    );
-    send_json(
-        socket,
-        json!({
-            "event_id": event_id(),
-            "type": "input_image_buffer.append",
-            "image": base64::engine::general_purpose::STANDARD.encode(jpeg),
-        }),
-    )
-    .await
+    #[derive(serde::Serialize)]
+    struct ImageEvent<'a> {
+        event_id: String,
+        #[serde(rename = "type")]
+        kind: &'static str,
+        image: &'a str,
+    }
+    let encoded = jpeg.base64();
+    let event = serde_json::to_string(&ImageEvent {
+        event_id: event_id(),
+        kind: "input_image_buffer.append",
+        image: &encoded,
+    })?;
+    timeout(SEND_TIMEOUT, socket.send(Message::Text(event.into())))
+        .await
+        .context("ASR image send timed out")?
+        .context("send realtime image")
 }
 
 pub(crate) fn safe_code(value: &Value) -> String {
@@ -1239,6 +1331,31 @@ fn prefer_longer(current: &mut String, value: &Value) {
 }
 
 #[derive(Default)]
+struct TextChanges {
+    partial: bool,
+    raw: bool,
+    usage: bool,
+}
+
+fn update_partial(partial: &mut String, prefix: &str, suffix: &str) -> bool {
+    if partial.strip_prefix(prefix) == Some(suffix) {
+        return false;
+    }
+    partial.clear();
+    partial.push_str(prefix);
+    partial.push_str(suffix);
+    true
+}
+
+fn update_usage(usage: &mut Value, next: &Value) -> bool {
+    if usage == next {
+        return false;
+    }
+    usage.clone_from(next);
+    true
+}
+
+#[derive(Default)]
 struct RealtimeText {
     raw: String,
     response: String,
@@ -1265,14 +1382,15 @@ impl RealtimeText {
             self.raw.trim()
         }
     }
-    fn consume(&mut self, event: &Value, committed: bool) -> Result<()> {
+    fn consume(&mut self, event: &Value, committed: bool) -> Result<TextChanges> {
         check_error(event)?;
+        let mut changes = TextChanges::default();
         if self.recognition {
             match event["header"]["event"].as_str().unwrap_or("") {
                 "result-generated" => {
                     let sentence = &event["payload"]["output"]["sentence"];
                     if sentence["heartbeat"] == true {
-                        return Ok(());
+                        return Ok(changes);
                     }
                     let text = sentence["text"].as_str().unwrap_or("");
                     if sentence["sentence_end"] == true {
@@ -1282,19 +1400,20 @@ impl RealtimeText {
                             .map(Value::to_string);
                         if id.is_none_or(|id| self.final_items.insert(id)) {
                             self.raw.push_str(text);
+                            changes.raw = !text.is_empty();
                         }
-                        self.partial = self.raw.clone();
+                        changes.partial = update_partial(&mut self.partial, &self.raw, "");
                     } else {
-                        self.partial = format!("{}{text}", self.raw);
+                        changes.partial = update_partial(&mut self.partial, &self.raw, text);
                     }
                     if let Some(usage) = event["payload"].get("usage") {
-                        self.usage = usage.clone();
+                        changes.usage = update_usage(&mut self.usage, usage);
                     }
                 }
                 "task-finished" => {
                     ensure!(committed, "ASR finished before audio commit");
                     if let Some(usage) = event["payload"].get("usage").filter(|u| !u.is_null()) {
-                        self.usage = usage.clone();
+                        changes.usage = update_usage(&mut self.usage, usage);
                     }
                     self.completed = true;
                 }
@@ -1304,28 +1423,31 @@ impl RealtimeText {
             match event["type"].as_str().unwrap_or("") {
                 "conversation.item.input_audio_transcription.text"
                 | "conversation.item.input_audio_transcription.delta" => {
-                    self.partial = format!(
-                        "{}{}",
+                    changes.partial = update_partial(
+                        &mut self.partial,
                         event["text"]
                             .as_str()
                             .unwrap_or_else(|| event["delta"].as_str().unwrap_or("")),
-                        event["stash"].as_str().unwrap_or("")
+                        event["stash"].as_str().unwrap_or(""),
                     );
                 }
                 "conversation.item.input_audio_transcription.completed" => {
                     let id = event.get("item_id").map(Value::to_string);
                     if id.is_none_or(|id| self.final_items.insert(id)) {
-                        self.raw
-                            .push_str(event["transcript"].as_str().unwrap_or(""));
+                        let text = event["transcript"].as_str().unwrap_or("");
+                        self.raw.push_str(text);
+                        changes.raw = !text.is_empty();
                     }
-                    self.partial = self.raw.clone();
+                    changes.partial = update_partial(&mut self.partial, &self.raw, "");
                     if committed && !self.wants_response {
                         self.completed = true;
                     }
                 }
                 "session.finished" => {
                     if self.raw.is_empty() {
-                        self.raw = event["transcript"].as_str().unwrap_or("").into();
+                        let text = event["transcript"].as_str().unwrap_or("");
+                        self.raw.push_str(text);
+                        changes.raw = !text.is_empty();
                     }
                     if committed && !self.wants_response {
                         self.completed = true;
@@ -1355,11 +1477,11 @@ impl RealtimeText {
                             prefer_longer(&mut self.response, response);
                             ensure!(!self.response.is_empty(), "ASR returned an empty response");
                             self.completed = true;
-                            self.usage = response["usage"].clone();
+                            changes.usage = update_usage(&mut self.usage, &response["usage"]);
                         }
                         _ => {}
                     }
-                    self.partial = self.response.clone();
+                    changes.partial = update_partial(&mut self.partial, &self.response, "");
                 }
                 _ => {}
             }
@@ -1370,6 +1492,6 @@ impl RealtimeText {
                 && self.partial.len() <= MAX_TEXT_BYTES,
             "ASR text exceeds size limit"
         );
-        Ok(())
+        Ok(changes)
     }
 }

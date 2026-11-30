@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! One ordinary thread owns every native call and the optional stopped graph.
+//! One ordinary thread owns the native stream and the optional stopped graph.
 use super::*;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::Instant;
 
 const IDLE_RETENTION: Duration = Duration::from_secs(30 * 60);
+const VOICE_PROCESSING_RETENTION: Duration = Duration::from_secs(5 * 60);
 
 pub(super) struct Capture {
     pub lease: NativeLease,
+    pub wake: SessionWake,
     pub dsp: Dsp,
     pub device: Option<DeviceOptions>,
     pub tx: mpsc::Sender<Input>,
@@ -65,20 +67,65 @@ impl Drop for Worker {
     }
 }
 
+enum Route {
+    Watched(u64),
+    Enumerated(Value),
+    Unknown,
+}
+
+impl Route {
+    fn read(symbols: &NativeSymbols) -> Self {
+        if let (Some(epoch), Some(_)) = (symbols.route_epoch, symbols.route_matches) {
+            let epoch = unsafe { epoch() };
+            if epoch != 0 {
+                return Self::Watched(epoch);
+            }
+        }
+        match symbols.devices() {
+            Ok(devices) if !devices.is_null() => Self::Enumerated(devices),
+            _ => Self::Unknown,
+        }
+    }
+
+    fn matches(&self, current: &Self, handle: &Handle<'_>) -> bool {
+        match (self, current) {
+            (Self::Watched(old), Self::Watched(new)) if old == new => {
+                let symbols = handle.symbols;
+                // A stable epoch skips enumeration. Still check this device's
+                // UID and channels, which can change without a list notification.
+                unsafe {
+                    symbols.route_matches.unwrap()(handle.raw)
+                        && symbols.route_epoch.unwrap()() == *new
+                }
+            }
+            (Self::Enumerated(old), Self::Enumerated(new)) => old == new,
+            _ => false,
+        }
+    }
+}
+
 struct Warm<'a> {
     handle: Handle<'a>,
     dsp: Dsp,
     device: Option<DeviceOptions>,
-    route: Value,
+    route: Route,
     retained_at: Instant,
 }
 impl Warm<'_> {
-    fn matches(&self, dsp: &Dsp, device: &Option<DeviceOptions>, route: &Value) -> bool {
-        !route.is_null()
-            && &self.dsp == dsp
+    fn remaining(&self) -> Duration {
+        let retention = if self.device.as_ref().is_none_or(|d| d.voice_processing) {
+            VOICE_PROCESSING_RETENTION
+        } else {
+            IDLE_RETENTION
+        };
+        retention.saturating_sub(self.retained_at.elapsed())
+    }
+
+    fn matches(&self, dsp: &Dsp, device: &Option<DeviceOptions>, route: &Route) -> bool {
+        &self.dsp == dsp
             && &self.device == device
-            && &self.route == route
-            && self.retained_at.elapsed() < IDLE_RETENTION
+            && !self.remaining().is_zero()
+            && self.route.matches(route, &self.handle)
     }
 }
 
@@ -90,14 +137,12 @@ fn run(
 ) {
     let mut warm: Option<Warm<'_>> = None;
     loop {
-        let wait = warm.as_ref().map_or(IDLE_RETENTION, |w| {
-            IDLE_RETENTION.saturating_sub(w.retained_at.elapsed())
-        });
+        let wait = warm.as_ref().map_or(IDLE_RETENTION, Warm::remaining);
         let command = match rx.recv_timeout(wait) {
             Ok(command) => command,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 warm = None;
-                symbols.diagnostics.lock().unwrap()["warm_prepared"] = json!(false);
+                symbols.set_warm(false);
                 continue;
             }
             Err(_) => break,
@@ -110,15 +155,14 @@ fn run(
                 if !symbols.busy.load(Ordering::Acquire)
                     && !symbols.quarantined.load(Ordering::Acquire)
                 {
-                    // Re-read route on this isolated owner, never in a hotkey
-                    // or state notification. A default-input change invalidates
-                    // the warm handle even when the config still says "default".
-                    let route = symbols.devices().unwrap_or(Value::Null);
+                    let mut route = Route::read(symbols);
                     if warm
                         .as_ref()
                         .is_none_or(|w| !w.matches(&dsp, &device, &route))
                     {
-                        warm = None;
+                        if warm.take().is_some() {
+                            route = Route::read(symbols);
+                        }
                         let result = (|| -> Result<Warm<'_>> {
                             ensure!(
                                 !symbols.quarantined.load(Ordering::Acquire),
@@ -158,7 +202,7 @@ fn run(
                         }
                     }
                 }
-                symbols.diagnostics.lock().unwrap()["warm_prepared"] = json!(warm.is_some());
+                symbols.set_warm(warm.is_some());
                 preparing.store(false, Ordering::Release);
             }
             Command::Capture(request) => {
@@ -171,16 +215,17 @@ fn run(
                     if request.stop.is_cancelled() {
                         return Ok(());
                     }
-                    let route = if symbols.supports_reuse() {
-                        symbols.devices().unwrap_or(Value::Null)
+                    let mut route = if symbols.supports_reuse() {
+                        Route::read(symbols)
                     } else {
-                        Value::Null
+                        Route::Unknown
                     };
                     if warm
                         .as_ref()
                         .is_some_and(|w| !w.matches(&request.dsp, &request.device, &route))
                     {
                         warm = None;
+                        route = Route::read(symbols);
                     }
                     symbols.begin_session();
                     ensure!(
@@ -191,10 +236,11 @@ fn run(
                         return Ok(());
                     }
                     let reused = warm.is_some();
-                    let handle = match warm.take() {
+                    let mut handle = match warm.take() {
                         Some(warm) => warm.handle,
                         None => create_handle(symbols, &request.dsp, request.device.as_ref())?,
                     };
+                    handle.track_session = true;
                     if request.cancel.is_cancelled()
                         || request.stop.is_cancelled()
                         || closed.is_cancelled()
@@ -207,12 +253,12 @@ fn run(
                         && request.stop.is_cancelled()
                         && !request.cancel.is_cancelled()
                         && !closed.is_cancelled()
-                        && symbols.pending_dsp.lock().unwrap().is_none()
+                        && symbols.controls.lock().unwrap().dsp.is_none()
                     {
                         // pause drained EOS and removed tap/consumer. A resumed
                         // session resets queues, converter and stateful DSP.
-                        observe_native(symbols, handle.raw);
-                        finish_diagnostics(symbols, true);
+                        symbols.finish_session(true, Some(symbols.snapshot(handle.raw)));
+                        handle.track_session = false;
                         warm = Some(Warm {
                             handle,
                             dsp: request.dsp.clone(),
@@ -223,7 +269,8 @@ fn run(
                     }
                     Ok(())
                 })();
-                symbols.diagnostics.lock().unwrap()["warm_prepared"] = json!(warm.is_some());
+                symbols.finish_session(result.is_ok(), None);
+                symbols.set_warm(warm.is_some());
                 match result {
                     Ok(()) => {
                         let _ = request.tx.blocking_send(Input::Finish);

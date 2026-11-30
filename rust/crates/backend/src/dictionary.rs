@@ -3,7 +3,11 @@ use crate::{config::py_string, persistence};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Entry {
@@ -104,52 +108,83 @@ pub fn normalize_entries(value: &Value) -> Vec<Entry> {
         .collect()
 }
 
-pub fn normalize_text(text: &str, entries: &[Entry]) -> String {
-    let mut replacements = entries
-        .iter()
-        .flat_map(|e| e.aliases.iter().map(move |alias| (alias, &e.term)))
-        .collect::<Vec<_>>();
-    replacements.sort_by_key(|(alias, _)| std::cmp::Reverse(alias.chars().count()));
-    let mut text = text.to_string();
-    for (alias, canonical) in replacements {
-        if alias.is_empty() || alias == canonical {
-            continue;
-        }
-        let Ok(pattern) = regex::RegexBuilder::new(&regex::escape(alias))
-            .case_insensitive(alias.is_ascii())
-            .build()
-        else {
-            continue;
-        };
-        let first = alias.chars().next().unwrap();
-        let last = alias.chars().next_back().unwrap();
-        let mut replaced = String::new();
-        let mut cursor = 0;
-        for m in pattern.find_iter(&text) {
-            if first.is_ascii_alphanumeric()
-                && text[..m.start()]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|ch| ch.is_ascii_alphanumeric())
-            {
-                continue;
-            }
-            if last.is_ascii_alphanumeric()
-                && text[m.end()..]
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| ch.is_ascii_alphanumeric())
-            {
-                continue;
-            }
-            replaced.push_str(&text[cursor..m.start()]);
-            replaced.push_str(canonical);
-            cursor = m.end();
-        }
-        replaced.push_str(&text[cursor..]);
-        text = replaced;
+struct Replacement {
+    pattern: regex::Regex,
+    canonical: String,
+    left_boundary: bool,
+    right_boundary: bool,
+}
+
+#[derive(Default)]
+pub struct CompiledDictionary(Vec<Replacement>);
+
+impl CompiledDictionary {
+    pub fn new(entries: &[Entry]) -> Self {
+        let mut replacements = entries
+            .iter()
+            .flat_map(|entry| entry.aliases.iter().map(move |alias| (alias, &entry.term)))
+            .filter(|(alias, canonical)| !alias.is_empty() && alias != canonical)
+            .map(|(alias, canonical)| (alias.chars().count(), alias, canonical))
+            .collect::<Vec<_>>();
+        replacements.sort_by_key(|(length, _, _)| std::cmp::Reverse(*length));
+        Self(
+            replacements
+                .into_iter()
+                .filter_map(|(_, alias, canonical)| {
+                    let pattern = regex::RegexBuilder::new(&regex::escape(alias))
+                        .case_insensitive(alias.is_ascii())
+                        .build()
+                        .ok()?;
+                    Some(Replacement {
+                        pattern,
+                        canonical: canonical.clone(),
+                        left_boundary: alias.as_bytes()[0].is_ascii_alphanumeric(),
+                        right_boundary: alias.as_bytes()[alias.len() - 1].is_ascii_alphanumeric(),
+                    })
+                })
+                .collect(),
+        )
     }
-    text
+
+    pub fn normalize<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let mut owned: Option<String> = None;
+        for rule in &self.0 {
+            let text = owned.as_deref().unwrap_or(text);
+            let mut cursor = 0;
+            let mut replaced = None;
+            for found in rule.pattern.find_iter(text) {
+                if rule.left_boundary
+                    && found.start() > 0
+                    && text.as_bytes()[found.start() - 1].is_ascii_alphanumeric()
+                    || rule.right_boundary
+                        && text
+                            .as_bytes()
+                            .get(found.end())
+                            .is_some_and(u8::is_ascii_alphanumeric)
+                {
+                    continue;
+                }
+                if found.as_str() == rule.canonical {
+                    continue;
+                }
+                let output = replaced.get_or_insert_with(|| String::with_capacity(text.len()));
+                output.push_str(&text[cursor..found.start()]);
+                output.push_str(&rule.canonical);
+                cursor = found.end();
+            }
+            if let Some(mut output) = replaced {
+                output.push_str(&text[cursor..]);
+                owned = Some(output);
+            }
+        }
+        owned.map_or(Cow::Borrowed(text), Cow::Owned)
+    }
+}
+
+pub fn normalize_text(text: &str, entries: &[Entry]) -> String {
+    CompiledDictionary::new(entries)
+        .normalize(text)
+        .into_owned()
 }
 
 pub fn format_prompt(entries: &[Entry]) -> String {
@@ -196,18 +231,31 @@ pub fn corpus(entries: &[Entry], extras: &[Value]) -> String {
 }
 
 pub struct Dictionary {
-    pub entries: Vec<Entry>,
+    pub entries: Arc<[Entry]>,
+    pub(crate) folded: crate::learning::FoldedIndex,
+    pub(crate) compiled: Arc<CompiledDictionary>,
     pub path: PathBuf,
 }
 
 impl Dictionary {
     pub fn open(path: &Path) -> Result<Self> {
         let raw = persistence::read_yaml(path)?.unwrap_or_else(|| json!({}));
+        let entries = normalize_entries(&raw["entries"]);
         Ok(Self {
-            entries: normalize_entries(&raw["entries"]),
+            folded: crate::learning::folded_index(&entries),
+            compiled: Arc::new(CompiledDictionary::new(&entries)),
+            entries: entries.into(),
             path: path.into(),
         })
     }
+    fn refresh(&mut self, entries: Vec<Entry>) {
+        if self.entries.as_ref() != entries {
+            self.folded = crate::learning::folded_index(&entries);
+            self.compiled = Arc::new(CompiledDictionary::new(&entries));
+            self.entries = entries.into();
+        }
+    }
+
     fn replace(&mut self, entries: Vec<Entry>) -> Result<()> {
         let stored = entries
             .iter()
@@ -220,7 +268,7 @@ impl Dictionary {
             })
             .collect::<Vec<_>>();
         persistence::write_yaml(&self.path, &json!({"entries":stored}))?;
-        self.entries = entries;
+        self.refresh(entries);
         Ok(())
     }
     pub fn add(&mut self, term: &str, raw_aliases: &Value) -> Result<Mutation> {
@@ -234,7 +282,7 @@ impl Dictionary {
     ) -> Result<Mutation> {
         let term = term.trim();
         anyhow::ensure!(!term.is_empty(), "term is required");
-        let mut entries = self.entries.clone();
+        let mut entries = self.entries.to_vec();
         let mut mutation = Mutation {
             term: term.into(),
             term_created: false,
@@ -277,7 +325,7 @@ impl Dictionary {
         Ok(removed)
     }
     pub fn restore(&mut self, items: &[RemovedEntry]) -> Result<usize> {
-        let mut entries = self.entries.clone();
+        let mut entries = self.entries.to_vec();
         let pre_existing: std::collections::HashSet<String> =
             entries.iter().map(|entry| entry.term.clone()).collect();
         let mut sorted = items.to_vec();
@@ -336,7 +384,7 @@ impl Dictionary {
     ) -> Result<()> {
         let new_term = new_term.trim();
         anyhow::ensure!(!new_term.is_empty(), "term is required");
-        let mut entries = self.entries.clone();
+        let mut entries = self.entries.to_vec();
         let Some(index) = entries.iter().position(|entry| entry.term == old_term) else {
             anyhow::bail!("term not found");
         };
@@ -370,7 +418,7 @@ impl Dictionary {
             items.len() <= 500,
             "too many dictionary entries in one batch"
         );
-        let mut entries = self.entries.clone();
+        let mut entries = self.entries.to_vec();
         let mut summary = BatchAddSummary {
             added_terms: 0,
             updated_terms: 0,
@@ -461,11 +509,11 @@ impl Dictionary {
                 aliases: normalized,
             });
         }
-        self.entries = parsed;
+        self.refresh(parsed);
         Ok(self.entries.len())
     }
     pub fn undo(&mut self, mutation: &Mutation) -> Result<bool> {
-        let mut entries = self.entries.clone();
+        let mut entries = self.entries.to_vec();
         let Some(index) = entries.iter().position(|e| e.term == mutation.term) else {
             return Ok(false);
         };
@@ -477,5 +525,46 @@ impl Dictionary {
         }
         self.replace(entries)?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compiled_rules_preserve_longest_first_chaining_boundaries_and_literal_terms() {
+        let entries = normalize_entries(&json!([
+            {"term": "rust language", "aliases": ["RUST LONG NAME"]},
+            {"term": "Ferris$1", "aliases": ["rust language", "rust"]},
+            {"term": "版本", "aliases": ["v1版"]},
+            {"term": "数据", "aliases": ["资料"]},
+            {"term": "K", "aliases": ["kay", "k"]},
+            {"term": "wrong", "aliases": ["kay"]},
+        ]));
+        let compiled = CompiledDictionary::new(&entries);
+        assert_eq!(
+            compiled.normalize(
+                "RUST LONG NAME, rust! trust (rust_lang) 我用rust。2v1版 v1版 V1版 资料 KAY K"
+            ),
+            "Ferris$1, Ferris$1! trust (Ferris$1_lang) 我用Ferris$1。2v1版 版本 V1版 数据 K K"
+        );
+        assert!(matches!(compiled.normalize("trust α"), Cow::Borrowed(_)));
+        assert!(matches!(compiled.normalize("K"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn snapshots_change_only_when_entries_change() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut dict = Dictionary::open(&dir.path().join("dictionary.yaml"))?;
+        dict.add("Rust", &json!(["拉斯特"]))?;
+        let compiled = dict.compiled.clone();
+        dict.add("Rust", &json!(["拉斯特"]))?;
+        dict.reload()?;
+        assert!(Arc::ptr_eq(&compiled, &dict.compiled));
+        dict.remove("Rust")?;
+        assert_eq!(compiled.normalize("拉斯特"), "Rust");
+        assert_eq!(dict.compiled.normalize("拉斯特"), "拉斯特");
+        Ok(())
     }
 }

@@ -22,12 +22,11 @@ while read -r pid; do
   fi
 done < <(pgrep -f "^$APP/Contents/MacOS/Vocal More( |$)" || true)
 export MACOSX_DEPLOYMENT_TARGET=14.0
-cargo "+$TOOLCHAIN" build --locked --manifest-path "$ROOT/rust/Cargo.toml" -p vocal-more-desktop -p vocal-more-backend \
-  --bin vocal-more-desktop --bin vocal-more-backend
+cargo "+$TOOLCHAIN" build --locked --manifest-path "$ROOT/rust/Cargo.toml" -p vocal-more-desktop \
+  --bin vocal-more-desktop
 "$ROOT/scripts/build_native_audio.sh" --output "$ROOT/.build/rust-desktop/libvocal_more_audio.dylib"
 python3 "$ROOT/packaging/macos/stage_rust_app.py" --development --app "$APP" \
   --binary "$ROOT/rust/target/debug/vocal-more-desktop" \
-  --backend "$ROOT/rust/target/debug/vocal-more-backend" \
   --native "$ROOT/.build/rust-desktop/libvocal_more_audio.dylib"
 codesign --force --sign - "$APP/Contents/Frameworks/libvocal_more_audio.dylib"
 codesign --force --entitlements "$ROOT/packaging/macos/entitlements.plist" --sign - "$APP"

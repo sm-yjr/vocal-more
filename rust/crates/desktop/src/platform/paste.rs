@@ -199,6 +199,7 @@ impl Clipboard {
             self.finish(
                 &mut board,
                 write,
+                true,
                 || commands.can_paste(epoch, generation),
                 || events.post(),
                 Instant::now(),
@@ -235,6 +236,7 @@ impl Clipboard {
         self.finish(
             &mut SystemPasteboard(pasteboard()),
             entry.write,
+            false,
             || entry.commands.can_paste(entry.epoch, entry.generation),
             || entry.events.post(),
             Instant::now(),
@@ -246,6 +248,7 @@ impl Clipboard {
             self.finish(
                 &mut SystemPasteboard(pasteboard()),
                 entry.write,
+                false,
                 || false,
                 || unreachable!("cancelled delivery cannot post"),
                 Instant::now(),
@@ -295,6 +298,7 @@ impl Clipboard {
         &mut self,
         board: &mut B,
         write: PendingWrite,
+        native_fast: bool,
         allowed: impl Fn() -> bool,
         post: impl FnOnce(),
         now: Instant,
@@ -306,22 +310,24 @@ impl Clipboard {
             count,
             restore,
         } = write;
-        let (actual, payload) = match board.snapshot() {
-            Ok(value) => value,
-            Err(error) => {
-                // Keep a bounded cleanup owner when the insertion boundary
-                // cannot be read; never guess that the shortcut was posted.
-                self.restore = Some(Restore {
-                    text: previous.map_or(before, |entry| entry.text),
-                    payload: Some(text),
-                    change_count: count,
-                    at: now,
-                    retries: 0,
-                });
-                return Err(error);
+        let owned = if native_fast {
+            board.change_count() == count
+        } else {
+            match board.snapshot() {
+                Ok((actual, payload)) => actual == count && payload.as_deref() == Some(&text),
+                Err(error) => {
+                    // Keep the cleanup owner if the insertion boundary cannot be read.
+                    self.restore = Some(Restore {
+                        text: previous.map_or(before, |entry| entry.text),
+                        payload: Some(text),
+                        change_count: count,
+                        at: now,
+                        retries: 0,
+                    });
+                    return Err(error);
+                }
             }
         };
-        let owned = actual == count && payload.as_deref() == Some(&text);
         if !allowed() || !owned {
             if owned && before.is_some() {
                 self.rollback(board, before, previous, count, Some(&text), now)?;
@@ -357,7 +363,7 @@ impl Clipboard {
             return Ok(false);
         };
         wait(board);
-        self.finish(board, write, allowed, post, clock())
+        self.finish(board, write, false, allowed, post, clock())
     }
     pub fn is_pending(&self) -> bool {
         self.restore.is_some()
@@ -547,6 +553,25 @@ mod tests {
     }
 
     #[test]
+    fn native_fast_checks_owner_without_reading_clipboard_text() {
+        let mut clipboard = Clipboard::default();
+        let mut board = Board::new(Some("fixture-user"));
+        let now = Instant::now();
+        let write = clipboard
+            .begin(&mut board, "fast-paste", true, || true, now)
+            .unwrap()
+            .unwrap();
+        board.fail_snapshot = true;
+        let posted = std::cell::Cell::new(false);
+        assert!(
+            clipboard
+                .finish(&mut board, write, true, || true, || posted.set(true), now)
+                .unwrap()
+        );
+        assert!(posted.get());
+    }
+
+    #[test]
     fn compatibility_wait_yields_and_cancel_before_post_preserves_clipboard() {
         let now = Instant::now();
         let mut clipboard = Clipboard::default();
@@ -564,6 +589,7 @@ mod tests {
                 .finish(
                     &mut board,
                     write,
+                    false,
                     || false,
                     || posted.set(true),
                     now + Duration::from_millis(25)
@@ -587,6 +613,7 @@ mod tests {
                 .finish(
                     &mut board,
                     write,
+                    false,
                     || true,
                     || {},
                     now + Duration::from_millis(50)
@@ -628,6 +655,7 @@ mod tests {
                 .finish(
                     &mut board,
                     write,
+                    false,
                     || true,
                     || {},
                     Instant::now() + Duration::from_millis(50),

@@ -3,15 +3,17 @@
 //! network classification occurs outside its lock and outside transactions.
 use crate::{
     dictionary::{Dictionary, Mutation},
-    learning::{self, Decision},
+    learning::{self, Decision, LEARNING_MODEL, LEARNING_PROMPT_VERSION},
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{path::Path, time::Duration};
+use std::{collections::BTreeSet, path::Path, time::Duration};
 use uuid::Uuid;
+
+type ReviewMetadata = std::collections::HashMap<String, (u64, Option<String>)>;
 
 const REDACTED: &str =
     r#"{"raw_text":"","pasted_text":"","original_text":"","baseline_text":"","edited_text":""}"#;
@@ -36,6 +38,7 @@ pub struct Job {
     pub model: String,
     pub prompt_version: u32,
     pub apply_origin: String,
+    pub app_name: String,
 }
 fn row(r: &Row<'_>) -> rusqlite::Result<Job> {
     let json_error =
@@ -65,10 +68,43 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Job> {
         model: r.get("model")?,
         prompt_version: r.get("prompt_version")?,
         apply_origin: r.get("apply_origin")?,
+        app_name: r.get("app_name")?,
     })
 }
+
+fn mapping_signature(decision: &Decision) -> (String, BTreeSet<String>) {
+    (
+        learning::fold(decision.term.trim()),
+        decision
+            .aliases
+            .iter()
+            .map(|alias| learning::fold(alias.trim()))
+            .filter(|alias| !alias.is_empty())
+            .collect(),
+    )
+}
+
+fn same_mapping(a: &Decision, b: &Decision) -> bool {
+    let (ta, aa) = mapping_signature(a);
+    let (tb, ab) = mapping_signature(b);
+    !ta.is_empty() && ta == tb && !aa.is_empty() && aa == ab
+}
+
+fn mapping_covered_by(candidate: &Decision, resolved: &Decision) -> bool {
+    let (tc, ac) = mapping_signature(candidate);
+    let (tr, ar) = mapping_signature(resolved);
+    if tc.is_empty() || tc != tr {
+        return false;
+    }
+    if ac.is_empty() {
+        return true;
+    }
+    ac.is_subset(&ar)
+}
+
 pub struct LearningStore {
     connection: Connection,
+    next_prune_at: std::cell::Cell<f64>,
 }
 impl LearningStore {
     pub fn open(path: &Path, now: f64) -> Result<Self> {
@@ -82,18 +118,20 @@ impl LearningStore {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         }
-        connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
+        connection.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS dictionary_learning_jobs (
                 id TEXT PRIMARY KEY,evidence_json TEXT NOT NULL,status TEXT NOT NULL,created_at REAL NOT NULL,updated_at REAL NOT NULL,
                 attempt_count INTEGER NOT NULL DEFAULT 0,next_retry_at REAL NOT NULL DEFAULT 0,error TEXT NOT NULL DEFAULT '',
                 result_json TEXT,term_created INTEGER NOT NULL DEFAULT 0,aliases_added_json TEXT NOT NULL DEFAULT '[]',
                 observation_id TEXT NOT NULL DEFAULT '',candidate_index INTEGER NOT NULL DEFAULT 0,candidate_count INTEGER NOT NULL DEFAULT 1,
-                notification_emitted INTEGER NOT NULL DEFAULT 0,model TEXT NOT NULL DEFAULT 'qwen3.7-plus',prompt_version INTEGER NOT NULL DEFAULT 4,
-                apply_origin TEXT NOT NULL DEFAULT 'automatic');
+                notification_emitted INTEGER NOT NULL DEFAULT 0,model TEXT NOT NULL DEFAULT 'deepseek-v4.1-flash-1017',prompt_version INTEGER NOT NULL DEFAULT 5,
+                apply_origin TEXT NOT NULL DEFAULT 'automatic',app_name TEXT NOT NULL DEFAULT '');
             CREATE TABLE IF NOT EXISTS dictionary_learning_confirmations (alias TEXT NOT NULL,term TEXT NOT NULL,source_id TEXT NOT NULL,created_at REAL NOT NULL,PRIMARY KEY(alias,term,source_id));
-            CREATE TABLE IF NOT EXISTS dictionary_learning_suppressed (alias TEXT NOT NULL,term TEXT NOT NULL,PRIMARY KEY(alias,term));")?;
+            CREATE TABLE IF NOT EXISTS dictionary_learning_suppressed (alias TEXT NOT NULL,term TEXT NOT NULL,PRIMARY KEY(alias,term));",
+        )?;
         let columns = connection
-            .prepare("PRAGMA table_info(dictionary_learning_jobs)")?
+            .prepare_cached("PRAGMA table_info(dictionary_learning_jobs)")?
             .query_map([], |r| r.get::<_, String>(1))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (name, definition) in [
@@ -104,6 +142,7 @@ impl LearningStore {
             ("candidate_count", "INTEGER NOT NULL DEFAULT 1"),
             ("notification_emitted", "INTEGER NOT NULL DEFAULT 0"),
             ("apply_origin", "TEXT NOT NULL DEFAULT 'automatic'"),
+            ("app_name", "TEXT NOT NULL DEFAULT ''"),
         ] {
             if !columns.iter().any(|c| c == name) {
                 connection.execute(
@@ -112,25 +151,62 @@ impl LearningStore {
                 )?;
             }
         }
-        connection.execute_batch("CREATE INDEX IF NOT EXISTS idx_dictionary_learning_due ON dictionary_learning_jobs(status,next_retry_at,created_at);
-            CREATE INDEX IF NOT EXISTS idx_dictionary_learning_observation ON dictionary_learning_jobs(observation_id,candidate_index);")?;
-        connection.execute("UPDATE dictionary_learning_jobs SET status='retry',updated_at=?1,error='interrupted' WHERE status IN ('processing','applying')",[now])?;
-        Ok(Self { connection })
+        connection.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_dictionary_learning_due ON dictionary_learning_jobs(status,next_retry_at,created_at);
+            CREATE INDEX IF NOT EXISTS idx_dictionary_learning_observation ON dictionary_learning_jobs(observation_id,candidate_index);
+            CREATE INDEX IF NOT EXISTS idx_learning_created ON dictionary_learning_jobs(created_at DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_learning_confirmations_alias ON dictionary_learning_confirmations(alias, created_at DESC);",
+        )?;
+        connection.execute(
+            "UPDATE dictionary_learning_jobs SET status='retry',updated_at=?1,error='interrupted' WHERE status IN ('processing','applying')",
+            [now],
+        )?;
+        let store = Self {
+            connection,
+            next_prune_at: std::cell::Cell::new(now),
+        };
+        store.prune_if_due(now)?;
+        Ok(store)
+    }
+    pub(crate) fn prune_if_due(&self, now: f64) -> Result<()> {
+        if now < self.next_prune_at.get() {
+            return Ok(());
+        }
+        let tx = self.connection.unchecked_transaction()?;
+        tx.prepare_cached(
+            "DELETE FROM dictionary_learning_jobs WHERE id IN (
+                SELECT id FROM (
+                    SELECT id, row_number() OVER (
+                        PARTITION BY status IN ('applied','ignored')
+                        ORDER BY created_at DESC,id DESC
+                    ) AS position
+                    FROM dictionary_learning_jobs
+                    WHERE status IN ('applied','ignored','reverted','failed')
+                ) WHERE position > 500
+             ) AND (observation_id='' OR notification_emitted=1 OR NOT EXISTS (
+                SELECT 1 FROM dictionary_learning_jobs sibling
+                WHERE sibling.observation_id=dictionary_learning_jobs.observation_id
+                AND sibling.status IN ('pending','processing','retry','applying','reverting')
+             ))",
+        )?
+        .execute([])?;
+        tx.prepare_cached("DELETE FROM dictionary_learning_confirmations WHERE created_at < ?1")?
+            .execute([now - 180.0 * 86_400.0])?;
+        tx.commit()?;
+        self.next_prune_at.set(now + 3600.0);
+        Ok(())
     }
     pub fn get(&self, id: &str) -> Result<Option<Job>> {
         Ok(self
             .connection
-            .query_row(
-                "SELECT * FROM dictionary_learning_jobs WHERE id=?1",
-                [id],
-                row,
-            )
+            .prepare_cached("SELECT * FROM dictionary_learning_jobs WHERE id=?1")?
+            .query_row([id], row)
             .optional()?)
     }
     pub fn list(&self, limit: usize) -> Result<Vec<Job>> {
         Ok(self
             .connection
-            .prepare(
+            .prepare_cached(
                 "SELECT * FROM dictionary_learning_jobs ORDER BY created_at DESC,id DESC LIMIT ?1",
             )?
             .query_map([limit.clamp(1, 1000)], row)?
@@ -140,7 +216,7 @@ impl LearningStore {
         let limit = history_limit.clamp(1, 1000);
         let mut jobs = self
             .connection
-            .prepare(
+            .prepare_cached(
                 "SELECT * FROM dictionary_learning_jobs \
                  WHERE status IN ('review','pending','processing','retry','applying','reverting') \
                  ORDER BY created_at DESC,id DESC",
@@ -149,7 +225,7 @@ impl LearningStore {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let recent = self
             .connection
-            .prepare(
+            .prepare_cached(
                 "SELECT * FROM dictionary_learning_jobs \
                  WHERE status NOT IN ('review','pending','processing','retry','applying','reverting') \
                  ORDER BY created_at DESC,id DESC LIMIT ?1",
@@ -178,49 +254,177 @@ impl LearningStore {
             "candidates must share an observation"
         );
         let tx = self.connection.transaction()?;
-        let existing: u64 = tx.query_row(
-            "SELECT COUNT(*) FROM dictionary_learning_jobs WHERE observation_id=?1",
-            [observation],
-            |r| r.get(0),
-        )?;
+        let existing: u64 = tx
+            .prepare_cached(
+                "SELECT COUNT(*) FROM dictionary_learning_jobs WHERE observation_id=?1",
+            )?
+            .query_row([observation], |r| r.get(0))?;
         // Re-delivered OS observation/IPC notification is idempotent.
         if existing > 0 {
             return Ok(vec![]);
         }
-        let mut ids = vec![];
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO dictionary_learning_jobs(
+                id,evidence_json,status,created_at,updated_at,observation_id,candidate_index,
+                candidate_count,model,prompt_version,app_name
+             ) VALUES(?1,?2,'pending',?3,?3,?4,?5,?6,?7,?8,?9)",
+        )?;
+        let mut jobs = Vec::with_capacity(candidates.len());
         for (index, evidence) in candidates.iter().enumerate() {
             let id = Uuid::new_v4().to_string();
-            tx.execute("INSERT INTO dictionary_learning_jobs(id,evidence_json,status,created_at,updated_at,observation_id,candidate_index,candidate_count,prompt_version)
-                VALUES(?1,?2,'pending',?3,?3,?4,?5,?6,4)",params![id,serde_json::to_string(evidence)?,now,observation,index,candidates.len()])?;
-            ids.push(id);
+            let app_name: String = learning::string(evidence, "app_name")
+                .trim()
+                .chars()
+                .take(128)
+                .collect();
+            insert.execute(params![
+                id,
+                serde_json::to_string(evidence)?,
+                now,
+                observation,
+                index,
+                candidates.len(),
+                LEARNING_MODEL,
+                LEARNING_PROMPT_VERSION,
+                app_name,
+            ])?;
+            jobs.push(Job {
+                id,
+                evidence: evidence.clone(),
+                status: "pending".into(),
+                created_at: now,
+                updated_at: now,
+                attempt_count: 0,
+                next_retry_at: 0.0,
+                error: String::new(),
+                result: None,
+                term_created: false,
+                aliases_added: Vec::new(),
+                observation_id: observation.into(),
+                candidate_index: index as u32,
+                candidate_count: candidates.len() as u32,
+                notification_emitted: false,
+                model: LEARNING_MODEL.into(),
+                prompt_version: LEARNING_PROMPT_VERSION,
+                apply_origin: "automatic".into(),
+                app_name,
+            });
         }
+        drop(insert);
         tx.commit()?;
-        ids.iter()
-            .map(|id| self.get(id)?.context("enqueued correction missing"))
-            .collect()
+        Ok(jobs)
     }
     pub fn claim(&mut self, now: f64) -> Result<Option<Job>> {
-        let tx = self
+        self.prune_if_due(now)?;
+        Ok(self
             .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let id:Option<String>=tx.query_row("SELECT id FROM dictionary_learning_jobs WHERE status IN ('pending','retry') AND next_retry_at<=?1 ORDER BY created_at,candidate_index,id LIMIT 1",[now],|r|r.get(0)).optional()?;
-        if let Some(id) = &id {
-            tx.execute("UPDATE dictionary_learning_jobs SET status='processing',updated_at=?1,attempt_count=attempt_count+1,error='' WHERE id=?2",params![now,id])?;
-        }
-        tx.commit()?;
-        id.map(|id| self.get(&id)).transpose().map(Option::flatten)
+            .prepare_cached(
+                "UPDATE dictionary_learning_jobs
+             SET status='processing',updated_at=?1,attempt_count=attempt_count+1,error=''
+             WHERE id=(SELECT id FROM dictionary_learning_jobs
+                       WHERE status IN ('pending','retry') AND next_retry_at<=?1
+                       ORDER BY created_at,candidate_index,id LIMIT 1)
+             RETURNING *",
+            )?
+            .query_row([now], row)
+            .optional()?)
     }
     pub fn next_due(&self) -> Result<Option<f64>> {
-        Ok(self.connection.query_row("SELECT MIN(next_retry_at) FROM dictionary_learning_jobs WHERE status IN ('pending','retry')",[],|r|r.get(0))?)
+        Ok(self
+            .connection
+            .prepare_cached(
+                "SELECT MIN(next_retry_at) FROM dictionary_learning_jobs
+             WHERE status IN ('pending','retry')",
+            )?
+            .query_row([], |r| r.get(0))?)
     }
     pub fn failure(&self, job: &Job, error: &str, retryable: bool, now: f64) -> Result<()> {
         let retry = retryable && job.attempt_count < 5;
         let next = now + 2_f64.powi(job.attempt_count.clamp(1, 16) as i32);
-        self.connection.execute("UPDATE dictionary_learning_jobs SET status=?1,updated_at=?2,next_retry_at=?3,error=?4,evidence_json=CASE WHEN ?5 THEN evidence_json ELSE ?6 END WHERE id=?7",
-            params![if retry {"retry"}else{"failed"},now,next,error.chars().take(2000).collect::<String>(),retry,REDACTED,job.id])?;
+        self.connection
+            .prepare_cached(
+                "UPDATE dictionary_learning_jobs
+             SET status=?1,updated_at=?2,next_retry_at=?3,error=?4,
+                 evidence_json=CASE WHEN ?5 THEN evidence_json ELSE ?6 END WHERE id=?7",
+            )?
+            .execute(params![
+                if retry { "retry" } else { "failed" },
+                now,
+                next,
+                error.chars().take(2000).collect::<String>(),
+                retry,
+                REDACTED,
+                job.id
+            ])?;
         Ok(())
     }
+    /// Retire older pending `review` rows whose mapping matches or is covered by
+    /// `decision`. Rows are updated to `ignored` rather than deleted so sibling
+    /// `candidate_count` notification completeness checks stay intact.
+    fn retire_matching_reviews(
+        &self,
+        exclude_id: &str,
+        decision: &Decision,
+        reason: &str,
+        exact_only: bool,
+        now: f64,
+    ) -> Result<usize> {
+        let reviews = self
+            .connection
+            .prepare_cached(
+                "SELECT * FROM dictionary_learning_jobs WHERE status='review' AND id!=?1",
+            )?
+            .query_map([exclude_id], row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut retire = self.connection.prepare_cached(
+            "UPDATE dictionary_learning_jobs SET status='ignored',updated_at=?1,
+                result_json=?2,evidence_json=?3 WHERE id=?4",
+        )?;
+        let mut retired = 0usize;
+        for review in reviews {
+            let Some(existing) = &review.result else {
+                continue;
+            };
+            let matched = if exact_only {
+                same_mapping(existing, decision)
+            } else {
+                mapping_covered_by(existing, decision)
+            };
+            if matched {
+                let mut updated = existing.clone();
+                updated.action = "ignore".into();
+                updated.reason_code = reason.into();
+                retire.execute(params![
+                    now,
+                    serde_json::to_string(&updated)?,
+                    REDACTED,
+                    review.id
+                ])?;
+                retired += 1;
+            }
+        }
+        Ok(retired)
+    }
     pub fn finish(
+        &self,
+        id: &str,
+        status: &str,
+        result: &Decision,
+        mutation: Option<&Mutation>,
+        now: f64,
+    ) -> Result<()> {
+        self.prune_if_due(now)?;
+        let tx = self.connection.unchecked_transaction()?;
+        self.finish_row(id, status, result, mutation, now)?;
+        if status == "review" {
+            self.retire_matching_reviews(id, result, "superseded_by_newer_review", true, now)?;
+        } else if status == "applied" {
+            self.retire_matching_reviews(id, result, "superseded_by_applied", false, now)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    fn finish_row(
         &self,
         id: &str,
         status: &str,
@@ -232,8 +436,29 @@ impl LearningStore {
             ["applied", "review", "ignored"].contains(&status),
             "invalid completed learning status"
         );
-        self.connection.execute("UPDATE dictionary_learning_jobs SET status=?1,updated_at=?2,result_json=?3,term_created=?4,aliases_added_json=?5,error='',evidence_json=?6 WHERE id=?7",
-            params![status,now,serde_json::to_string(result)?,mutation.is_some_and(|m|m.term_created),serde_json::to_string(&mutation.map(|m|m.aliases_added.clone()).unwrap_or_default())?,REDACTED,id])?;
+        self.connection
+            .prepare_cached(
+                "UPDATE dictionary_learning_jobs SET status=?1,updated_at=?2,result_json=?3,
+                term_created=?4,aliases_added_json=?5,error='',evidence_json=?6,
+                model=CASE WHEN result_json IS NULL THEN ?7 ELSE model END,
+                prompt_version=CASE WHEN result_json IS NULL THEN ?8 ELSE prompt_version END
+             WHERE id=?9",
+            )?
+            .execute(params![
+                status,
+                now,
+                serde_json::to_string(result)?,
+                mutation.is_some_and(|m| m.term_created),
+                serde_json::to_string(
+                    &mutation
+                        .map(|m| m.aliases_added.as_slice())
+                        .unwrap_or_default()
+                )?,
+                REDACTED,
+                LEARNING_MODEL,
+                LEARNING_PROMPT_VERSION,
+                id
+            ])?;
         Ok(())
     }
     pub fn journal(
@@ -244,8 +469,18 @@ impl LearningStore {
         origin: &str,
         now: f64,
     ) -> Result<()> {
-        self.connection.execute("UPDATE dictionary_learning_jobs SET status='applying',updated_at=?1,result_json=?2,term_created=?3,aliases_added_json=?4,error='',apply_origin=?5 WHERE id=?6",
-            params![now,serde_json::to_string(result)?,mutation.term_created,serde_json::to_string(&mutation.aliases_added)?,origin,id])?;
+        self.connection.prepare_cached(
+            "UPDATE dictionary_learning_jobs SET status='applying',updated_at=?1,result_json=?2,
+                term_created=?3,aliases_added_json=?4,error='',apply_origin=?5 WHERE id=?6",
+        )?.execute(params![
+                now,
+                serde_json::to_string(result)?,
+                mutation.term_created,
+                serde_json::to_string(&mutation.aliases_added)?,
+                origin,
+                id
+            ],
+        )?;
         Ok(())
     }
     pub fn authorize(
@@ -258,6 +493,19 @@ impl LearningStore {
         if decision.action == "ignore" {
             return Ok(decision);
         }
+        // Guard ordinary Chinese homophone swaps before any automatic branch so
+        // they cannot auto-promote even after repeated independent occurrences.
+        if decision
+            .aliases
+            .iter()
+            .any(|alias| learning::is_common_homophone_pair(alias, &decision.term))
+        {
+            return Ok(Decision {
+                action: "review".into(),
+                reason_code: "common_word_guard".into(),
+                ..decision
+            });
+        }
         let recording = learning::string(&job.evidence, "recording_id");
         let source = if recording.is_empty() {
             format!("observation:{}", job.observation_id)
@@ -267,17 +515,31 @@ impl LearningStore {
         let source = format!("{:x}", Sha256::digest(source.as_bytes()));
         let term = learning::fold(&decision.term);
         let mut count = u64::MAX;
+        let mut suppressed = false;
         let mut conflict = false;
         let tx = self.connection.transaction()?;
-        for alias in &decision.aliases {
-            let alias = learning::fold(alias);
-            tx.execute("INSERT OR IGNORE INTO dictionary_learning_confirmations(alias,term,source_id,created_at) VALUES(?1,?2,?3,?4)",params![alias,term,source,now])?;
-            count = count.min(tx.query_row(
+        {
+            let mut insert = tx.prepare_cached(
+                "INSERT OR IGNORE INTO dictionary_learning_confirmations(alias,term,source_id,created_at)
+                 VALUES(?1,?2,?3,?4)",
+            )?;
+            let mut confirmations = tx.prepare_cached(
                 "SELECT COUNT(*) FROM dictionary_learning_confirmations WHERE alias=?1 AND term=?2",
-                params![alias, term],
-                |r| r.get(0),
-            )?);
-            conflict|=tx.query_row("SELECT EXISTS(SELECT 1 FROM dictionary_learning_suppressed WHERE alias=?1 AND term=?2) OR EXISTS(SELECT 1 FROM dictionary_learning_confirmations WHERE alias=?1 AND term!=?2)",params![alias,term],|r|r.get::<_,bool>(0))?;
+            )?;
+            let mut suppression = tx.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM dictionary_learning_suppressed WHERE alias=?1 AND term=?2)",
+            )?;
+            let mut conflicts = tx.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM dictionary_learning_confirmations WHERE alias=?1 AND term!=?2)",
+            )?;
+            for alias in &decision.aliases {
+                let alias = learning::fold(alias);
+                insert.execute(params![alias, term, source, now])?;
+                count = count.min(confirmations.query_row(params![alias, term], |r| r.get(0))?);
+                suppressed |=
+                    suppression.query_row(params![alias, term], |r| r.get::<_, bool>(0))?;
+                conflict |= conflicts.query_row(params![alias, term], |r| r.get::<_, bool>(0))?;
+            }
         }
         tx.commit()?;
         let fast = decision.action == "add"
@@ -285,7 +547,9 @@ impl LearningStore {
                 .aliases
                 .iter()
                 .all(|a| same_identity(a, &decision.term));
-        let (action, reason) = if conflict {
+        let (action, reason) = if suppressed {
+            ("review", "previously_rejected")
+        } else if conflict {
             ("review", "conflicting_corrections")
         } else if fast {
             ("add", "same_term_correction")
@@ -300,15 +564,80 @@ impl LearningStore {
             ..decision
         })
     }
-    pub fn suppress(&mut self, decision: &Decision) -> Result<()> {
-        let tx = self.connection.transaction()?;
-        for alias in &decision.aliases {
-            tx.execute(
-                "INSERT OR IGNORE INTO dictionary_learning_suppressed(alias,term) VALUES(?1,?2)",
-                params![learning::fold(alias), learning::fold(&decision.term)],
-            )?;
+    /// Return confirmation metadata using one query for the whole UI batch.
+    pub fn review_metadata_batch<'a>(
+        &self,
+        jobs: impl IntoIterator<Item = &'a Job>,
+    ) -> Result<ReviewMetadata> {
+        let mut mappings = Vec::new();
+        for job in jobs {
+            if let Some(decision) = job.result.as_ref().filter(|d| !d.term.trim().is_empty()) {
+                let term = learning::fold(&decision.term);
+                for alias in &decision.aliases {
+                    mappings.push(json!([
+                        job.id,
+                        learning::fold(alias),
+                        term,
+                        decision.reason_code == "conflicting_corrections"
+                    ]));
+                }
+            }
         }
+        if mappings.is_empty() {
+            return Ok(Default::default());
+        }
+        let mut statement = self.connection.prepare_cached(
+            "WITH mappings AS (
+                SELECT key AS ordinal, value->>0 AS id, value->>1 AS alias,
+                       value->>2 AS term, value->>3 AS conflict
+                FROM json_each(?1)
+             )
+             SELECT m.id,
+                    (SELECT COUNT(*) FROM dictionary_learning_confirmations c
+                     WHERE c.alias=m.alias AND c.term=m.term),
+                    CASE WHEN m.conflict THEN (
+                        SELECT c.term FROM dictionary_learning_confirmations c
+                        WHERE c.alias=m.alias AND c.term!=m.term ORDER BY c.created_at DESC LIMIT 1
+                    ) END
+             FROM mappings m ORDER BY m.ordinal",
+        )?;
+        let mut output = std::collections::HashMap::new();
+        for result in statement.query_map([serde_json::to_string(&mappings)?], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, u64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })? {
+            let (id, count, conflict) = result?;
+            let entry = output.entry(id).or_insert((count, None));
+            entry.0 = entry.0.min(count);
+            if entry.1.is_none() {
+                entry.1 = conflict;
+            }
+        }
+        Ok(output)
+    }
+    pub fn review_metadata(&self, job: &Job) -> Result<(u64, Option<String>)> {
+        Ok(self
+            .review_metadata_batch(std::slice::from_ref(job))?
+            .remove(&job.id)
+            .unwrap_or_default())
+    }
+    pub fn suppress(&mut self, decision: &Decision) -> Result<()> {
+        let tx = self.connection.unchecked_transaction()?;
+        self.suppress_rows(decision)?;
         tx.commit()?;
+        Ok(())
+    }
+    fn suppress_rows(&self, decision: &Decision) -> Result<()> {
+        let term = learning::fold(&decision.term);
+        let mut insert = self.connection.prepare_cached(
+            "INSERT OR IGNORE INTO dictionary_learning_suppressed(alias,term) VALUES(?1,?2)",
+        )?;
+        for alias in &decision.aliases {
+            insert.execute(params![learning::fold(alias), term])?;
+        }
         Ok(())
     }
     pub fn apply(
@@ -319,23 +648,40 @@ impl LearningStore {
         origin: &str,
         now: f64,
     ) -> Result<()> {
-        if job.result.is_some() && job.status == "processing" {
+        self.apply_with_supersession(job, decision, dictionary, origin, now, None)
+    }
+
+    fn apply_with_supersession(
+        &self,
+        job: &Job,
+        decision: &Decision,
+        dictionary: &mut Dictionary,
+        origin: &str,
+        now: f64,
+        previous: Option<&Decision>,
+    ) -> Result<()> {
+        self.prune_if_due(now)?;
+        let mutation = if job.result.is_some() && job.status == "processing" {
             // A recovered apply already journaled the original mutation. An
             // idempotent add must not replace it with an empty undo record.
             dictionary.add(&decision.term, &json!(decision.aliases))?;
-            let mutation = Mutation {
+            Mutation {
                 term: decision.term.clone(),
                 term_created: job.term_created,
                 aliases_added: job.aliases_added.clone(),
-            };
-            self.finish(&job.id, "applied", decision, Some(&mutation), now)?;
+            }
         } else {
-            let mutation =
-                dictionary.add_journaled(&decision.term, &json!(decision.aliases), |m| {
-                    self.journal(&job.id, decision, m, origin, now)
-                })?;
-            self.finish(&job.id, "applied", decision, Some(&mutation), now)?;
+            dictionary.add_journaled(&decision.term, &json!(decision.aliases), |m| {
+                self.journal(&job.id, decision, m, origin, now)
+            })?
+        };
+        let tx = self.connection.unchecked_transaction()?;
+        self.finish_row(&job.id, "applied", decision, Some(&mutation), now)?;
+        self.retire_matching_reviews(&job.id, decision, "superseded_by_applied", false, now)?;
+        if let Some(previous) = previous {
+            self.retire_matching_reviews(&job.id, previous, "superseded_by_applied", true, now)?;
         }
+        tx.commit()?;
         Ok(())
     }
     pub fn approve(&self, id: &str, dictionary: &mut Dictionary, now: f64) -> Result<bool> {
@@ -355,7 +701,8 @@ impl LearningStore {
         else {
             return Ok(false);
         };
-        let mut decision = job.result.clone().unwrap();
+        let original = job.result.clone().unwrap();
+        let mut decision = original.clone();
         if let Some(term) = override_term {
             let clean = term.trim();
             ensure!(!clean.is_empty(), "term is required");
@@ -365,7 +712,8 @@ impl LearningStore {
             decision.aliases = crate::dictionary::aliases(raw_aliases);
         }
         decision.aliases.retain(|alias| alias != &decision.term);
-        self.apply(&job, &decision, dictionary, "review", now)?;
+        let previous = (!same_mapping(&original, &decision)).then_some(&original);
+        self.apply_with_supersession(&job, &decision, dictionary, "review", now, previous)?;
         Ok(true)
     }
     pub fn supersede_renamed_term(&mut self, old_term: &str, now: f64) -> Result<usize> {
@@ -373,21 +721,23 @@ impl LearningStore {
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let jobs = tx
-            .prepare("SELECT * FROM dictionary_learning_jobs WHERE status='applied'")?
+            .prepare_cached("SELECT * FROM dictionary_learning_jobs WHERE status='applied'")?
             .query_map([], row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut supersede = tx.prepare_cached(
+            "UPDATE dictionary_learning_jobs SET term_created=0,aliases_added_json='[]',updated_at=?1
+             WHERE id=?2",
+        )?;
         let mut updated = 0usize;
         for job in jobs {
             if job.result.as_ref().is_some_and(|d| d.term == old_term)
                 && (job.term_created || !job.aliases_added.is_empty())
             {
-                tx.execute(
-                    "UPDATE dictionary_learning_jobs SET term_created=0,aliases_added_json='[]',updated_at=?1 WHERE id=?2",
-                    params![now, job.id],
-                )?;
+                supersede.execute(params![now, job.id])?;
                 updated += 1;
             }
         }
+        drop(supersede);
         tx.commit()?;
         Ok(updated)
     }
@@ -405,16 +755,34 @@ impl LearningStore {
         Ok(deleted)
     }
     pub fn reject(&mut self, id: &str, now: f64) -> Result<bool> {
+        let tx = self.connection.unchecked_transaction()?;
+        let rejected = self.reject_row(id, now)?;
+        tx.commit()?;
+        Ok(rejected)
+    }
+    fn reject_row(&self, id: &str, now: f64) -> Result<bool> {
         let Some(job) = self
             .get(id)?
             .filter(|j| j.status == "review" && j.result.is_some())
         else {
             return Ok(false);
         };
-        let result = job.result.as_ref().unwrap();
-        self.suppress(result)?;
-        self.finish(id, "ignored", result, None, now)?;
+        let result = job.result.clone().unwrap();
+        self.suppress_rows(&result)?;
+        self.finish_row(id, "ignored", &result, None, now)?;
+        self.retire_matching_reviews(id, &result, "superseded_by_rejected", true, now)?;
         Ok(true)
+    }
+    pub fn reject_many(&mut self, ids: &[String], now: f64) -> Result<usize> {
+        let tx = self.connection.unchecked_transaction()?;
+        let mut rejected = 0usize;
+        for id in ids {
+            if self.reject_row(id, now)? {
+                rejected += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(rejected)
     }
     pub fn undo(&mut self, id: &str, dictionary: &mut Dictionary, now: f64) -> Result<bool> {
         let Some(job) = self.get(id)?.filter(|j| {
@@ -423,26 +791,29 @@ impl LearningStore {
             return Ok(false);
         };
         let result = job.result.as_ref().unwrap();
-        self.suppress(result)?;
-        self.connection.execute(
+        let tx = self.connection.unchecked_transaction()?;
+        self.suppress_rows(result)?;
+        tx.prepare_cached(
             "UPDATE dictionary_learning_jobs SET status='reverting',updated_at=?1 WHERE id=?2",
-            params![now, id],
-        )?;
+        )?
+        .execute(params![now, id])?;
+        tx.commit()?;
         dictionary.undo(&Mutation {
             term: result.term.clone(),
             term_created: job.term_created,
             aliases_added: job.aliases_added.clone(),
         })?;
-        self.connection.execute(
-            "UPDATE dictionary_learning_jobs SET status='reverted',updated_at=?1 WHERE id=?2",
-            params![now, id],
-        )?;
+        self.connection
+            .prepare_cached(
+                "UPDATE dictionary_learning_jobs SET status='reverted',updated_at=?1 WHERE id=?2",
+            )?
+            .execute(params![now, id])?;
         Ok(true)
     }
     pub fn recover_undos(&mut self, dictionary: &mut Dictionary, now: f64) -> Result<()> {
         let ids = self
             .connection
-            .prepare("SELECT id FROM dictionary_learning_jobs WHERE status='reverting'")?
+            .prepare_cached("SELECT id FROM dictionary_learning_jobs WHERE status='reverting'")?
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for id in ids {
@@ -457,8 +828,12 @@ impl LearningStore {
         let tx = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let rows=tx.prepare("SELECT * FROM dictionary_learning_jobs WHERE observation_id=?1 ORDER BY candidate_index,created_at,id")?
-            .query_map([observation],row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows = tx
+            .prepare_cached(
+                "SELECT * FROM dictionary_learning_jobs WHERE observation_id=?1 ORDER BY candidate_index,created_at,id",
+            )?
+            .query_map([observation], row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         if rows.is_empty()
             || rows.iter().any(|j| {
                 j.notification_emitted
@@ -474,14 +849,15 @@ impl LearningStore {
         {
             return Ok(None);
         }
-        tx.execute(
+        tx.prepare_cached(
             "UPDATE dictionary_learning_jobs SET notification_emitted=1 WHERE observation_id=?1",
-            [observation],
-        )?;
+        )?
+        .execute([observation])?;
         tx.commit()?;
         let mut terms = Vec::new();
         for job in rows {
             if job.status == "applied"
+                && job.apply_origin == "automatic"
                 && (job.term_created || !job.aliases_added.is_empty())
                 && let Some(decision) = job.result
                 && !terms.contains(&decision.term)
@@ -490,5 +866,251 @@ impl LearningStore {
             }
         }
         Ok(Some(terms))
+    }
+}
+
+pub(crate) struct DictionarySnapshot {
+    pub entries: std::sync::Arc<[crate::dictionary::Entry]>,
+    pub compiled: std::sync::Arc<crate::dictionary::CompiledDictionary>,
+}
+
+impl From<&Dictionary> for DictionarySnapshot {
+    fn from(dictionary: &Dictionary) -> Self {
+        Self {
+            entries: dictionary.entries.clone(),
+            compiled: dictionary.compiled.clone(),
+        }
+    }
+}
+
+type Operation = Box<dyn FnOnce(&mut LearningStore, &mut Dictionary) + Send>;
+
+/// SQLite and dictionary.yaml share a FIFO owner. Reply receivers can be
+/// dropped without cancelling an admitted operation or its journal sequence.
+pub(crate) struct LearningWorker {
+    sender: Option<std::sync::mpsc::Sender<Operation>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LearningWorker {
+    pub async fn open(dir: std::path::PathBuf, now: f64) -> Result<(Self, DictionarySnapshot)> {
+        let (sender, receiver) = std::sync::mpsc::channel::<Operation>();
+        let (ready, opened) = tokio::sync::oneshot::channel();
+        let thread = std::thread::Builder::new()
+            .name("vocal-more-learning-db".into())
+            .spawn(move || {
+                let result = (|| -> Result<(LearningStore, Dictionary)> {
+                    let mut dictionary = Dictionary::open(&dir.join("dictionary.yaml"))?;
+                    let mut store =
+                        LearningStore::open(&dir.join("dictionary-learning.sqlite3"), now)?;
+                    store.recover_undos(&mut dictionary, now)?;
+                    Ok((store, dictionary))
+                })();
+                let (mut store, mut dictionary) = match result {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        return;
+                    }
+                };
+                if ready
+                    .send(Ok(DictionarySnapshot::from(&dictionary)))
+                    .is_ok()
+                {
+                    for operation in receiver {
+                        operation(&mut store, &mut dictionary);
+                    }
+                }
+            })?;
+        let worker = Self {
+            sender: Some(sender),
+            thread: Some(thread),
+        };
+        Ok((worker, opened.await??))
+    }
+
+    pub fn submit<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut LearningStore, &mut Dictionary) -> T + Send + 'static,
+    ) -> Result<tokio::sync::oneshot::Receiver<T>> {
+        let (reply, receipt) = tokio::sync::oneshot::channel();
+        self.sender
+            .as_ref()
+            .context("learning worker is closed")?
+            .send(Box::new(move |store, dictionary| {
+                let _ = reply.send(operation(store, dictionary));
+            }))
+            .map_err(|_| anyhow::anyhow!("learning worker stopped"))?;
+        Ok(receipt)
+    }
+
+    pub async fn call<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut LearningStore, &mut Dictionary) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.submit(operation)?.await?
+    }
+
+    pub async fn close(&mut self) -> Result<()> {
+        self.sender.take();
+        if let Some(thread) = self.thread.take() {
+            tokio::task::spawn_blocking(move || thread.join())
+                .await?
+                .map_err(|_| anyhow::anyhow!("learning worker panicked"))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decision(term: &str, alias: &str) -> Decision {
+        Decision {
+            action: "add".into(),
+            term: term.into(),
+            aliases: vec![alias.into()],
+            confidence: 1.0,
+            reason_code: String::new(),
+            term_type: "technical_term".into(),
+        }
+    }
+
+    fn enqueue(store: &mut LearningStore, observation: &str, now: f64) -> Result<Job> {
+        Ok(store
+            .enqueue(&[json!({"observation_id":observation})], now)?
+            .remove(0))
+    }
+
+    #[test]
+    fn reject_many_rolls_back_the_entire_batch_on_a_late_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = LearningStore::open(&dir.path().join("learning.sqlite3"), 0.0)?;
+        let ids = (0..20)
+            .map(|i| {
+                let job = enqueue(&mut store, &format!("observation-{i}"), f64::from(i))?;
+                store.finish(
+                    &job.id,
+                    "review",
+                    &decision(&format!("term-{i}"), &format!("alias-{i}")),
+                    None,
+                    20.0,
+                )?;
+                Ok(job.id)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        store.connection.execute_batch(&format!(
+            "CREATE TRIGGER fail_last BEFORE UPDATE ON dictionary_learning_jobs
+             WHEN NEW.id='{}' AND NEW.status='ignored'
+             BEGIN SELECT RAISE(ABORT, 'last reject failed'); END;",
+            ids[19],
+        ))?;
+        assert!(store.reject_many(&ids, 21.0).is_err());
+        assert!(store.list(20)?.iter().all(|job| job.status == "review"));
+        let suppressed: usize = store.connection.query_row(
+            "SELECT COUNT(*) FROM dictionary_learning_suppressed",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(suppressed, 0);
+        store.connection.execute_batch("DROP TRIGGER fail_last")?;
+        assert_eq!(store.reject_many(&ids, 22.0)?, 20);
+        assert!(store.list(20)?.iter().all(|job| job.status == "ignored"));
+        Ok(())
+    }
+
+    #[test]
+    fn batched_review_metadata_preserves_minimum_counts_and_first_conflicting_alias() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let mut store = LearningStore::open(&dir.path().join("learning.sqlite3"), 0.0)?;
+        for (alias, term, source, time) in [
+            ("alias", "term", "first", 1),
+            ("alias", "term", "second", 2),
+            ("other", "term", "first", 1),
+            ("alias", "older", "first", 4),
+            ("alias", "preferred", "first", 5),
+            ("other", "later", "first", 6),
+        ] {
+            store.connection.execute(
+                "INSERT INTO dictionary_learning_confirmations VALUES(?1,?2,?3,?4)",
+                params![alias, term, source, time],
+            )?;
+        }
+        let mut conflicting = decision("Term", "ALIAS");
+        conflicting.aliases.push("Other".into());
+        conflicting.reason_code = "conflicting_corrections".into();
+        let one = enqueue(&mut store, "one", 10.0)?;
+        let two = enqueue(&mut store, "two", 11.0)?;
+        store.finish(&one.id, "review", &conflicting, None, 12.0)?;
+        store.finish(&two.id, "review", &decision("term", "alias"), None, 12.0)?;
+        let results = store.review_metadata_batch(&store.list_for_ui(100)?)?;
+        assert_eq!(results[&one.id], (1, Some("preferred".into())));
+        assert_eq!(results[&two.id], (2, None));
+        Ok(())
+    }
+
+    #[test]
+    fn retention_keeps_recent_history_and_siblings_of_pending_jobs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = LearningStore::open(&dir.path().join("learning.sqlite3"), 0.0)?;
+        let tx = store.connection.transaction()?;
+        tx.execute_batch(
+            "WITH RECURSIVE numbers(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM numbers WHERE i<504)
+             INSERT INTO dictionary_learning_jobs(id,evidence_json,status,created_at,updated_at,observation_id)
+             SELECT 'terminal-'||i,'{}',CASE WHEN i%2=0 THEN 'applied' ELSE 'ignored' END,
+                    i,i,CASE WHEN i=0 THEN 'pending-group' ELSE 'terminal-'||i END FROM numbers;
+             INSERT INTO dictionary_learning_jobs(id,evidence_json,status,created_at,updated_at,observation_id)
+             VALUES('pending','{}','pending',0,0,'pending-group');
+             INSERT INTO dictionary_learning_confirmations VALUES('alias','term','expired',0);
+             INSERT INTO dictionary_learning_confirmations VALUES('alias','term','recent',86400);",
+        )?;
+        tx.commit()?;
+        store.prune_if_due(180.5 * 86_400.0)?;
+        assert_eq!(store.list(1000)?.len(), 502);
+        assert!(store.get("terminal-0")?.is_some());
+        assert!(store.get("terminal-1")?.is_none());
+        assert!(store.get("terminal-4")?.is_none());
+        assert!(store.get("terminal-5")?.is_some());
+        let remaining: String = store.connection.query_row(
+            "SELECT source_id FROM dictionary_learning_confirmations",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(remaining, "recent");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_an_apply_already_between_journal_and_yaml() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut worker, _) = LearningWorker::open(dir.path().to_owned(), 1.0).await?;
+        let (journaled, journal) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let receipt = worker.submit(move |store, dictionary| -> Result<()> {
+            let job = enqueue(store, "shutdown", 1.0)?;
+            let result = decision("GitHub", "github");
+            let mutation = dictionary.add_journaled("GitHub", &json!(["github"]), |mutation| {
+                store.journal(&job.id, &result, mutation, "automatic", 1.0)?;
+                let _ = journaled.send(());
+                wait.recv_timeout(Duration::from_secs(5))?;
+                Ok(())
+            })?;
+            store.finish(&job.id, "applied", &result, Some(&mutation), 1.0)
+        })?;
+        journal.await?;
+        drop(receipt);
+        let mut close = Box::pin(worker.close());
+        assert!(futures_util::poll!(&mut close).is_pending());
+        release.send(())?;
+        close.await?;
+
+        let dictionary = Dictionary::open(&dir.path().join("dictionary.yaml"))?;
+        assert_eq!(dictionary.entries[0].term, "GitHub");
+        let mut store = LearningStore::open(&dir.path().join("dictionary-learning.sqlite3"), 2.0)?;
+        assert_eq!(store.list(1)?[0].status, "applied");
+        assert!(store.claim(2.0)?.is_none());
+        Ok(())
     }
 }

@@ -16,14 +16,19 @@ use objc2_app_kit::{
     NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_core_graphics::CGColor;
+use objc2_core_graphics::{CGColor, CGPath};
 use objc2_foundation::{
     NSAttributedString, NSDictionary, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize,
     NSString,
 };
 use objc2_quartz_core::{CALayer, CATransaction};
 use serde_json::{Value, json};
-use std::{cell::Cell, path::Path, rc::Rc, time::Instant};
+use std::{
+    cell::Cell,
+    path::Path,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 struct ActionIvars {
     commands: CommandSink,
@@ -169,6 +174,7 @@ struct Renderer {
     reduce_motion: bool,
     animation: Animation,
     layout: Layout,
+    shadow_size: Option<CGSize>,
 }
 
 impl Renderer {
@@ -328,6 +334,7 @@ impl Renderer {
             reduce_motion: Self::read_reduce_motion(),
             animation,
             layout: initial_layout,
+            shadow_size: None,
         };
         result.surface.setAlphaValue(0.0);
         result.update_labels();
@@ -383,9 +390,12 @@ impl Renderer {
         if self.timer_text == text {
             return;
         }
+        let needs_layout = timer_width_changed(&self.timer_text, text);
         self.timer_text = text.into();
         self.timer_label.setStringValue(&NSString::from_str(text));
-        self.relayout();
+        if needs_layout {
+            self.relayout();
+        }
     }
     fn set_notice_tone(&mut self, tone: NoticeTone) {
         if self.notice_tone == tone {
@@ -423,6 +433,23 @@ impl Renderer {
         });
         let l = &self.layout;
         self.surface.setFrame(rect(l.surface));
+        let size = CGSize::new(l.surface.width, l.surface.height);
+        if self.shadow_size != Some(size)
+            && let Some(layer) = self.surface.layer()
+        {
+            let radius = layer.cornerRadius();
+            // SAFETY: The null transform requests the untransformed local bounds.
+            let path = unsafe {
+                CGPath::with_rounded_rect(
+                    CGRect::new(CGPoint::ZERO, size),
+                    radius,
+                    radius,
+                    std::ptr::null(),
+                )
+            };
+            layer.setShadowPath(Some(&path));
+            self.shadow_size = Some(size);
+        }
         self.cancel_button.setHidden(!l.cancel_visible);
         self.finish_button.setHidden(!l.finish_visible);
         self.recording_label.setHidden(!l.recording_label_visible);
@@ -476,7 +503,7 @@ impl Renderer {
         }
     }
     fn preferred_height(&self, text: &str, width: f64) -> f64 {
-        let visible = NSString::from_str(&visible_text(text));
+        let visible = NSString::from_str(text);
         let font = self.streaming_label.font().expect("streaming font");
         // SAFETY: The attributes use the system font under its documented key.
         let attributes =
@@ -496,33 +523,30 @@ impl Renderer {
         }
         let previous_scroll_x = self.streaming_scroll.contentView().bounds().origin.x;
         let was_expanded = self.is_expanded();
-        self.streaming_text = text.into();
-        let visible = visible_text(text);
-        self.streaming_label
-            .setString(&NSString::from_str(&visible));
+        text.clone_into(&mut self.streaming_text);
+        self.streaming_label.setString(&NSString::from_str(text));
         if was_expanded != self.is_expanded() {
             self.relayout();
         }
         self.pin_text_document_width();
         self.streaming_label
-            .scrollRangeToVisible(NSRange::new(visible.encode_utf16().count(), 0));
+            .scrollRangeToVisible(NSRange::new(text.encode_utf16().count(), 0));
         self.preserve_horizontal_scroll(previous_scroll_x);
     }
     fn set_container(&mut self, width: f64, height: f64, expanded: bool) {
-        if self.width != width || self.height != height {
+        let size_changed = self.width != width || self.height != height;
+        if size_changed {
             self.width = width;
             self.height = height;
             self.view
                 .setFrame(rect(Frame::new(0.0, 0.0, width, height)));
-            self.relayout();
         }
-        if self.expanded != expanded {
+        if size_changed || self.expanded != expanded {
             self.expanded = expanded;
             self.relayout();
         }
     }
     fn waveform_tick(&mut self, level: f64, elapsed: f64, scale: f64) {
-        let _transaction = NoLayerActions::begin();
         self.animation.waveform(
             level,
             elapsed,
@@ -530,6 +554,16 @@ impl Renderer {
             scale,
             self.reduce_motion,
         );
+        if self
+            .layout
+            .bars
+            .iter()
+            .zip(&self.animation.heights)
+            .all(|(frame, height)| frame.height == *height)
+        {
+            return;
+        }
+        let _transaction = NoLayerActions::begin();
         let row_center = if self.is_expanded() {
             self.layout.surface.height - 18.0
         } else {
@@ -788,6 +822,7 @@ impl Capsule {
         self.connection_notice = None;
         self.recording_started = None;
         self.last_timer_second = 0;
+        self.progress_active = false;
         self.state = State::Hidden;
         self.renderer.set_timer("");
         self.renderer.set_notice_tone(NoticeTone::Default);
@@ -898,12 +933,17 @@ impl Capsule {
             && self.connection_notice.is_none()
             && self.failure_deadline.is_none()
         {
-            self.resize(!hint.trim().is_empty(), hint);
-            self.renderer.set_text(hint);
+            let visible = visible_text(hint);
+            self.resize(!hint.trim().is_empty(), &visible);
+            self.renderer.set_text(&visible);
         }
     }
     pub fn update_streaming_text(&mut self, text: &str) {
-        self.latest_transcript = text.into();
+        let appended =
+            !self.latest_transcript.is_empty() && text.starts_with(&self.latest_transcript);
+        if self.latest_transcript != text {
+            text.clone_into(&mut self.latest_transcript);
+        }
         if self.connection_notice.is_some()
             || self.failure_deadline.is_some()
             || self.state == State::Hidden
@@ -915,8 +955,9 @@ impl Capsule {
             self.update_prompt_hint(&hint);
             return;
         }
-        self.resize(!text.trim().is_empty(), text);
-        self.renderer.set_text(text);
+        let visible = visible_text(text);
+        self.resize_text(!text.trim().is_empty(), &visible, appended);
+        self.renderer.set_text(&visible);
     }
     pub fn show_failure(&mut self, message: &str) {
         if self.connection_notice.is_some() {
@@ -931,10 +972,11 @@ impl Capsule {
         self.state = State::ConnectionError;
         self.renderer.set_notice_tone(NoticeTone::Danger);
         self.renderer.connection_title = translation(&self.renderer.language, "failure").into();
-        self.resize(!message.trim().is_empty(), message);
+        let visible = visible_text(message);
+        self.resize(!message.trim().is_empty(), &visible);
         self.renderer.set_state(State::ConnectionError);
         self.renderer.update_labels();
-        self.renderer.set_text(message);
+        self.renderer.set_text(&visible);
         self.renderer.relayout();
         self.panel.setIgnoresMouseEvents(true);
         self.panel.setMovableByWindowBackground(false);
@@ -956,10 +998,11 @@ impl Capsule {
         self.renderer.set_notice_tone(NoticeTone::Warning);
         self.renderer.connection_title =
             translation(&self.renderer.language, "polish_warning").into();
-        self.resize(!message.trim().is_empty(), message);
+        let visible = visible_text(message);
+        self.resize(!message.trim().is_empty(), &visible);
         self.renderer.set_state(State::ConnectionError);
         self.renderer.update_labels();
-        self.renderer.set_text(message);
+        self.renderer.set_text(&visible);
         self.renderer.relayout();
         self.panel.setIgnoresMouseEvents(true);
         self.panel.setMovableByWindowBackground(false);
@@ -1005,14 +1048,19 @@ impl Capsule {
     fn present_connection(&mut self, status: &Value) {
         let (title, detail) = connection_text(status, &self.renderer.language);
         self.renderer.connection_title = title;
-        self.resize(true, &detail);
+        let visible = visible_text(&detail);
+        self.resize(true, &visible);
         self.renderer.set_state(State::ConnectionError);
         self.renderer.update_labels();
-        self.renderer.set_text(&detail);
+        self.renderer.set_text(&visible);
         self.renderer.relayout();
         self.panel.setIgnoresMouseEvents(false);
     }
     fn resize(&mut self, expanded: bool, text: &str) {
+        self.resize_text(expanded, text, false);
+    }
+
+    fn resize_text(&mut self, expanded: bool, text: &str, appended: bool) {
         let width = if !expanded {
             COMPACT_WIDTH
         } else if self.state == State::Recording
@@ -1023,10 +1071,17 @@ impl Capsule {
         } else {
             NOTICE_WIDTH
         };
-        let height = if expanded {
-            self.renderer.preferred_height(text, width)
-        } else {
+        let height = if !expanded {
             COMPACT_HEIGHT
+        } else if self.renderer.expanded
+            && self.renderer.width == width
+            && (self.renderer.streaming_text == text
+                || self.renderer.height == MAX_HEIGHT && appended)
+        {
+            // An unchanged document or an append to a clamped document keeps its height.
+            self.renderer.height
+        } else {
+            self.renderer.preferred_height(text, width)
         };
         let frame = self.panel.frame();
         let center = frame.origin.x + frame.size.width / 2.0;
@@ -1064,8 +1119,7 @@ impl Capsule {
         }
         self.renderer.set_container(width, height, expanded);
     }
-    /// Call from the host's common-run-loop timer at 60 Hz. Idle/hidden calls do
-    /// no rendering work; deadlines share this timer and never spawn threads.
+    /// Advance animation and expire notices on the host's main-thread timer.
     pub fn tick(&mut self) {
         let now = Instant::now();
         if self.pending_cancel.replace(false) {
@@ -1106,13 +1160,17 @@ impl Capsule {
             self.progress_active = self.renderer.progress_tick(elapsed);
         }
     }
-    pub fn needs_tick(&self) -> bool {
-        self.state == State::Recording
-            || self.progress_active
-            || self.connection_notice.is_some()
-            || self.hide_deadline.is_some()
-            || self.failure_deadline.is_some()
-            || self.pending_cancel.get()
+    pub fn next_tick_delay(&self, now: Instant) -> Option<Duration> {
+        let animating = self.connection_notice.is_none()
+            && self.failure_deadline.is_none()
+            && (self.state == State::Recording
+                || self.state == State::Processing && self.progress_active);
+        next_tick_delay(
+            now,
+            self.pending_cancel.get(),
+            animating,
+            [self.failure_deadline, self.hide_deadline],
+        )
     }
     pub fn is_visible(&self) -> bool {
         self.panel.isVisible()
@@ -1356,8 +1414,10 @@ impl Capsule {
                 "processing label clipped"
             );
         }
-        self.renderer
-            .set_text(&format!("{}LATEST END", "长文本😀 English\n".repeat(600)));
+        self.renderer.set_text(&visible_text(&format!(
+            "{}LATEST END",
+            "长文本😀 English\n".repeat(600)
+        )));
         let clip = self.renderer.streaming_scroll.contentView().bounds();
         let document = self.renderer.streaming_label.frame();
         anyhow::ensure!(
@@ -1470,7 +1530,9 @@ impl Capsule {
         self.pending_cancel.set(true);
         self.close();
         anyhow::ensure!(
-            !self.panel.isVisible() && !self.needs_tick() && self.current_state() == "hidden",
+            !self.panel.isVisible()
+                && self.next_tick_delay(Instant::now()).is_none()
+                && self.current_state() == "hidden",
             "host teardown left a failure panel or timer active"
         );
         let output = Value::Object(metadata);
@@ -1539,6 +1601,27 @@ impl Drop for Capsule {
         self.panel.orderOut(None);
         self.panel.setContentView(None);
     }
+}
+
+fn next_tick_delay(
+    now: Instant,
+    pending_cancel: bool,
+    animating: bool,
+    deadlines: [Option<Instant>; 2],
+) -> Option<Duration> {
+    if pending_cancel {
+        return Some(Duration::ZERO);
+    }
+    deadlines
+        .into_iter()
+        .flatten()
+        .map(|deadline| deadline.saturating_duration_since(now))
+        .chain(animating.then(|| Duration::from_secs_f64(1. / 60.)))
+        .min()
+}
+
+fn timer_width_changed(previous: &str, next: &str) -> bool {
+    previous.len() != next.len()
 }
 
 fn connection_text(status: &Value, language: &str) -> (String, String) {
@@ -1625,6 +1708,51 @@ fn local_prompt_hint(text: &str, language: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn static_notices_wake_at_the_deadline() {
+        let now = Instant::now();
+        let delay = Duration::from_millis(1234);
+        assert_eq!(
+            next_tick_delay(now, false, false, [Some(now + delay), None]),
+            Some(delay)
+        );
+        assert_eq!(
+            next_tick_delay(now, false, false, [None, Some(now + delay)]),
+            Some(delay)
+        );
+        assert_eq!(
+            next_tick_delay(now + delay, false, false, [Some(now), None]),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(next_tick_delay(now, false, false, [None; 2]), None);
+        assert_eq!(
+            next_tick_delay(now, true, false, [None; 2]),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            next_tick_delay(now, false, true, [None; 2]),
+            Some(Duration::from_secs_f64(1. / 60.))
+        );
+    }
+
+    #[test]
+    fn timer_layout_only_changes_when_digit_count_changes() {
+        assert!(timer_width_changed("", &format_elapsed(1)));
+        assert!(!timer_width_changed(
+            &format_elapsed(58),
+            &format_elapsed(59)
+        ));
+        assert!(!timer_width_changed(
+            &format_elapsed(59),
+            &format_elapsed(60)
+        ));
+        assert!(timer_width_changed(
+            &format_elapsed(599),
+            &format_elapsed(600)
+        ));
+        assert!(timer_width_changed(&format_elapsed(600), ""));
+    }
+
     #[test]
     fn notices_include_retry_and_localized_recovery_without_network() {
         let (title, detail) = connection_text(

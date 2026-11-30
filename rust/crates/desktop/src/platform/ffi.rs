@@ -56,6 +56,11 @@ impl Owned {
     pub unsafe fn from_create(value: Ref) -> Option<Self> {
         NonNull::new(value.cast_mut()).map(Self)
     }
+    pub unsafe fn retain(value: Ref) -> Option<Self> {
+        let owned = unsafe { Self::from_create(value) }?;
+        unsafe { CFRetain(value) };
+        Some(owned)
+    }
     pub fn as_ptr(&self) -> Ref {
         self.0.as_ptr()
     }
@@ -82,10 +87,13 @@ unsafe extern "C" {
     pub fn CFHash(value: Ref) -> usize;
     pub fn CFStringGetTypeID() -> usize;
     pub fn CFNumberGetTypeID() -> usize;
+    pub fn CFNullGetTypeID() -> usize;
+    pub fn CFStringGetCharacters(value: Ref, range: Range, buffer: *mut u16);
     pub fn CFBooleanGetTypeID() -> usize;
     pub fn CFStringGetLength(value: Ref) -> isize;
     pub fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
     pub fn CFStringGetCString(value: Ref, buffer: *mut c_char, size: isize, encoding: u32) -> bool;
+    pub fn CFArrayCreate(allocator: Ref, values: *const Ref, count: isize, callbacks: Ref) -> Ref;
     pub fn CFArrayGetCount(array: Ref) -> isize;
     pub fn CFArrayGetValueAtIndex(array: Ref, idx: isize) -> Ref;
     pub fn CFNumberGetValue(number: Ref, the_type: isize, value_ptr: MutRef) -> bool;
@@ -116,6 +124,8 @@ unsafe extern "C" {
     pub fn CFRunLoopRemoveSource(run_loop: Ref, source: Ref, mode: Ref);
     pub fn CFRunLoopRun();
     pub fn CFRunLoopStop(run_loop: Ref);
+    pub fn CFRunLoopPerformBlock(run_loop: Ref, mode: Ref, block: &block2::Block<dyn Fn()>);
+    pub fn CFRunLoopWakeUp(run_loop: Ref);
     pub static kCFRunLoopCommonModes: Ref;
 }
 
@@ -126,8 +136,23 @@ unsafe extern "C" {
     pub fn AXIsProcessTrustedWithOptions(options: Ref) -> bool;
     pub fn AXUIElementCreateSystemWide() -> Ref;
     pub fn AXUIElementCopyAttributeValue(element: Ref, name: Ref, out: *mut Ref) -> i32;
+    pub fn AXUIElementCopyMultipleAttributeValues(
+        element: Ref,
+        names: Ref,
+        options: u32,
+        out: *mut Ref,
+    ) -> i32;
+    pub fn AXUIElementCopyParameterizedAttributeValue(
+        element: Ref,
+        name: Ref,
+        parameter: Ref,
+        out: *mut Ref,
+    ) -> i32;
+    pub fn AXUIElementIsAttributeSettable(element: Ref, name: Ref, settable: *mut bool) -> i32;
     pub fn AXUIElementGetPid(element: Ref, pid: *mut i32) -> i32;
     pub fn AXUIElementSetMessagingTimeout(element: Ref, seconds: f32) -> i32;
+    pub fn AXValueGetTypeID() -> usize;
+    pub fn AXValueCreate(kind: u32, value: Ref) -> Ref;
     pub fn AXValueGetType(value: Ref) -> u32;
     pub fn AXValueGetValue(value: Ref, kind: u32, out: MutRef) -> bool;
     pub fn CGEventTapCreate(
@@ -230,6 +255,7 @@ pub fn cf_string(value: Ref) -> Option<String> {
             return None;
         }
         let end = bytes.iter().position(|v| *v == 0).unwrap_or(bytes.len());
-        String::from_utf8(bytes[..end].to_vec()).ok()
+        bytes.truncate(end);
+        String::from_utf8(bytes).ok()
     }
 }

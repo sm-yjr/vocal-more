@@ -3,10 +3,10 @@
 use super::{
     Control, MicState, Settings, calibration,
     components::{
-        Tone, badge, banner, brand_mark, bytes, card, disclosure_header, format_db_from_linear,
-        keycap, literal_markdown, localized_mode, localized_status, money, number,
-        readable_timestamp, readout, row_divider, section_heading, status_dot, summary_strip,
-        titled_card,
+        PAGE_SIZE, Tone, badge, banner, brand_mark, bytes, card, disclosure_header,
+        format_db_from_linear, keycap, literal_markdown, localized_mode, localized_status, money,
+        number, readable_timestamp, readout, row_divider, section_heading, status_dot,
+        summary_strip, titled_card,
     },
     schema::{self, Kind, Tab, get},
     shortcut,
@@ -158,6 +158,167 @@ pub(super) fn note(text: impl Into<SharedString>, cx: &App) -> Div {
         .whitespace_normal()
         .text_color(cx.theme().muted_foreground)
         .child(text.into())
+}
+
+#[derive(Default)]
+pub(super) struct HistoryCache {
+    pub query: String,
+    indices: Vec<usize>,
+    billing: [f64; 3],
+    estimated: bool,
+}
+
+impl HistoryCache {
+    pub fn update_billing(&mut self, recordings: &[Value]) {
+        self.billing = [0.; 3];
+        self.estimated = false;
+        for record in recordings {
+            let billing = &record["billing"];
+            for (total, key) in
+                self.billing
+                    .iter_mut()
+                    .zip(["total_cost_cny", "asr_cost_cny", "polish_cost_cny"])
+            {
+                *total += number(&billing[key]);
+            }
+            self.estimated |= billing["estimated"] == true;
+        }
+    }
+
+    pub fn update_indices(&mut self, recordings: &[Value], filter: &str, focus: Option<&str>) {
+        self.indices.clear();
+        self.indices
+            .extend(recordings.iter().enumerate().filter_map(|(index, record)| {
+                let matches_filter = match filter {
+                    "failed" => record["status"] == "failed",
+                    "meeting" => record["mode"] == "meeting" || record["meeting"].is_object(),
+                    _ => true,
+                };
+                (matches_filter && history_matches(record, &self.query)).then_some(index)
+            }));
+        if let Some(focus) = focus
+            && let Some(position) = self
+                .indices
+                .iter()
+                .position(|&index| recordings[index]["id"] == focus)
+        {
+            self.indices[..=position].rotate_right(1);
+        }
+    }
+}
+
+fn history_matches(record: &Value, query: &str) -> bool {
+    fn contains(value: &Value, query: &str) -> bool {
+        match value {
+            Value::String(text) => text.to_lowercase().contains(query),
+            Value::Array(items) => items.iter().any(|item| contains(item, query)),
+            Value::Object(fields) => fields.values().any(|value| contains(value, query)),
+            _ => false,
+        }
+    }
+    query.is_empty()
+        || [
+            "transcript",
+            "raw_text",
+            "error",
+            "timestamp",
+            "created_at",
+            "asr_model",
+            "mode",
+            "status",
+            "id",
+            "meeting",
+        ]
+        .iter()
+        .any(|field| contains(&record[*field], query))
+}
+
+pub(super) struct MicMeterView {
+    rms: f64,
+    ceiling: f64,
+    english: bool,
+    id: &'static str,
+    phase: Option<calibration::Phase>,
+}
+
+impl MicMeterView {
+    pub fn new(id: &'static str) -> Self {
+        Self {
+            rms: 0.,
+            ceiling: -6.,
+            english: false,
+            id,
+            phase: None,
+        }
+    }
+
+    pub fn set_rms(&mut self, rms: f64, cx: &mut Context<Self>) {
+        if self.rms != rms {
+            self.rms = rms;
+            cx.notify();
+        }
+    }
+
+    pub fn configure(
+        &mut self,
+        ceiling: f64,
+        english: bool,
+        phase: Option<calibration::Phase>,
+        cx: &mut Context<Self>,
+    ) {
+        if (self.ceiling, self.english, self.phase) != (ceiling, english, phase) {
+            self.ceiling = ceiling;
+            self.english = english;
+            self.phase = phase;
+            cx.notify();
+        }
+    }
+}
+
+impl Render for MicMeterView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (zh, en) = match self.phase {
+            Some(calibration::Phase::Quiet) => (
+                "步骤 1/2：请保持房间安静（3 秒）",
+                "Step 1/2: Stay quiet (3 seconds)",
+            ),
+            Some(calibration::Phase::Whisper) => (
+                "步骤 2/2：请轻声朗读参考句（4.5 秒）",
+                "Step 2/2: Whisper the phrase (4.5 seconds)",
+            ),
+            None => ("正在试音，请轻声说一句话…", "Listening — whisper a phrase…"),
+        };
+        let heading = if self.phase.is_some() {
+            div().text_sm().font_weight(FontWeight::SEMIBOLD)
+        } else {
+            div().text_xs().font_weight(FontWeight::MEDIUM)
+        };
+        v_flex()
+            .w_full()
+            .gap_2p5()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(heading.child(if self.english { en } else { zh }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{:.1} dBFS", calibration::dbfs(self.rms))),
+                    ),
+            )
+            .child(
+                Progress::new(self.id)
+                    .accessibility_label(if self.english {
+                        "Microphone level"
+                    } else {
+                        "麦克风电平"
+                    })
+                    .value(calibration::waveform(self.rms, self.ceiling) * 100.),
+            )
+    }
 }
 
 impl Settings {
@@ -453,7 +614,7 @@ impl Settings {
     // -------------------------------------------------------------------------
     // Voice engine and runtime readiness
     // -------------------------------------------------------------------------
-    fn engine_page(&self, cx: &mut Context<Self>) -> Div {
+    fn engine_page(&self, attention: usize, cx: &mut Context<Self>) -> Div {
         let input = &self.snapshot["audio_input_status"];
         let native = self.native_backend_label(&input["native_backend"]);
         let hero = card(cx).child(
@@ -473,11 +634,10 @@ impl Settings {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(self.text("Vocal More 语音引擎", "Vocal More Engine")),
                         )
-                        .child(
-                            div()
-                                .id("readiness-summary")
-                                .child(note(format!("{} · {native}", self.engine_state()), cx)),
-                        ),
+                        .child(div().id("readiness-summary").child(note(
+                            format!("{} · {native}", self.engine_state(attention)),
+                            cx,
+                        ))),
                 )
                 .child(
                     Button::new("home-refresh-env")
@@ -1085,21 +1245,8 @@ impl Settings {
     fn history_page(&self, cx: &mut Context<Self>) -> Div {
         let storage = &self.snapshot["recording_storage"];
         let recordings = self.array("recordings");
-        let (total, asr, polish) =
-            recordings
-                .iter()
-                .fold((0., 0., 0.), |(total, asr, polish), record| {
-                    (
-                        total + number(&record["billing"]["total_cost_cny"]),
-                        asr + number(&record["billing"]["asr_cost_cny"]),
-                        polish + number(&record["billing"]["polish_cost_cny"]),
-                    )
-                });
-
-        let total_label = if recordings
-            .iter()
-            .any(|record| record["billing"]["estimated"] == true)
-        {
+        let [total, asr, polish] = self.history.billing;
+        let total_label = if self.history.estimated {
             self.text("累计费用（含估算）", "Total cost incl. estimates")
         } else {
             self.text("累计费用", "Total cost")
@@ -1135,8 +1282,12 @@ impl Settings {
                         .label(self.text(zh, en))
                         .selected(self.history_filter == filter_id)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.history_filter = filter_id;
-                            cx.notify();
+                            if this.history_filter != filter_id {
+                                this.history_filter = filter_id;
+                                this.history_limit = PAGE_SIZE;
+                                this.refresh_history(false);
+                                cx.notify();
+                            }
                         }))
                     }),
                 ),
@@ -1248,12 +1399,10 @@ impl Settings {
             );
         }
 
-        let query = self.filter.read(cx).value().to_lowercase();
-        let mut ordered = recordings.iter().enumerate().collect::<Vec<_>>();
-        ordered.sort_by_key(|(_, record)| self.focus_recording.as_deref() != record["id"].as_str());
-
-        let mut shown = 0usize;
-        for (index, record) in ordered {
+        let mut shown = 0;
+        let mut has_more = false;
+        for &index in &self.history.indices {
+            let record = &recordings[index];
             let id = record["id"].as_str().unwrap_or_default().to_owned();
             if self
                 .pending_deletion
@@ -1262,22 +1411,13 @@ impl Settings {
             {
                 continue;
             }
-            let status = record["status"].as_str().unwrap_or("pending");
-            let mode = record["mode"].as_str().unwrap_or_default();
-            if self.history_filter == "failed" && status != "failed" {
-                continue;
-            }
-            if self.history_filter == "meeting"
-                && mode != "meeting"
-                && !record["meeting"].is_object()
-            {
-                continue;
-            }
-            if !query.is_empty() && !record.to_string().to_lowercase().contains(&query) {
-                continue;
+            if shown == self.history_limit {
+                has_more = true;
+                break;
             }
             shown += 1;
-
+            let status = record["status"].as_str().unwrap_or("pending");
+            let mode = record["mode"].as_str().unwrap_or_default();
             let duration = record
                 .get("duration_seconds")
                 .or(record.get("duration"))
@@ -1348,7 +1488,6 @@ impl Settings {
                             "playRecording"
                         };
                         this.action(act, json!({"id": play_id}), cx);
-                        cx.notify();
                     })),
                 )
                 .child(
@@ -1372,7 +1511,6 @@ impl Settings {
                         .disabled(no_text)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.action("copyTranscript", json!({"id": copy_id}), cx);
-                            cx.notify();
                         })),
                 )
                 .child({
@@ -1385,7 +1523,6 @@ impl Settings {
                         .disabled(retrying)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.action("retryTranscription", json!({"id": retry_id}), cx);
-                            cx.notify();
                         }));
                     if status == "failed" {
                         btn.primary()
@@ -1447,10 +1584,10 @@ impl Settings {
                 .as_str()
                 .filter(|text| !text.is_empty())
             {
-                item = item.child(
-                    TextView::markdown(("transcript", index), literal_markdown(transcript))
-                        .selectable(true),
-                );
+                item = item.child(gpui_kit::base::SelectableText::new(
+                    ("transcript", index),
+                    transcript.to_owned(),
+                ));
             }
             if let Some(error) = record["error"].as_str().filter(|text| !text.is_empty()) {
                 item = item.child(banner(error.to_owned(), Tone::Danger, cx));
@@ -1501,6 +1638,16 @@ impl Settings {
             page = page.child(item);
         }
 
+        if has_more {
+            page = page.child(
+                Button::new("history-load-more")
+                    .label(self.text("加载更多", "Load more"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.history_limit += PAGE_SIZE;
+                        cx.notify();
+                    })),
+            );
+        }
         if shown == 0 {
             page = page.child(
                 card(cx).items_center().py_8().child(
@@ -1847,14 +1994,8 @@ impl Settings {
                     }
                     if !input.is_null() {
                         diag = diag.child(
-                            TextView::markdown(
-                                "audio-diagnostics",
-                                format!(
-                                    "```json\n{}\n```",
-                                    serde_json::to_string_pretty(input).unwrap_or_default()
-                                ),
-                            )
-                            .selectable(true),
+                            TextView::markdown("audio-diagnostics", this.audio_diagnostics.clone())
+                                .selectable(true),
                         );
                     }
                     diag
@@ -1920,43 +2061,16 @@ impl Settings {
             .border_color(cx.theme().border);
 
         if matches!(self.mic, MicState::Starting | MicState::Recording) {
-            let level = calibration::waveform(
-                self.mic_level,
-                get(self.config(), "audio.waveform_ceiling_dbfs")
-                    .as_f64()
-                    .unwrap_or(-6.),
-            ) * 100.;
-            test = test
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(
-                            self.text("正在试音，请轻声说一句话…", "Listening — whisper a phrase…"),
-                        ))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!("{:.1} dBFS", calibration::dbfs(self.mic_level))),
-                        ),
-                )
-                .child(
-                    Progress::new("mic-level")
-                        .accessibility_label(self.text("麦克风电平", "Microphone level"))
-                        .value(level),
-                )
-                .child(
-                    Button::new("stop-mic-test")
-                        .small()
-                        .danger()
-                        .label(self.text("停止试音", "Stop"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.stop_mic();
-                            cx.notify();
-                        })),
-                );
+            test = test.child(self.mic_meter.clone()).child(
+                Button::new("stop-mic-test")
+                    .small()
+                    .danger()
+                    .label(self.text("停止试音", "Stop"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.stop_mic();
+                        cx.notify();
+                    })),
+            );
         } else {
             if let Some(error) = &self.mic_error {
                 test = test.child(banner(error.clone(), Tone::Danger, cx));
@@ -2535,7 +2649,6 @@ impl Settings {
                                         active.push(json!("fn"));
                                     }
                                     this.action("setActiveHotkeys", json!({"hotkeys": active}), cx);
-                                    cx.notify();
                                 })),
                         )
                         .child(keycap("Fn", cx)),
@@ -2720,7 +2833,6 @@ impl Settings {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.model_checking = true;
                             this.action("checkDashScopeModels", json!({}), cx);
-                            cx.notify();
                         })),
                 ),
             );
@@ -2886,8 +2998,7 @@ impl Settings {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.rerun_confirm = false;
                             this.onboarding_step = 0;
-                            this.set_config("ui.onboarding_completed", json!(false), window, cx);
-                            this.set_config("ui.onboarding_skipped", json!(false), window, cx);
+                            this.apply_form_patch(json!({"ui":{"onboarding_completed":false,"onboarding_skipped":false}}), window, cx);
                         })),
                 )
                 .child(
@@ -3018,7 +3129,7 @@ impl Settings {
             cx,
         );
 
-        let position = crate::theme::UiPreferences::from_config(self.config()).capsule_position;
+        let position = self.preferences.capsule_position;
         let preview = h_flex()
             .w_full()
             .h(px(109.))
@@ -3180,7 +3291,6 @@ impl Settings {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.model_checking = true;
                                 this.action("checkDashScopeModels", json!({}), cx);
-                                cx.notify();
                             })),
                     )
                     .child(
@@ -3379,8 +3489,11 @@ impl Settings {
                 .label(self.text("完成设置", "Finish setup"))
                 .disabled(!can_finish)
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.set_config("ui.onboarding_completed", json!(true), window, cx);
-                    this.set_config("ui.onboarding_skipped", json!(false), window, cx);
+                    this.apply_form_patch(
+                        json!({"ui":{"onboarding_completed":true,"onboarding_skipped":false}}),
+                        window,
+                        cx,
+                    );
                 })),
         );
 
@@ -3427,8 +3540,7 @@ impl Settings {
                             .label(self.text("稍后设置", "Set up later"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.stop_mic();
-                                this.set_config("ui.onboarding_completed", json!(true), window, cx);
-                                this.set_config("ui.onboarding_skipped", json!(true), window, cx);
+                                this.apply_form_patch(json!({"ui":{"onboarding_completed":true,"onboarding_skipped":true}}), window, cx);
                             })),
                     )
                     .child(nav_buttons),
@@ -3454,42 +3566,8 @@ impl Settings {
         .overflow_y_scroll()
         .shadow_lg();
 
-        if let Some(phase) = self.calibration.phase {
-            contents = contents
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
-                            match phase {
-                                calibration::Phase::Quiet => self.text(
-                                    "步骤 1/2：请保持房间安静（3 秒）",
-                                    "Step 1/2: Stay quiet (3 seconds)",
-                                ),
-                                calibration::Phase::Whisper => self.text(
-                                    "步骤 2/2：请轻声朗读参考句（4.5 秒）",
-                                    "Step 2/2: Whisper the phrase (4.5 seconds)",
-                                ),
-                            },
-                        ))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!("{:.1} dBFS", calibration::dbfs(self.mic_level))),
-                        ),
-                )
-                .child(
-                    Progress::new("calibration-level").value(
-                        calibration::waveform(
-                            self.mic_level,
-                            get(self.config(), "audio.waveform_ceiling_dbfs")
-                                .as_f64()
-                                .unwrap_or(-6.),
-                        ) * 100.,
-                    ),
-                );
+        if self.calibration.phase.is_some() {
+            contents = contents.child(self.calibration_meter.clone());
         } else if let Some(result) = &self.calibration.result {
             match result {
                 Ok(result) => {
@@ -3549,12 +3627,13 @@ impl Settings {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if let Some(Ok(result)) = &this.calibration.result {
                                     let changes = calibration::changes(result, this.config());
+                                    let mut patch = json!({});
                                     for (key, value) in changes {
-                                        this.set_config(key, value, window, cx);
+                                        super::schema::put(&mut patch, key, value);
                                     }
+                                    this.apply_form_patch(patch, window, cx);
                                 }
                                 this.close_calibration();
-                                this.sync_controls(window, cx, true);
                                 cx.notify();
                             })),
                     );
@@ -3620,6 +3699,9 @@ impl Settings {
     }
 
     pub(super) fn matches_settings(&self, tab: Tab, query: &str) -> bool {
+        if query.trim().is_empty() {
+            return true;
+        }
         let en = self.english();
         let keywords = match tab {
             Tab::Engine => self.text(
@@ -3656,14 +3738,11 @@ impl Settings {
     }
 
     fn active_icon(&self, size: f32) -> impl IntoElement {
-        app_icon(
-            crate::theme::UiPreferences::from_config(self.config()).app_icon,
-            size,
-        )
+        app_icon(self.preferences.app_icon, size)
     }
 
-    fn engine_state(&self) -> &'static str {
-        if self.attention_count() > 0 {
+    fn engine_state(&self, attention: usize) -> &'static str {
+        if attention > 0 {
             self.text("需要处理", "Needs Attention")
         } else if matches!(
             self.snapshot["audio_input_status"]["processing_mode"].as_str(),
@@ -3675,7 +3754,7 @@ impl Settings {
         }
     }
 
-    fn sidebar_item(&self, tab: Tab, cx: &mut Context<Self>) -> Button {
+    fn sidebar_item(&self, tab: Tab, attention: usize, cx: &mut Context<Self>) -> Button {
         let title = tab.title(self.english());
         let active = self.tab == tab;
         let featured = tab == Tab::Engine;
@@ -3749,9 +3828,11 @@ impl Settings {
                                     })
                                     .child(title),
                             )
-                            .when(featured, |copy| copy.child(note(self.engine_state(), cx))),
+                            .when(featured, |copy| {
+                                copy.child(note(self.engine_state(attention), cx))
+                            }),
                     )
-                    .when(featured && self.attention_count() > 0, |row| {
+                    .when(featured && attention > 0, |row| {
                         row.child(status_dot(Tone::Warning, cx))
                     })
                     .when(pending > 0, |row| {
@@ -3760,7 +3841,7 @@ impl Settings {
             )
     }
 
-    fn settings_sidebar(&self, cx: &mut Context<Self>) -> Div {
+    fn settings_sidebar(&self, attention: usize, cx: &mut Context<Self>) -> Div {
         let query = self.sidebar_search.read(cx).value().to_string();
         let mut sidebar = v_flex()
             .id("settings-sidebar")
@@ -3768,15 +3849,11 @@ impl Settings {
             .w(px(if self.narrow { 184. } else { 259. }))
             .h_full()
             .flex_shrink_0()
-            .bg(
-                if crate::theme::UiPreferences::from_config(self.config()).interface_material
-                    == "glass"
-                {
-                    cx.theme().sidebar.opacity(0.84)
-                } else {
-                    cx.theme().sidebar
-                },
-            )
+            .bg(if self.preferences.interface_material == "glass" {
+                cx.theme().sidebar.opacity(0.84)
+            } else {
+                cx.theme().sidebar
+            })
             .border_r_1()
             .border_color(cx.theme().sidebar_border)
             .pt(px(44.))
@@ -3802,7 +3879,7 @@ impl Settings {
                 .iter()
                 .filter(|&&tab| self.matches_settings(tab, &query))
             {
-                items = items.child(self.sidebar_item(tab, cx));
+                items = items.child(self.sidebar_item(tab, attention, cx));
                 has_items = true;
             }
             if has_items {
@@ -3855,8 +3932,7 @@ impl Settings {
     }
 
     fn settings_header(&self, cx: &mut Context<Self>) -> Div {
-        let glass =
-            crate::theme::UiPreferences::from_config(self.config()).interface_material == "glass";
+        let glass = self.preferences.interface_material == "glass";
         let surface = cx.theme().popover;
         let pill = || {
             h_flex()
@@ -3951,8 +4027,7 @@ impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.recover_rejected_action(window, cx);
         self.narrow = window.viewport_size().width < px(780.);
-        let glass =
-            crate::theme::UiPreferences::from_config(self.config()).interface_material == "glass";
+        let glass = self.preferences.interface_material == "glass";
         let mut root = h_flex()
             .relative()
             .size_full()
@@ -3974,8 +4049,9 @@ impl Render for Settings {
                     .child(self.onboarding(cx)),
             );
         } else {
+            let attention = self.attention_count();
             let page = match self.tab {
-                Tab::Engine => self.engine_page(cx),
+                Tab::Engine => self.engine_page(attention, cx),
                 Tab::General => self.general_page(cx),
                 Tab::Audio => self.audio_page(cx),
                 Tab::Appearance => self.appearance_page(cx),
@@ -3985,7 +4061,7 @@ impl Render for Settings {
                 Tab::Dictionary => self.dictionary_page(cx),
                 Tab::History => self.history_page(cx),
             };
-            root = root.child(self.settings_sidebar(cx)).child(
+            root = root.child(self.settings_sidebar(attention, cx)).child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
@@ -4043,5 +4119,59 @@ impl Render for Settings {
             root = root.child(self.calibration_sheet(cx));
         }
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HistoryCache, history_matches};
+    use serde_json::json;
+
+    #[test]
+    fn history_search_matches_text_metadata_and_nested_meeting_fields() {
+        let record = json!({
+            "transcript": "Café #notes",
+            "raw_text": "Original phrase",
+            "error": "TIMEOUT",
+            "timestamp": "2026-11-30",
+            "asr_model": "Fun-ASR",
+            "mode": "meeting",
+            "meeting": {"minutes": {"summary": "Roadmap"}, "segments": [{"text": "Next steps"}]},
+        });
+        for query in [
+            "café #notes",
+            "original",
+            "timeout",
+            "2026-11-30",
+            "fun-asr",
+            "meeting",
+            "roadmap",
+            "next steps",
+            "",
+        ] {
+            assert!(history_matches(&record, query), "missing match for {query}");
+        }
+        assert!(!history_matches(&record, "raw_text"));
+        assert!(!history_matches(&record, "unknown phrase"));
+    }
+
+    #[test]
+    fn history_billing_covers_all_recordings_independent_of_filters() {
+        let recordings = [
+            json!({"id":"one", "billing":{"total_cost_cny": 0.5, "asr_cost_cny":0.125, "polish_cost_cny":0.375}}),
+            json!({"id":"two", "status":"failed", "billing":{"total_cost_cny":0.25, "asr_cost_cny":0.25, "estimated":true}}),
+            json!({"id":"three"}),
+        ];
+        let mut cache = HistoryCache::default();
+        cache.update_billing(&recordings);
+        cache.update_indices(&recordings, "failed", None);
+        assert_eq!(cache.indices, [1]);
+        assert_eq!(cache.billing, [0.75, 0.375, 0.375]);
+        assert!(cache.estimated);
+        cache.update_indices(&recordings, "all", Some("three"));
+        assert_eq!(cache.indices, [2, 0, 1]);
+        cache.update_billing(&recordings[..1]);
+        assert_eq!(cache.billing, [0.5, 0.125, 0.375]);
+        assert!(!cache.estimated);
     }
 }

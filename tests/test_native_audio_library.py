@@ -68,7 +68,9 @@ def test_native_audio_library_builds_and_uses_accelerate_dsp(tmp_path):
     matrices = [signal[:, None], np.column_stack([signal, -signal]),
                 np.column_stack([signal, -signal, generator.normal(0, 0.5, 1280)]),
                 np.full((1280, 3), [0.1, -0.2, 0.3]), np.zeros((1280, 3)),
-                np.column_stack([np.zeros(1280), signal, -signal])]
+                np.column_stack([np.zeros(1280), signal, -signal]),
+                # A silent first channel must lose to a lone live channel.
+                np.column_stack([np.zeros(1280), signal])]
     matrices += [generator.normal(size=(257, channels)) for channels in (1, 2, 3)]
     for matrix in matrices:
         matrix = np.asarray(matrix, dtype=np.float32)
@@ -320,3 +322,23 @@ def test_native_audio_library_builds_and_uses_accelerate_dsp(tmp_path):
     assert "AVFoundation.framework" in dependencies
     assert "Accelerate.framework" in dependencies
     assert str(ROOT) not in dependencies
+
+
+@pytest.mark.skipif(platform.system() != "Darwin", reason="macOS native library")
+def test_audio_pipeline_scalar_parity_and_session_wake(tmp_path):
+    audio = ROOT / "native" / "audio"
+    probe = tmp_path / "native-audio-probe"
+    subprocess.run(
+        [
+            "xcrun", "--sdk", "macosx", "clang++", "-std=c++20", "-O3",
+            "-mmacosx-version-min=14.0", "-Wall", "-Wextra", "-Werror",
+            "-fobjc-arc", "-fblocks", "-I", str(audio / "include"),
+            "-framework", "Foundation", "-framework", "AVFoundation",
+            "-framework", "Accelerate", "-framework", "CoreAudio",
+            "-framework", "AudioToolbox",
+            str(audio / "tests" / "AudioPipelineProbe.mm"), "-o", str(probe),
+        ],
+        check=True,
+        timeout=60,
+    )
+    subprocess.run([str(probe)], check=True, timeout=10)

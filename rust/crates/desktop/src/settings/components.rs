@@ -380,15 +380,14 @@ pub fn money(amount: f64) -> String {
 
 /// Escape markdown punctuation so recording content remains literal selectable text.
 pub fn literal_markdown(text: &str) -> String {
-    text.chars()
-        .flat_map(|c| {
-            if "\\`*_{}[]<>()#+-.!|".contains(c) {
-                vec!['\\', c]
-            } else {
-                vec![c]
-            }
-        })
-        .collect()
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if "\\`*_{}[]<>()#+-.!|".contains(c) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
 }
 
 /// Format an ISO-8601 timestamp (`2026-10-06T16:31:06...`) into readable `2026-10-06 16:31`.
@@ -461,6 +460,18 @@ pub fn localized_learning_status(status: &str, english: bool) -> (&'static str, 
     }
 }
 
+pub fn localized_learning_term_type(term_type: &str, english: bool) -> Option<&'static str> {
+    match (term_type, english) {
+        ("proper_name", false) => Some("专有名词"),
+        ("proper_name", true) => Some("Proper name"),
+        ("technical_term", false) => Some("技术术语"),
+        ("technical_term", true) => Some("Technical term"),
+        ("abbreviation", false) => Some("固定缩写"),
+        ("abbreviation", true) => Some("Abbreviation"),
+        _ => None,
+    }
+}
+
 pub fn localized_learning_reason(code: &str, english: bool) -> Option<&'static str> {
     match (code, english) {
         ("awaiting_independent_correction", false) => {
@@ -469,12 +480,24 @@ pub fn localized_learning_reason(code: &str, english: bool) -> Option<&'static s
         ("awaiting_independent_correction", true) => {
             Some("First occurrence; approve now or wait for a second matching edit")
         }
-        ("conflicting_corrections", false) => Some("该别名曾对应其他词条或曾被忽略，需人工确认"),
-        ("conflicting_corrections", true) => {
-            Some("Conflicts with an earlier mapping or rejected rule; review needed")
+        ("common_word_guard", false) => {
+            Some("属于常见中文易混同音词，已阻止自动替换以免误伤普通语句，仅可手动确认加入")
         }
-        ("same_term_correction", false) => Some("同音或大小写修正，已自动生效"),
-        ("same_term_correction", true) => Some("Phonetic or casing match; applied automatically"),
+        ("common_word_guard", true) => Some(
+            "Common Chinese homophone pair; blocked from auto-apply to prevent over-replacement",
+        ),
+        ("previously_rejected", false) => Some("你曾忽略或撤销过该映射，需手动确认后才会加入"),
+        ("previously_rejected", true) => {
+            Some("Previously ignored or undone; manual approval required")
+        }
+        ("conflicting_corrections", false) => Some("该别名曾对应其他词条，需人工确认"),
+        ("conflicting_corrections", true) => {
+            Some("Conflicts with an earlier mapping; review needed")
+        }
+        ("same_term_correction", false) => Some("同音、近音或格式归一化匹配，已自动生效"),
+        ("same_term_correction", true) => {
+            Some("Phonetic or formatting match; applied automatically")
+        }
         ("repeated_correction", false) => Some("多次独立修正一致，已自动生效"),
         ("repeated_correction", true) => {
             Some("Confirmed across separate edits; applied automatically")
@@ -483,6 +506,18 @@ pub fn localized_learning_reason(code: &str, english: bool) -> Option<&'static s
         ("proper_noun_correction", true) => Some("Classified as a proper-noun correction"),
         ("dictionary_conflict", false) => Some("与现有词典规则冲突，已跳过"),
         ("dictionary_conflict", true) => Some("Conflicts with an existing dictionary rule"),
+        ("already_in_dictionary", false) => Some("词典中已包含相同映射，已跳过"),
+        ("already_in_dictionary", true) => Some("Already present in your dictionary"),
+        ("filler_removal", false) => Some("口头填充词删除，已本地跳过"),
+        ("filler_removal", true) => Some("Spoken filler deletion skipped locally"),
+        ("superseded_by_newer_review", false) => Some("已合并到更新的同类待审核建议"),
+        ("superseded_by_newer_review", true) => Some("Merged into a newer matching review"),
+        ("superseded_by_applied", false) => Some("同类映射已加入词典，此旧建议已自动关闭"),
+        ("superseded_by_applied", true) => Some("Automatically resolved after mapping was applied"),
+        ("superseded_by_rejected", false) => Some("同类映射已被忽略，此旧建议已自动关闭"),
+        ("superseded_by_rejected", true) => {
+            Some("Automatically closed after matching suggestion was ignored")
+        }
         ("not_a_reusable_term" | "non_lexical_mapping" | "non_lexical_phrase", false) => {
             Some("判定为普通语句改写，非可复用词条")
         }
@@ -490,10 +525,10 @@ pub fn localized_learning_reason(code: &str, english: bool) -> Option<&'static s
             Some("Treated as an ordinary rewrite rather than a reusable term")
         }
         ("numeric_or_date_change" | "numeric_identifier_change", false) => {
-            Some("涉及数字、日期或编号修改，已跳过")
+            Some("涉及数字、日期或版本号修改，已跳过")
         }
         ("numeric_or_date_change" | "numeric_identifier_change", true) => {
-            Some("Skipped numeric, date, or identifier change")
+            Some("Skipped numeric, date, or version change")
         }
         ("sentence_sized_term" | "term_too_long", false) => Some("片段过长，不适合作为词条"),
         ("sentence_sized_term" | "term_too_long", true) => Some("Too long to store as a term"),
@@ -514,11 +549,11 @@ pub fn localized_learning_reason(code: &str, english: bool) -> Option<&'static s
 }
 
 /// Format a Unix epoch timestamp (seconds) into a concise human-readable relative label.
-pub fn readable_unix_timestamp(seconds: f64, english: bool) -> String {
+pub fn readable_unix_timestamp(seconds: f64, now: std::time::SystemTime, english: bool) -> String {
     if !seconds.is_finite() || seconds <= 0.0 {
         return "—".into();
     }
-    let now = std::time::SystemTime::now()
+    let now = now
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs_f64())
         .unwrap_or(seconds);
@@ -562,4 +597,19 @@ pub fn readable_unix_timestamp(seconds: f64, english: bool) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = y + i64::from(m <= 2);
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+pub(super) const PAGE_SIZE: usize = 30;
+
+#[cfg(test)]
+mod tests {
+    use super::literal_markdown;
+
+    #[test]
+    fn literal_markdown_escapes_only_markdown_punctuation() {
+        let input = "中文 😀 \n\\`*_{}[]<>()#+-.!| Café";
+        let expected = concat!("中文 😀 \n", r"\\\`\*\_\{\}\[\]\<\>\(\)\#\+\-\.\!\| Café");
+        assert_eq!(literal_markdown(input), expected);
+        assert_eq!(literal_markdown(""), "");
+    }
 }

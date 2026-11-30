@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::{
     catalog::asr_model,
-    dictionary,
     provider::{MAX_TEXT_BYTES, Provider, safe_code},
     text::{self, PromptKind},
     wave::{WaveChunks, join_segments, wav_bytes},
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
@@ -27,33 +31,61 @@ pub struct Completion {
     pub parts: Vec<Value>,
 }
 
-impl Provider {
-    fn http_client_builder(&self) -> Result<reqwest::ClientBuilder> {
+type ClientKey = (bool, Option<String>);
+
+#[derive(Default)]
+pub(crate) struct HttpClientPool(Mutex<HashMap<ClientKey, reqwest::Client>>);
+
+impl HttpClientPool {
+    pub(crate) fn shared() -> Arc<Self> {
+        static POOL: LazyLock<Arc<HttpClientPool>> = LazyLock::new(Arc::default);
+        POOL.clone()
+    }
+
+    fn client(&self, fixture: bool, proxy: Option<&str>) -> Result<reqwest::Client> {
+        let key = (fixture, proxy.map(str::to_owned));
+        let mut clients = self.0.lock().unwrap();
+        if let Some(client) = clients.get(&key) {
+            return Ok(client.clone());
+        }
         let mut builder = reqwest::Client::builder()
             .use_preconfigured_tls(vocal_more_core::protocol::tls_config()?)
-            .redirect(reqwest::redirect::Policy::none());
-        if self.endpoints.fixture {
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(90))
+            .timeout(Duration::from_secs(120))
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30));
+        if fixture {
             builder = builder.no_proxy();
-        } else if let Some(proxy_url) = self
-            .config
-            .get("network.proxy_url")
-            .as_str()
-            .filter(|value| !value.is_empty())
-        {
-            builder = builder.proxy(reqwest::Proxy::all(proxy_url)?);
+        } else if let Some(proxy) = proxy {
+            builder = builder.proxy(reqwest::Proxy::all(proxy)?);
         }
-        Ok(builder)
+        let client = builder.build()?;
+        clients.insert(key, client.clone());
+        Ok(client)
+    }
+}
+
+impl Provider {
+    fn http_client(&self) -> Result<reqwest::Client> {
+        self.http_pool.client(
+            self.endpoints.fixture,
+            self.config
+                .get("network.proxy_url")
+                .as_str()
+                .filter(|value| !value.is_empty()),
+        )
     }
 
     pub async fn probe_model(&self, model: &str, cancel: &CancellationToken) -> Result<()> {
-        let client = self
-            .http_client_builder()?
-            .timeout(Duration::from_secs(10))
-            .build()?;
+        let client = self.http_client()?;
         let payload = json!({"model":model,"input":{"messages":[{"role":"user","content":[{"text":"Reply with OK."}]}]},
             "parameters":{"enable_thinking":false,"max_tokens":1}});
         let mut request = client
             .post(format!("{}{MULTIMODAL}", self.http_base_url()))
+            .timeout(Duration::from_secs(10))
             .json(&payload);
         if let Some(key) = self.api_key()? {
             request = request.bearer_auth(key);
@@ -95,42 +127,96 @@ impl Provider {
             info["transport"] == "omni_offline" || info["transport"] == "short_file",
             "model requires realtime transport"
         );
-        let mut chunks = WaveChunks::open(path)?;
+        let path = path.to_owned();
+        let chunks = tokio::task::spawn_blocking(move || WaveChunks::open(&path)).await??;
         let mut result = Completion {
             model: model.into(),
             inline_polished: info["handles_inline_polish"] == true
                 && self.config.get("enable_polish") == true,
             ..Default::default()
         };
-        let mut texts = Vec::new();
-        while !cancel.is_cancelled() {
-            let Some(pcm) = chunks.next_chunk()? else {
-                break;
-            };
-            let mut completed = if info["transport"] == "omni_offline" {
-                let payload = self.omni_request(model, &pcm)?;
-                self.request_json(
-                    "/compatible-mode/v1/chat/completions",
-                    payload,
-                    true,
-                    true,
-                    cancel,
-                    partial.clone(),
-                )
-                .await?
-            } else {
-                let payload = self.short_file_request(model, &pcm)?;
-                self.request_json(MULTIMODAL, payload, false, false, cancel, None)
+        let omni = info["transport"] == "omni_offline";
+        let provider = self.clone();
+        let model_owned = model.to_owned();
+        let read_cancel = cancel.clone();
+        let payloads = stream::unfold(Some(chunks), move |state| {
+            let provider = provider.clone();
+            let model = model_owned.clone();
+            let read_cancel = read_cancel.clone();
+            async move {
+                let mut chunks = state?;
+                if read_cancel.is_cancelled() {
+                    return None;
+                }
+                let next = tokio::task::spawn_blocking(move || {
+                    let Some(pcm) = chunks.next_chunk()? else {
+                        return Ok(None);
+                    };
+                    let seconds = pcm.len() as f64 / 32000.0;
+                    let payload = if omni {
+                        provider.omni_request(&model, &pcm)?
+                    } else {
+                        provider.short_file_request(&model, &pcm)?
+                    };
+                    Ok::<_, anyhow::Error>(Some((seconds, payload, chunks)))
+                })
+                .await;
+                match next {
+                    Ok(Ok(Some((seconds, payload, chunks)))) => {
+                        Some((Ok((seconds, payload)), Some(chunks)))
+                    }
+                    Ok(Ok(None)) => None,
+                    Ok(Err(error)) => Some((Err(error), None)),
+                    Err(error) => Some((Err(error.into()), None)),
+                }
+            }
+        })
+        .boxed();
+        let callback = &partial;
+        let responses = payloads
+            .enumerate()
+            .map(|(index, payload)| async move {
+                let (seconds, payload) = payload?;
+                let response = if omni {
+                    // Only the first chunk streams live. Later chunks can complete
+                    // out of order, so publish them when the ordered buffer yields.
+                    self.request_json(
+                        "/compatible-mode/v1/chat/completions",
+                        payload,
+                        true,
+                        true,
+                        cancel,
+                        if index == 0 { callback.clone() } else { None },
+                    )
                     .await?
-            };
-            completed.model = model.into();
-            result.parts.push(json!({"model":model,"audio_seconds":pcm.len() as f64/32000.0,"usage":completed.usage}));
+                } else {
+                    self.request_json(MULTIMODAL, payload, false, false, cancel, None)
+                        .await?
+                };
+                Ok::<_, anyhow::Error>((seconds, response))
+            })
+            .buffered(2);
+        let mut texts = Vec::new();
+        let mut text_bytes = 0;
+        futures_util::pin_mut!(responses);
+        while let Some(completed) = responses.next().await {
+            let (seconds, completed) = completed?;
+            result
+                .parts
+                .push(json!({"model":model,"audio_seconds":seconds,"usage":completed.usage}));
             result.usage = completed.usage;
-            texts.push(completed.text);
+            text_bytes += completed.text.len();
             ensure!(
-                texts.iter().map(String::len).sum::<usize>() <= MAX_TEXT_BYTES,
+                text_bytes <= MAX_TEXT_BYTES,
                 "transcription exceeds size limit"
             );
+            texts.push(completed.text);
+            if omni
+                && texts.len() > 1
+                && let Some(callback) = &partial
+            {
+                callback(&join_segments(&texts));
+            }
         }
         ensure!(!cancel.is_cancelled(), "file transcription cancelled");
         result.text = join_segments(&texts);
@@ -175,7 +261,7 @@ impl Provider {
         }
         let corpus = self.corpus();
         let mut messages = Vec::new();
-        let context = [self.scene.as_str(), corpus.as_str()]
+        let context = [self.scene.as_ref(), corpus.as_str()]
             .into_iter()
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
@@ -220,17 +306,26 @@ impl Provider {
         cancel: &CancellationToken,
         partial: Option<TextCallback>,
     ) -> Result<Completion> {
-        let normalized = dictionary::normalize_text(text, &self.entries);
+        let normalized = self.compiled_dict.normalize(text);
+        self.polish_normalized(&normalized, cancel, partial).await
+    }
+
+    pub(crate) async fn polish_normalized(
+        &self,
+        normalized: &str,
+        cancel: &CancellationToken,
+        partial: Option<TextCallback>,
+    ) -> Result<Completion> {
         if normalized.trim().is_empty() {
             return Ok(Completion {
-                text: normalized,
+                text: normalized.into(),
                 ..Default::default()
             });
         }
         let mut response = self
             .request_json(
                 MULTIMODAL,
-                self.polish_request(&normalized, true),
+                self.polish_request(normalized, true),
                 true,
                 false,
                 cancel,
@@ -259,13 +354,7 @@ impl Provider {
             matches!(path, MULTIMODAL | "/compatible-mode/v1/chat/completions"),
             "unsupported provider API path"
         );
-        let client = self
-            .http_client_builder()?
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(90))
-            .timeout(Duration::from_secs(120))
-            .pool_max_idle_per_host(0)
-            .build()?;
+        let client = self.http_client()?;
         let mut request = client
             .post(format!("{}{path}", self.http_base_url()))
             .json(&payload);
@@ -380,13 +469,17 @@ impl SseDecoder {
         // A TCP read can contain many small events; limit each event, not the
         // size of the caller's read. Preserve UTF-8 split across packet borders.
         let mut result = Vec::new();
-        for byte in bytes {
-            if *byte != b'\n' {
+        for chunk in bytes.split_inclusive(|byte| *byte == b'\n') {
+            let complete = chunk.last() == Some(&b'\n');
+            let content = &chunk[..chunk.len() - usize::from(complete)];
+            if !content.is_empty() {
                 ensure!(
-                    self.pending.len() + self.event.len() < MAX_EVENT_BYTES,
+                    self.pending.len() + self.event.len() + content.len() <= MAX_EVENT_BYTES,
                     "SSE event exceeds size limit"
                 );
-                self.pending.push(*byte);
+                self.pending.extend_from_slice(content);
+            }
+            if !complete {
                 continue;
             }
             let line = std::str::from_utf8(&self.pending)
@@ -416,5 +509,45 @@ impl SseDecoder {
             "truncated SSE event"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_client_pool_reuses_keys_and_keeps_proxy_and_fixture_separate() -> Result<()> {
+        let pool = HttpClientPool::default();
+        const PROXY: &str = "socks5://127.0.0.1:8080";
+        for _ in 0..2 {
+            pool.client(true, Some(PROXY))?;
+            pool.client(false, Some(PROXY))?;
+            pool.client(false, None)?;
+        }
+        assert_eq!(pool.0.lock().unwrap().len(), 3);
+        assert!(Arc::ptr_eq(
+            &HttpClientPool::shared(),
+            &HttpClientPool::shared()
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn sse_keeps_partial_utf8_and_enforces_the_per_event_limit() -> Result<()> {
+        let event = concat!(r#"data: {"text":"词"}"#, "\r\n\r\n").as_bytes();
+        let split = event.iter().position(|&byte| byte >= 128).unwrap() + 1;
+        let mut decoder = SseDecoder::default();
+        assert!(decoder.push(&event[..split])?.is_empty());
+        assert_eq!(
+            decoder.push(&event[split..])?,
+            vec![Some(json!({"text":"词"}))]
+        );
+        let mut comment = vec![b'x'; MAX_EVENT_BYTES + 1];
+        comment[0] = b':';
+        assert!(decoder.push(&comment[..MAX_EVENT_BYTES])?.is_empty());
+        assert!(decoder.push(&comment[MAX_EVENT_BYTES..]).is_err());
+        assert!(decoder.push(b"\n")?.is_empty());
+        decoder.finish()
     }
 }

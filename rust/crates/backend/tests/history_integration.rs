@@ -100,7 +100,7 @@ async fn legacy_import_copies_valid_entries_without_changing_originals() -> Resu
 async fn real_system_flac_round_trip_preserves_pcm_and_history_after_restart() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let history = History::open(RecordingStore::open(dir.path()).await?).await?;
-    let pcm = (0..32000)
+    let pcm = (0..96000)
         .flat_map(|i| ((i % 40) as i16 * 10).to_le_bytes())
         .collect::<Vec<_>>();
     let id = record(&history, 1, &pcm).await?;
@@ -139,82 +139,21 @@ async fn real_system_flac_round_trip_preserves_pcm_and_history_after_restart() -
 }
 
 #[tokio::test]
-async fn staged_history_is_invisible_discardable_and_rejects_stale_indexes() -> Result<()> {
+async fn abandoned_index_write_is_removed_and_never_replayed_as_success() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let history = History::open(RecordingStore::open(dir.path()).await?).await?;
     let mut writer = history.store().create(1, "test").await?;
     writer.append(&[1, 0, 2, 0]).await?;
     let completed = writer.finish("completed", "raw".into(), None).await?;
-    let index_path = dir.path().join("history.json");
-    let original = fs::read(&index_path)?;
-    let staged = history
-        .prepare_completed(&completed, "realtime_long", "auto", "raw", json!({}))?
-        .unwrap();
-    assert!(history.list().is_empty());
-    assert_eq!(fs::read(&index_path)?, original);
-    drop(staged);
-    assert!(fs::read_dir(dir.path())?.all(|entry| {
-        !entry
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with(".history-prepared-")
-    }));
-    let staged = history
-        .prepare_completed(&completed, "realtime_long", "auto", "raw", json!({}))?
-        .unwrap();
-    let other = record(&history, 2, &[3, 0, 4, 0]).await?;
-    assert!(!history.commit_prepared(staged)?);
-    assert!(history.get(&other).is_some());
-    assert!(history.get(&completed.id.to_string()).is_none());
-    let staged = history
-        .prepare_completed(&completed, "realtime_long", "auto", "raw", json!({}))?
-        .unwrap();
-    history.pin(&other);
-    assert!(!history.commit_prepared(staged)?);
-    history.unpin(&other);
-    let staged = history
-        .prepare_completed(&completed, "realtime_long", "auto", "raw", json!({}))?
-        .unwrap();
-    assert!(history.commit_prepared(staged)?);
-    assert_eq!(
-        history.get(&completed.id.to_string()).unwrap()["status"],
-        "success"
-    );
+    let abandoned = dir.path().join(".history-prepared-stale.tmp");
+    fs::write(&abandoned, b"an incomplete index")?;
+    history.close().await?;
     drop(history);
-    let reopened = History::open(RecordingStore::open(dir.path()).await?).await?;
-    assert_eq!(
-        reopened.get(&completed.id.to_string()).unwrap()["transcript"],
-        "raw"
-    );
-    assert!(reopened.get(&other).is_some());
-    Ok(())
-}
-
-#[tokio::test]
-async fn abandoned_preparation_is_removed_and_never_replayed_as_success() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let history = History::open(RecordingStore::open(dir.path()).await?).await?;
-    let mut writer = history.store().create(1, "test").await?;
-    writer.append(&[1, 0, 2, 0]).await?;
-    let completed = writer.finish("completed", "raw".into(), None).await?;
-    let staged = history
-        .prepare_completed(&completed, "realtime_long", "auto", "raw", json!({}))?
-        .unwrap();
-    // Simulate SIGKILL: no TempPath destructor and no visible index commit.
-    std::mem::forget(staged);
-    drop(history);
-    let reopened = History::open(RecordingStore::open(dir.path()).await?).await?;
+    let reopened = History::open_directory(dir.path()).await?;
     let row = reopened.get(&completed.id.to_string()).unwrap();
     assert_eq!(row["status"], "failed");
     assert!(row["transcript"].is_null());
-    assert!(fs::read_dir(dir.path())?.all(|entry| {
-        !entry
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with(".history-prepared-")
-    }));
+    assert!(!abandoned.exists());
     Ok(())
 }
 
@@ -236,5 +175,88 @@ async fn short_recording_survives_system_codec_rejection() -> Result<()> {
         .flat_map(i16::to_le_bytes)
         .collect::<Vec<_>>();
     assert_eq!(decoded, pcm);
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_skips_indexed_sidecars_and_recovers_all_unindexed_wavs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let history = History::open_directory(dir.path()).await?;
+    let indexed = record(&history, 1, &[1, 0, 2, 0]).await?;
+    history.close().await?;
+    let store = history.store().clone();
+    drop(history);
+    let index_path = dir.path().join("history.json");
+    // Whitespace that would disappear if a clean startup rewrote the index.
+    let mut unchanged_index = fs::read(&index_path)?;
+    unchanged_index.push(b'\n');
+    fs::write(&index_path, &unchanged_index)?;
+    fs::write(
+        dir.path().join(format!("{indexed}.json")),
+        b"unreadable sidecar",
+    )?;
+    drop(store);
+
+    let history = History::open_directory(dir.path()).await?;
+    assert_eq!(fs::read(&index_path)?, unchanged_index);
+    assert_eq!(history.storage_summary()["stored_bytes"], 48);
+    let mut indexed_pending = history.store().create(2, "test").await?;
+    indexed_pending.append(&[3, 0, 4, 0]).await?;
+    let pending = indexed_pending
+        .finish("completed", String::new(), None)
+        .await?;
+    history.register(&pending, "realtime_long", "auto")?;
+    let pending_sidecar = dir.path().join(format!("{}.json", pending.id));
+    let mut sidecar: serde_json::Value = serde_json::from_slice(&fs::read(&pending_sidecar)?)?;
+    sidecar["status"] = json!("recording");
+    sidecar["pcm_bytes"] = json!(0);
+    sidecar["filename"] = json!(format!("{}.wav.part", pending.id));
+    fs::write(pending_sidecar, serde_json::to_vec(&sidecar)?)?;
+
+    let mut sealed_ids = Vec::new();
+    for generation in 2..5 {
+        let mut writer = history.store().create(generation, "test").await?;
+        writer.append(&[3, 0, 4, 0]).await?;
+        writer.seal_audio().await?;
+        sealed_ids.push(writer.id());
+    }
+    fs::remove_file(dir.path().join(format!("{}.json", sealed_ids[0])))?;
+
+    let partial = uuid::Uuid::new_v4();
+    let mut incomplete = wav_bytes(&[])?;
+    incomplete.extend_from_slice(&[5, 0, 6, 0, 7]); // Crash left the old header and an odd byte.
+    fs::write(dir.path().join(format!("{partial}.wav.part")), incomplete)?;
+    let empty = dir
+        .path()
+        .join(format!("{}.wav.part", uuid::Uuid::new_v4()));
+    fs::write(&empty, [])?;
+    let empty_flac = dir.path().join(format!("{}.flac", uuid::Uuid::new_v4()));
+    fs::write(&empty_flac, [])?;
+    let quarantine = dir.path().join(".recovery-quarantine");
+    fs::create_dir(&quarantine)?;
+    let expired = quarantine.join("expired.wav.part");
+    let recent = quarantine.join("recent.wav.part");
+    fs::File::create(&expired)?
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(31 * 86_400))?;
+    fs::write(&recent, b"recent")?;
+    let stale = dir.path().join(".tmp-crashed-compaction");
+    fs::create_dir(&stale)?;
+    fs::write(stale.join("encoded.flac"), b"incomplete")?;
+    history.close().await?;
+    drop(history);
+
+    let history = History::open_directory(dir.path()).await?;
+    assert_eq!(history.storage_summary()["stored_bytes"], 288);
+    assert_eq!(history.storage_summary()["recording_count"], 6);
+    for id in sealed_ids.into_iter().chain([pending.id, partial]) {
+        assert_eq!(history.get(&id.to_string()).unwrap()["status"], "failed");
+        assert_eq!(history.store().get(id).await?.status, "interrupted");
+    }
+    assert_eq!(history.get(&indexed).unwrap()["status"], "success");
+    assert!(!stale.exists());
+    assert!(!empty.exists());
+    assert!(!empty_flac.exists());
+    assert!(!expired.exists());
+    assert!(recent.exists());
     Ok(())
 }

@@ -10,14 +10,14 @@ if [[ "$TARGET_ARCH" != "arm64" ]]; then
 fi
 export MACOSX_DEPLOYMENT_TARGET=14.0
 CARGO_TARGET_DIR="$ROOT/rust/target" cargo "+$TOOLCHAIN" build --locked --release \
-  --manifest-path "$ROOT/rust/Cargo.toml" -p vocal-more-desktop -p vocal-more-backend \
-  --bin vocal-more-desktop --bin vocal-more-backend
+  --manifest-path "$ROOT/rust/Cargo.toml" -p vocal-more-desktop \
+  --bin vocal-more-desktop
 NATIVE_LIBRARY="$ROOT/.build/native/libvocal_more_audio.dylib"
 "$ROOT/scripts/build_native_audio.sh" --output "$NATIVE_LIBRARY"
 APP="$ROOT/dist/Vocal More.app"
 "$BUILD_PYTHON" "$ROOT/packaging/macos/stage_rust_app.py" --app "$APP" \
   --binary "$ROOT/rust/target/release/vocal-more-desktop" \
-  --backend "$ROOT/rust/target/release/vocal-more-backend" --native "$NATIVE_LIBRARY"
+  --native "$NATIVE_LIBRARY"
 "$BUILD_PYTHON" "$ROOT/packaging/macos/rust_notices.py" --toolchain "$TOOLCHAIN" \
   --output "$APP/Contents/Resources/Rust-Third-Party-Notices.txt"
 # The GPL text remains independent of dependency notices.
@@ -44,5 +44,4 @@ if [[ "${VOCAL_MORE_SKIP_ADHOC_SIGN:-0}" != "1" ]]; then
 fi
 # Exercise the actual launcher with its embedded product version.
 "$APP/Contents/MacOS/Vocal More" --version
-"$APP/Contents/Resources/rust-backend/vocal-more-backend" --version
 echo "Built dist/Vocal More.app (Rust desktop)"

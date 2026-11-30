@@ -52,6 +52,7 @@ mod macos {
         events: async_channel::Receiver<UiEvent>,
         terminal: HashMap<u64, (String, Value)>,
         intents: Vec<(String, Value)>,
+        intent_ids: Vec<u64>,
         data: tempfile::TempDir,
         output: PathBuf,
         shots: Vec<Value>,
@@ -103,6 +104,7 @@ mod macos {
                 events,
                 terminal: HashMap::new(),
                 intents: vec![],
+                intent_ids: vec![],
                 data,
                 output,
                 shots: vec![],
@@ -130,6 +132,7 @@ mod macos {
             while let Ok(event) = self.events.try_recv() {
                 match event {
                     UiEvent::Request(mut request) => {
+                        self.intent_ids.push(request.id);
                         self.intents
                             .push((request.method.clone(), request.params.clone()));
                         // Hardware-free source injection is test harness ownership;
@@ -158,7 +161,7 @@ mod macos {
                                 json!({
                                     "request_id": request.id,
                                     "method": request.method,
-                                    "params": request.params,
+                                    "durable": false,
                                     "result": {"ok":true},
                                 }),
                             );
@@ -197,6 +200,17 @@ mod macos {
             }
             self.cx.run_until_parked();
             Ok(())
+        }
+        fn completed_ui_actions(&self, action: &str) -> usize {
+            self.intent_ids
+                .iter()
+                .zip(&self.intents)
+                .filter(|(id, (method, params))| {
+                    method == "ui_action"
+                        && params["action"] == action
+                        && self.terminal.contains_key(id)
+                })
+                .count()
         }
         fn wait(&mut self, predicate: impl Fn(&Self) -> bool) -> Result<()> {
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -941,7 +955,6 @@ mod macos {
             observed.role()
         );
         let mark = this.intents.len();
-        let response_mark = this.terminal.keys().copied().max().unwrap_or_default();
         let mut desired = Value::Null;
         let operation = match field.kind {
             Kind::Toggle => {
@@ -1023,14 +1036,16 @@ mod macos {
                 "native-pointer-thumb-drag-release"
             }
         };
-        let submitted = this.intents[mark..]
+        let (offset, submitted) = this.intents[mark..]
             .iter()
+            .enumerate()
             .rev()
-            .find(|(method, params)| {
+            .find(|(_, (method, params))| {
                 method != "preview_config" && writes_key(method, params, field.key)
             })
-            .cloned()
             .with_context(|| format!("{} pointer/key operation emitted no save", field.key))?;
+        let submitted_id = this.intent_ids[mark + offset];
+        let save_method = submitted.0.clone();
         if matches!(field.kind, Kind::Slider { .. }) {
             desired = submitted.1["value"].clone();
             ensure!(
@@ -1043,11 +1058,10 @@ mod macos {
         }
         ensure!(
             this.terminal
-                .iter()
-                .any(|(id, (method, params))| *id > response_mark
-                    && method == "rpc_response"
-                    && params["method"] == submitted.0
-                    && params["params"] == submitted.1),
+                .get(&submitted_id)
+                .is_some_and(|(method, params)| {
+                    method == "rpc_response" && params["method"] == save_method
+                }),
             "{} has no matching successful backend response",
             field.key
         );
@@ -1082,7 +1096,7 @@ mod macos {
         );
         this.shot(&format!("configuration-{}", field.key.replace('.', "-")))?;
         let bounds = observed.bounds();
-        let record = json!({"key":field.key,"tab":field.tab.id(),"role":format!("{expected_role:?}"),"native_path":format!("{:?}",observed.path()),"viewport":[640,480],"initially_in_scroll_viewport":initially_in_view,"reachable_after_pointer_scroll":true,"bounds":{"x":f32::from(bounds.left()),"y":f32::from(bounds.top()),"width":f32::from(bounds.size.width),"height":f32::from(bounds.size.height)},"native_disabled":observed.disabled(),"operation":operation,"save_method":submitted.0,"backend_response":"rpc_response","disk_readback_matches":true,"snapshot_readback_matches":true,"changed":persisted!=before,"device_limitation":if matches!(field.kind,Kind::Device){Some("native=None fixture enumerates no physical devices; system-default confirmation persisted")}else{None},"sensitive_value_exported":false,"passed":true});
+        let record = json!({"key":field.key,"tab":field.tab.id(),"role":format!("{expected_role:?}"),"native_path":format!("{:?}",observed.path()),"viewport":[640,480],"initially_in_scroll_viewport":initially_in_view,"reachable_after_pointer_scroll":true,"bounds":{"x":f32::from(bounds.left()),"y":f32::from(bounds.top()),"width":f32::from(bounds.size.width),"height":f32::from(bounds.size.height)},"native_disabled":observed.disabled(),"operation":operation,"save_method":save_method,"backend_response":"rpc_response","disk_readback_matches":true,"snapshot_readback_matches":true,"changed":persisted!=before,"device_limitation":if matches!(field.kind,Kind::Device){Some("native=None fixture enumerates no physical devices; system-default confirmation persisted")}else{None},"sensitive_value_exported":false,"passed":true});
         if field.key == "ui.language" {
             this.select_index("ui.language", 1)?;
         } else if field.key == "network.proxy_url" {
@@ -1425,6 +1439,38 @@ mod macos {
     fn controls_and_history(this: &mut Harness) -> Result<()> {
         this.click("general")?;
         this.top()?;
+        let proxy = "http://127.0.0.1:49152";
+        // Focus by itself leaves durable state alone. A blur saves the draft
+        // once, and Enter submits the next edit without a subsequent duplicate.
+        this.scroll_to("network.proxy_url")?;
+        let mark = this.intents.len();
+        this.click("network.proxy_url")?;
+        this.window(|window, cx| {
+            window.press("cmd-a", cx);
+            window.input(proxy, cx);
+            window.blur(cx);
+        })?;
+        this.settle()?;
+        assert_eq!(
+            this.call("snapshot", json!({}))?["config"]["network"]["proxy_url"],
+            proxy
+        );
+        this.edit("network.proxy_url", "")?;
+        this.window(|window, cx| window.blur(cx))?;
+        this.settle()?;
+        assert_eq!(
+            this.call("snapshot", json!({}))?["config"]["network"]["proxy_url"],
+            ""
+        );
+        assert_eq!(
+            this.intents[mark..]
+                .iter()
+                .filter(|(method, params)| {
+                    method == "set_config" && params["key"] == "network.proxy_url"
+                })
+                .count(),
+            2
+        );
         let original = this.call("snapshot", json!({}))?["config"]["default_mode"].clone();
         this.scroll_to("default_mode")?;
         this.window(|window, cx| {
@@ -1769,13 +1815,7 @@ mod macos {
         this.scroll_to("calibrate-whisper")?;
         this.click("calibrate-whisper")?;
         this.shot("calibration-ready")?;
-        let stop_count = this
-            .terminal
-            .values()
-            .filter(|(_, params)| {
-                params["method"] == "ui_action" && params["params"]["action"] == "stopMicTest"
-            })
-            .count();
+        let stop_count = this.completed_ui_actions("stopMicTest");
         this.click("start-calibration")?;
         let start_count = this
             .intents
@@ -1847,13 +1887,7 @@ mod macos {
             this.call_preview("status", json!({}))?;
         }
         this.wait_preview("calibration two UI phase stops", |this| {
-            this.terminal
-                .values()
-                .filter(|(_, params)| {
-                    params["method"] == "ui_action" && params["params"]["action"] == "stopMicTest"
-                })
-                .count()
-                >= stop_count + 2
+            this.completed_ui_actions("stopMicTest") >= stop_count + 2
         })?;
         this.wait_preview("calibration final recording complete", |this| {
             this.cx.update(|cx| this.view.read(cx).testing_mic_state()) == "done"
@@ -1866,8 +1900,15 @@ mod macos {
             "valid hardware-free preview did not produce a recommendation"
         );
         this.shot("calibration-recommendation")?;
+        let mark = this.intents.len();
         this.click("apply-calibration")?;
         this.settle()?;
+        let save_methods: Vec<_> = this.intents[mark..]
+            .iter()
+            .map(|(method, _)| method.as_str())
+            .filter(|method| matches!(*method, "sync_form_state" | "set_config"))
+            .collect();
+        assert_eq!(save_methods, ["sync_form_state"]);
         let config = this.call("snapshot", json!({}))?["config"].clone();
         assert_eq!(config["audio"]["gain_mode"], "manual");
         ensure!(

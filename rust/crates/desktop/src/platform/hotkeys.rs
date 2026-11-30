@@ -10,8 +10,13 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     ptr,
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,7 +39,7 @@ struct State {
     last_cmd_up: Option<std::time::Instant>,
     tap: usize,
     run_loop: usize,
-    running: bool,
+    stopping: bool,
     disabled_count: u64,
 }
 impl State {
@@ -198,6 +203,7 @@ impl State {
 
 struct TapContext {
     state: Arc<Mutex<State>>,
+    running: Arc<AtomicBool>,
     commands: CommandSink,
 }
 unsafe extern "C" fn callback(
@@ -207,65 +213,70 @@ unsafe extern "C" fn callback(
     user: ffi::MutRef,
 ) -> ffi::MutRef {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        autoreleasepool(|_| {
-            let context = unsafe { &*(user.cast::<TapContext>()) };
-            if kind >= 0xffff_fffe {
-                let mut state = context.state.lock().unwrap_or_else(|p| p.into_inner());
-                if state.running && state.tap != 0 {
-                    state.disabled_count += 1;
-                    if state.pressed() {
-                        context.commands.request("hotkey_released", json!({}));
-                    }
-                    state.modifiers.clear();
-                    state.regular.clear();
-                    state.capture_modifiers.clear();
-                    state.cmd_down.clear();
-                    state.cmd_interrupted = false;
-                    state.last_cmd_up = None;
-                    unsafe {
-                        ffi::CGEventTapEnable(state.tap as ffi::Ref, true);
-                    }
-                }
+        let context = unsafe { &*(user.cast::<TapContext>()) };
+        if !context.running.load(Ordering::Acquire) {
+            return event;
+        }
+        if kind >= 0xffff_fffe {
+            let (tap, held) = {
+                let mut s = context.state.lock().unwrap_or_else(|p| p.into_inner());
+                let tap = unsafe { ffi::Owned::retain(s.tap as ffi::Ref) };
+                let held = s.pressed();
+                s.disabled_count += 1;
+                s.modifiers.clear();
+                s.regular.clear();
+                s.capture_modifiers.clear();
+                s.cmd_down.clear();
+                s.cmd_interrupted = false;
+                s.last_cmd_up = None;
+                (tap, held)
+            };
+            if held {
+                context.commands.request("hotkey_released", json!({}));
+            }
+            if let Some(tap) = tap {
+                unsafe { ffi::CGEventTapEnable(tap.as_ptr(), true) };
+            }
+            invalidate_status(&context.commands, false);
+            return event;
+        }
+        // Our own clipboard shortcut must not retrigger a user binding.
+        if event.is_null()
+            || unsafe { ffi::CGEventGetIntegerValueField(event, 42) } == super::paste::OWN_EVENT_TAG
+        {
+            return event;
+        }
+        let code = unsafe { ffi::CGEventGetIntegerValueField(event, 9) as u16 };
+        let flags = unsafe { ffi::CGEventGetFlags(event) };
+        let repeat = unsafe { ffi::CGEventGetIntegerValueField(event, 8) != 0 };
+        let (consume, messages) = {
+            let mut s = context.state.lock().unwrap_or_else(|p| p.into_inner());
+            if s.stopping {
                 return event;
             }
-            if event.is_null() {
-                return event;
-            }
-            // Our own clipboard shortcut must not retrigger a user binding for V
-            // or Command. Unmarked events from physical keyboards are unaffected.
-            if unsafe { ffi::CGEventGetIntegerValueField(event, 42) } == super::paste::OWN_EVENT_TAG
-            {
-                return event;
-            }
-            if !context
-                .state
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .running
-            {
-                return event;
-            }
-            let code = unsafe { ffi::CGEventGetIntegerValueField(event, 9) as u16 };
-            let flags = unsafe { ffi::CGEventGetFlags(event) };
-            let repeat = unsafe { ffi::CGEventGetIntegerValueField(event, 8) != 0 };
-            let (consume, messages) = context
-                .state
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .event(kind, code, flags, repeat);
-            for (method, params) in messages {
-                context.commands.request(method, params);
-            }
-            if consume { ptr::null_mut() } else { event }
-        })
+            s.event(kind, code, flags, repeat)
+        };
+        for (method, params) in messages {
+            context.commands.request(method, params);
+        }
+        if consume { ptr::null_mut() } else { event }
     }))
     .unwrap_or(event)
+}
+
+pub(super) fn invalidate_status(commands: &CommandSink, refresh_permissions: bool) {
+    commands.request(
+        "platform_event",
+        json!({"method":"platform_status_invalidated","params":{"refresh_permissions":refresh_permissions}}),
+    );
 }
 
 pub struct Hotkeys {
     state: Arc<Mutex<State>>,
     commands: CommandSink,
     worker: Option<JoinHandle<()>>,
+    exited: Option<mpsc::Receiver<()>>,
+    running: Arc<AtomicBool>,
     guard: FnGuard,
     disabled: bool,
 }
@@ -277,25 +288,31 @@ impl Hotkeys {
             state: Arc::new(Mutex::new(state)),
             commands,
             worker: None,
+            exited: None,
+            running: Arc::new(AtomicBool::new(false)),
             guard: FnGuard::default(),
             disabled,
         };
         this.start();
         this
     }
-    fn sync_guard(&mut self) {
+    pub(super) fn sync_guard(&mut self) {
         if self.disabled {
             return;
         }
-        let needs_fn = {
+        let (tap, running, uses_fn) = {
             let s = self.state.lock().unwrap();
-            s.running
-                && s.tap != 0
-                && unsafe {
-                    ffi::AXIsProcessTrusted() && ffi::CGEventTapIsEnabled(s.tap as ffi::Ref)
-                }
-                && (s.capture || s.bindings.iter().any(|b| b.code == 63))
+            (
+                unsafe { ffi::Owned::retain(s.tap as ffi::Ref) },
+                self.running.load(Ordering::Acquire),
+                s.capture || s.bindings.iter().any(|b| b.code == 63),
+            )
         };
+        let needs_fn = uses_fn
+            && running
+            && tap.is_some_and(|tap| unsafe {
+                ffi::AXIsProcessTrusted() && ffi::CGEventTapIsEnabled(tap.as_ptr())
+            });
         if needs_fn {
             self.guard.suppress();
         } else {
@@ -327,12 +344,16 @@ impl Hotkeys {
         let state = self.state.clone();
         let commands = self.commands.clone();
         let (ready, receiver) = mpsc::sync_channel(1);
+        let (exit, exited) = mpsc::channel();
+        let running = self.running.clone();
         self.worker = thread::Builder::new()
             .name("vocal-more-event-tap".into())
             .spawn(move || {
+                let _exit = exit;
                 autoreleasepool(|_| {
                     let mut context = Box::new(TapContext {
                         state: state.clone(),
+                        running: running.clone(),
                         commands,
                     });
                     let mask = (1u64 << 10) | (1u64 << 11) | (1u64 << 12);
@@ -368,19 +389,25 @@ impl Hotkeys {
                         );
                         ffi::CGEventTapEnable(tap.as_ptr(), true);
                     }
+                    let started = {
+                        let mut s = state.lock().unwrap();
+                        if !s.stopping {
+                            s.tap = tap.as_ptr() as usize;
+                            s.run_loop = run_loop as usize;
+                            running.store(true, Ordering::Release);
+                        }
+                        !s.stopping
+                    };
+                    let _ = ready.send(started);
+                    if started {
+                        invalidate_status(&context.commands, false);
+                        if running.load(Ordering::Acquire) {
+                            unsafe { ffi::CFRunLoopRun() };
+                        }
+                    }
                     {
                         let mut s = state.lock().unwrap();
-                        s.tap = tap.as_ptr() as usize;
-                        s.run_loop = run_loop as usize;
-                        s.running = true;
-                    }
-                    let _ = ready.send(true);
-                    unsafe {
-                        ffi::CFRunLoopRun();
-                    }
-                    {
-                        let mut s = state.lock().unwrap();
-                        s.running = false;
+                        running.store(false, Ordering::Release);
                         s.tap = 0;
                         s.run_loop = 0;
                         s.modifiers.clear();
@@ -395,10 +422,12 @@ impl Hotkeys {
                         );
                         ffi::CFMachPortInvalidate(tap.as_ptr());
                     }
+                    invalidate_status(&context.commands, false);
                 })
             })
             .ok();
-        let _ = receiver.recv_timeout(std::time::Duration::from_millis(300));
+        self.exited = Some(exited);
+        let _ = receiver.recv_timeout(Duration::from_millis(300));
         self.sync_guard();
     }
     pub fn configure(&mut self, config: &Value) {
@@ -436,14 +465,14 @@ impl Hotkeys {
         if self.disabled {
             return;
         }
-        {
+        let tap = {
             let state = self.state.lock().unwrap();
-            if state.running
-                && state.tap != 0
-                && !unsafe { ffi::CGEventTapIsEnabled(state.tap as ffi::Ref) }
-            {
-                unsafe {
-                    ffi::CGEventTapEnable(state.tap as ffi::Ref, true);
+            unsafe { ffi::Owned::retain(state.tap as ffi::Ref) }
+        };
+        if let Some(tap) = tap {
+            unsafe {
+                if !ffi::CGEventTapIsEnabled(tap.as_ptr()) {
+                    ffi::CGEventTapEnable(tap.as_ptr(), true);
                 }
             }
         }
@@ -452,37 +481,55 @@ impl Hotkeys {
         self.sync_guard();
     }
     pub fn status(&self) -> Value {
-        let s = self.state.lock().unwrap();
-        let enabled = s.tap != 0 && unsafe { ffi::CGEventTapIsEnabled(s.tap as ffi::Ref) };
-        json!({"running":s.running,"event_tap_present":s.tap != 0,"event_tap_enabled":enabled,
+        let (tap, running, bindings, modifiers, regular, capture, disabled_count, uses_fn) = {
+            let s = self.state.lock().unwrap();
+            (
+                unsafe { ffi::Owned::retain(s.tap as ffi::Ref) },
+                self.running.load(Ordering::Acquire),
+                s.bindings.len(),
+                s.modifiers.len(),
+                s.regular.len(),
+                s.capture,
+                s.disabled_count,
+                s.bindings.iter().any(|b| b.code == 63),
+            )
+        };
+        let enabled = tap
+            .as_ref()
+            .is_some_and(|tap| unsafe { ffi::CGEventTapIsEnabled(tap.as_ptr()) });
+        json!({"running":running,"event_tap_present":tap.is_some(),"event_tap_enabled":enabled,
             "event_thread_alive":self.worker.as_ref().is_some_and(|t| !t.is_finished()),
-            "configured_dictation_triggers":s.bindings.len(),"pressed_modifier_count":s.modifiers.len(),
-            "pressed_regular_count":s.regular.len(),"capture":s.capture,"disabled_count":s.disabled_count,
-            "uses_fn_key":s.bindings.iter().any(|b|b.code==63),"fn_suppressed":self.guard.suppressed})
+            "configured_dictation_triggers":bindings,"pressed_modifier_count":modifiers,
+            "pressed_regular_count":regular,"capture":capture,"disabled_count":disabled_count,
+            "uses_fn_key":uses_fn,"fn_suppressed":self.guard.suppressed})
     }
 }
 impl Drop for Hotkeys {
     fn drop(&mut self) {
-        {
+        let run_loop = {
             let mut s = self.state.lock().unwrap();
-            s.running = false;
-            if s.run_loop != 0 {
-                unsafe {
-                    ffi::CFRunLoopStop(s.run_loop as ffi::Ref);
-                }
+            s.stopping = true;
+            self.running.store(false, Ordering::Release);
+            unsafe { ffi::Owned::retain(s.run_loop as ffi::Ref) }
+        };
+        if let Some(run_loop) = run_loop {
+            // Schedule the stop so it also takes effect if the worker has
+            // published its run loop but has yet to enter CFRunLoopRun.
+            let stop = block2::RcBlock::new(|| unsafe {
+                ffi::CFRunLoopStop(ffi::CFRunLoopGetCurrent());
+            });
+            unsafe {
+                ffi::CFRunLoopPerformBlock(run_loop.as_ptr(), ffi::kCFRunLoopCommonModes, &stop);
+                ffi::CFRunLoopWakeUp(run_loop.as_ptr());
             }
         }
-        if let Some(worker) = self.worker.take() {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
-            while !worker.is_finished() && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-            if worker.is_finished() {
-                let _ = worker.join();
-            }
-            // An OS run-loop delay retains the thread-owned port/context until
-            // it returns; nothing borrowed from Hotkeys is freed underneath it.
+        if let (Some(worker), Some(exited)) = (self.worker.take(), self.exited.take())
+            && exited.recv_timeout(Duration::from_millis(250))
+                != Err(mpsc::RecvTimeoutError::Timeout)
+        {
+            let _ = worker.join();
         }
+        // On timeout, the worker still owns the tap and its callback context.
         if !self.disabled {
             self.guard.restore();
         }
@@ -492,6 +539,7 @@ impl Drop for Hotkeys {
 #[derive(Default)]
 struct FnGuard {
     suppressed: bool,
+    clean_verified: bool,
 }
 const PREF_DOMAIN: &str = "com.sm-yjr.vocal-more";
 const RECOVERY: [&str; 3] = [
@@ -605,6 +653,7 @@ impl FnGuard {
         let Some((handle, get, set)) = tis() else {
             return false;
         };
+        self.clean_verified = false;
         let result = (|| {
             if Self::recovery().is_none() {
                 let effective = unsafe { get() };
@@ -645,8 +694,14 @@ impl FnGuard {
         result
     }
     fn restore(&mut self) -> bool {
+        if self.clean_verified {
+            return true;
+        }
         let Some((original, explicit)) = Self::recovery() else {
-            self.suppressed = false;
+            if self.suppressed {
+                return false;
+            }
+            self.clean_verified = true;
             return true;
         };
         let Some((handle, get, set)) = tis() else {
@@ -673,6 +728,7 @@ impl FnGuard {
             return false;
         }
         self.suppressed = false;
+        self.clean_verified = true;
         true
     }
 }

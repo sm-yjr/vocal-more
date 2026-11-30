@@ -817,6 +817,7 @@ pub const ACTIONS: &[&str] = &[
     "openDictFile",
     "approveDictionaryLearning",
     "rejectDictionaryLearning",
+    "rejectAllDictionaryLearning",
     "undoDictionaryLearning",
     "clearDictionaryLearningHistory",
     "getRecordings",

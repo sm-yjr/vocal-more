@@ -162,13 +162,11 @@ pub fn is_push_to_talk(mode: &str) -> bool {
     matches!(mode, "pushToTalk" | "promptPushToTalk")
 }
 
-pub fn visible_text(text: &str) -> String {
-    // Python's bound counts Unicode scalar values, not UTF-8 or UTF-16 units.
-    let count = text.chars().count();
-    if count <= 4000 {
-        text.into()
-    } else {
-        format!("…{}", text.chars().skip(count - 4000).collect::<String>())
+pub fn visible_text(text: &str) -> std::borrow::Cow<'_, str> {
+    // The bound counts Unicode scalar values, not UTF-8 or UTF-16 units.
+    match text.char_indices().rev().nth(4000) {
+        Some((index, preceding)) => format!("…{}", &text[index + preceding.len_utf8()..]).into(),
+        None => text.into(),
     }
 }
 

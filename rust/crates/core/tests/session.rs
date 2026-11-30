@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+#![allow(clippy::result_large_err)] // Tungstenite supplies the handshake error type.
 use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
@@ -184,6 +185,7 @@ async fn real_websocket_preserves_audio_tail_and_commits_only_final_text() -> Re
             .flat_map(|s| s.to_le_bytes())
             .collect::<Vec<_>>()
     );
+    host.flush_commits().await?;
     let record = host.store().list().await?.remove(0);
     assert_eq!(record.transcript, state.transcript);
     assert_eq!(
@@ -328,6 +330,7 @@ async fn repeated_sessions_and_unsupported_wav_fail_without_poisoning_host() -> 
         assert_eq!(state.phase, Phase::Completed);
         assert_eq!(state.pcm_bytes, 4);
     }
+    host.flush_commits().await?;
     assert_eq!(host.store().list().await?.len(), 51);
     host.shutdown().await?;
     Ok(())
@@ -391,6 +394,7 @@ async fn screen_frame_backpressure_keeps_archiving_until_the_user_finishes() -> 
     assert_eq!(state.phase, Phase::Failed);
     assert!(state.error.as_deref().unwrap().contains("ASR queue full"));
     assert_eq!(state.pcm_bytes, expected_bytes);
+    host.flush_commits().await?;
     let record = host.store().list().await?.remove(0);
     let samples = hound::WavReader::open(host.store().directory().join(record.filename))?
         .into_samples::<i16>()

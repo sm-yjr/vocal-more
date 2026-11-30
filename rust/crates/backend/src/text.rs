@@ -251,12 +251,53 @@ pub fn bilingual(text: &str) -> String {
     output
 }
 
-static LIST_MARKERS: LazyLock<Vec<fancy_regex::Regex>> = LazyLock::new(|| {
-    [
-    r"(?<!^)(?<!\n)(?:(?<=\S)\s+|(?<=[：:])\s*)((?:\d{1,2}|[一二三四五六七八九十]+)[.、．]\s*(?=\D))",
-    r"(?<!^)(?<!\n)(?<=\S)\s+([•·]\s*)", r"\s+(-\s+)", r"\s+(\*\s+)",
-].into_iter().map(|r| fancy_regex::Regex::new(r).unwrap()).collect()
-});
+static NUMBERED_MARKER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^((?:\d{1,2}|[一二三四五六七八九十]+)[.、．]\s*)\D").unwrap());
+static BULLET_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[•·]\s*").unwrap());
+static DASH_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+(-\s+)").unwrap());
+static STAR_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+(\*\s+)").unwrap());
+static REGEX_SPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s+").unwrap());
+
+fn split_inline_markers(line: &str, numbered: bool) -> String {
+    let mut result = String::with_capacity(line.len());
+    let mut previous = None;
+    let mut copied = 0;
+    let mut next_match = 0;
+    for (start, ch) in line.char_indices() {
+        let preceding = previous.replace(ch);
+        if start < next_match || preceding.is_none_or(|ch: char| ch == '\n' || ch.is_whitespace()) {
+            continue;
+        }
+        let separator = if ch.is_whitespace() {
+            REGEX_SPACE
+                .find(&line[start..])
+                .map_or(0, |space| space.end())
+        } else {
+            0
+        };
+        if separator == 0 && !(numbered && matches!(preceding, Some(':' | '：'))) {
+            continue;
+        }
+        let marker_start = start + separator;
+        let tail = &line[marker_start..];
+        let marker = if numbered {
+            NUMBERED_MARKER
+                .captures(tail)
+                .and_then(|captures| captures.get(1))
+        } else {
+            BULLET_MARKER.find(tail)
+        };
+        if let Some(marker) = marker {
+            next_match = marker_start + marker.end();
+            result.push_str(&line[copied..start]);
+            result.push('\n');
+            result.push_str(marker.as_str());
+            copied = next_match;
+        }
+    }
+    result.push_str(&line[copied..]);
+    result
+}
 
 pub fn structured(text: &str, config: &Config) -> String {
     if setting(config, "polish_mode") == "prompt" {
@@ -267,15 +308,11 @@ pub fn structured(text: &str, config: &Config) -> String {
     }
     text.lines()
         .flat_map(|raw| {
-            let mut line = raw.trim().to_string();
-            for (i, pattern) in LIST_MARKERS.iter().enumerate() {
-                if (i == 2 && line.matches(" - ").count() < 2)
-                    || (i == 3 && line.matches(" * ").count() < 2)
-                {
-                    continue;
-                }
-                if let Ok(next) = pattern.try_replacen(&line, 0, "\n$1") {
-                    line = next.into_owned();
+            let mut line = split_inline_markers(raw.trim(), true);
+            line = split_inline_markers(&line, false);
+            for (separator, pattern) in [(" - ", &*DASH_MARKER), (" * ", &*STAR_MARKER)] {
+                if line.matches(separator).take(2).count() == 2 {
+                    line = pattern.replace_all(&line, "\n$1").into_owned();
                 }
             }
             line.split('\n')
@@ -286,4 +323,36 @@ pub fn structured(text: &str, config: &Config) -> String {
         .join("\n")
         .trim()
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_list_scanner_preserves_numbered_and_bullet_boundaries() {
+        for (input, expected) in [
+            ("1. first", "1. first"),
+            ("x\n2. second", "x\n2. second"),
+            ("note:1. first 2. second", "note:\n1. first\n2. second"),
+            ("备注：二、例子", "备注：\n二、例子"),
+            ("说明\u{00a0}１２．例子", "说明\n１２．例子"),
+            ("x\t 1. first", "x\n1. first"),
+            ("x 123. too many digits", "x 123. too many digits"),
+            ("x 1.9", "x 1.9"),
+            ("x 1. 9", "x\n1. 9"),
+            ("x 1.", "x 1."),
+            ("• first", "• first"),
+            ("x • first · second", "x\n• first\n· second"),
+            ("note:• first", "note:• first"),
+            ("x 1. first • more 2. last", "x\n1. first\n• more\n2. last"),
+        ] {
+            let numbered = split_inline_markers(input, true);
+            assert_eq!(
+                split_inline_markers(&numbered, false),
+                expected,
+                "{input:?}"
+            );
+        }
+    }
 }

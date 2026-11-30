@@ -49,7 +49,11 @@ pub fn assess(text: &str, language: &str) -> Value {
         } else {
             None
         };
-    let locale = if language.to_lowercase().starts_with("zh") {
+    let locale = if language
+        .as_bytes()
+        .get(..2)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"zh"))
+    {
         "zh"
     } else {
         "en"

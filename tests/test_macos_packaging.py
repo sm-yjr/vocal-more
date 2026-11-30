@@ -110,7 +110,12 @@ def test_py2app_bundles_numpy_for_the_audio_callback():
 def test_completed_app_runs_a_runtime_dependency_smoke_test():
     build = (ROOT / "packaging/macos/build_app.sh").read_text()
     assert '"$APP/Contents/MacOS/Vocal More" --version' in build
-    assert '"$APP/Contents/Resources/rust-backend/vocal-more-backend" --version' in build
+    for script in ("packaging/macos/build_app.sh", "script/build_and_run.sh"):
+        source = (ROOT / script).read_text()
+        assert "-p vocal-more-desktop" in source
+        assert "--bin vocal-more-desktop" in source
+        assert "vocal-more-backend" not in source
+        assert "--backend " not in source
 
 
 def test_py2app_declares_signed_sparkle_feed():
@@ -183,7 +188,6 @@ def test_distribution_includes_shadcn_ui_license_separately():
 def test_packaging_builds_locked_rust_frontend():
     build = (ROOT / "packaging/macos/build_app.sh").read_text()
     assert 'build --locked --release' in build
-    assert '-p vocal-more-desktop -p vocal-more-backend' in build
     assert 'setup.py py2app' not in build
 
 
@@ -537,28 +541,6 @@ def test_release_workflow_verifies_mounted_native_artifact_before_upload():
     assert workflow["jobs"]["seal-candidate"]["needs"] == "build"
 
 
-def test_rust_release_service_requires_matching_bundle_version(tmp_path):
-    import plistlib
-    verifier = _load_release_artifact_verifier()
-    app = tmp_path / "Vocal More.app"
-    binary = app / "Contents/Resources/rust-backend/vocal-more-backend"
-    binary.parent.mkdir(parents=True)
-    binary.touch()
-    (app / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": "0.4.17"}))
-    def runner(command, **kwargs):
-        if command[0] == str(binary):
-            output = "Vocal More Rust backend 0.4.17\n"
-        elif command[0] == "lipo":
-            output = "arm64\n"
-        else:
-            output = str(binary) + ":\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n"
-        return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
-    verifier.verify_rust_backend(app, command_runner=runner)
-    (app / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": "0.4.18"}))
-    with pytest.raises(RuntimeError, match="does not match"):
-        verifier.verify_rust_backend(app, command_runner=runner)
-
-
 def _load_rust_stager():
     spec = importlib.util.spec_from_file_location("stage_rust_app", ROOT / "packaging/macos/stage_rust_app.py")
     module = importlib.util.module_from_spec(spec)
@@ -569,11 +551,15 @@ def _load_rust_stager():
 def test_rust_staging_preserves_metadata_license_and_has_no_python_payload(tmp_path):
     stager = _load_rust_stager()
     sources = []
-    for name in ("desktop", "backend", "audio.dylib"):
+    for name in ("desktop", "audio.dylib"):
         source = tmp_path / name
         source.write_bytes(name.encode())
         sources.append(source)
-    app = stager.stage_app(tmp_path / "Vocal More.app", *sources)
+    app = tmp_path / "Vocal More.app"
+    legacy_backend = app / "Contents/Resources/rust-backend/vocal-more-backend"
+    legacy_backend.parent.mkdir(parents=True)
+    legacy_backend.touch()
+    stager.stage_app(app, *sources)
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     assert info["CFBundleExecutable"] == "Vocal More"
     assert info["CFBundleIdentifier"] == "com.sm-yjr.vocal-more"
@@ -581,7 +567,8 @@ def test_rust_staging_preserves_metadata_license_and_has_no_python_payload(tmp_p
     assert info["LSUIElement"] is True
     assert info["LSMinimumSystemVersion"] == "14.0"
     assert (app / "Contents/MacOS/Vocal More").read_bytes() == b"desktop"
-    assert (app / "Contents/Resources/rust-backend/vocal-more-backend").read_bytes() == b"backend"
+    assert [path.name for path in (app / "Contents/MacOS").iterdir()] == ["Vocal More"]
+    assert not (app / "Contents/Resources/rust-backend").exists()
     assert (app / "Contents/Frameworks/libvocal_more_audio.dylib").read_bytes() == b"audio.dylib"
     assert (app / "Contents/Resources/LICENSE.txt").read_bytes() == (ROOT / "LICENSE").read_bytes()
     assert not list(app.rglob("*.py"))
@@ -616,7 +603,7 @@ def test_rust_dependency_notices_require_the_exact_locked_version(tmp_path, monk
         verifier.verify_rust_dependency_notices(notices)
 
 
-def test_rust_frontend_verifier_rejects_legacy_runtime_and_version_mismatch(tmp_path, monkeypatch):
+def test_rust_frontend_verifier_rejects_standalone_backend_legacy_runtime_and_version_mismatch(tmp_path, monkeypatch):
     stager = _load_rust_stager()
     verifier = _load_release_artifact_verifier()
     app = tmp_path / "Vocal More.app"
@@ -640,6 +627,12 @@ def test_rust_frontend_verifier_rejects_legacy_runtime_and_version_mismatch(tmp_
             output = str(binary) + ":\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n"
         return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
     verifier.verify_rust_frontend(app, command_runner=runner)
+    backend = resources / "rust-backend/vocal-more-backend"
+    backend.parent.mkdir()
+    backend.touch()
+    with pytest.raises(RuntimeError, match="Standalone Rust backend"):
+        verifier.verify_rust_frontend(app, command_runner=runner)
+    backend.unlink()
     (resources / "legacy.py").touch()
     with pytest.raises(RuntimeError, match="Legacy UI runtime"):
         verifier.verify_rust_frontend(app, command_runner=runner)

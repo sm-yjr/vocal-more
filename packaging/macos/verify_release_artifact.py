@@ -64,29 +64,14 @@ def _otool_values(output: str) -> list[str]:
     return [line.split(" (", 1)[0].strip() for line in lines]
 
 
-def verify_rust_backend(app: Path, *, command_runner: CommandRunner = subprocess.run) -> None:
-    """Require the real bundled application service and the product version."""
-    binary = app / "Contents/Resources/rust-backend/vocal-more-backend"
-    if not binary.is_file():
-        raise RuntimeError(f"Rust application backend is missing: {binary}")
-    with (app / "Contents/Info.plist").open("rb") as source:
-        info = plistlib.load(source)
-        version = info.get("VocalMoreVersion", info["CFBundleShortVersionString"])
-    actual = _run([binary, "--version"], command_runner=command_runner).strip()
-    if actual != f"Vocal More Rust backend {version}":
-        raise RuntimeError(f"Rust application version does not match the app: {actual}")
-    if _run(["lipo", "-archs", binary], command_runner=command_runner).split() != [EXPECTED_ARCHITECTURE]:
-        raise RuntimeError("Rust application backend must be arm64-only")
-    dependencies = _otool_values(_run(["otool", "-L", binary], command_runner=command_runner))
-    if any(not item.startswith(("/System/Library/", "/usr/lib/")) for item in dependencies):
-        raise RuntimeError("Rust application backend has a non-Apple runtime dependency")
-
-
 def verify_rust_frontend(app: Path, *, command_runner: CommandRunner = subprocess.run) -> None:
     """Read back the product entry point and reject legacy runtime payloads."""
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     if info.get("VocalMoreUIRuntime") != "rust-gpui-kit" or info.get("CFBundleExecutable") != "Vocal More":
         raise RuntimeError("App entry point is not the Rust desktop")
+    backend = app / "Contents/Resources/rust-backend/vocal-more-backend"
+    if backend.exists() or backend.is_symlink():
+        raise RuntimeError("Standalone Rust backend must not be bundled")
     binary = app / "Contents/MacOS/Vocal More"
     if not binary.is_file():
         raise RuntimeError("Rust desktop executable is missing")
@@ -254,8 +239,10 @@ def verify_release_artifact(
         for license_path in (mount_point / "LICENSE.txt", app / "Contents/Resources/LICENSE.txt"):
             if license_path.read_bytes() != license_bytes:
                 raise RuntimeError(f"Missing or incorrect project license: {license_path}")
+        sparkle_notice = app / "Contents/Resources/Sparkle-LICENSE.txt"
+        if not sparkle_notice.is_file() or not sparkle_notice.read_text(encoding="utf-8").strip():
+            raise RuntimeError(f"Missing Sparkle license notice: {sparkle_notice}")
         verify_native_audio_library(app, command_runner=command_runner)
-        verify_rust_backend(app, command_runner=command_runner)
         verify_rust_frontend(app, command_runner=command_runner)
         _run(
             ["codesign", "--verify", "--deep", "--strict", "--verbose=2", app],

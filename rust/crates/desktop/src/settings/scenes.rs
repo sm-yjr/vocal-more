@@ -13,7 +13,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use serde_json::{Value, json};
-use vocal_more_backend::scenes::{DESCRIPTION_LIMIT, NAME_LIMIT, Scene, Scenes};
+use vocal_more_backend::scenes::{DESCRIPTION_LIMIT, NAME_LIMIT, Scene};
 
 pub(super) struct Editor {
     scene: Option<Scene>,
@@ -79,8 +79,7 @@ impl Settings {
     }
 
     pub(super) fn dictation_scenes(&self, cx: &mut Context<Self>) -> Div {
-        let scenes: Scenes =
-            serde_json::from_value(self.config()["asr"]["scenes"].clone()).unwrap_or_default();
+        let scenes = &self.scenes;
         let busy = self.pending.values().any(|method| {
             matches!(
                 method.as_str(),
@@ -124,7 +123,7 @@ impl Settings {
         {
             content = content.child(self.scene_form(editor, busy, cx));
         }
-        for scene in scenes.entries {
+        for scene in &scenes.entries {
             let id = scene.id;
             let active = Some(id) == scenes.active_id;
             let id_label = id.to_string();
@@ -163,7 +162,11 @@ impl Settings {
                                     .label(self.text("编辑", "Edit"))
                                     .disabled(busy || editing)
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.edit_scene(Some(scene.clone()), window, cx);
+                                        if let Some(scene) =
+                                            this.scenes.entries.iter().find(|scene| scene.id == id)
+                                        {
+                                            this.edit_scene(Some(scene.clone()), window, cx);
+                                        }
                                     })),
                             ),
                     ),

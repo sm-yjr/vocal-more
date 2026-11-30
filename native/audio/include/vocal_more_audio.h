@@ -18,6 +18,7 @@ extern "C" {
 #endif
 
 typedef struct vm_audio_stream vm_audio_stream;
+typedef struct vm_audio_wake vm_audio_wake;
 
 enum {
     VM_AUDIO_READ_ERROR = -1,
@@ -63,6 +64,24 @@ VM_AUDIO_EXPORT vm_audio_stream *vm_audio_create_configured(
 // destination returns -1; neither enumeration nor status requests permission.
 VM_AUDIO_EXPORT int32_t vm_audio_list_devices(char *json_buffer, size_t capacity);
 VM_AUDIO_EXPORT int32_t vm_audio_microphone_authorization(void);
+// Zero means that route notifications are unavailable. The signature check
+// compares the current default/selected device UID and input channels with the
+// prepared graph. Call it on the stream owner.
+VM_AUDIO_EXPORT uint64_t vm_audio_route_epoch(void);
+VM_AUDIO_EXPORT bool vm_audio_route_matches(vm_audio_stream *stream);
+
+// Create on the stream owner after start/resume. A token owns only the current
+// session's read notification and can outlive the stream or a later resume.
+// Signal may run on another thread. The caller keeps the token alive until
+// signal returns. A wake returns VM_AUDIO_READ_TIMEOUT without discarding PCM.
+VM_AUDIO_EXPORT vm_audio_wake *vm_audio_wake_create(vm_audio_stream *stream);
+VM_AUDIO_EXPORT void vm_audio_wake_signal(vm_audio_wake *wake);
+VM_AUDIO_EXPORT void vm_audio_wake_destroy(vm_audio_wake *wake);
+
+// Opt into normalized RMS of the quantized PCM returned by vm_audio_read.
+// Call on the stream owner before start. The original level is the default.
+VM_AUDIO_EXPORT void vm_audio_enable_pcm_rms(vm_audio_stream *stream);
+
 // Pure coherent downmix hook; planar channels, 1..3, no device access.
 VM_AUDIO_EXPORT int32_t vm_audio_test_downmix(
     const float *const *channels, uint32_t channel_count,
@@ -100,7 +119,7 @@ VM_AUDIO_EXPORT int32_t vm_audio_stop(
 );
 
 // Ends the current PCM session but retains the initialized VoiceProcessingIO
-// graph. vm_audio_resume() creates fresh queues/tap state for the next session.
+// graph. vm_audio_resume() resets queues and installs fresh tap state for the next session.
 VM_AUDIO_EXPORT int32_t vm_audio_pause(
     vm_audio_stream *stream,
     char *error_buffer,

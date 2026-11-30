@@ -4,9 +4,15 @@
 use crate::{config::ConfigRepository, dictionary::Dictionary, history::History, persistence};
 use anyhow::{Context, Result, ensure};
 use std::{fs, path::Path, time::Duration};
-use vocal_more_core::recording::RecordingStore;
 
 pub async fn import_python(source: &Path, destination: &Path) -> Result<bool> {
+    let source = source.to_owned();
+    let destination = destination.to_owned();
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || import(&source, &destination, &runtime)).await?
+}
+
+fn import(source: &Path, destination: &Path, runtime: &tokio::runtime::Handle) -> Result<bool> {
     let parent = destination
         .parent()
         .context("data directory needs a parent")?;
@@ -75,7 +81,7 @@ pub async fn import_python(source: &Path, destination: &Path) -> Result<bool> {
                         std::time::Instant::now() < deadline,
                         "legacy database backup timed out"
                     );
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    std::thread::sleep(Duration::from_millis(10));
                 }
             }
         }
@@ -90,7 +96,7 @@ pub async fn import_python(source: &Path, destination: &Path) -> Result<bool> {
     let recordings = source.join("recordings");
     let count = if recordings.is_dir() {
         let history =
-            History::open(RecordingStore::open(staging.path().join("recordings")).await?).await?;
+            runtime.block_on(History::open_directory(staging.path().join("recordings")))?;
         history.import_legacy(&recordings)?
     } else {
         0

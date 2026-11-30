@@ -28,6 +28,8 @@ uuid = { version = "1.18", features = ["v4", "serde"] }
 tempfile = "3.23"
 
 [profile.release]
+# The native termination and hotkey callbacks rely on catch_unwind.
+panic = "unwind"
 lto = "thin"
 codegen-units = 1
 debug = 1

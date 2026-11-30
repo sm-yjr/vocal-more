@@ -27,7 +27,7 @@ use std::{
     time::Duration,
 };
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct OptionItem {
     pub value: SharedString,
     pub label: SharedString,
@@ -63,6 +63,10 @@ pub(super) enum MicState {
 pub struct Settings {
     pub(super) snapshot: Value,
     committed_config: Value,
+    preferences: UiPreferences,
+    english_placeholders: bool,
+    select_options: HashMap<&'static str, Vec<OptionItem>>,
+    scenes: vocal_more_backend::scenes::Scenes,
     pub(super) commands: CommandSink,
     pub(super) tab: Tab,
     pub(super) narrow: bool,
@@ -84,7 +88,9 @@ pub struct Settings {
     pub(super) model_checking: bool,
     pub(super) model_results: Value,
     pub(super) mic: MicState,
-    pub(super) mic_level: f64,
+    mic_meter: Entity<pages::MicMeterView>,
+    calibration_meter: Entity<pages::MicMeterView>,
+    audio_diagnostics: SharedString,
     pub(super) mic_error: Option<String>,
     pub(super) mic_playable: bool,
     pub(super) mic_playing: bool,
@@ -95,6 +101,7 @@ pub struct Settings {
     pub(super) deletion_epoch: u64,
     pub(super) playing: Option<String>,
     pub(super) copied: Option<String>,
+    copied_epoch: u64,
     pub(super) focus_recording: Option<String>,
     pub(super) compacting: bool,
     pub(super) error: Option<String>,
@@ -102,6 +109,8 @@ pub struct Settings {
     pub(super) advanced_sections: HashMap<&'static str, bool>,
     pub(super) onboarding_step: usize,
     pub(super) history_filter: &'static str,
+    history: pages::HistoryCache,
+    history_limit: usize,
     pub(super) expanded_meetings: HashSet<String>,
     pending: HashMap<u64, String>,
     rejected_action: Option<String>,
@@ -139,10 +148,15 @@ impl Settings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        normalize_snapshot(&mut snapshot);
+        let preferences = normalize_snapshot(&mut snapshot);
         let initial_tab = Tab::from_id(snapshot["initial_tab"].as_str().unwrap_or_default());
         let mut this = Self {
             committed_config: snapshot["config"].clone(),
+            preferences,
+            english_placeholders: snapshot["config"]["ui"]["language"] == "en",
+            select_options: HashMap::new(),
+            scenes: parse_scenes(&snapshot["config"]),
+            audio_diagnostics: format_audio_diagnostics(&snapshot["audio_input_status"]),
             tab: initial_tab,
             nav_history: vec![initial_tab],
             nav_index: 0,
@@ -166,7 +180,8 @@ impl Settings {
             model_checking: false,
             model_results: json!([]),
             mic: MicState::Idle,
-            mic_level: 0.,
+            mic_meter: cx.new(|_| pages::MicMeterView::new("mic-level")),
+            calibration_meter: cx.new(|_| pages::MicMeterView::new("calibration-level")),
             mic_error: None,
             mic_playable: false,
             mic_playing: false,
@@ -177,12 +192,15 @@ impl Settings {
             deletion_epoch: 0,
             playing: None,
             copied: None,
+            copied_epoch: 0,
             compacting: false,
             error: None,
             rerun_confirm: false,
             advanced_sections: HashMap::new(),
             onboarding_step: 0,
             history_filter: "all",
+            history: Default::default(),
+            history_limit: components::PAGE_SIZE,
             expanded_meetings: HashSet::new(),
             pending: HashMap::new(),
             rejected_action: None,
@@ -236,6 +254,7 @@ impl Settings {
                     let selected = items
                         .iter()
                         .position(|item| item.value.as_ref() == schema::display_value(value));
+                    this.select_options.insert(field.key, items.clone());
                     let select = cx.new(|cx| {
                         SelectState::new(
                             items,
@@ -299,6 +318,9 @@ impl Settings {
                                 put(this.config_mut(), key, json!(value));
                                 this.commands
                                     .request("preview_config", json!({"key":key,"value":value}));
+                                if key == "audio.waveform_ceiling_dbfs" {
+                                    this.configure_meters(cx);
+                                }
                                 cx.notify();
                             }
                         },
@@ -350,10 +372,22 @@ impl Settings {
             },
         )
         .detach();
-        cx.subscribe(&this.filter, |_, _, _: &InputEvent, cx| cx.notify())
-            .detach();
-        cx.subscribe(&this.shortcut_filter, |_, _, _: &InputEvent, cx| {
-            cx.notify()
+        cx.subscribe(&this.filter, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let query = input.read(cx).value().to_lowercase();
+                if this.history.query != query {
+                    this.history.query = query;
+                    this.history_limit = components::PAGE_SIZE;
+                    this.refresh_history(false);
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
+        cx.subscribe(&this.shortcut_filter, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
         })
         .detach();
         cx.subscribe_in(
@@ -377,19 +411,19 @@ impl Settings {
         )
         .detach();
         this.sync_placeholders(window, cx);
+        this.configure_meters(cx);
+        this.refresh_history(true);
+        this.refresh_dictionary_terms();
+        this.refresh_dictionary_suggestions();
         if initial_tab == Tab::History {
             this.action_request("getRecordings", json!({}));
         }
         if this.snapshot["open_calibration"] == true && !this.audio_busy() {
             this.calibration.open = true;
         }
-        theme::apply_appearance(
-            &UiPreferences::from_config(&this.committed_config),
-            Some(window),
-            cx,
-        );
+        theme::apply_appearance(&this.preferences, Some(window), cx);
         cx.observe_window_appearance(window, |this, window, cx| {
-            if UiPreferences::from_config(this.config()).color_scheme == "auto" {
+            if this.preferences.color_scheme == "auto" {
                 gpui_kit::component::Theme::sync_system_appearance(Some(window), cx);
             }
         })
@@ -574,7 +608,6 @@ impl Settings {
             cx.notify();
             return;
         }
-        let previous = UiPreferences::from_config(self.config());
         let request = match self
             .commands
             .request_checked("set_config", json!({"key":key,"value":value}))
@@ -584,7 +617,7 @@ impl Settings {
                 self.error = Some(error.to_string());
                 let committed = get(&self.committed_config, key).clone();
                 put(self.config_mut(), key, committed);
-                self.apply_appearance_change(&previous, window, cx);
+                self.refresh_config(window, cx);
                 if key == "api_key" {
                     self.show_key = false;
                     if let Some(Control::Input(input)) = self.controls.get("api_key") {
@@ -601,11 +634,11 @@ impl Settings {
         };
         self.pending.insert(request, key.to_owned());
         put(self.config_mut(), key, value);
-        self.apply_appearance_change(&previous, window, cx);
+        self.refresh_config(window, cx);
         if key == "ui.advanced_settings" {
             self.advanced_sections.clear();
         }
-        if key == "ui.language" {
+        if key.starts_with("ui.") || key.starts_with("asr.") {
             self.sync_controls(window, cx, false);
         }
         self.error = None;
@@ -642,14 +675,12 @@ impl Settings {
         }
     }
     pub(super) fn active_dictation_scene_name(&self) -> Option<String> {
-        let scenes = &self.config()["asr"]["scenes"];
-        let active_id = scenes["active_id"].as_str()?;
-        scenes["entries"]
-            .as_array()?
+        let active_id = self.scenes.active_id?;
+        self.scenes
+            .entries
             .iter()
-            .find(|entry| entry["id"].as_str() == Some(active_id))
-            .and_then(|entry| entry["name"].as_str())
-            .map(str::to_owned)
+            .find(|scene| scene.id == active_id)
+            .map(|scene| scene.name.clone())
     }
     pub(super) fn active_polish_style(&self) -> Option<&'static str> {
         let mode = get(self.config(), "llm.polish_mode")
@@ -691,9 +722,11 @@ impl Settings {
             }
         };
         self.pending.insert(request, "sync_form_state".to_owned());
-        let previous = UiPreferences::from_config(self.config());
         merge_config_patch(self.config_mut(), &patch);
-        self.apply_appearance_change(&previous, window, cx);
+        if patch.pointer("/asr/scenes").is_some() {
+            self.scenes = parse_scenes(self.config());
+        }
+        self.refresh_config(window, cx);
         self.sync_controls(window, cx, true);
         self.error = None;
         cx.notify();
@@ -725,17 +758,6 @@ impl Settings {
             window,
             cx,
         );
-    }
-    pub(super) fn pending_learning_count(&self) -> usize {
-        self.array("dictionary_learning_records")
-            .iter()
-            .filter(|record| {
-                record["status"].as_str() == Some("review")
-                    && record["term"]
-                        .as_str()
-                        .is_some_and(|term| !term.trim().is_empty())
-            })
-            .count()
     }
     pub(super) fn attention_count(&self) -> usize {
         let checks = self.array("environment_checks");
@@ -831,24 +853,42 @@ impl Settings {
     }
     fn sync_controls(&mut self, window: &mut Window, cx: &mut Context<Self>, force: bool) {
         for field in schema::FIELDS {
-            let value = get(self.config(), field.key).clone();
-            let options = self.options(*field);
+            let value = get(self.config(), field.key);
             match &self.controls[field.key] {
                 Control::Input(input) => {
                     if field.key == "api_key" && !self.show_key && value == "" {
                         continue;
                     }
                     if force || !input.read(cx).focus_handle(cx).is_focused(window) {
-                        let text = schema::display_value(&value);
+                        let text = schema::display_value(value);
                         if input.read(cx).value().as_ref() != text {
                             input.update(cx, |input, cx| input.set_value(text, window, cx));
                         }
                     }
                 }
-                Control::Select(select) => select.update(cx, |select, cx| {
-                    select.set_items(options, window, cx);
-                    select.set_selected_value(&schema::display_value(&value).into(), window, cx);
-                }),
+                Control::Select(select) => {
+                    let options = self.options(*field);
+                    let text: SharedString = schema::display_value(value).into();
+                    let next = options
+                        .iter()
+                        .find(|item| item.value == text)
+                        .map(|item| &item.value);
+                    let update_selection = select.read(cx).selected_value() != next;
+                    let update_options = self.select_options[field.key] != options;
+                    if update_options || update_selection {
+                        select.update(cx, |select, cx| {
+                            if update_options {
+                                select.set_items(options.clone(), window, cx);
+                            }
+                            if update_selection {
+                                select.set_selected_value(&text, window, cx);
+                            }
+                        });
+                        if update_options {
+                            self.select_options.insert(field.key, options);
+                        }
+                    }
+                }
                 Control::Slider(slider) => {
                     if let Kind::Slider { gain_db, .. } = field.kind {
                         let value = value.as_f64().unwrap_or(0.);
@@ -857,13 +897,18 @@ impl Settings {
                         } else {
                             value as f32
                         };
-                        slider.update(cx, |slider, cx| slider.set_value(display, window, cx));
+                        if slider.read(cx).value().start() != display {
+                            slider.update(cx, |slider, cx| slider.set_value(display, window, cx));
+                        }
                     }
                 }
                 Control::Toggle => {}
             }
         }
-        self.sync_placeholders(window, cx);
+        if self.english_placeholders != self.english() {
+            self.english_placeholders = self.english();
+            self.sync_placeholders(window, cx);
+        }
         for &(category, _, _) in schema::PROMPT_CATEGORIES {
             let input = &self.prompts[category];
             if force || !input.read(cx).focus_handle(cx).is_focused(window) {
@@ -933,7 +978,8 @@ impl Settings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if tab != self.tab {
+        let changed = tab != self.tab;
+        if changed {
             if matches!(self.tab, Tab::Audio | Tab::Engine) {
                 self.mic_auto_play = false;
                 if self.mic_playing || self.mic_playback_requested {
@@ -961,8 +1007,10 @@ impl Settings {
         if tab == Tab::History {
             self.action("getRecordings", json!({}), cx);
         }
-        self.sync_controls(window, cx, false);
-        cx.notify();
+        if changed {
+            self.sync_controls(window, cx, false);
+            cx.notify();
+        }
     }
 
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -979,13 +1027,17 @@ impl Settings {
         }
     }
 
-    fn apply_appearance_change(
-        &self,
-        previous: &UiPreferences,
+    fn refresh_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_preferences(UiPreferences::from_config(self.config()), window, cx);
+    }
+
+    fn update_preferences(
+        &mut self,
+        prefs: UiPreferences,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let prefs = UiPreferences::from_config(self.config());
+        let previous = &self.preferences;
         if (
             prefs.color_scheme,
             prefs.interface_material,
@@ -997,6 +1049,84 @@ impl Settings {
         ) {
             theme::apply_appearance(&prefs, Some(window), cx);
         }
+        self.preferences = prefs;
+        self.configure_meters(cx);
+    }
+
+    fn configure_meters(&self, cx: &mut Context<Self>) {
+        let ceiling = get(self.config(), "audio.waveform_ceiling_dbfs")
+            .as_f64()
+            .unwrap_or(-6.);
+        let english = self.english();
+        for (meter, phase) in [
+            (&self.mic_meter, None),
+            (&self.calibration_meter, self.calibration.phase),
+        ] {
+            meter.update(cx, |meter, cx| meter.configure(ceiling, english, phase, cx));
+        }
+    }
+
+    fn refresh_history(&mut self, recordings_changed: bool) {
+        let recordings = self.snapshot["recordings"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if recordings_changed {
+            self.history.update_billing(recordings);
+        }
+        self.history.update_indices(
+            recordings,
+            self.history_filter,
+            self.focus_recording.as_deref(),
+        );
+    }
+
+    fn update_audio_status(&mut self, status: &Value) -> bool {
+        if !replace_value(&mut self.snapshot["audio_input_status"], status) {
+            return false;
+        }
+        self.audio_diagnostics = format_audio_diagnostics(status);
+        true
+    }
+
+    fn replace_snapshot(
+        &mut self,
+        mut snapshot: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let prefs = normalize_snapshot(&mut snapshot);
+        self.committed_config = snapshot["config"].clone();
+        if self.snapshot == snapshot {
+            return false;
+        }
+        let config_changed = self.config() != &snapshot["config"];
+        let recordings_changed = self.snapshot["recordings"] != snapshot["recordings"];
+        let dictionary_changed = self.snapshot["dictionary"] != snapshot["dictionary"];
+        let suggestion_records_changed =
+            self.snapshot["dictionary_learning_records"] != snapshot["dictionary_learning_records"];
+        if self.config()["asr"]["scenes"] != snapshot["config"]["asr"]["scenes"] {
+            self.scenes = parse_scenes(&snapshot["config"]);
+        }
+        if self.snapshot["audio_input_status"] != snapshot["audio_input_status"] {
+            self.audio_diagnostics = format_audio_diagnostics(&snapshot["audio_input_status"]);
+        }
+        self.snapshot = snapshot;
+        if config_changed {
+            self.update_preferences(prefs, window, cx);
+        }
+        if recordings_changed {
+            self.refresh_history(true);
+        }
+        if dictionary_changed {
+            self.refresh_dictionary_terms();
+            self.refresh_dictionary_preview();
+        }
+        if suggestion_records_changed {
+            self.refresh_dictionary_suggestions();
+        }
+        self.sync_controls(window, cx, true);
+        true
     }
 
     pub(super) fn start_mic(&mut self, cx: &mut Context<Self>) {
@@ -1005,8 +1135,8 @@ impl Settings {
         self.mic_playable = false;
         self.mic_playing = false;
         self.mic_auto_play = self.calibration.phase.is_none();
+        self.configure_meters(cx);
         self.action("startMicTest", json!({}), cx);
-        cx.notify();
     }
     pub(super) fn stop_mic(&mut self) {
         if matches!(self.mic, MicState::Starting | MicState::Recording) {
@@ -1108,40 +1238,51 @@ impl Settings {
         if self.closed {
             return;
         }
-        let previous = UiPreferences::from_config(self.config());
         match method {
             "resync" | "snapshot" => {
-                self.snapshot = params.clone();
-                normalize_snapshot(&mut self.snapshot);
-                self.committed_config = self.snapshot["config"].clone();
-                self.sync_controls(window, cx, true);
+                if !self.replace_snapshot(params.clone(), window, cx) {
+                    return;
+                }
             }
             "config_changed" => {
-                let revealed_key = self
-                    .show_key
-                    .then(|| self.snapshot["config"]["api_key"].clone());
-                self.snapshot["config"] = params["config"].clone();
-                self.snapshot["api_key_set"] = params["api_key_set"].clone();
-                normalize_snapshot(&mut self.snapshot);
-                self.committed_config = self.snapshot["config"].clone();
-                if let Some(key) = revealed_key {
-                    self.snapshot["config"]["api_key"] = key;
+                let mut config = params["config"].clone();
+                let prefs = normalize_config(
+                    &mut config,
+                    &params["api_key_set"],
+                    &self.snapshot["version"],
+                );
+                self.committed_config.clone_from(&config);
+                if self.show_key {
+                    config["api_key"] = self.config()["api_key"].clone();
                 }
+                self.snapshot["api_key_set"] = params["api_key_set"].clone();
+                if self.config() == &config {
+                    return;
+                }
+                if self.config()["asr"]["scenes"] != config["asr"]["scenes"] {
+                    self.scenes = parse_scenes(&config);
+                }
+                self.snapshot["config"] = config;
+                self.update_preferences(prefs, window, cx);
                 if !self.show_key
                     && let Some(Control::Input(input)) = self.controls.get("api_key")
+                    && !input.read(cx).value().is_empty()
                 {
                     input.update(cx, |input, cx| input.set_value("", window, cx));
                 }
                 self.sync_controls(window, cx, false);
             }
             "api_key_revealed" => {
-                if self.show_key {
-                    self.snapshot["config"]["api_key"] = params["value"].clone();
-                    self.sync_controls(window, cx, true);
+                if !self.show_key
+                    || !replace_value(&mut self.snapshot["config"]["api_key"], &params["value"])
+                {
+                    return;
                 }
+                self.sync_controls(window, cx, true);
             }
             "rpc_response" => {
                 let id = params["request_id"].as_u64().unwrap_or_default();
+                let mut changed = false;
                 if let Some(action) = self.pending.remove(&id) {
                     if matches!(
                         action.as_str(),
@@ -1149,25 +1290,30 @@ impl Settings {
                     ) {
                         self.scene_editor = None;
                     }
+                    changed = matches!(
+                        action.as_str(),
+                        "save_dictation_scene"
+                            | "delete_dictation_scene"
+                            | "select_dictation_scene"
+                    );
                     self.on_dictionary_rpc_response(id, &action, &params["result"], window, cx);
                 }
                 if params["method"] == "snapshot" {
-                    self.snapshot = params["result"].clone();
-                    normalize_snapshot(&mut self.snapshot);
-                    self.committed_config = self.snapshot["config"].clone();
-                    self.sync_controls(window, cx, true);
+                    changed |= self.replace_snapshot(params["result"].clone(), window, cx);
+                }
+                if !changed {
+                    return;
                 }
             }
             "rpc_error" | "request_failed" => {
                 let id = params["request_id"].as_u64().unwrap_or_default();
                 let key = self.pending.remove(&id);
                 self.on_dictionary_rpc_error(id, key.as_deref());
-                self.error = Some(
-                    params["message"]
-                        .as_str()
-                        .unwrap_or("Request failed")
-                        .to_owned(),
-                );
+                let message = params["message"].as_str().unwrap_or("Request failed");
+                if key.is_none() && self.error.as_deref() == Some(message) {
+                    return;
+                }
+                self.error = Some(message.to_owned());
                 if key.as_deref() == Some("api_key") {
                     self.show_key = false;
                     if let Some(Control::Input(input)) = self.controls.get("api_key") {
@@ -1203,50 +1349,117 @@ impl Settings {
                 }
             }
             "devices_changed" => {
-                self.snapshot["devices"] = params["devices"].clone();
-                self.snapshot["audio_input_status"] = params["audio_input_status"].clone();
-                self.sync_controls(window, cx, false);
-            }
-            "audio_input_status" => self.snapshot["audio_input_status"] = params.clone(),
-            "state_changed" => {
-                if let Some(state) = params.get("state") {
-                    self.snapshot["state"] = state.clone();
+                let devices_changed =
+                    replace_value(&mut self.snapshot["devices"], &params["devices"]);
+                let status_changed = self.update_audio_status(&params["audio_input_status"]);
+                if !devices_changed && !status_changed {
+                    return;
+                }
+                if devices_changed {
+                    self.sync_controls(window, cx, false);
                 }
             }
-            "environment_changed" => self.snapshot["environment_checks"] = params.clone(),
-            "dictionary_changed" => self.snapshot["dictionary"] = params.clone(),
-            "dictionary_learning_changed" => {
-                self.snapshot["dictionary"] = params["dictionary"].clone();
-                self.snapshot["dictionary_learning_records"] = params["records"].clone();
+            "audio_input_status" => {
+                if !self.update_audio_status(params) {
+                    return;
+                }
+            }
+            "state_changed" => {
+                if let Some(state) = params.get("state") {
+                    replace_value(&mut self.snapshot["state"], state);
+                }
+                return;
+            }
+            "environment_changed" => {
+                if !replace_value(&mut self.snapshot["environment_checks"], params) {
+                    return;
+                }
+            }
+            "dictionary_changed" | "dictionary_learning_changed" => {
+                let (entries, records_changed) = if method == "dictionary_changed" {
+                    (params, false)
+                } else {
+                    (
+                        &params["dictionary"],
+                        replace_value(
+                            &mut self.snapshot["dictionary_learning_records"],
+                            &params["records"],
+                        ),
+                    )
+                };
+                let entries_changed = replace_value(&mut self.snapshot["dictionary"], entries);
+                if entries_changed {
+                    self.refresh_dictionary_terms();
+                    self.refresh_dictionary_preview();
+                }
+                let previous_count = self.pending_learning_count();
+                if records_changed {
+                    self.refresh_dictionary_suggestions();
+                }
+                if !(self.tab == Tab::Dictionary && (records_changed || entries_changed)
+                    || previous_count != self.pending_learning_count())
+                {
+                    return;
+                }
             }
             "recordings_changed" => {
-                self.snapshot["recordings"] = params["recordings"].clone();
-                self.snapshot["recording_storage"] = params["storage"].clone();
+                let recordings_changed =
+                    replace_value(&mut self.snapshot["recordings"], &params["recordings"]);
+                let storage_changed =
+                    replace_value(&mut self.snapshot["recording_storage"], &params["storage"]);
+                if recordings_changed {
+                    self.refresh_history(true);
+                }
+                if !(recordings_changed && matches!(self.tab, Tab::Engine | Tab::History)
+                    || storage_changed && self.tab == Tab::History)
+                {
+                    return;
+                }
             }
             "recording_deleted" => {
-                if let Some(recordings) = self.snapshot["recordings"].as_array_mut() {
-                    recordings.retain(|recording| recording["id"] != params["id"]);
+                let Some(recordings) = self.snapshot["recordings"].as_array_mut() else {
+                    return;
+                };
+                let len = recordings.len();
+                recordings.retain(|recording| recording["id"] != params["id"]);
+                if len == recordings.len() {
+                    return;
+                }
+                self.refresh_history(true);
+                if !matches!(self.tab, Tab::Engine | Tab::History) {
+                    return;
                 }
             }
             "recording_compaction_started" => {
-                self.compacting = true;
-                self.error = None;
+                let changed = !std::mem::replace(&mut self.compacting, true);
+                if self.error.take().is_none() && (!changed || self.tab != Tab::History) {
+                    return;
+                }
             }
             "recording_compaction_complete" => {
                 self.compacting = false;
                 self.snapshot["recording_storage"] = params["storage"].clone();
-                self.action("getRecordings", json!({}), cx);
+                self.action_request("getRecordings", json!({}));
             }
             "recording_compaction_failed" => {
                 self.compacting = false;
                 self.error = Some(params["message"].as_str().unwrap_or_default().into());
             }
             "recordingPlaybackStarted" | "recording_playback_started" => {
-                self.playing = params["id"].as_str().map(str::to_owned)
+                if self.playing.as_deref() == params["id"].as_str() {
+                    return;
+                }
+                self.playing = params["id"].as_str().map(str::to_owned);
+                if self.tab != Tab::History {
+                    return;
+                }
             }
             "stop_recording" | "recording_playback_ended" | "recordingPlaybackEnded" => {
-                if params["id"].is_null() || self.playing.as_deref() == params["id"].as_str() {
-                    self.playing = None;
+                if !(params["id"].is_null() || self.playing.as_deref() == params["id"].as_str())
+                    || self.playing.take().is_none()
+                    || self.tab != Tab::History
+                {
+                    return;
                 }
             }
             "recording_playback_error" => {
@@ -1254,72 +1467,119 @@ impl Settings {
                 self.error = Some(params["message"].as_str().unwrap_or_default().into());
             }
             "copiedFeedback" | "copied_feedback" => {
-                self.copied = params["id"].as_str().map(str::to_owned);
-                let copied = self.copied.clone();
+                let Some(id) = params["id"].as_str() else {
+                    return;
+                };
+                let changed = self.copied.as_deref() != Some(id);
+                self.copied = Some(id.to_owned());
+                self.copied_epoch = self.copied_epoch.wrapping_add(1);
+                let epoch = self.copied_epoch;
                 cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor()
                         .timer(Duration::from_millis(1500))
                         .await;
                     _ = this.update_in(cx, |this, _, cx| {
-                        if this.copied == copied {
+                        if this.copied_epoch == epoch {
                             this.copied = None;
-                            cx.notify();
+                            if matches!(this.tab, Tab::Engine | Tab::History) {
+                                cx.notify();
+                            }
                         }
                     });
                 })
                 .detach();
+                if !changed || !matches!(self.tab, Tab::Engine | Tab::History) {
+                    return;
+                }
             }
             "retry_started" | "retry_completed" | "retry_failed" => {
-                if let Some(recordings) = self.snapshot["recordings"].as_array_mut()
-                    && let Some(recording) = recordings
-                        .iter_mut()
-                        .find(|recording| recording["id"] == params["id"])
-                {
-                    recording["status"] = json!(match method {
+                let Some(recording) =
+                    self.snapshot["recordings"]
+                        .as_array_mut()
+                        .and_then(|records| {
+                            records
+                                .iter_mut()
+                                .find(|record| record["id"] == params["id"])
+                        })
+                else {
+                    return;
+                };
+                let mut changed = replace_value(
+                    &mut recording["status"],
+                    &json!(match method {
                         "retry_started" => "retrying",
                         "retry_completed" => "success",
                         _ => "failed",
-                    });
-                    if method == "retry_completed" {
-                        recording["transcript"] = params["transcript"].clone();
-                        recording["error"] = Value::Null;
-                    }
-                    if method == "retry_failed" {
-                        recording["error"] = params["error"].clone();
-                    }
+                    }),
+                );
+                if method == "retry_completed" {
+                    changed |= replace_value(&mut recording["transcript"], &params["transcript"]);
+                    changed |= replace_value(&mut recording["error"], &Value::Null);
+                } else if method == "retry_failed" {
+                    changed |= replace_value(&mut recording["error"], &params["error"]);
+                }
+                if !changed {
+                    return;
+                }
+                self.refresh_history(false);
+                if !matches!(self.tab, Tab::Engine | Tab::History) {
+                    return;
                 }
             }
-            "mic_test_started" => self.mic_started(window, cx),
+            "mic_test_started" => {
+                if self.mic == MicState::Recording {
+                    return;
+                }
+                self.mic_started(window, cx);
+            }
             "mic_test_level" => {
-                self.mic_level = params["rms"].as_f64().unwrap_or_default();
-                self.calibration.sample(self.mic_level);
+                let rms = params["rms"].as_f64().unwrap_or_default();
+                self.calibration.sample(rms);
+                for meter in [&self.mic_meter, &self.calibration_meter] {
+                    meter.update(cx, |meter, cx| meter.set_rms(rms, cx));
+                }
+                return;
             }
             "mic_test_complete" => {
+                if self.mic == MicState::Done && self.mic_playable {
+                    return;
+                }
                 self.mic = MicState::Done;
                 self.mic_playable = true;
                 if self.calibration.phase.is_some() {
                     if self.calibration.complete() {
                         self.start_mic(cx);
+                        return;
                     }
                 } else if self.mic_auto_play {
-                    self.action("playMicTest", json!({}), cx);
+                    self.action_request("playMicTest", json!({}));
                 }
             }
             "mic_test_error" => {
+                let message = params["message"].as_str().unwrap_or_default();
+                if self.mic == MicState::Error
+                    && self.mic_error.as_deref() == Some(message)
+                    && self.calibration.phase.is_none()
+                {
+                    return;
+                }
                 self.mic = MicState::Error;
-                self.mic_error = Some(params["message"].as_str().unwrap_or_default().into());
+                self.mic_error = Some(message.into());
                 self.calibration.phase = None;
             }
             "mic_test_playback" => {
                 self.mic_playback_requested = false;
-                if self.allows_mic_playback() {
-                    self.mic_playable = true;
-                    self.mic_playing = true;
+                if !self.allows_mic_playback() || self.mic_playable && self.mic_playing {
+                    return;
                 }
+                self.mic_playable = true;
+                self.mic_playing = true;
             }
             "mic_test_playback_ended" | "micTestPlaybackEnded" => {
-                self.mic_playing = false;
                 self.mic_playback_requested = false;
+                if !std::mem::take(&mut self.mic_playing) {
+                    return;
+                }
             }
             "mic_test_playback_error" => {
                 self.mic_playing = false;
@@ -1332,52 +1592,83 @@ impl Settings {
                 );
             }
             "model_check_started" => {
+                if self.model_checking && self.model_results == json!([]) {
+                    return;
+                }
                 self.model_checking = true;
                 self.model_results = json!([]);
             }
             "model_check_complete" => {
-                self.model_checking = false;
-                self.model_results = params["results"]
-                    .as_array()
-                    .map(|_| params["results"].clone())
-                    .unwrap_or_else(|| params.clone());
+                let results = if params["results"].is_array() {
+                    &params["results"]
+                } else {
+                    params
+                };
+                let changed = replace_value(&mut self.model_results, results);
+                if !std::mem::take(&mut self.model_checking) && !changed {
+                    return;
+                }
             }
             "hotkey_capture" => match self.capture.receive(params) {
                 shortcut::Outcome::Commit(key) => {
                     if let Some(keys) = shortcut::append(&shortcut::custom_keys(self.config()), key)
                     {
                         self.set_config("hotkey.custom_keys", keys, window, cx);
+                        self.commands.request("end_hotkey_capture", json!({}));
+                        return;
                     }
                     self.commands.request("end_hotkey_capture", json!({}));
                 }
                 shortcut::Outcome::Cancel => {
                     self.commands.request("end_hotkey_capture", json!({}));
                 }
-                _ => {}
+                shortcut::Outcome::Waiting => {}
+                shortcut::Outcome::Ignored => return,
             },
             "settings_focus" => {
-                if let Some(tab) = params["tab"].as_str() {
-                    self.switch_tab(Tab::from_id(tab), window, cx);
+                if let Some(tab) = params["tab"].as_str().map(Tab::from_id) {
+                    self.switch_tab(tab, window, cx);
                 }
-                if params["open_calibration"] == true && !self.audio_busy() {
+                let mut changed = false;
+                if params["open_calibration"] == true
+                    && !self.audio_busy()
+                    && !self.calibration.open
+                {
                     self.calibration.open = true;
+                    changed = true;
                 }
-                self.focus_recording = params["recording_id"].as_str().map(str::to_owned);
+                if self.focus_recording.as_deref() != params["recording_id"].as_str() {
+                    self.focus_recording = params["recording_id"].as_str().map(str::to_owned);
+                    self.refresh_history(false);
+                    changed |= self.tab == Tab::History;
+                }
+                if !changed {
+                    return;
+                }
             }
             "select_tab" => {
-                if let Some(tab) = params["tab"].as_str() {
-                    self.switch_tab(Tab::from_id(tab), window, cx);
+                if let Some(tab) = params["tab"]
+                    .as_str()
+                    .map(Tab::from_id)
+                    .filter(|tab| *tab != self.tab)
+                {
+                    self.switch_tab(tab, window, cx);
                 }
+                return;
             }
             "backend_disconnected" => {
-                self.error = Some("Backend disconnected; restart Vocal More".into());
                 self.stop_mic();
+                let error = "Backend disconnected; restart Vocal More";
+                if self.error.as_deref() == Some(error) {
+                    return;
+                }
+                self.error = Some(error.into());
             }
-            _ => {}
+            _ => return,
         }
-        self.apply_appearance_change(&previous, window, cx);
         cx.notify();
     }
+
     /// Persist a still-focused native editor before the host releases the
     /// window. A window-close callback may run without an InputEvent::Blur.
     /// Masked blank key fields never erase the stored credential implicitly.
@@ -1466,20 +1757,46 @@ impl Settings {
         self.closed = true;
     }
 }
-fn normalize_snapshot(snapshot: &mut Value) {
-    if !snapshot["config"].is_object() {
-        snapshot["config"] = json!({});
+fn replace_value(target: &mut Value, value: &Value) -> bool {
+    if target == value {
+        return false;
     }
-    snapshot["config"]["_api_key_set"] = snapshot["api_key_set"].clone();
-    snapshot["config"]["_version"] = snapshot["version"].clone();
-    if snapshot["config"]["update_channel"].is_null() {
-        snapshot["config"]["update_channel"] = json!("stable");
+    target.clone_from(value);
+    true
+}
+
+fn parse_scenes(config: &Value) -> vocal_more_backend::scenes::Scenes {
+    serde_json::from_value(config["asr"]["scenes"].clone()).unwrap_or_default()
+}
+
+fn format_audio_diagnostics(status: &Value) -> SharedString {
+    if status.is_null() {
+        return "".into();
     }
-    if !snapshot["config"]["ui"].is_object() {
-        snapshot["config"]["ui"] = json!({});
+    let json = serde_json::to_string_pretty(status).unwrap_or_default();
+    format!("```json\n{json}\n```").into()
+}
+
+fn normalize_snapshot(snapshot: &mut Value) -> UiPreferences {
+    let api_key_set = snapshot["api_key_set"].clone();
+    let version = snapshot["version"].clone();
+    normalize_config(&mut snapshot["config"], &api_key_set, &version)
+}
+
+fn normalize_config(config: &mut Value, api_key_set: &Value, version: &Value) -> UiPreferences {
+    if !config.is_object() {
+        *config = json!({});
     }
-    let prefs = UiPreferences::from_config(&snapshot["config"]);
-    let ui = &mut snapshot["config"]["ui"];
+    config["_api_key_set"] = api_key_set.clone();
+    config["_version"] = version.clone();
+    if config["update_channel"].is_null() {
+        config["update_channel"] = json!("stable");
+    }
+    if !config["ui"].is_object() {
+        config["ui"] = json!({});
+    }
+    let prefs = UiPreferences::from_config(config);
+    let ui = &mut config["ui"];
     for (key, default) in [
         ("capsule_position", json!(prefs.capsule_position)),
         ("color_scheme", json!(prefs.color_scheme)),
@@ -1492,6 +1809,7 @@ fn normalize_snapshot(snapshot: &mut Value) {
             ui[key] = default;
         }
     }
+    prefs
 }
 
 fn merge_config_patch(target: &mut Value, patch: &Value) {
@@ -1508,5 +1826,114 @@ fn merge_config_patch(target: &mut Value, patch: &Value) {
         } else {
             target.insert(key.clone(), value.clone());
         }
+    }
+}
+
+#[cfg(all(test, feature = "ui-test"))]
+mod tests {
+    use super::{
+        InputEvent, calibration,
+        schema::{get, put},
+    };
+    use crate::{
+        bridge::{BackendDriver, UiEvent},
+        theme,
+    };
+    use gpui_kit::{HeadlessAppContext, NoopTextSystem};
+    use serde_json::json;
+    use std::{cell::Cell, rc::Rc, sync::Arc};
+
+    #[test]
+    fn mic_samples_and_input_commits_use_separate_notification_paths() -> anyhow::Result<()> {
+        let data = tempfile::tempdir()?;
+        let (_driver, sink, events) = BackendDriver::start(
+            vocal_more_backend::application::Options::new(data.path().into()),
+        )?;
+        let mut app = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+        app.update(gpui_kit::init);
+        app.update(theme::install)?;
+        let mut config = json!({});
+        put(&mut config, "ui.onboarding_completed", json!(true));
+        put(&mut config, "network.proxy_url", json!(""));
+        let (window, settings) =
+            app.update(|cx| super::open(json!({"config":config}), sink, cx))?;
+        let root_notifies = Rc::new(Cell::new(0));
+        let meter_notifies = Rc::new(Cell::new(0));
+        let meter = app.update(|cx| settings.read(cx).calibration_meter.clone());
+        let (_root_observer, _meter_observer) = app.update(|cx| {
+            let root_count = root_notifies.clone();
+            let meter_count = meter_notifies.clone();
+            (
+                cx.observe(&settings, move |_, _| root_count.set(root_count.get() + 1)),
+                cx.observe(&meter, move |_, _| meter_count.set(meter_count.get() + 1)),
+            )
+        });
+        app.update(|cx| {
+            settings.update(cx, |settings, _| {
+                settings.calibration.phase = Some(calibration::Phase::Quiet);
+            });
+        });
+        for rms in [0.01, 0.01, 0.02] {
+            app.update_window(window, |_, window, cx| {
+                settings.update(cx, |settings, cx| {
+                    settings.on_event("mic_test_level", &json!({"rms":rms}), window, cx);
+                });
+            })?;
+        }
+        assert_eq!(root_notifies.get(), 0);
+        assert_eq!(meter_notifies.get(), 2);
+        app.update(|cx| assert_eq!(settings.read(cx).calibration.quiet, [0.01, 0.01, 0.02]));
+
+        let input = app.update(|cx| {
+            let super::Control::Input(input) = &settings.read(cx).controls["network.proxy_url"]
+            else {
+                panic!("proxy must be a text input");
+            };
+            input.clone()
+        });
+        for (value, event) in [
+            ("http://localhost:8000", InputEvent::Blur),
+            (
+                "http://localhost:8001",
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                },
+            ),
+        ] {
+            app.update_window(window, |_, window, cx| {
+                input.update(cx, |input, cx| {
+                    input.set_value(value, window, cx);
+                    cx.emit(InputEvent::Focus);
+                });
+            })?;
+            let before = root_notifies.get();
+            app.update(|cx| {
+                assert_ne!(get(settings.read(cx).config(), "network.proxy_url"), value);
+                input.update(cx, |_, cx| cx.emit(event));
+            });
+            app.update(|cx| {
+                assert_eq!(get(settings.read(cx).config(), "network.proxy_url"), value)
+            });
+            assert_eq!(root_notifies.get(), before + 1);
+            let requests = std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|event| match event {
+                    UiEvent::Request(request) => Some(request),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, "set_config");
+            assert_eq!(
+                requests[0].params,
+                json!({"key":"network.proxy_url","value":value})
+            );
+        }
+        app.update_window(window, |_, window, _| window.remove_window())?;
+        drop(input);
+        drop(meter);
+        drop(settings);
+        app.run_until_parked();
+        Ok(())
     }
 }

@@ -5,11 +5,10 @@ use crate::{
     catalog::CONTRACT,
     config::{Config, ConfigRepository},
     context::{self, RecentHistory},
-    dictionary::{self, Dictionary},
-    history::{History, PreparedHistory},
+    history::{History, SaveFailure},
     http::Completion,
     learning::{self, Decision},
-    learning_store::{Job, LearningStore},
+    learning_store::{DictionarySnapshot, Job, LearningStore, LearningWorker},
     observation::{Observation, Progress},
     provider::{Endpoints, Provider},
     text,
@@ -20,21 +19,23 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    sync::{broadcast, mpsc, oneshot},
-    task::JoinSet,
+    sync::{broadcast, mpsc, oneshot, watch},
+    task::{AbortHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use vocal_more_core::{
     audio::{DeviceOptions, Dsp, NativeAudio, Source},
     recording::RecordingStore,
-    runtime::{Host, Phase, StartRequest, Status},
+    runtime::{
+        CommitOutcome, Host, Phase, SPEECH_RMS_THRESHOLD, ScreenImage, StartRequest, Status,
+    },
 };
 
 #[derive(Clone)]
@@ -62,6 +63,7 @@ impl Options {
 pub struct Application {
     commands: mpsc::Sender<Command>,
     events: broadcast::Sender<Value>,
+    closed: watch::Receiver<Option<std::result::Result<(), Arc<str>>>>,
 }
 struct Command {
     method: String,
@@ -79,15 +81,15 @@ enum Internal {
     Compact(Result<Value>),
     CompactReady,
     Models(Value),
-    Learning(Box<Job>, Result<Decision>),
-    WakeLearning,
-    ObservationPoll(String),
+    Learning(Box<Job>, Result<(Decision, HashSet<String>)>),
+    WakeLearning(Instant),
+    ObservationPoll(String, u64),
 }
 struct Active {
     generation: u64,
     core_generation: u64,
     cancel: CancellationToken,
-    provider: Provider,
+    provider: Arc<Provider>,
     mode: String,
     microphone_test: bool,
     is_native: bool,
@@ -95,7 +97,10 @@ struct Active {
     finish_at: Option<Instant>,
     tail_finish: Option<CancellationToken>,
     core_done: bool,
-    prepared: Option<(Outcome, PreparedHistory)>,
+    recording_id: String,
+    last_speech_at: Option<Instant>,
+    speech_present: bool,
+    last_coach_at: Option<Instant>,
     streamed: String,
     partial: String,
     screen_context: bool,
@@ -104,13 +109,15 @@ struct State {
     cached_devices: Value,
     options: Options,
     config: ConfigRepository,
-    dictionary: Dictionary,
-    learning: LearningStore,
+    dictionary: DictionarySnapshot,
+    dictionary_path: PathBuf,
+    learning: LearningWorker,
     host: Host,
     preview: Host,
     _preview_dir: tempfile::TempDir,
     preview_path: Option<PathBuf>,
     history: History,
+    pending_commits: HashMap<(bool, u64, Uuid), u64>,
     active: Option<Active>,
     state: String,
     mode: String,
@@ -126,15 +133,30 @@ struct State {
     compact_again: bool,
     checking_models: bool,
     learning_busy: bool,
+    learning_deadline: Option<Instant>,
+    learning_timer: Option<AbortHandle>,
+    learning_renamed_terms: HashSet<String>,
     pending_pastes: HashMap<String, Value>,
     platform_status: Value,
     claimed_paste: Option<Value>,
     last_result: Value,
     paste_blocked: bool,
     observation: Option<Observation>,
+    observation_poll_inflight: bool,
+    observation_poll_seq: u64,
+    observation_timer: Option<AbortHandle>,
     recent_history: RecentHistory,
     started_at: Instant,
 }
+fn remaining_tail_ms(configured: u64, speech_present: bool, since_speech: Option<Duration>) -> u64 {
+    match since_speech {
+        Some(elapsed) if !speech_present => configured
+            .saturating_sub(elapsed.as_millis().min(u64::MAX as u128) as u64)
+            .max(configured.min(40)),
+        _ => configured,
+    }
+}
+
 fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -147,6 +169,19 @@ fn required<'a>(params: &'a Value, key: &str) -> Result<&'a str> {
         .filter(|s| !s.is_empty())
         .with_context(|| format!("{key} is required"))
 }
+fn initial_screen_image(params: &Value) -> Result<Option<ScreenImage>> {
+    params
+        .get("screen_frame_base64")
+        .map(|value| {
+            ScreenImage::from_base64(value.as_str().context("invalid screen_frame_base64")?)
+        })
+        .transpose()
+}
+
+fn appended_screen_image(params: &Value) -> Result<ScreenImage> {
+    ScreenImage::from_base64(required(params, "jpeg_base64")?)
+}
+
 fn dsp(config: &Config) -> Dsp {
     Dsp {
         automatic_gain: config.get("audio.gain_mode") == "automatic",
@@ -163,8 +198,8 @@ impl Application {
             crate::migration::import_python(source, &options.data_dir).await?;
         }
         std::fs::create_dir_all(&options.data_dir)?;
-        let store = RecordingStore::open(options.data_dir.join("recordings")).await?;
-        let history = History::open(store.clone()).await?;
+        let history = History::open_directory(options.data_dir.join("recordings")).await?;
+        let store = history.store().clone();
         let mut config = ConfigRepository::open(&options.data_dir.join("config.yaml"))?;
         if !config.path.exists() {
             crate::persistence::write_yaml(&config.path, &config.config.0)?;
@@ -178,10 +213,8 @@ impl Application {
         {
             config.config.apply_update("api_key", &json!(key))?;
         }
-        let mut dictionary = Dictionary::open(&options.data_dir.join("dictionary.yaml"))?;
-        let mut learning =
-            LearningStore::open(&options.data_dir.join("dictionary-learning.sqlite3"), now())?;
-        learning.recover_undos(&mut dictionary, now())?;
+        let dictionary_path = options.data_dir.join("dictionary.yaml");
+        let (learning, dictionary) = LearningWorker::open(options.data_dir.clone(), now()).await?;
         let preview_dir = tempfile::tempdir_in(&options.data_dir)?;
         let preview_store = RecordingStore::open(preview_dir.path().join("recordings")).await?;
         let (commands, mut receiver) = mpsc::channel::<Command>(64);
@@ -200,11 +233,13 @@ impl Application {
             mode: config.config.get("default_mode").as_str().unwrap().into(),
             config,
             dictionary,
+            dictionary_path,
             learning,
             options,
             _preview_dir: preview_dir,
             preview_path: None,
             history,
+            pending_commits: HashMap::new(),
             active: None,
             state: "idle".into(),
             generation: 0,
@@ -219,41 +254,75 @@ impl Application {
             compact_again: false,
             checking_models: false,
             learning_busy: false,
+            learning_deadline: None,
+            learning_timer: None,
+            learning_renamed_terms: HashSet::new(),
             pending_pastes: HashMap::new(),
             platform_status: json!({}),
             claimed_paste: None,
             last_result: Value::Null,
             paste_blocked: false,
             observation: None,
+            observation_poll_inflight: false,
+            observation_poll_seq: 0,
+            observation_timer: None,
             recent_history: RecentHistory::default(),
             started_at: Instant::now(),
         };
         state.prepare_audio();
         state.schedule_compaction();
         state.schedule_learning(Duration::ZERO);
+        let mut core_commits = state.host.subscribe_commits();
+        let mut preview_commits = state.preview.subscribe_commits();
+        let mut history_failures = state.history.subscribe_failures();
+        let (closed_tx, closed) = watch::channel(None);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     command=receiver.recv()=>{
                         let Some(command)=command else {break};
-                        let closing=command.method=="shutdown";
+                        if command.method == "shutdown" { break; }
                         let result=state.dispatch(&command.method,command.params).await;
                         let _=command.reply.send(result);
-                        if closing {break}
                     },
                     message=incoming.recv()=>{if let Some(message)=message && let Err(error)=state.handle_internal(message).await {state.emit("error",json!({"message":error.to_string()}));}},
+                    Ok(commit)=core_commits.recv()=>state.commit_outcome(false, commit),
+                    Ok(commit)=preview_commits.recv()=>state.commit_outcome(true, commit),
+                    Ok(failure)=history_failures.recv()=>state.history_failure(failure),
                     _=state.tasks.join_next(),if !state.tasks.is_empty()=>{},
                 }
             }
-            state.close().await;
+            drop(receiver);
+            drop(incoming);
+
+            let result = state.close().await;
+            while let Ok(commit) = core_commits.try_recv() {
+                state.commit_outcome(false, commit);
+            }
+            while let Ok(commit) = preview_commits.try_recv() {
+                state.commit_outcome(true, commit);
+            }
+            while let Ok(failure) = history_failures.try_recv() {
+                state.history_failure(failure);
+            }
+            drop(state);
+            closed_tx.send_replace(Some(result.map_err(|error| Arc::from(error.to_string()))));
         });
-        Ok(Self { commands, events })
+        Ok(Self {
+            commands,
+            events,
+            closed,
+        })
     }
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
         self.events.subscribe()
     }
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
         ensure!(params.is_object(), "params must be an object");
+        if method == "shutdown" {
+            self.close().await?;
+            return Ok(json!({"ok":true,"closed":true}));
+        }
         let (reply, result) = oneshot::channel();
         self.commands
             .send(Command {
@@ -264,6 +333,30 @@ impl Application {
             .await
             .context("backend is closed")?;
         result.await.context("backend stopped before replying")?
+    }
+    pub async fn close(&self) -> Result<()> {
+        let mut closed = self.closed.clone();
+        if closed.borrow().is_none() {
+            let (reply, _) = oneshot::channel();
+            let _ = self
+                .commands
+                .send(Command {
+                    method: "shutdown".into(),
+                    params: json!({}),
+                    reply,
+                })
+                .await;
+        }
+        let result = closed
+            .wait_for(Option::is_some)
+            .await
+            .context("backend stopped during shutdown")?;
+        result
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{}", error))?;
+        Ok(())
     }
 }
 impl State {
@@ -280,9 +373,10 @@ impl State {
         }
     }
     fn provider(&self, context: &str) -> Provider {
-        Provider::new(
+        Provider::with_dictionary(
             self.config.config.clone(),
             self.dictionary.entries.clone(),
+            self.dictionary.compiled.clone(),
             context,
             self.options.endpoints.clone(),
             self.options.environment_key.as_deref(),
@@ -352,7 +446,7 @@ impl State {
         let cfg = self
             .active
             .as_ref()
-            .map(|a| &a.provider.config)
+            .map(|a| a.provider.config.as_ref())
             .unwrap_or(&self.config.config);
         let devices = self.devices().unwrap_or(json!([]));
         let selected = cfg.get("audio.input_device");
@@ -460,21 +554,65 @@ impl State {
             {"key":"accessibility","status":platform("accessibility"),"details":if self.platform_status["accessibility"]==true{"trusted"}else{"missing"}},
             {"key":"hotkey_listener","status":platform("hotkey_listener"),"details":if self.platform_status["hotkey_listener"]==true{"running"}else{"not started"}}])
     }
-    fn learning_records(&self) -> Result<Value> {
-        Ok(json!(self.learning.list_for_ui(100)?.into_iter().map(|j|json!({"id":j.id,"status":j.status,"created_at":j.created_at,"updated_at":j.updated_at,
-            "term":j.result.as_ref().map(|d|d.term.clone()).unwrap_or_default(),"aliases":j.result.as_ref().map(|d|d.aliases.clone()).unwrap_or_default(),
-            "confidence":j.result.as_ref().map(|d|d.confidence),"reason_code":j.result.as_ref().map(|d|d.reason_code.clone()).unwrap_or_default(),
-            "apply_origin":j.apply_origin,
-            "error":j.error,"observation_id":j.observation_id,"candidate_index":j.candidate_index,"candidate_count":j.candidate_count,
-            "model":j.model,"prompt_version":j.prompt_version})).collect::<Vec<_>>()))
+    async fn write_dictionary<T: Send + 'static>(
+        &mut self,
+        operation: impl FnOnce(&mut LearningStore, &mut crate::dictionary::Dictionary) -> Result<T>
+        + Send
+        + 'static,
+    ) -> Result<T> {
+        let (result, snapshot) = self
+            .learning
+            .call(move |store, dictionary| {
+                let result = operation(store, dictionary);
+                Ok((result, DictionarySnapshot::from(&*dictionary)))
+            })
+            .await?;
+        self.dictionary = snapshot;
+        result
     }
-    fn snapshot(&self) -> Result<Value> {
+    async fn learning_records(&self) -> Result<Value> {
+        self.learning
+            .call(|store, _| Self::learning_records_on_worker(store))
+            .await
+    }
+    fn learning_records_on_worker(store: &LearningStore) -> Result<Value> {
+        let jobs = store.list_for_ui(100)?;
+        let mut metadata =
+            store.review_metadata_batch(jobs.iter().filter(|job| job.status == "review"))?;
+        let mut out = Vec::with_capacity(jobs.len());
+        for j in jobs {
+            let (confirmation_count, conflict_target) = metadata.remove(&j.id).unwrap_or_default();
+            out.push(json!({
+                "id": j.id,
+                "status": j.status,
+                "created_at": j.created_at,
+                "updated_at": j.updated_at,
+                "term": j.result.as_ref().map(|d| d.term.clone()).unwrap_or_default(),
+                "aliases": j.result.as_ref().map(|d| d.aliases.clone()).unwrap_or_default(),
+                "term_type": j.result.as_ref().map(|d| d.term_type.clone()).unwrap_or_default(),
+                "confidence": j.result.as_ref().map(|d| d.confidence),
+                "reason_code": j.result.as_ref().map(|d| d.reason_code.clone()).unwrap_or_default(),
+                "apply_origin": j.apply_origin,
+                "app_name": j.app_name,
+                "confirmation_count": confirmation_count,
+                "conflict_target": conflict_target,
+                "error": j.error,
+                "observation_id": j.observation_id,
+                "candidate_index": j.candidate_index,
+                "candidate_count": j.candidate_count,
+                "model": j.model,
+                "prompt_version": j.prompt_version
+            }));
+        }
+        Ok(json!(out))
+    }
+    async fn snapshot(&self) -> Result<Value> {
         Ok(
             json!({"version":crate::PRODUCT_VERSION,"runtime":"rust","state":self.state,"current_mode":self.mode,"generation":self.generation,
             "config":self.public_config(),"api_key_set":self.key_present(),"asr_models":CONTRACT["asr_models"],"llm_models":CONTRACT["llm_models"],
-            "polish_prompt_presets":CONTRACT["prompt_presets"],"devices":self.devices()?,"dictionary":self.dictionary.entries,
-            "dictionary_path":self.dictionary.path,
-            "dictionary_learning_records":self.learning_records()?,"recordings":self.history.list(),"recording_storage":self.history.storage_summary(),
+            "polish_prompt_presets":CONTRACT["prompt_presets"],"devices":self.devices()?,"dictionary":self.dictionary.entries.as_ref(),
+            "dictionary_path":self.dictionary_path,
+            "dictionary_learning_records":self.learning_records().await?,"recordings":self.history.list(),"recording_storage":self.history.storage_summary(),
             "audio_input_status":self.input_status(),"environment_checks":self.environment(),"backend_data_dir":self.options.data_dir,
             "pending_pastes":self.pending_pastes.values().collect::<Vec<_>>(),"last_result":self.last_result}),
         )
@@ -531,8 +669,8 @@ impl State {
         let source = self.source(params)?;
         let is_native = source.is_native();
         let mut provider = self.provider(params["context"].as_str().unwrap_or(""));
-        if !microphone_test && let Some(scene) = provider.config.scenes().active() {
-            provider.scene.clone_from(&scene.description);
+        if !microphone_test && let Some(scene) = provider.config.shared_scenes().active() {
+            provider.scene = Arc::from(scene.description.as_str());
         }
         if !microphone_test {
             let excluded = self.excluded_bundle_ids();
@@ -552,34 +690,18 @@ impl State {
         }
         let screen_context = !microphone_test && params["screen_context"] == true;
         let initial_screen_frame = if screen_context {
-            provider
-                .config
+            Arc::make_mut(&mut provider.config)
                 .apply_update("asr.model", &json!("qwen3.8-omni-flash-realtime"))?;
             provider.enable_screen_context()?;
             provider.context = [
-                provider.context.as_str(),
+                provider.context.as_ref(),
                 "屏幕图像仅用于理解当前听写场景、专有名词、代码和界面文本；仍只输出用户所说内容，不描述或复述屏幕。",
             ]
             .into_iter()
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
-            .join("\n");
-            if let Some(encoded) = params.get("screen_frame_base64").and_then(Value::as_str) {
-                ensure!(
-                    encoded.len() <= 260 * 1024,
-                    "encoded screen frame exceeds size limit"
-                );
-                let jpeg = STANDARD.decode(encoded)?;
-                ensure!(
-                    !jpeg.is_empty()
-                        && jpeg.len() <= 190 * 1024
-                        && jpeg.starts_with(&[0xff, 0xd8, 0xff]),
-                    "screen frame must be a JPEG no larger than 190 KiB"
-                );
-                Some(jpeg)
-            } else {
-                None
-            }
+            .join("\n").into();
+            initial_screen_image(params)?
         } else {
             None
         };
@@ -587,9 +709,7 @@ impl State {
             .as_str()
             .filter(|s| ["dictation", "prompt"].contains(s))
         {
-            provider
-                .config
-                .apply_update("llm.polish_mode", &json!(intent))?;
+            Arc::make_mut(&mut provider.config).apply_update("llm.polish_mode", &json!(intent))?;
         }
         self.pending_pastes.clear();
         self.claimed_paste = None;
@@ -609,16 +729,19 @@ impl State {
             self.host.start(StartRequest { source, asr: None }).await?
         };
         if let Some(jpeg) = initial_screen_frame
-            && let Err(error) = self.host.append_image(core.generation, jpeg.into())
+            && let Err(error) = self.host.append_image(core.generation, jpeg)
         {
             let _ = self.host.cancel(core.generation);
             return Err(error);
         }
+        let recording_id = core.recording_id.context("core recording ID missing")?;
+        self.pending_commits
+            .insert((microphone_test, core.generation, recording_id), generation);
         self.active = Some(Active {
             generation,
             core_generation: core.generation,
             cancel: self.shutdown.child_token(),
-            provider,
+            provider: Arc::new(provider),
             mode: self.mode.clone(),
             microphone_test,
             is_native,
@@ -626,23 +749,25 @@ impl State {
             finish_at: None,
             tail_finish: None,
             core_done: false,
-            prepared: None,
+            recording_id: recording_id.to_string(),
+            last_speech_at: None,
+            speech_present: true,
+            last_coach_at: None,
             streamed: String::new(),
             partial: String::new(),
             screen_context,
         });
         self.change_state("starting");
-        let active = self.active.as_ref().unwrap();
+        let active = self.active.as_mut().unwrap();
         if active.provider.config.get("enable_polish") == true
             && active.provider.config.get("llm.polish_mode") == "prompt"
         {
-            self.emit(
-                "prompt_hint",
-                crate::coach::assess(
-                    "",
-                    active.provider.config.get("ui.language").as_str().unwrap(),
-                ),
+            active.last_coach_at = Some(Instant::now());
+            let hint = crate::coach::assess(
+                "",
+                active.provider.config.get("ui.language").as_str().unwrap(),
             );
+            self.emit("prompt_hint", hint);
         }
         let mut status = self
             .active_host()
@@ -683,7 +808,10 @@ impl State {
         let Some(active) = &mut self.active else {
             return Ok(json!({"ok":true}));
         };
-        active.finish_at.get_or_insert_with(Instant::now);
+        if active.finish_at.is_some() {
+            return Ok(json!({"ok":true}));
+        }
+        active.finish_at = Some(Instant::now());
         if !active.core_done {
             let tail_ms = if !active.microphone_test && active.is_native {
                 active
@@ -696,6 +824,11 @@ impl State {
             } else {
                 0
             };
+            let tail_ms = remaining_tail_ms(
+                tail_ms,
+                active.speech_present,
+                active.last_speech_at.map(|at| at.elapsed()),
+            );
             if tail_ms > 0 {
                 if active.tail_finish.is_none() {
                     let generation = active.generation;
@@ -715,7 +848,10 @@ impl State {
                 }
             } else {
                 let generation = active.core_generation;
-                self.active_host().finish(generation)?;
+                if let Err(error) = self.active_host().finish(generation) {
+                    self.active.as_mut().unwrap().finish_at = None;
+                    return Err(error);
+                }
                 self.change_state("processing");
             }
         }
@@ -825,7 +961,7 @@ impl State {
             method
         };
         match method {
-            "initialize" | "snapshot" => self.snapshot(),
+            "initialize" | "snapshot" => self.snapshot().await,
             "status" => Ok(
                 json!({"state":self.state,"generation":self.generation,"latched":self.latched,"current_mode":self.mode,"history_compacting":self.compacting,
                 "core":if self.active.as_ref().is_some_and(|a|a.microphone_test){self.preview.status()}else{self.host.status()}}),
@@ -935,7 +1071,13 @@ impl State {
                 Ok(self.environment())
             }
             "platform_status" => {
+                let changed = ["accessibility", "hotkey_listener"]
+                    .iter()
+                    .any(|&key| self.platform_status[key] != params[key]);
                 self.platform_status = params;
+                if changed {
+                    self.emit("environment_changed", self.environment());
+                }
                 Ok(json!({"ok":true}))
             }
             "start" => self.start(&params, false).await,
@@ -1005,14 +1147,9 @@ impl State {
                     params["generation"].as_u64() == Some(active.generation),
                     "stale session generation"
                 );
-                let encoded = required(&params, "jpeg_base64")?;
-                ensure!(
-                    encoded.len() <= 260 * 1024,
-                    "encoded screen frame exceeds size limit"
-                );
-                let jpeg = STANDARD.decode(encoded)?;
+                let jpeg = appended_screen_image(&params)?;
                 let generation = active.core_generation;
-                self.active_host().append_image(generation, jpeg.into())?;
+                self.active_host().append_image(generation, jpeg)?;
                 Ok(json!({"accepted":true}))
             }
             "update_session_context" => {
@@ -1033,8 +1170,9 @@ impl State {
                 let recent = self
                     .recent_history
                     .recent_for(&ctx.app_bundle_id, Instant::now());
-                active.provider.set_recent_turns(recent.clone());
-                active.provider.set_cursor_context(Some(ctx.clone()));
+                let provider = Arc::make_mut(&mut active.provider);
+                provider.set_recent_turns(recent.clone());
+                provider.set_cursor_context(Some(ctx.clone()));
                 let core_generation = active.core_generation;
                 let _ = self.active_host().update_context(
                     core_generation,
@@ -1067,7 +1205,7 @@ impl State {
                         self.started_at.elapsed().as_secs_f64(),
                         true,
                     );
-                    self.observation_progress(progress)?;
+                    self.observation_progress(progress).await?;
                 }
                 if !self
                     .learning_allowed(&json!({"app_bundle_id":params["snapshot"]["app_bundle_id"]}))
@@ -1082,6 +1220,7 @@ impl State {
                     self.started_at.elapsed().as_secs_f64(),
                 );
                 if self.observation.is_some() {
+                    self.observation_poll_inflight = false;
                     self.schedule_observation(id.clone());
                     Ok(json!({"observation_id":id}))
                 } else {
@@ -1092,13 +1231,29 @@ impl State {
                 if let Some(observation) = &mut self.observation
                     && params["observation_id"] == observation.id
                 {
+                    if method == "poll_observation"
+                        && let Some(reply_seq) = params["poll_seq"].as_u64()
+                        && reply_seq != self.observation_poll_seq
+                    {
+                        // Ignore stale AX replies from an earlier timed-out poll.
+                        return Ok(json!({"ok":true,"stale":true}));
+                    }
+                    let obs_id = observation.id.clone();
+                    self.observation_poll_inflight = false;
+                    let now = self.started_at.elapsed().as_secs_f64();
                     let progress = observation.poll(
                         &params["focused"],
                         &params["retained"],
-                        self.started_at.elapsed().as_secs_f64(),
+                        now,
                         method == "finish_observation",
                     );
-                    self.observation_progress(progress)?;
+                    let next_delay = observation.next_poll_delay(now);
+                    self.abort_observation_timer();
+                    let still_pending = matches!(progress, Progress::Pending);
+                    self.observation_progress(progress).await?;
+                    if still_pending && self.observation.as_ref().is_some_and(|o| o.id == obs_id) {
+                        self.schedule_observation_after(obs_id, next_delay);
+                    }
                 }
                 Ok(json!({"ok":true}))
             }
@@ -1106,40 +1261,53 @@ impl State {
                 self.end_observation(None);
                 Ok(json!({"ok":true}))
             }
-            "get_dictionary" => Ok(json!(self.dictionary.entries)),
+            "get_dictionary" => Ok(json!(self.dictionary.entries.as_ref())),
             "add_dict_entry" => {
-                self.dictionary
-                    .add(required(&params, "term")?, &params["aliases"])?;
-                self.emit("dictionary_changed", json!(self.dictionary.entries));
+                self.write_dictionary(move |_, dictionary| {
+                    dictionary.add(required(&params, "term")?, &params["aliases"])
+                })
+                .await?;
+                self.emit(
+                    "dictionary_changed",
+                    json!(self.dictionary.entries.as_ref()),
+                );
                 Ok(json!({"ok":true}))
             }
             "update_dict_entry" => {
-                let old_term = required(&params, "old_term")?;
-                let new_term = required(&params, "term")?;
-                let expected = params
-                    .get("expected_aliases")
-                    .filter(|value| !value.is_null())
-                    .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
-                    .transpose()
-                    .context("invalid expected_aliases")?;
-                let renamed = old_term != new_term.trim();
-                let mut superseded = 0usize;
-                let learning = &mut self.learning;
-                self.dictionary.update_journaled(
-                    old_term,
-                    new_term,
-                    &params["aliases"],
-                    expected.as_deref(),
-                    || {
-                        if renamed {
-                            superseded = learning.supersede_renamed_term(old_term, now())?;
-                        }
-                        Ok(())
-                    },
-                )?;
-                self.emit("dictionary_changed", json!(self.dictionary.entries));
+                let old_term = required(&params, "old_term")?.to_owned();
+                let renamed = old_term != required(&params, "term")?.trim();
+                let tracked_term = old_term.clone();
+                let superseded = self
+                    .write_dictionary(move |learning, dictionary| {
+                        let expected = params
+                            .get("expected_aliases")
+                            .filter(|value| !value.is_null())
+                            .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
+                            .transpose()
+                            .context("invalid expected_aliases")?;
+                        dictionary.update(
+                            &old_term,
+                            required(&params, "term")?,
+                            &params["aliases"],
+                            expected.as_deref(),
+                        )?;
+                        let superseded = if renamed {
+                            learning.supersede_renamed_term(&old_term, now())?
+                        } else {
+                            0
+                        };
+                        Ok(superseded)
+                    })
+                    .await?;
+                if renamed && self.learning_busy {
+                    self.learning_renamed_terms.insert(tracked_term);
+                }
+                self.emit(
+                    "dictionary_changed",
+                    json!(self.dictionary.entries.as_ref()),
+                );
                 if superseded > 0 {
-                    self.learning_changed(None, "rename");
+                    self.learning_changed(None, "rename").await;
                 }
                 Ok(json!({"ok":true}))
             }
@@ -1157,13 +1325,25 @@ impl State {
                         )
                     })
                     .collect::<Vec<_>>();
-                let summary = self.dictionary.batch_add(&items)?;
-                self.emit("dictionary_changed", json!(self.dictionary.entries));
+                let summary = self
+                    .write_dictionary(move |_, dictionary| dictionary.batch_add(&items))
+                    .await?;
+                self.emit(
+                    "dictionary_changed",
+                    json!(self.dictionary.entries.as_ref()),
+                );
                 Ok(json!({"ok":true,"summary":summary}))
             }
             "remove_dict_entry" => {
-                let removed = self.dictionary.remove(required(&params, "term")?)?;
-                self.emit("dictionary_changed", json!(self.dictionary.entries));
+                let removed = self
+                    .write_dictionary(move |_, dictionary| {
+                        dictionary.remove(required(&params, "term")?)
+                    })
+                    .await?;
+                self.emit(
+                    "dictionary_changed",
+                    json!(self.dictionary.entries.as_ref()),
+                );
                 Ok(json!({"ok":true,"removed":removed}))
             }
             "restore_dict_entries" => {
@@ -1174,13 +1354,23 @@ impl State {
                         .context("entries array is required")?,
                 )
                 .context("invalid restore entries")?;
-                let restored = self.dictionary.restore(&entries)?;
-                self.emit("dictionary_changed", json!(self.dictionary.entries));
+                let restored = self
+                    .write_dictionary(move |_, dictionary| dictionary.restore(&entries))
+                    .await?;
+                self.emit(
+                    "dictionary_changed",
+                    json!(self.dictionary.entries.as_ref()),
+                );
                 Ok(json!({"ok":true,"restored":restored}))
             }
             "reload_dict" => {
-                let count = self.dictionary.reload()?;
-                self.emit("dictionary_changed", json!(self.dictionary.entries));
+                let count = self
+                    .write_dictionary(|_, dictionary| dictionary.reload())
+                    .await?;
+                self.emit(
+                    "dictionary_changed",
+                    json!(self.dictionary.entries.as_ref()),
+                );
                 Ok(json!({"ok":true,"count":count}))
             }
             "list_recordings" | "get_recordings" => {
@@ -1207,7 +1397,7 @@ impl State {
                 {
                     cancel.cancel();
                 }
-                let deleted = self.history.delete(id)?;
+                let deleted = self.history.delete_async(id).await?;
                 self.emit("recording_deleted", json!({"id":id}));
                 Ok(json!({"ok":deleted}))
             }
@@ -1276,7 +1466,7 @@ impl State {
                 self.start_model_check();
                 Ok(json!({"ok":true}))
             }
-            "get_dictionary_learning" => self.learning_records(),
+            "get_dictionary_learning" => self.learning_records().await,
             "submit_correction" => {
                 let evidence = learning::evidence(params.get("evidence").unwrap_or(&params))?;
                 ensure!(
@@ -1288,53 +1478,74 @@ impl State {
                 } else {
                     learning::string(&evidence, "observation_id").into()
                 };
-                let jobs = self
+                let candidates = learning::split(&evidence, &observation);
+                let queued = self
                     .learning
-                    .enqueue(&learning::split(&evidence, &observation), now())?;
-                self.learning_changed(None, "observation");
+                    .call(move |store, _| Ok(store.enqueue(&candidates, now())?.len()))
+                    .await?;
+                self.learning_changed(None, "observation").await;
                 self.schedule_learning(Duration::ZERO);
-                Ok(json!({"ok":true,"queued":jobs.len(),"observation_id":observation}))
+                Ok(json!({"ok":true,"queued":queued,"observation_id":observation}))
             }
             "approve_dictionary_learning"
             | "reject_dictionary_learning"
             | "undo_dictionary_learning" => {
-                let id = required(&params, "id")?;
-                let ok = match method {
-                    "approve_dictionary_learning" => {
-                        let override_term = params.get("term").and_then(Value::as_str);
-                        let override_aliases =
-                            params.get("aliases").filter(|value| !value.is_null());
-                        self.learning.approve_with_override(
-                            id,
-                            &mut self.dictionary,
-                            override_term,
-                            override_aliases,
+                let id = required(&params, "id")?.to_owned();
+                let job_id = id.clone();
+                let operation = method.to_owned();
+                let ok = self
+                    .write_dictionary(move |store, dictionary| match operation.as_str() {
+                        "approve_dictionary_learning" => store.approve_with_override(
+                            &job_id,
+                            dictionary,
+                            params.get("term").and_then(Value::as_str),
+                            params.get("aliases").filter(|value| !value.is_null()),
                             now(),
-                        )?
-                    }
-                    "reject_dictionary_learning" => self.learning.reject(id, now())?,
-                    _ => self.learning.undo(id, &mut self.dictionary, now())?,
-                };
+                        ),
+                        "reject_dictionary_learning" => store.reject(&job_id, now()),
+                        _ => store.undo(&job_id, dictionary, now()),
+                    })
+                    .await?;
                 self.learning_changed(
-                    Some(id),
+                    Some(&id),
                     if method == "undo_dictionary_learning" {
                         "undo"
                     } else {
                         "review"
                     },
-                );
+                )
+                .await;
                 Ok(json!({"ok":ok}))
             }
+            "reject_all_dictionary_learning" => {
+                let ids: Vec<String> = params
+                    .get("ids")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let rejected = self
+                    .learning
+                    .call(move |store, _| store.reject_many(&ids, now()))
+                    .await?;
+                self.learning_changed(None, "review").await;
+                Ok(json!({"ok":true,"rejected":rejected}))
+            }
             "clear_dictionary_learning_history" => {
-                let cleared = self.learning.clear_history()?;
-                self.learning_changed(None, "clear");
+                let cleared = self.learning.call(|store, _| store.clear_history()).await?;
+                self.learning_changed(None, "clear").await;
                 Ok(json!({"ok":true,"cleared":cleared}))
             }
             "open_config_file" | "open_dict_file" => {
                 let path = if method == "open_config_file" {
                     &self.config.path
                 } else {
-                    &self.dictionary.path
+                    &self.dictionary_path
                 };
                 let data = json!({"path":path});
                 self.emit("open_file", data.clone());
@@ -1366,9 +1577,11 @@ impl State {
                 crate::persistence::atomic_write(&path, &serde_json::to_vec_pretty(&data)?)?;
                 Ok(json!({"ok":true}))
             }
-            "shutdown" => {
-                self.close().await;
-                Ok(json!({"ok":true,"closed":true}))
+            "flush_recording_saves" if self.options.allow_test_sources => {
+                let core = self.host.flush_commits().await;
+                let history = self.history.flush().await;
+                core.and(history)?;
+                Ok(json!({"ok":true}))
             }
             _ => bail!("unknown method: {method}"),
         }
@@ -1393,7 +1606,7 @@ impl State {
         if !active.microphone_test {
             return Ok(());
         }
-        active.provider.config.apply_update(key, value)?;
+        Arc::make_mut(&mut Arc::make_mut(&mut active.provider).config).apply_update(key, value)?;
         if [
             "audio.capture_backend",
             "audio.input_device",
@@ -1415,17 +1628,20 @@ impl State {
             return Ok(json!({"ok":false,"status":"busy"}));
         }
         let record = self.history.get(id).context("Recording not found")?;
+        ensure!(
+            self.active
+                .as_ref()
+                .is_none_or(|active| active.recording_id != id),
+            "Recording is still processing"
+        );
         let mut provider = self.provider("");
-        provider
-            .config
-            .apply_update("asr.language", &record["language"])?;
+        Arc::make_mut(&mut provider.config).apply_update("asr.language", &record["language"])?;
         // Retry is the original offline transcription operation, independent of
         // the current microphone model and of live dictation polishing.
-        provider
-            .config
-            .apply_update("enable_polish", &json!(false))?;
+        Arc::make_mut(&mut provider.config).apply_update("enable_polish", &json!(false))?;
         self.history.pin(id);
-        self.history.update(id, "pending", None, None, None)?;
+        self.history
+            .queue_update((None, id), "pending", None, None, None)?;
         let cancel = self.shutdown.child_token();
         self.retry = Some((id.into(), cancel.clone()));
         let history = self.history.clone();
@@ -1483,9 +1699,22 @@ impl State {
         });
     }
     fn schedule_learning(&mut self, delay: Duration) {
+        let deadline = Instant::now() + delay;
+        if self
+            .learning_deadline
+            .is_some_and(|scheduled| scheduled <= deadline)
+        {
+            return;
+        }
+        self.learning_deadline = Some(deadline);
+        if let Some(timer) = self.learning_timer.take() {
+            timer.abort();
+        }
         let internal = self.internal.clone();
-        let cancel = self.shutdown.clone();
-        self.tasks.spawn(async move {tokio::select!{_=cancel.cancelled()=>{},_=tokio::time::sleep(delay)=>{let _=internal.send(Internal::WakeLearning).await;}}});
+        self.learning_timer = Some(self.tasks.spawn(async move {
+            tokio::time::sleep_until(deadline.into()).await;
+            let _ = internal.send(Internal::WakeLearning(deadline)).await;
+        }));
     }
     fn learning_allowed(&self, evidence: &Value) -> bool {
         self.config.config.get("dictionary_learning.enabled") == true
@@ -1499,49 +1728,93 @@ impl State {
                 .iter()
                 .any(|id| id == &evidence["app_bundle_id"])
     }
-    fn learning_changed(&self, id: Option<&str>, source: &str) {
-        let job = id.and_then(|id| self.learning.get(id).ok().flatten());
-        self.emit("dictionary_learning_changed",json!({"id":id,"source":source,"status":job.as_ref().map(|j|j.status.clone()),
+    async fn learning_changed(&self, id: Option<&str>, source: &str) {
+        let job_id = id.map(str::to_owned);
+        let (job, records) = self
+            .learning
+            .call(move |store, _| {
+                let job = job_id.and_then(|id| store.get(&id).ok().flatten());
+                Ok((
+                    job,
+                    Self::learning_records_on_worker(store).unwrap_or(json!([])),
+                ))
+            })
+            .await
+            .unwrap_or((None, json!([])));
+        self.emit(
+            "dictionary_learning_changed",
+            json!({"id":id,"source":source,"status":job.as_ref().map(|j|j.status.clone()),
             "term":job.as_ref().and_then(|j|j.result.as_ref()).map(|d|d.term.clone()),
             "aliases":job.as_ref().and_then(|j|j.result.as_ref()).map(|d|d.aliases.clone()),
-            "records":self.learning_records().unwrap_or(json!([])),"dictionary":self.dictionary.entries}));
+            "records":records,"dictionary":self.dictionary.entries.as_ref()}),
+        );
     }
-    fn start_learning(&mut self) -> Result<()> {
+    async fn start_learning(&mut self) -> Result<()> {
         if self.learning_busy
             || self.config.config.get("dictionary_learning.enabled") != true
             || !self.key_present()
         {
             return Ok(());
         }
-        let Some(job) = self.learning.claim(now())? else {
-            if let Some(due) = self.learning.next_due()? {
+        let (job, due, prefiltered) = self
+            .learning
+            .call(|store, dictionary| {
+                let job = store.claim(now())?;
+                let due = if job.is_none() {
+                    store.next_due()?
+                } else {
+                    None
+                };
+                let prefiltered = job
+                    .as_ref()
+                    .filter(|job| job.result.is_none() && job.apply_origin != "review")
+                    .and_then(|job| learning::prefilter_indexed(&job.evidence, &dictionary.folded));
+                Ok((job, due, prefiltered))
+            })
+            .await?;
+        let Some(job) = job else {
+            if let Some(due) = due {
                 self.schedule_learning(Duration::from_secs_f64((due - now()).clamp(0.05, 60.0)));
             }
             return Ok(());
         };
-        if !self.learning_allowed(&job.evidence) && job.apply_origin != "review" {
-            self.learning.finish(
-                &job.id,
-                "ignored",
-                &Decision::ignore("learning_disabled_or_excluded"),
-                None,
-                now(),
-            )?;
-            self.schedule_learning(Duration::ZERO);
-            return Ok(());
-        }
+        let excluded = !self.learning_allowed(&job.evidence);
         self.learning_busy = true;
+        self.learning_renamed_terms.clear();
         let internal = self.internal.clone();
         let provider = self.provider("");
+        let native = self.options.native.clone();
         let cancel = self.shutdown.child_token();
         self.tasks.spawn(async move {
-            let decision = if let Some(decision) = &job.result {
+            let decision = if let Some(decision) = prefiltered {
+                Ok(decision)
+            } else if let Some(decision) = &job.result {
                 Ok(decision.clone())
+            } else if excluded && job.apply_origin != "review" {
+                Ok(Decision::ignore("learning_disabled_or_excluded"))
             } else {
                 provider.classify_correction(&job.evidence, &cancel).await
             };
+            let result = match decision {
+                Ok(decision) if decision.action == "add" && job.apply_origin != "review" => {
+                    tokio::task::spawn_blocking(move || {
+                        let term = decision.term.trim();
+                        let matches = decision
+                            .aliases
+                            .iter()
+                            .map(|alias| alias.trim())
+                            .filter(|alias| learning::same_identity(alias, term, native.as_ref()))
+                            .map(str::to_owned)
+                            .collect();
+                        (decision, matches)
+                    })
+                    .await
+                    .map_err(Into::into)
+                }
+                result => result.map(|decision| (decision, HashSet::new())),
+            };
             let _ = internal
-                .send(Internal::Learning(Box::new(job), decision))
+                .send(Internal::Learning(Box::new(job), result))
                 .await;
         });
         Ok(())
@@ -1550,82 +1823,147 @@ impl State {
         &mut self,
         generation: u64,
         result: Result<Outcome>,
-        history_saved: bool,
-    ) -> Result<()> {
+        local_record: Option<&vocal_more_core::recording::Recording>,
+    ) {
         let Some(active) = self.active.as_ref().filter(|a| a.generation == generation) else {
-            return Ok(());
+            return;
         };
-        let cancelled = active.cancel.is_cancelled();
+        let id = active.recording_id.clone();
         let provider = active.provider.clone();
-        let id = self.host.status().recording_id.map(|id| id.to_string());
-        if cancelled {
-            if let Some(id) = &id {
-                self.history
-                    .update(id, "failed", None, Some("Recording cancelled"), None)?;
-            }
+        let mode = active.mode.clone();
+        let language = provider.config.get("asr.language").as_str().unwrap();
+        let result = if active.cancel.is_cancelled() {
+            None
         } else {
+            Some(result)
+        };
+        let finish_at = active.finish_at;
+        // The actor owns delivery. No persistence callback can re-enter this
+        // path, and clearing Active below consumes this generation's outcome.
+        if let Some(Ok(result)) = &result {
+            for warning in &result.warnings {
+                self.emit(
+                    "warning",
+                    json!({"message":warning,"generation":generation}),
+                );
+            }
+            if let Some(start) = finish_at {
+                vocal_more_core::diagnostics::record(
+                    vocal_more_core::diagnostics::Stage::FinishToFinalResult,
+                    start.elapsed(),
+                );
+            }
+            self.last_result = json!({"text":result.final_text,"raw_text":result.raw_text,"recording_id":id,"generation":generation});
+            let bundle = provider
+                .cursor_context
+                .as_deref()
+                .map(|ctx| ctx.app_bundle_id.as_str())
+                .unwrap_or("");
+            if provider.config.get("cursor_context_enabled") == true
+                && !self
+                    .excluded_bundle_ids()
+                    .iter()
+                    .any(|excluded| !bundle.is_empty() && excluded == bundle)
+            {
+                self.recent_history
+                    .record(&result.final_text, bundle, Instant::now());
+            }
+            self.emit("final_result",json!({"text":result.final_text,"raw_text":result.raw_text,"recording_id":id,"billing":result.billing,"generation":generation}));
+            if let Some(text) = &result.paste_text {
+                self.paste(
+                    text.clone(),
+                    result.raw_text.clone(),
+                    Some(id.clone()),
+                    &provider,
+                    false,
+                );
+            }
+        }
+        let recording = (Some(generation), id.as_str());
+        let save = (|| -> Result<()> {
             match result {
-                Ok(result) => {
-                    if !history_saved && let Some(id) = &id {
-                        self.history.update(
-                            id,
+                Some(Ok(result)) => {
+                    if let Some(record) = local_record {
+                        self.history.queue_registration(
+                            record,
+                            &mode,
+                            language,
+                            Some((&result.raw_text, result.billing)),
+                            Some(generation),
+                        )?;
+                    } else {
+                        self.history.queue_update(
+                            recording,
                             "success",
                             Some(&result.raw_text),
                             None,
-                            Some(result.billing.clone()),
+                            Some(result.billing),
                         )?;
                     }
-                    for warning in &result.warnings {
-                        self.emit(
-                            "warning",
-                            json!({"message":warning,"generation":generation}),
-                        );
-                    }
-                    if let Some(start) = self.active.as_ref().and_then(|active| active.finish_at) {
-                        vocal_more_core::diagnostics::record(
-                            vocal_more_core::diagnostics::Stage::FinishToFinalResult,
-                            start.elapsed(),
-                        );
-                    }
-                    self.last_result = json!({"text":result.final_text,"raw_text":result.raw_text,"generation":generation});
-                    let bundle = provider
-                        .cursor_context
-                        .as_ref()
-                        .map(|ctx| ctx.app_bundle_id.as_str())
-                        .unwrap_or("");
-                    if provider.config.get("cursor_context_enabled") == true
-                        && !self
-                            .excluded_bundle_ids()
-                            .iter()
-                            .any(|excluded| !bundle.is_empty() && excluded == bundle)
-                    {
-                        self.recent_history
-                            .record(&result.final_text, bundle, Instant::now());
-                    }
-                    self.emit("final_result",json!({"text":result.final_text,"raw_text":result.raw_text,"recording_id":id,"billing":result.billing,"generation":generation}));
-                    if let Some(text) = result.paste_text {
-                        self.paste(text, result.raw_text, id.clone(), &provider, false);
-                    }
                 }
-                Err(error) => {
-                    if let Some(id) = &id {
-                        self.history
-                            .update(id, "failed", None, Some(&error.to_string()), None)?;
+                result => {
+                    if let Some(record) = local_record {
+                        self.history.queue_registration(
+                            record,
+                            &mode,
+                            language,
+                            None,
+                            Some(generation),
+                        )?;
                     }
-                    self.emit(
-                        "error",
-                        json!({"message":error.to_string(),"generation":generation}),
-                    );
+                    let message = match result {
+                        Some(Err(error)) => {
+                            let message = error.to_string();
+                            self.emit("error",json!({"message":message,"generation":generation,"recording_id":id}));
+                            message
+                        }
+                        _ => "Recording cancelled".into(),
+                    };
+                    self.history
+                        .queue_update(recording, "failed", None, Some(&message), None)?;
                 }
             }
-        }
+            Ok(())
+        })();
         self.idle();
+        if let Err(error) = save {
+            self.history_failure(SaveFailure {
+                generation: Some(generation),
+                recording_id: Some(id),
+                message: error.to_string(),
+            });
+        }
         self.emit(
             "recordings_changed",
             json!({"recordings":self.history.list(),"storage":self.history.storage_summary()}),
         );
-        Ok(())
     }
+
+    fn commit_outcome(&mut self, preview: bool, commit: CommitOutcome) {
+        let generation =
+            self.pending_commits
+                .remove(&(preview, commit.generation, commit.recording_id));
+        if let (Some(generation), Some(message)) = (generation, commit.error) {
+            self.emit(
+                "warning",
+                json!({
+                    "message": format!("Recording metadata save failed: {message}"),
+                    "generation": generation, "recording_id": commit.recording_id,
+                }),
+            );
+        }
+    }
+
+    fn history_failure(&self, failure: SaveFailure) {
+        self.emit(
+            "warning",
+            json!({
+                "message": format!("Recording history save failed: {}", failure.message),
+                "generation": failure.generation, "recording_id": failure.recording_id,
+            }),
+        );
+    }
+
     async fn handle_internal(&mut self, message: Internal) -> Result<()> {
         match message {
             Internal::Core(generation, status) => {
@@ -1640,18 +1978,7 @@ impl State {
                     return Err(error);
                 }
             }
-            Internal::Finished(generation, result) => {
-                if let Err(error) = self.finish_result(generation, result, false) {
-                    if self
-                        .active
-                        .as_ref()
-                        .is_some_and(|a| a.generation == generation)
-                    {
-                        self.idle();
-                    }
-                    return Err(error);
-                }
-            }
+            Internal::Finished(generation, result) => self.finish_result(generation, result, None),
             Internal::Stage(generation, stage) => {
                 if self
                     .active
@@ -1694,8 +2021,11 @@ impl State {
                         a.tail_finish.take()?;
                         Some(a.core_generation)
                     });
-                if let Some(core_generation) = core_generation {
-                    let _ = self.active_host().finish(core_generation);
+                if let Some(core_generation) = core_generation
+                    && let Err(error) = self.active_host().finish(core_generation)
+                {
+                    self.active.as_mut().unwrap().finish_at = None;
+                    return Err(error);
                 }
             }
             Internal::Retry(id, result) => {
@@ -1722,8 +2052,8 @@ impl State {
                                     .unwrap_or(0.0),
                             );
                             let bill = billing::merge(&bills);
-                            self.history.update(
-                                &id,
+                            self.history.queue_update(
+                                (None, &id),
                                 "success",
                                 Some(completed.text.trim()),
                                 None,
@@ -1739,8 +2069,13 @@ impl State {
                                 .err()
                                 .map(|e| e.to_string())
                                 .unwrap_or("Empty transcription".into());
-                            self.history
-                                .update(&id, "failed", None, Some(&error), None)?;
+                            self.history.queue_update(
+                                (None, &id),
+                                "failed",
+                                None,
+                                Some(&error),
+                                None,
+                            )?;
                             self.emit("retry_failed", json!({"id":id,"error":error}));
                         }
                     }
@@ -1759,115 +2094,137 @@ impl State {
                 self.checking_models = false;
                 self.emit("model_check_complete", results);
             }
-            Internal::WakeLearning => self.start_learning()?,
-            Internal::ObservationPoll(id) => {
-                if let Some(observation) = &self.observation
+            Internal::WakeLearning(deadline) => {
+                if self.learning_deadline == Some(deadline) {
+                    self.learning_deadline = None;
+                    self.learning_timer = None;
+                    self.start_learning().await?;
+                }
+            }
+            Internal::ObservationPoll(id, seq) => {
+                if seq == self.observation_poll_seq
+                    && let Some(observation) = &self.observation
                     && observation.id == id
                 {
                     if observation.expired(self.started_at.elapsed().as_secs_f64()) {
                         let progress =
                             observation.deadline(self.started_at.elapsed().as_secs_f64());
-                        self.observation_progress(progress)?;
-                    } else {
+                        self.observation_progress(progress).await?;
+                    } else if !self.observation_poll_inflight {
+                        self.observation_poll_inflight = true;
+                        let poll_seq = self.observation_poll_seq.wrapping_add(1);
+                        self.observation_poll_seq = poll_seq;
                         self.emit(
                             "observation_poll",
-                            json!({"observation_id":id,"target_id":observation.target_id()}),
+                            json!({"observation_id":id,"target_id":observation.target_id(),"poll_seq":poll_seq}),
                         );
-                        // A lost frontend reply must still expire on a later
-                        // tick, so there is at most one periodic owner here.
-                        self.schedule_observation(id);
+                        // Safety watchdog in case a frontend reply is lost; normal
+                        // cadence is driven by the poll_observation response handler.
+                        self.schedule_observation_watchdog(
+                            id,
+                            poll_seq,
+                            Duration::from_millis(350),
+                        );
+                    } else {
+                        // Previous poll timed out / lost its reply; clear inflight and re-poll.
+                        self.observation_poll_inflight = false;
+                        self.schedule_observation_after(id, Duration::from_millis(100));
                     }
                 }
             }
             Internal::Learning(job, result) => {
                 self.learning_busy = false;
-                if !self.learning_allowed(&job.evidence) && job.apply_origin != "review" {
-                    self.learning.finish(
-                        &job.id,
-                        "ignored",
-                        &Decision::ignore("learning_disabled_or_excluded"),
-                        None,
-                        now(),
-                    )?;
-                } else {
-                    match result {
-                        Ok(decision) => {
-                            let decision = if job.apply_origin == "review" {
-                                decision
-                            } else {
-                                let checked = learning::validate(
-                                    &decision,
-                                    &job.evidence,
-                                    &self.dictionary.entries,
-                                );
-                                let native = self.options.native.clone();
-                                self.learning.authorize(&job, checked, now(), |a, b| {
-                                    learning::same_identity(a, b, native.as_ref())
-                                })?
-                            };
-                            if decision.action == "add" || job.apply_origin == "review" {
-                                if let Err(error) = self.learning.apply(
-                                    &job,
-                                    &decision,
-                                    &mut self.dictionary,
-                                    &job.apply_origin,
-                                    now(),
-                                ) {
-                                    self.learning
-                                        .failure(&job, &error.to_string(), true, now())?;
+                let renamed = std::mem::take(&mut self.learning_renamed_terms);
+                let allowed = self.learning_allowed(&job.evidence);
+                let id = job.id.clone();
+                let observation_id = job.observation_id.clone();
+                let result = self
+                    .write_dictionary(move |store, dictionary| {
+                        if !allowed && job.apply_origin != "review" {
+                            store.finish(
+                                &job.id,
+                                "ignored",
+                                &Decision::ignore("learning_disabled_or_excluded"),
+                                None,
+                                now(),
+                            )?;
+                            return Ok(());
+                        }
+                        match result {
+                            Ok((decision, identities)) => {
+                                let decision = if renamed.contains(decision.term.trim()) {
+                                    Decision::ignore("dictionary_conflict")
+                                } else if job.apply_origin == "review" {
+                                    decision
+                                } else {
+                                    let checked = learning::validate_indexed(
+                                        &decision,
+                                        &job.evidence,
+                                        &dictionary.folded,
+                                    );
+                                    store.authorize(&job, checked, now(), |a, _| {
+                                        identities.contains(a)
+                                    })?
+                                };
+                                if decision.action == "add"
+                                    || (job.apply_origin == "review" && decision.action != "ignore")
+                                {
+                                    if let Err(error) = store.apply(
+                                        &job,
+                                        &decision,
+                                        dictionary,
+                                        &job.apply_origin,
+                                        now(),
+                                    ) {
+                                        store.failure(&job, &error.to_string(), true, now())?;
+                                    }
+                                } else {
+                                    store.finish(
+                                        &job.id,
+                                        if decision.action == "review" {
+                                            "review"
+                                        } else {
+                                            "ignored"
+                                        },
+                                        &decision,
+                                        None,
+                                        now(),
+                                    )?;
                                 }
-                            } else {
-                                self.learning.finish(
-                                    &job.id,
-                                    if decision.action == "review" {
-                                        "review"
-                                    } else {
-                                        "ignored"
-                                    },
-                                    &decision,
-                                    None,
-                                    now(),
-                                )?;
+                            }
+                            Err(error) => {
+                                let message = error.to_string();
+                                let retryable = message.contains("timed out")
+                                    || ["408", "409", "425", "429", "500", "502", "503", "504"]
+                                        .iter()
+                                        .any(|s| message.contains(s));
+                                store.failure(&job, &message, retryable, now())?;
                             }
                         }
-                        Err(error) => {
-                            let message = error.to_string();
-                            let retryable = message.contains("timed out")
-                                || ["408", "409", "425", "429", "500", "502", "503", "504"]
-                                    .iter()
-                                    .any(|s| message.contains(s));
-                            self.learning.failure(&job, &message, retryable, now())?;
-                        }
-                    }
-                }
-                self.learning_changed(Some(&job.id), "automatic");
-                if let Some(terms) = self.learning.claim_notification(&job.observation_id)?
-                    && job.candidate_count > 1
-                    && !terms.is_empty()
-                {
-                    self.emit(
-                        "dictionary_learning_summary",
-                        json!({"id":job.observation_id,"terms":terms}),
-                    );
-                }
+                        Ok(())
+                    })
+                    .await;
                 self.schedule_learning(Duration::ZERO);
+                result?;
+                self.learning_changed(Some(&id), "automatic").await;
+                self.emit_learning_notification(&observation_id).await?;
             }
         }
         Ok(())
     }
     async fn core_status(&mut self, generation: u64, status: Status) -> Result<()> {
-        let Some(active) = self
-            .active
-            .as_mut()
-            .filter(|a| a.generation == generation && !a.core_done)
-        else {
+        let Some(active) = self.active.as_mut().filter(|a| {
+            a.generation == generation && a.core_generation == status.generation && !a.core_done
+        }) else {
             return Ok(());
         };
         let microphone_test = active.microphone_test;
         let cancelled = active.cancel.is_cancelled();
-        let provider = active.provider.clone();
-        let mode = active.mode.clone();
         if !status.phase.terminal() {
+            active.last_speech_at = status.last_speech_at;
+            active.speech_present =
+                status.pcm_bytes == 0 || status.audio_rms >= SPEECH_RMS_THRESHOLD;
+            let provider = &active.provider;
             let first_preview =
                 microphone_test && status.phase == Phase::Recording && !active.mic_started;
             if first_preview {
@@ -1878,12 +2235,13 @@ impl State {
                 active.partial = status.partial_text.clone();
             }
             let stream_enabled = !microphone_test
-                && mode == "realtime_long"
+                && active.mode == "realtime_long"
                 && provider.config.get("streaming_paste") == true
                 && provider.config.get("auto_paste") == true
                 && provider.config.get("llm.polish_mode") != "prompt"
                 && provider.model_info()["handles_inline_polish"] != true;
-            let stream = if stream_enabled
+            let stream = if !cancelled
+                && stream_enabled
                 && status.pcm_bytes >= 3200
                 && status.raw_transcript.starts_with(&active.streamed)
                 && status.raw_transcript != active.streamed
@@ -1892,13 +2250,32 @@ impl State {
                 let separator = if active.streamed.is_empty() { "" } else { " " };
                 let text = format!(
                     "{separator}{}",
-                    text::bilingual(&dictionary::normalize_text(&tail, &provider.entries)).trim()
+                    text::bilingual(&provider.compiled_dict.normalize(&tail)).trim()
                 );
                 active.streamed = status.raw_transcript.clone();
-                Some((text, tail))
+                Some((text, tail, provider.clone()))
             } else {
                 None
             };
+            let update_coach = !cancelled
+                && changed
+                && provider.config.get("enable_polish") == true
+                && provider.config.get("llm.polish_mode") == "prompt"
+                && active
+                    .last_coach_at
+                    .is_none_or(|at| at.elapsed() >= Duration::from_millis(100));
+            let hint = update_coach.then(|| {
+                active.last_coach_at = Some(Instant::now());
+                crate::coach::assess(
+                    &status.partial_text,
+                    provider.config.get("ui.language").as_str().unwrap(),
+                )
+            });
+            let ceiling = provider
+                .config
+                .get("audio.waveform_ceiling_dbfs")
+                .as_f64()
+                .unwrap();
             if !cancelled {
                 if status.phase == Phase::Recording && self.state == "starting" {
                     self.change_state("recording");
@@ -1911,26 +2288,25 @@ impl State {
                     let cancel = self.active.as_ref().unwrap().cancel.clone();
                     self.tasks.spawn(async move {tokio::select!{_=cancel.cancelled()=>{},_=tokio::time::sleep(Duration::from_secs(5))=>{let _=internal.send(Internal::MicStop(generation)).await;}}});
                 }
-                self.emit(if microphone_test{"mic_test_level"}else{"audio_level"},json!({"rms":status.audio_rms,"generation":generation,
-                    "waveform_level":crate::coach::waveform(status.audio_rms,provider.config.get("audio.waveform_ceiling_dbfs").as_f64().unwrap())}));
+                self.emit(
+                    if microphone_test {
+                        "mic_test_level"
+                    } else {
+                        "audio_level"
+                    },
+                    json!({"rms":status.audio_rms,"generation":generation,
+                    "waveform_level":crate::coach::waveform(status.audio_rms,ceiling)}),
+                );
                 if changed {
-                    if provider.config.get("enable_polish") == true
-                        && provider.config.get("llm.polish_mode") == "prompt"
-                    {
-                        self.emit(
-                            "prompt_hint",
-                            crate::coach::assess(
-                                &status.partial_text,
-                                provider.config.get("ui.language").as_str().unwrap(),
-                            ),
-                        );
+                    if let Some(hint) = hint {
+                        self.emit("prompt_hint", hint);
                     }
                     self.emit(
                         "partial_result",
                         json!({"text":status.partial_text,"generation":generation}),
                     );
                 }
-                if let Some((text, raw)) = stream {
+                if let Some((text, raw, provider)) = stream {
                     self.paste(
                         text,
                         raw,
@@ -1940,47 +2316,13 @@ impl State {
                     );
                 }
             }
-            if !microphone_test
-                && !cancelled
-                && status.phase == Phase::Committing
-                && let Some(record) = &status.recording
-                && record.status == "completed"
-            {
-                let mut final_status = status.clone();
-                final_status.phase = Phase::Completed;
-                final_status.transcript = record.transcript.clone();
-                let active = self.active.as_ref().unwrap();
-                if active.prepared.is_none()
-                    && workflow::finishes_locally(&provider, &final_status, &active.streamed)
-                {
-                    let path = self.host.store().directory().join(&record.filename);
-                    let result = workflow::finish(
-                        provider.clone(),
-                        final_status,
-                        &path,
-                        &active.streamed,
-                        &active.cancel,
-                        Arc::new(|_| {}),
-                        None,
-                    )
-                    .await?;
-                    if let Some(prepared) = self.history.prepare_completed(
-                        record,
-                        &mode,
-                        provider.config.get("asr.language").as_str().unwrap(),
-                        &result.raw_text,
-                        result.billing.clone(),
-                    )? {
-                        self.active.as_mut().unwrap().prepared = Some((result, prepared));
-                    }
-                }
-            }
             return Ok(());
         }
         active.core_done = true;
         let cancel = active.cancel.clone();
-        let streamed = active.streamed.clone();
-        let prepared = active.prepared.take();
+        let provider = active.provider.as_ref().clone();
+        let mode = active.mode.clone();
+        let streamed = std::mem::take(&mut active.streamed);
         if microphone_test {
             let id = status
                 .recording_id
@@ -1992,52 +2334,30 @@ impl State {
             } else if !cancelled {
                 self.emit("mic_test_error",json!({"message":status.error.unwrap_or("No microphone audio captured".into())}));
             }
+            if status.recording.is_none() {
+                self.pending_commits.remove(&(true, status.generation, id));
+            }
             cancel.cancel();
             self.idle();
             return Ok(());
         }
-        let completed_record = match status.recording.as_ref() {
-            Some(record) => Ok(record.as_ref().clone()),
-            None => {
-                self.host
-                    .store()
-                    .get(
-                        status
-                            .recording_id
-                            .context("completed recording ID missing")?,
-                    )
-                    .await
+        let Some(record) = status.recording.clone() else {
+            if let Some(id) = status.recording_id {
+                self.pending_commits.remove(&(false, status.generation, id));
             }
+            self.finish_result(
+                generation,
+                Err(anyhow::anyhow!(status.error.unwrap_or_else(|| {
+                    "Recording audio could not be sealed".into()
+                }))),
+                None,
+            );
+            return Ok(());
         };
-        let record = match completed_record {
-            Ok(record) => record,
-            Err(error) => {
-                self.emit("error", json!({"message":status.error.unwrap_or_else(|| error.to_string()),"generation":generation}));
-                self.idle();
-                return Ok(());
-            }
-        };
-        if !cancelled
-            && status.phase == Phase::Completed
-            && let Some((result, prepared)) = prepared
-        {
-            if !self.history.commit_prepared(prepared)? {
-                self.history.register_completed(
-                    &record,
-                    &mode,
-                    provider.config.get("asr.language").as_str().unwrap(),
-                    &result.raw_text,
-                    result.billing.clone(),
-                )?;
-            }
-            return self.finish_result(generation, Ok(result), true);
-        }
-        // Realtime text that needs no second provider can be completed with a
-        // single history transaction, after the core's durable commit succeeds.
         let path = self.host.store().directory().join(&record.filename);
         if !cancelled && workflow::finishes_locally(&provider, &status, &streamed) {
             let result = workflow::finish(
-                provider.clone(),
+                provider,
                 status,
                 &path,
                 &streamed,
@@ -2045,61 +2365,28 @@ impl State {
                 Arc::new(|_| {}),
                 None,
             )
-            .await?;
-            self.history.register_completed(
-                &record,
-                &mode,
-                provider.config.get("asr.language").as_str().unwrap(),
-                &result.raw_text,
-                result.billing.clone(),
-            )?;
-            return self.finish_result(generation, Ok(result), true);
+            .await;
+            self.finish_result(generation, result, Some(&record));
+            return Ok(());
         }
-        self.history.register(
+        if cancelled || status.phase == Phase::Cancelled || status.pcm_bytes == 0 {
+            let message = status.error.unwrap_or_else(|| "No audio captured".into());
+            self.finish_result(generation, Err(anyhow::anyhow!(message)), Some(&record));
+            return Ok(());
+        }
+        self.history.queue_registration(
             &record,
             &mode,
             provider.config.get("asr.language").as_str().unwrap(),
+            None,
+            Some(generation),
         )?;
-        if status.phase == Phase::Failed
-            && status
-                .error
-                .as_deref()
-                .is_some_and(|error| error.starts_with("recording commit failed:"))
-        {
-            return self.finish_result(
-                generation,
-                Err(anyhow::anyhow!(status.error.unwrap())),
-                false,
-            );
-        }
-        if cancelled || status.phase == Phase::Cancelled {
-            self.history.update(
-                &record.id.to_string(),
-                "failed",
-                None,
-                Some("Recording cancelled"),
-                None,
-            )?;
-            self.idle();
-            return Ok(());
-        }
-        if status.pcm_bytes == 0 {
-            self.history.update(
-                &record.id.to_string(),
-                "failed",
-                None,
-                status.error.as_deref(),
-                None,
-            )?;
-            self.emit("error",json!({"message":status.error.unwrap_or("No audio captured".into()),"generation":generation}));
-            self.idle();
-            return Ok(());
-        }
         self.change_state("processing");
         let internal = self.internal.clone();
         let stage = internal.clone();
         let partial = internal.clone();
         self.tasks.spawn(async move {
+            let last_partial = std::sync::Mutex::new(None::<Instant>);
             let result = workflow::finish(
                 provider,
                 status,
@@ -2110,7 +2397,11 @@ impl State {
                     let _ = stage.try_send(Internal::Stage(generation, value.into()));
                 }),
                 Some(Arc::new(move |value| {
-                    let _ = partial.try_send(Internal::Partial(generation, value.into()));
+                    let mut last = last_partial.lock().unwrap();
+                    if last.is_none_or(|at| at.elapsed() >= Duration::from_millis(35)) {
+                        *last = Some(Instant::now());
+                        let _ = partial.try_send(Internal::Partial(generation, value.into()));
+                    }
                 })),
             )
             .await;
@@ -2118,10 +2409,14 @@ impl State {
         });
         Ok(())
     }
-    async fn close(&mut self) {
+    async fn close(&mut self) -> Result<()> {
         self.shutdown.cancel();
         self.pending_pastes.clear();
         self.observation = None;
+        self.abort_observation_timer();
+        if let Some(timer) = self.learning_timer.take() {
+            timer.abort();
+        }
         self.claimed_paste = None;
         if let Some(active) = &self.active {
             active.cancel.cancel();
@@ -2129,8 +2424,8 @@ impl State {
         if let Some((_, cancel)) = &self.retry {
             cancel.cancel();
         }
-        let _ = self.host.shutdown().await;
-        let _ = self.preview.shutdown().await;
+        let core = self.host.shutdown().await;
+        let preview = self.preview.shutdown().await;
         if tokio::time::timeout(Duration::from_secs(2), async {
             while self.tasks.join_next().await.is_some() {}
         })
@@ -2140,27 +2435,72 @@ impl State {
             self.tasks.abort_all();
             while self.tasks.join_next().await.is_some() {}
         }
+        let history = self.history.close().await;
+        let learning = self.learning.close().await;
+        let failures = [core, preview, history, learning]
+            .into_iter()
+            .filter_map(Result::err)
+            .map(|error| error.to_string())
+            .collect::<Vec<_>>();
+        ensure!(failures.is_empty(), "{}", failures.join("; "));
+        Ok(())
+    }
+    async fn emit_learning_notification(&mut self, observation_id: &str) -> Result<()> {
+        let id = observation_id.to_owned();
+        if let Some(terms) = self
+            .learning
+            .call(move |store, _| store.claim_notification(&id))
+            .await?
+            && !terms.is_empty()
+        {
+            self.emit(
+                "dictionary_learning_summary",
+                json!({"id": observation_id, "terms": terms}),
+            );
+        }
+        Ok(())
     }
     fn schedule_observation(&mut self, id: String) {
+        self.schedule_observation_after(id, Duration::from_millis(100));
+    }
+    fn schedule_observation_after(&mut self, id: String, delay: Duration) {
+        self.observation_poll_seq = self.observation_poll_seq.wrapping_add(1);
+        let seq = self.observation_poll_seq;
+        self.schedule_observation_watchdog(id, seq, delay);
+    }
+    fn abort_observation_timer(&mut self) {
+        if let Some(timer) = self.observation_timer.take() {
+            timer.abort();
+        }
+    }
+    fn schedule_observation_watchdog(&mut self, id: String, seq: u64, delay: Duration) {
+        self.abort_observation_timer();
         let internal = self.internal.clone();
-        let cancel = self.shutdown.clone();
-        self.tasks.spawn(async move {tokio::select!{_=cancel.cancelled()=>{},_=tokio::time::sleep(Duration::from_millis(100))=>{let _=internal.send(Internal::ObservationPoll(id)).await;}}});
+        self.observation_timer = Some(self.tasks.spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = internal.send(Internal::ObservationPoll(id, seq)).await;
+        }));
     }
     fn end_observation(&mut self, id: Option<String>) {
+        self.abort_observation_timer();
         let id = id.or_else(|| self.observation.as_ref().map(|o| o.id.clone()));
         self.observation = None;
+        self.observation_poll_inflight = false;
+        self.observation_poll_seq = self.observation_poll_seq.wrapping_add(1);
         self.emit("observation_ended", json!({"observation_id":id}));
     }
-    fn observation_progress(&mut self, progress: Progress) -> Result<()> {
+    async fn observation_progress(&mut self, progress: Progress) -> Result<()> {
         if let Progress::Finished(evidence) = progress {
+            let candidates = evidence
+                .filter(|evidence| self.learning_allowed(evidence))
+                .zip(self.observation.as_ref())
+                .map(|(evidence, observation)| observation.candidates(&evidence));
             self.end_observation(None);
-            if let Some(evidence) = evidence
-                && self.learning_allowed(&evidence)
-            {
-                let candidates =
-                    learning::split(&evidence, learning::string(&evidence, "observation_id"));
-                self.learning.enqueue(&candidates, now())?;
-                self.learning_changed(None, "observation");
+            if let Some(candidates) = candidates {
+                self.learning
+                    .call(move |store, _| store.enqueue(&candidates, now()))
+                    .await?;
+                self.learning_changed(None, "observation").await;
                 self.schedule_learning(Duration::ZERO);
             }
         }
@@ -2185,6 +2525,7 @@ fn ui_method(action: &str) -> Result<&'static str> {
         "reloadDict" => "reload_dict",
         "approveDictionaryLearning" => "approve_dictionary_learning",
         "rejectDictionaryLearning" => "reject_dictionary_learning",
+        "rejectAllDictionaryLearning" => "reject_all_dictionary_learning",
         "undoDictionaryLearning" => "undo_dictionary_learning",
         "clearDictionaryLearningHistory" => "clear_dictionary_learning_history",
         "refreshDevices" => "refresh_devices",
@@ -2206,4 +2547,56 @@ fn ui_method(action: &str) -> Result<&'static str> {
         "playMicTest" => "play_mic_test",
         _ => bail!("unsupported settings action"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_and_appended_screen_frames_enforce_the_same_base64_and_jpeg_limits() -> Result<()> {
+        use vocal_more_core::runtime::MAX_SCREEN_JPEG_BYTES;
+        let mut jpeg = vec![0; MAX_SCREEN_JPEG_BYTES];
+        jpeg[..3].copy_from_slice(&[0xff, 0xd8, 0xff]);
+        let exact_limit = STANDARD.encode(&jpeg);
+        jpeg.push(0);
+        let oversized = STANDARD.encode(&jpeg);
+        assert_eq!(exact_limit.len(), oversized.len());
+        assert!(initial_screen_image(&json!({}))?.is_none());
+        assert!(appended_screen_image(&json!({})).is_err());
+        for valid in [&exact_limit, "/9j/", "/9j/AA==", "/9j/AAA="] {
+            let initial = initial_screen_image(&json!({"screen_frame_base64":valid}))?.unwrap();
+            let appended = appended_screen_image(&json!({"jpeg_base64":valid}))?;
+            for frame in [initial, appended] {
+                assert!(
+                    matches!(frame.base64(), std::borrow::Cow::Borrowed(encoded) if encoded == valid)
+                );
+            }
+        }
+        for invalid in [
+            oversized.as_str(),
+            "AAAA",         // Wrong JPEG header.
+            "/9j/AA",       // Missing padding.
+            "/9j/A===",     // Excess padding.
+            "/9j/AA==AAAA", // Internal padding.
+            "/9j/AA-_",     // URL-safe alphabet.
+            "/9j/AB==",     // Nonzero unused padding bits (one byte).
+            "/9j/AAB=",     // Nonzero unused padding bits (two bytes).
+        ] {
+            assert!(initial_screen_image(&json!({"screen_frame_base64":invalid})).is_err());
+            assert!(appended_screen_image(&json!({"jpeg_base64":invalid})).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tail_padding_keeps_recent_and_unknown_speech_and_shortens_detected_silence() {
+        let ms = |ms| Some(Duration::from_millis(ms));
+        assert_eq!(remaining_tail_ms(180, true, ms(20)), 180);
+        assert_eq!(remaining_tail_ms(180, false, None), 180);
+        assert_eq!(remaining_tail_ms(180, false, ms(90)), 90);
+        assert_eq!(remaining_tail_ms(180, false, ms(400)), 40);
+        assert_eq!(remaining_tail_ms(25, false, ms(100)), 25);
+        assert_eq!(remaining_tail_ms(0, false, ms(400)), 0);
+    }
 }

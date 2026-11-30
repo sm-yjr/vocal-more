@@ -1,3 +1,4 @@
+#![allow(clippy::result_large_err)] // Tungstenite supplies the handshake error type.
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
@@ -37,6 +38,7 @@ struct Fixture {
     fail_ws: Arc<AtomicBool>,
     stall: Arc<AtomicBool>,
     arrived: Arc<Notify>,
+    classification_gate: Arc<Mutex<Option<Arc<Notify>>>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 impl Drop for Fixture {
@@ -89,18 +91,22 @@ impl Fixture {
             fail_ws: Arc::new(AtomicBool::new(false)),
             stall: Arc::new(AtomicBool::new(false)),
             arrived: Arc::new(Notify::new()),
+            classification_gate: Arc::default(),
             tasks: vec![],
         };
         let requests = fixture.requests.clone();
         let stall = fixture.stall.clone();
         let arrived = fixture.arrived.clone();
+        let classification_gate = fixture.classification_gate.clone();
         fixture.tasks.push(tokio::spawn(async move {
             let mut clients=tokio::task::JoinSet::new();
-            loop {tokio::select!{client=http.accept()=>{let Ok((mut stream,_))=client else{break};let requests=requests.clone();let stall=stall.clone();let arrived=arrived.clone();
+            loop {tokio::select!{client=http.accept()=>{let Ok((mut stream,_))=client else{break};let requests=requests.clone();let stall=stall.clone();let arrived=arrived.clone();let classification_gate=classification_gate.clone();
                 clients.spawn(async move {
                     let (headers,payload)=request(&mut stream).await.unwrap();requests.lock().unwrap().push(payload.clone());arrived.notify_one();
                     if stall.load(Ordering::Relaxed){let mut byte=[0];let _=stream.read(&mut byte).await;return}
-                    let classify=payload["model"]=="qwen3.7-plus" && payload["response_format"]["type"]=="json_object";
+                    let classify=payload["model"]==vocal_more_backend::learning::LEARNING_MODEL && payload["response_format"]["type"]=="json_object";
+                    let gate = if classify { classification_gate.lock().unwrap().clone() } else { None };
+                    if let Some(gate) = gate { gate.notified().await; }
                     let compatible=headers.contains("compatible-mode");
                     let text=if classify {json!({"decision":"add","term":"GitHub","aliases":["github"],"term_type":"proper_name","confidence":0.02}).to_string()}
                         else if matches!(payload["model"].as_str(), Some("qwen3.5-plus" | "qwen3.8-flash" | "qwen3.8-max")) {"润色后的Rust文本".into()}else{"文件里的rust文本".into()};
@@ -449,7 +455,36 @@ async fn settings_restart_model_check_and_learning_use_only_rust_services() -> R
             .count(),
         CONTRACT["llm_models"].as_array().unwrap().len()
     );
-    app.call("submit_correction",json!({"evidence":{"raw_text":"github","pasted_text":"github","baseline_text":"github","edited_text":"GitHub","recording_id":"r1","observation_id":"o1"}})).await?;
+    // Prefiltered edits (filler deletion & numeric version bump) must resolve
+    // locally without sending any HTTP request to the classifier model.
+    let requests_before_prefilter = fixture.requests.lock().unwrap().len();
+    app.call("submit_correction",json!({"evidence":{"raw_text":"嗯今天开会","pasted_text":"嗯今天开会","baseline_text":"嗯今天开会","edited_text":"今天开会","recording_id":"r-pre-1","observation_id":"o-pre-1","app_name":"Notes"}})).await?;
+    app.call("submit_correction",json!({"evidence":{"raw_text":"qwen3.5","pasted_text":"qwen3.5","baseline_text":"qwen3.5","edited_text":"qwen3.7","recording_id":"r-pre-2","observation_id":"o-pre-2","app_name":"Notes"}})).await?;
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let records = app.call("get_dictionary_learning", json!({})).await?;
+            let list = records.as_array().unwrap();
+            if list.len() >= 2 && list.iter().all(|r| r["status"] == "ignored") {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert_eq!(
+        fixture.requests.lock().unwrap().len(),
+        requests_before_prefilter,
+        "prefiltered filler/version edits must not call the remote model"
+    );
+
+    app.call("submit_correction",json!({"evidence":{"raw_text":"github","pasted_text":"github","baseline_text":"github","edited_text":"GitHub","recording_id":"r1","observation_id":"o1","app_name":"Cursor"}})).await?;
+    let summary = event(&mut events, "dictionary_learning_summary").await?;
+    assert_eq!(
+        summary["terms"],
+        json!(["GitHub"]),
+        "single-candidate auto-learning must emit summary notification"
+    );
     timeout(Duration::from_secs(4), async {
         loop {
             if app
@@ -467,8 +502,34 @@ async fn settings_restart_model_check_and_learning_use_only_rust_services() -> R
         Ok::<_, anyhow::Error>(())
     })
     .await??;
+    let classify_req = fixture
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|req| req["model"] == vocal_more_backend::learning::LEARNING_MODEL)
+        .cloned()
+        .expect("classifier request sent");
+    assert_eq!(classify_req["enable_thinking"], false);
+    assert_eq!(classify_req["response_format"]["type"], "json_object");
+    let user_payload: Value =
+        serde_json::from_str(classify_req["messages"][1]["content"].as_str().unwrap())?;
+    assert_eq!(user_payload["changed_before"], "gith");
+    assert_eq!(user_payload["changed_after"], "GitH");
+    assert_eq!(user_payload["raw_asr_text"], "github");
+    assert_eq!(user_payload["app_name"], "Cursor");
+    assert!(user_payload["related_dictionary_terms"].is_array());
+
     let records = app.call("get_dictionary_learning", json!({})).await?;
-    let id = records[0]["id"].clone();
+    let github_record = records
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["term"] == "GitHub")
+        .expect("GitHub learning record");
+    assert_eq!(github_record["app_name"], "Cursor");
+    assert_eq!(github_record["term_type"], "proper_name");
+    let id = github_record["id"].clone();
     assert_eq!(
         app.call(
             "ui_action",
@@ -485,21 +546,25 @@ async fn settings_restart_model_check_and_learning_use_only_rust_services() -> R
         "en"
     );
     assert!(std::fs::read_to_string(temp.path().join("config.yaml"))?.contains("synthetic-key"));
-    assert_eq!(
-        app.call("get_dictionary_learning", json!({})).await?[0]["status"],
-        "reverted"
-    );
+    let persisted = app.call("get_dictionary_learning", json!({})).await?;
+    let reverted = persisted
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id)
+        .expect("persisted reverted record");
+    assert_eq!(reverted["status"], "reverted");
     app.call("shutdown", json!({})).await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn failed_durable_commit_never_publishes_realtime_success() -> Result<()> {
+async fn failed_durable_commit_preserves_single_optimistic_realtime_paste() -> Result<()> {
     failed_commit(false).await
 }
 
 #[tokio::test]
-async fn failed_history_commit_returns_idle_without_publishing_success() -> Result<()> {
+async fn failed_history_commit_preserves_single_optimistic_workflow_paste() -> Result<()> {
     failed_commit(true).await
 }
 
@@ -508,66 +573,207 @@ async fn failed_commit(history_failure: bool) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let app = fixture.app(temp.path()).await?;
     let mut events = app.subscribe();
-    app.call("set_config", json!({"key":"enable_polish","value":false}))
-        .await?;
-    app.call("set_asr_model", json!({"model":"qwen3-asr-flash-realtime"}))
-        .await?;
+    app.call(
+        "set_config",
+        json!({"key":"enable_polish","value":history_failure}),
+    )
+    .await?;
+    app.call(
+        "set_asr_model",
+        json!({"model":"qwen3-asr-flash-realtime-2026-02-10"}),
+    )
+    .await?;
     let started = app
         .call("start", json!({"source":{"kind":"stream"}}))
         .await?;
     for _ in 0..5 {
         app.call("append", json!({"generation":started["generation"],"pcm_base64":STANDARD.encode(vec![1u8;1280])})).await?;
     }
-    let status = timeout(Duration::from_secs(3), async {
+    let id = started["recording_id"].as_str().unwrap();
+    let recordings = temp.path().join("recordings");
+    let sidecar = recordings.join(format!("{id}.json"));
+    timeout(Duration::from_secs(3), async {
         loop {
             let status = app.call("status", json!({})).await?;
             if status["core"]["pcm_bytes"].as_u64().unwrap() >= 6400 {
-                return Ok::<_, anyhow::Error>(status);
+                return Ok::<_, anyhow::Error>(());
             }
             sleep(Duration::from_millis(5)).await;
         }
     })
     .await??;
-    let id = status["core"]["recording_id"].as_str().unwrap();
-    // Make only the final atomic replacement fail after the initial receipt.
+    assert!(sidecar.is_file());
     let failure = if history_failure {
-        let path = temp.path().join("recordings/history.json");
+        let path = recordings.join("history.json");
         std::fs::remove_file(&path)?;
         path
     } else {
-        temp.path()
-            .join("recordings")
-            .join(format!("{id}.json.tmp"))
+        recordings.join(format!("{id}.json.tmp"))
     };
-    std::fs::create_dir(&failure)?;
+
+    // A FIFO holds the Unix core writer until the test releases it, and a
+    // directory at the destination forces rename to fail on every platform.
+    let blocked = cfg!(unix) && !history_failure;
+    let saved_sidecar = sidecar.with_extension("json.backup");
+    let fifo_reader = if blocked {
+        std::fs::rename(&sidecar, &saved_sidecar)?;
+        std::fs::create_dir(&sidecar)?;
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&failure)
+                .status()?
+                .success()
+        );
+        let (release, wait) = std::sync::mpsc::channel();
+        let fifo = failure.clone();
+        let reader = tokio::task::spawn_blocking(move || {
+            let _ = wait.recv_timeout(Duration::from_secs(7));
+            std::fs::read(fifo)
+        });
+        Some((release, reader))
+    } else {
+        std::fs::create_dir(&failure)?;
+        None
+    };
+
     app.call("finish", json!({})).await?;
+    let mut results = 0;
+    let mut pastes = 0;
+    let mut warnings = 0;
+    let paste = timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = events.recv().await?;
+            let params = &frame["params"];
+            match frame["method"].as_str() {
+                Some("final_result") => {
+                    results += 1;
+                    assert_eq!(params["generation"], started["generation"]);
+                    assert_eq!(params["recording_id"], id);
+                }
+                Some("paste_requested") => {
+                    pastes += 1;
+                    assert_eq!(params["generation"], started["generation"]);
+                    assert_eq!(params["recording_id"], id);
+                    return Ok::<_, anyhow::Error>(params.clone());
+                }
+                Some("warning") if params["message"].as_str().unwrap().contains("save failed") => {
+                    warnings += 1;
+                    assert_eq!(params["generation"], started["generation"]);
+                    assert_eq!(params["recording_id"], id);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await??;
     idle(&app).await?;
-    let mut saw_error = false;
-    while let Ok(event) = events.try_recv() {
-        assert_ne!(event["method"], "final_result");
-        assert_ne!(event["method"], "paste_requested");
-        if event["method"] == "error" {
-            saw_error |= history_failure
-                || event["params"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("recording commit failed");
+    let history = app.call("list_recordings", json!({})).await?;
+    assert_eq!(history[0]["id"], id);
+    assert_eq!(history[0]["status"], "success");
+    let audio = app.call("play_recording", json!({"id":id})).await?;
+    assert!(
+        audio["path"]
+            .as_str()
+            .is_some_and(|path| Path::new(path).is_file())
+    );
+    app.call("cancel", json!({})).await?;
+    assert_eq!(
+        app.call("claim_paste", json!({"token":paste["token"]}))
+            .await?["cancelled"],
+        true
+    );
+    let (next, drain) = if let Some((release, reader)) = fifo_reader {
+        assert_eq!(warnings, 0);
+        let next = app
+            .call("start", json!({"source":{"kind":"stream"}}))
+            .await?;
+        release.send(())?;
+        (Some(next), Some(reader))
+    } else {
+        (None, None)
+    };
+    let expected_failure = if history_failure {
+        "history save failed"
+    } else {
+        "metadata save failed"
+    };
+    if warnings == 0 {
+        let warning = timeout(Duration::from_secs(5), async {
+            loop {
+                let frame = events.recv().await?;
+                match frame["method"].as_str() {
+                    Some("final_result") => results += 1,
+                    Some("paste_requested") => pastes += 1,
+                    Some("warning")
+                        if frame["params"]["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains(expected_failure) =>
+                    {
+                        return Ok::<_, anyhow::Error>(frame["params"].clone());
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await??;
+        assert_eq!(warning["generation"], started["generation"]);
+        assert_eq!(warning["recording_id"], id);
+    }
+    assert!(app.call("flush_recording_saves", json!({})).await.is_err());
+    if let Some(drain) = drain {
+        assert!(!timeout(Duration::from_secs(5), drain).await???.is_empty());
+        std::fs::remove_file(&failure)?;
+        std::fs::remove_dir(&sidecar)?;
+        std::fs::rename(saved_sidecar, sidecar)?;
+    } else {
+        std::fs::remove_dir(&failure)?;
+    }
+    if let Some(next) = next {
+        let status = app.call("status", json!({})).await?;
+        assert_eq!(status["core"]["recording_id"], next["recording_id"]);
+        assert_ne!(status["state"], "idle");
+        app.call("cancel", json!({})).await?;
+    }
+    let error = app.close().await.unwrap_err().to_string();
+    assert_eq!(app.close().await.unwrap_err().to_string(), error);
+    while let Ok(frame) = events.try_recv() {
+        match frame["method"].as_str() {
+            Some("final_result") => results += 1,
+            Some("paste_requested") => pastes += 1,
+            _ => {}
         }
     }
-    assert!(saw_error);
-    let history = app.call("list_recordings", json!({})).await?;
-    if history_failure {
-        assert!(history.as_array().unwrap().is_empty());
-    } else {
-        assert_eq!(history[0]["status"], "failed");
-        assert!(history[0]["transcript"].is_null());
-    }
-    assert!(
-        fixture.requests.lock().unwrap().is_empty(),
-        "commit failure must not trigger a second cloud transcription"
+    assert_eq!((results, pastes), (1, 1));
+    let requests = fixture.requests.lock().unwrap().clone();
+    assert_eq!(
+        requests.len(),
+        usize::from(history_failure),
+        "save failure must never trigger repeat ASR"
     );
-    std::fs::remove_dir(failure)?;
-    app.call("shutdown", json!({})).await?;
+    if let Some(polish) = requests.first() {
+        assert!(polish["input"]["messages"][1]["content"][0]["text"].is_string());
+    }
+
+    let reopened = fixture.app(temp.path()).await?;
+    let row = reopened
+        .call("list_recordings", json!({}))
+        .await?
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        row["status"],
+        if history_failure { "failed" } else { "success" }
+    );
+    assert_eq!(
+        std::fs::metadata(recordings.join(format!("{id}.wav")))?.len(),
+        6444
+    );
+    reopened.close().await?;
     Ok(())
 }
 
@@ -585,7 +791,8 @@ async fn offline_dictation_latency_probe() -> Result<()> {
     .await?;
     let mut events = app.subscribe();
     let mut start_ms = Vec::new();
-    let mut final_ms = Vec::new();
+    let mut paste_ms = Vec::new();
+    let mut durable_ms = Vec::new();
     let mut claim_ms = Vec::new();
     for _ in 0..8 {
         let start = std::time::Instant::now();
@@ -599,9 +806,11 @@ async fn offline_dictation_latency_probe() -> Result<()> {
         let finish = std::time::Instant::now();
         app.call("hotkey_released", json!({})).await?;
         let result = event(&mut events, "final_result").await?;
-        final_ms.push(finish.elapsed().as_secs_f64() * 1000.0);
         assert_eq!(result["generation"], session["generation"]);
         let paste = event(&mut events, "paste_requested").await?;
+        paste_ms.push(finish.elapsed().as_secs_f64() * 1000.0);
+        app.call("flush_recording_saves", json!({})).await?;
+        durable_ms.push(finish.elapsed().as_secs_f64() * 1000.0);
         let claim = std::time::Instant::now();
         let claimed = app
             .call("claim_paste", json!({"token":paste["token"]}))
@@ -618,7 +827,8 @@ async fn offline_dictation_latency_probe() -> Result<()> {
     }
     for (stage, mut values) in [
         ("start_rpc", start_ms),
-        ("stop_to_durable_final", final_ms),
+        ("stop_to_paste_ready", paste_ms),
+        ("stop_to_durable_save", durable_ms),
         ("claim_prepare", claim_ms),
     ] {
         values.sort_by(f64::total_cmp);
@@ -783,9 +993,8 @@ async fn message_asr_dual_track_and_cross_turn_context_work_end_to_end() -> Resu
 
 #[tokio::test]
 async fn dictionary_edit_batch_restore_reload_and_learning_clear_work_end_to_end() -> Result<()> {
-    let fixture = Fixture::new().await?;
     let temp = tempfile::tempdir()?;
-    let app = fixture.app(temp.path()).await?;
+    let app = Application::open(Options::new(temp.path().into())).await?;
 
     let initial = app.call("snapshot", json!({})).await?;
     assert_eq!(
@@ -951,5 +1160,51 @@ async fn dictionary_edit_batch_restore_reload_and_learning_clear_work_end_to_end
     assert_eq!(cleared["cleared"], 0);
 
     app.call("shutdown", json!({})).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_rename_during_classification_does_not_recreate_the_old_term() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let dir = tempfile::tempdir()?;
+    let app = fixture.app(dir.path()).await?;
+    app.call(
+        "ui_action",
+        json!({"action":"setConfig","key":"dictionary_learning.enabled","value":true}),
+    )
+    .await?;
+    app.call("add_dict_entry", json!({"term":"GitHub","aliases":[]}))
+        .await?;
+    let gate = Arc::new(Notify::new());
+    *fixture.classification_gate.lock().unwrap() = Some(gate.clone());
+    let mut events = app.subscribe();
+    app.call("submit_correction", json!({"evidence":{
+        "raw_text":"github","pasted_text":"github","baseline_text":"github","edited_text":"GitHub",
+        "recording_id":"rename-r1","observation_id":"rename-o1"
+    }})).await?;
+    timeout(Duration::from_secs(5), fixture.arrived.notified()).await?;
+    app.call(
+        "update_dict_entry",
+        json!({"old_term":"GitHub","term":"Forge","aliases":[]}),
+    )
+    .await?;
+    gate.notify_one();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let records = app.call("get_dictionary_learning", json!({})).await?;
+            if records[0]["status"] == "ignored" {
+                assert_eq!(records[0]["reason_code"], "dictionary_conflict");
+                break;
+            }
+            event(&mut events, "dictionary_learning_changed").await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert_eq!(
+        app.call("get_dictionary", json!({})).await?,
+        json!([{"term":"Forge","aliases":[]}])
+    );
+    app.close().await?;
     Ok(())
 }

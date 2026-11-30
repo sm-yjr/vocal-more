@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+#![allow(clippy::result_large_err)] // Tungstenite supplies the handshake error type.
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
@@ -227,6 +228,7 @@ async fn all_realtime_models_exchange_real_pcm_and_complete_under_existing_polis
                 } else {
                     assert_eq!(received.len(), pcm.len());
                 }
+                host.flush_commits().await?;
                 let records = host.store().list().await?;
                 assert_eq!(records[0].pcm_bytes, pcm.len() as u64);
                 host.shutdown().await?;
@@ -270,6 +272,7 @@ async fn degraded_transport_retains_subsequent_audio_until_user_finishes() -> Re
     assert_eq!(status.phase, Phase::Failed);
     assert_eq!(status.pcm_bytes, 12800);
     assert!(!status.error.unwrap().contains("sensitive-provider-detail"));
+    host.flush_commits().await?;
     assert_eq!(host.store().list().await?[0].pcm_bytes, 12800);
     host.shutdown().await?;
     Ok(())
@@ -328,7 +331,10 @@ async fn qwen38_screen_context_sends_jpeg_after_audio_and_uses_semantic_response
         .generation;
     let jpeg = vec![0xff, 0xd8, 0xff, 0xdb, 1, 2, 3, 0xff, 0xd9];
     // Queueing the screen first exercises the provider's audio-before-image guard.
-    host.append_image(generation, jpeg.clone().into())?;
+    host.append_image(
+        generation,
+        vocal_more_core::runtime::ScreenImage::from_base64(&STANDARD.encode(&jpeg))?,
+    )?;
     for _ in 0..3 {
         host.append(generation, vec![1; 1280].into())?;
     }
@@ -347,6 +353,18 @@ async fn qwen38_rolls_over_before_the_context_limit_and_merges_results() -> Resu
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("ws://{}", listener.local_addr()?);
     let server = tokio::spawn(async move {
+        // The first admission fails after the provider has read session.update.
+        // Retrying must reuse the segment's buffered PCM and context.
+        let (stream, _) = listener.accept().await?;
+        let mut rejected = tokio_tungstenite::accept_async(stream).await?;
+        let update: Value = serde_json::from_str(next(&mut rejected).await?.to_text()?)?;
+        ensure!(update["type"] == "session.update");
+        send(
+            &mut rejected,
+            json!({"type":"error","error":{"code":"FixtureAdmissionFailure"}}),
+        )
+        .await?;
+        drop(rejected);
         let mut received = Vec::new();
         for index in 1..=2 {
             let (stream, _) = listener.accept().await?;
@@ -510,8 +528,7 @@ fn qwen_audio_3_1_message_builds_super_hotwords_vad_tuning_and_dual_track_routin
 
     // Enabling advanced polish (e.g. prompt mode or translation) cascades to LLM
     // and turns off native disfluency removal to keep raw ASR input faithful.
-    provider
-        .config
+    std::sync::Arc::make_mut(&mut provider.config)
         .apply_update("llm.polish_mode", &json!("prompt"))?;
     assert!(provider.needs_second_stage_polish());
     let prompt_start = provider.recognition_start("task-2");

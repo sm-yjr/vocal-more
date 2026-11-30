@@ -38,36 +38,41 @@ constexpr uint32_t kMaximumNativeBufferFrames = 65536;
 // The callback uses fixed stack arrays and preallocated destination storage.
 // Match AudioRecorder._coherent_array_downmix without Python/NumPy ownership.
 void coherent_downmix(const float *const *source, uint32_t channels,
-                      uint32_t frames, float *destination) noexcept {
+                      uint32_t frames, float *destination, double *scratch) noexcept {
     if (channels == 1) {
         std::memcpy(destination, source[0], frames * sizeof(float));
         return;
     }
-    double mean[3] = {}, energy[3] = {}, correlation[3][3] = {};
+    double energy[3] = {}, correlation[3][3] = {};
     for (uint32_t c = 0; c < channels; ++c) {
-        for (uint32_t f = 0; f < frames; ++f) mean[c] += source[c][f];
-        mean[c] /= frames;
-        for (uint32_t f = 0; f < frames; ++f) {
-            const double centered = source[c][f] - mean[c];
-            energy[c] += centered * centered;
+        double *centered = scratch + c * frames;
+        vDSP_vspdp(source[c], 1, centered, 1, frames);
+        double mean = 0;
+        vDSP_meanvD(centered, 1, &mean, frames);
+        mean = -mean;
+        vDSP_vsaddD(centered, 1, &mean, centered, 1, frames);
+        double sum_squares = 0;
+        vDSP_dotprD(centered, 1, centered, 1, &sum_squares, frames);
+        energy[c] = std::sqrt(sum_squares);
+    }
+    for (uint32_t c = 0; c < channels; ++c) {
+        correlation[c][c] = energy[c] * energy[c] > 1e-12 ? 1.0 : 0.0;
+        for (uint32_t d = c + 1; d < channels; ++d) {
+            const double denominator = energy[c] * energy[d];
+            if (denominator > 1e-12) {
+                double covariance = 0;
+                vDSP_dotprD(scratch + c * frames, 1, scratch + d * frames, 1,
+                            &covariance, frames);
+                correlation[c][d] = correlation[d][c] = covariance / denominator;
+            }
         }
-        energy[c] = std::sqrt(energy[c]);
     }
     uint32_t reference = 0, anchor = channels;
     double best = -1;
     for (uint32_t c = 0; c < channels; ++c) {
         if (anchor == channels && energy[c] > 1e-7) anchor = c;
         double score = 0;
-        for (uint32_t d = 0; d < channels; ++d) {
-            const double denominator = energy[c] * energy[d];
-            if (denominator > 1e-12) {
-                double covariance = 0;
-                for (uint32_t f = 0; f < frames; ++f)
-                    covariance += (source[c][f] - mean[c]) * (source[d][f] - mean[d]);
-                correlation[c][d] = covariance / denominator;
-            }
-            score += std::abs(correlation[c][d]);
-        }
+        for (uint32_t d = 0; d < channels; ++d) score += std::abs(correlation[c][d]);
         if (score > best) { best = score; reference = c; }
     }
     double weights[3] = {};
@@ -80,11 +85,103 @@ void coherent_downmix(const float *const *source, uint32_t channels,
         }
     }
     const double sign = anchor < channels && correlation[reference][anchor] < 0 ? -1 : 1;
-    for (uint32_t f = 0; f < frames; ++f) {
-        double mixed = 0;
-        for (uint32_t c = 0; c < channels; ++c) mixed += source[c][f] * weights[c];
-        destination[f] = static_cast<float>(mixed * sign / count);
+    double *mixed = scratch + frames;
+    vDSP_vclrD(mixed, 1, frames);
+    for (uint32_t c = 0; c < channels; ++c) {
+        if (weights[c] == 0) continue;
+        vDSP_vspdp(source[c], 1, scratch, 1, frames);
+        vDSP_vsmaD(scratch, 1, &weights[c], mixed, 1, mixed, 1, frames);
     }
+    const double scale = sign / count;
+    vDSP_vsmulD(mixed, 1, &scale, mixed, 1, frames);
+    vDSP_vdpsp(mixed, 1, destination, 1, frames);
+}
+
+constexpr AudioObjectPropertyAddress kRouteProperties[] = {
+    {kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal,
+     kAudioObjectPropertyElementMain},
+    {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal,
+     kAudioObjectPropertyElementMain},
+};
+
+class RouteListener {
+public:
+    RouteListener() {
+        const auto epoch = epoch_;
+        block_ = ^(UInt32, const AudioObjectPropertyAddress *) {
+            epoch->fetch_add(1, std::memory_order_release);
+        };
+        for (const auto &property : kRouteProperties) {
+            if (AudioObjectAddPropertyListenerBlock(
+                    kAudioObjectSystemObject, &property, queue_, block_) != noErr) {
+                unregister();
+                break;
+            }
+            ++registered_;
+        }
+    }
+
+    ~RouteListener() { unregister(); }
+
+    uint64_t epoch() const noexcept {
+        return registered_ == std::size(kRouteProperties)
+            ? epoch_->load(std::memory_order_acquire) : 0;
+    }
+
+private:
+    void unregister() noexcept {
+        while (registered_ > 0) {
+            AudioObjectRemovePropertyListenerBlock(
+                kAudioObjectSystemObject, &kRouteProperties[--registered_], queue_, block_);
+        }
+        dispatch_sync(queue_, ^{});
+    }
+
+    std::shared_ptr<std::atomic<uint64_t>> epoch_ =
+        std::make_shared<std::atomic<uint64_t>>(1);
+    dispatch_queue_t queue_ = dispatch_queue_create("com.vocal-more.audio.routes", DISPATCH_QUEUE_SERIAL);
+    AudioObjectPropertyListenerBlock block_ = nil;
+    size_t registered_ = 0;
+};
+
+AudioDeviceID default_input_device() noexcept {
+    AudioDeviceID device = kAudioObjectUnknown;
+    UInt32 bytes = sizeof(device);
+    if (AudioObjectGetPropertyData(
+            kAudioObjectSystemObject, &kRouteProperties[0], 0, nullptr, &bytes, &device) != noErr) {
+        return kAudioObjectUnknown;
+    }
+    return device;
+}
+
+UInt32 input_channel_count(AudioDeviceID device) {
+    const AudioObjectPropertyAddress property = {
+        kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeInput,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 bytes = 0;
+    if (AudioObjectGetPropertyDataSize(device, &property, 0, nullptr, &bytes) != noErr ||
+        bytes < sizeof(AudioBufferList)) return 0;
+    // Most input devices report one or two buffers; use the heap for larger arrays.
+    constexpr size_t alignment = sizeof(std::max_align_t);
+    std::max_align_t local[8];
+    std::vector<std::max_align_t> extra;
+    if (bytes > sizeof(local)) extra.resize((bytes + alignment - 1) / alignment);
+    auto *buffers = reinterpret_cast<AudioBufferList *>(extra.empty() ? local : extra.data());
+    if (AudioObjectGetPropertyData(device, &property, 0, nullptr, &bytes, buffers) != noErr) return 0;
+    UInt32 channels = 0;
+    for (UInt32 i = 0; i < buffers->mNumberBuffers; ++i) channels += buffers->mBuffers[i].mNumberChannels;
+    return channels;
+}
+
+NSString *device_string(AudioDeviceID device, AudioObjectPropertySelector selector) {
+    const AudioObjectPropertyAddress property = {
+        selector, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+    };
+    CFStringRef value = nullptr;
+    UInt32 size = sizeof(value);
+    if (AudioObjectGetPropertyData(device, &property, 0, nullptr, &size, &value) != noErr) return nil;
+    return CFBridgingRelease(value);
 }
 
 NSArray<NSDictionary *> *input_devices() {
@@ -95,39 +192,19 @@ NSArray<NSDictionary *> *input_devices() {
     UInt32 bytes = 0;
     if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &address, 0, nullptr, &bytes) != noErr)
         throw std::runtime_error("Cannot enumerate Core Audio devices");
+    if (bytes == 0) return @[];
     std::vector<AudioDeviceID> devices(bytes / sizeof(AudioDeviceID));
     if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, nullptr, &bytes, devices.data()) != noErr)
         throw std::runtime_error("Cannot read Core Audio devices");
     devices.resize(bytes / sizeof(AudioDeviceID));
-    AudioDeviceID default_device = kAudioObjectUnknown;
-    address.mSelector = kAudioHardwarePropertyDefaultInputDevice;
-    bytes = sizeof(default_device);
-    AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, nullptr, &bytes, &default_device);
+    const AudioDeviceID default_device = default_input_device();
     NSMutableArray *result = [NSMutableArray array];
     for (AudioDeviceID device : devices) {
-        address = {kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeInput,
-                   kAudioObjectPropertyElementMain};
-        bytes = 0;
-        if (AudioObjectGetPropertyDataSize(device, &address, 0, nullptr, &bytes) != noErr ||
-            bytes < sizeof(AudioBufferList)) continue;
-        // Non-realtime enumeration; max_align_t keeps AudioBufferList aligned.
-        std::vector<std::max_align_t> storage((bytes + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t));
-        auto *buffers = reinterpret_cast<AudioBufferList *>(storage.data());
-        if (AudioObjectGetPropertyData(device, &address, 0, nullptr, &bytes, buffers) != noErr) continue;
-        UInt32 channels = 0;
-        for (UInt32 i = 0; i < buffers->mNumberBuffers; ++i) channels += buffers->mBuffers[i].mNumberChannels;
+        const UInt32 channels = input_channel_count(device);
         if (channels == 0) continue;
-        auto string_property = [&](AudioObjectPropertySelector selector) -> NSString * {
-            AudioObjectPropertyAddress property = {selector, kAudioObjectPropertyScopeGlobal,
-                                                   kAudioObjectPropertyElementMain};
-            CFStringRef value = nullptr;
-            UInt32 size = sizeof(value);
-            if (AudioObjectGetPropertyData(device, &property, 0, nullptr, &size, &value) != noErr)
-                return @"";
-            return CFBridgingRelease(value) ?: @"";
-        };
-        [result addObject:@{@"index": @(device), @"name": string_property(kAudioObjectPropertyName),
-                            @"uid": string_property(kAudioDevicePropertyDeviceUID),
+        [result addObject:@{@"index": @(device),
+                            @"name": device_string(device, kAudioObjectPropertyName) ?: @"",
+                            @"uid": device_string(device, kAudioDevicePropertyDeviceUID) ?: @"",
                             @"is_default": @(device == default_device),
                             @"max_input_channels": @(channels)}];
     }
@@ -179,34 +256,34 @@ int32_t run_abi_guarded(
 }
 
 struct RawSlot {
-    explicit RawSlot(uint32_t capacity)
-        : samples(std::make_unique<float[]>(capacity)), frames(0) {}
-
-    std::unique_ptr<float[]> samples;
-    uint32_t frames;
+    uint32_t frames = 0;
 };
 
 struct PCMSlot {
-    explicit PCMSlot(uint32_t capacity)
-        : samples(std::make_unique<int16_t[]>(capacity)), frames(0), rms(0.0F) {}
-
-    std::unique_ptr<int16_t[]> samples;
-    uint32_t frames;
-    float rms;
+    uint32_t frames = 0;
+    float rms = 0.0F;
 };
 
-template <typename Slot>
+struct WakeState {
+    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+    std::atomic<bool> pending{false};
+
+    void signal() noexcept {
+        if (!pending.exchange(true, std::memory_order_acq_rel)) {
+            dispatch_semaphore_signal(semaphore);
+        }
+    }
+};
+
+template <typename Slot, typename Sample>
 class SPSCQueueBase {
 public:
     enum class ReadState { Data, Timeout, End, DestinationTooSmall };
 
     SPSCQueueBase(uint32_t blocks, uint32_t frames_per_slot)
-        : capacity_(blocks), semaphore_(dispatch_semaphore_create(0)) {
-        slots_.reserve(blocks);
-        for (uint32_t index = 0; index < blocks; ++index) {
-            slots_.emplace_back(frames_per_slot);
-        }
-    }
+        : capacity_(blocks), slots_(blocks),
+          samples_(static_cast<size_t>(blocks) * frames_per_slot),
+          frames_per_slot_(frames_per_slot) {}
 
     SPSCQueueBase(const SPSCQueueBase &) = delete;
     SPSCQueueBase &operator=(const SPSCQueueBase &) = delete;
@@ -217,10 +294,21 @@ public:
 
     void end() noexcept {
         ended_.store(true, std::memory_order_release);
-        dispatch_semaphore_signal(semaphore_);
+    }
+
+    // Called only after both the producer and consumer have stopped.
+    void reset() noexcept {
+        write_.store(0, std::memory_order_relaxed);
+        read_.store(0, std::memory_order_relaxed);
+        dropped_.store(0, std::memory_order_relaxed);
+        ended_.store(false, std::memory_order_relaxed);
     }
 
 protected:
+    Sample *samples(uint64_t position) noexcept {
+        return samples_.data() + (position % capacity_) * frames_per_slot_;
+    }
+
     bool reserve_write(uint64_t &write_position, Slot *&slot) noexcept {
         write_position = write_.load(std::memory_order_relaxed);
         const uint64_t read_position = read_.load(std::memory_order_acquire);
@@ -236,80 +324,44 @@ protected:
         dropped_.fetch_add(1, std::memory_order_relaxed);
     }
 
-    void publish_write(uint64_t write_position, bool wake_reader = true) noexcept {
+    void publish_write(uint64_t write_position) noexcept {
         write_.store(write_position + 1, std::memory_order_release);
-        if (wake_reader) {
-            dispatch_semaphore_signal(semaphore_);
-        }
     }
 
     ReadState try_read(uint64_t &read_position, Slot *&slot) noexcept {
         read_position = read_.load(std::memory_order_relaxed);
+        // Once END is visible, the following load also sees the final writes.
+        const bool ended = ended_.load(std::memory_order_acquire);
         const uint64_t write_position = write_.load(std::memory_order_acquire);
         if (read_position < write_position) {
             slot = &slots_[read_position % capacity_];
             return ReadState::Data;
         }
-        return ended_.load(std::memory_order_acquire)
-            ? ReadState::End
-            : ReadState::Timeout;
-    }
-
-    ReadState wait_for_read(
-        uint64_t &read_position,
-        Slot *&slot,
-        uint32_t timeout_ms
-    ) noexcept {
-        const dispatch_time_t deadline = dispatch_time(
-            DISPATCH_TIME_NOW,
-            static_cast<int64_t>(timeout_ms) * NSEC_PER_MSEC
-        );
-        while (true) {
-            // PCM producers publish exactly one wakeup for each block (and one
-            // for END). Consume that token before consuming the corresponding
-            // queue state; otherwise a fast reader leaves stale semaphore
-            // counts that grow for the full recording lifetime.
-            if (dispatch_semaphore_wait(semaphore_, deadline) != 0) {
-                return ReadState::Timeout;
-            }
-            read_position = read_.load(std::memory_order_relaxed);
-            const uint64_t write_position = write_.load(std::memory_order_acquire);
-            if (read_position < write_position) {
-                slot = &slots_[read_position % capacity_];
-                return ReadState::Data;
-            }
-            if (ended_.load(std::memory_order_acquire)) {
-                return ReadState::End;
-            }
-        }
+        return ended ? ReadState::End : ReadState::Timeout;
     }
 
     void publish_read(uint64_t read_position) noexcept {
         read_.store(read_position + 1, std::memory_order_release);
     }
 
-    void restore_read_wakeup() noexcept {
-        dispatch_semaphore_signal(semaphore_);
-    }
-
-    bool consume_immediate_wakeup_for_test() noexcept {
-        return dispatch_semaphore_wait(semaphore_, DISPATCH_TIME_NOW) == 0;
-    }
-
 private:
     uint64_t capacity_;
     std::vector<Slot> slots_;
-    std::atomic<uint64_t> write_{0};
-    std::atomic<uint64_t> read_{0};
-    std::atomic<uint64_t> dropped_{0};
+    std::vector<Sample> samples_;
+protected:
+    const uint32_t frames_per_slot_;
+private:
+    alignas(128) std::atomic<uint64_t> write_{0};
+    alignas(128) std::atomic<uint64_t> read_{0};
+    alignas(128) std::atomic<uint64_t> dropped_{0};
     std::atomic<bool> ended_{false};
-    dispatch_semaphore_t semaphore_;
 };
 
-class RawQueue final : public SPSCQueueBase<RawSlot> {
+class RawQueue final : public SPSCQueueBase<RawSlot, float> {
 public:
-    RawQueue(uint32_t blocks, uint32_t frames_per_slot)
-        : SPSCQueueBase(blocks, frames_per_slot), frames_per_slot_(frames_per_slot) {}
+    RawQueue(uint32_t blocks, uint32_t frames_per_slot, uint32_t channels = 1)
+        : SPSCQueueBase(blocks, frames_per_slot),
+          downmix_scratch_(channels > 1 ? 3 * static_cast<size_t>(frames_per_slot) : 0) {}
 
     bool push(const float *source, uint32_t frames) noexcept {
         if (source == nullptr || frames == 0) {
@@ -324,12 +376,12 @@ public:
         if (!reserve_write(position, slot)) {
             return false;
         }
-        std::memcpy(slot->samples.get(), source, frames * sizeof(float));
+        std::memcpy(samples(position), source, frames * sizeof(float));
         slot->frames = frames;
         // This method runs on AVAudioEngine's realtime render thread. Atomic
         // publication is sufficient because the worker polls; do not enter
         // libdispatch or perform a potentially locking wakeup here.
-        publish_write(position, false);
+        publish_write(position);
         return true;
     }
 
@@ -341,9 +393,9 @@ public:
         uint64_t position = 0;
         RawSlot *slot = nullptr;
         if (!reserve_write(position, slot)) return false;
-        coherent_downmix(source, channels, frames, slot->samples.get());
+        coherent_downmix(source, channels, frames, samples(position), downmix_scratch_.data());
         slot->frames = frames;
-        publish_write(position, false);
+        publish_write(position);
         return true;
     }
 
@@ -355,13 +407,13 @@ public:
             return state;
         }
         frames = std::min(slot->frames, capacity);
-        std::memcpy(destination, slot->samples.get(), frames * sizeof(float));
+        std::memcpy(destination, samples(position), frames * sizeof(float));
         publish_read(position);
         return ReadState::Data;
     }
 
 private:
-    uint32_t frames_per_slot_;
+    std::vector<double> downmix_scratch_;
 };
 
 struct RealtimeTapContext {
@@ -400,10 +452,23 @@ private:
     RealtimeTapContext *context_;
 };
 
-class PCMQueue final : public SPSCQueueBase<PCMSlot> {
+class PCMQueue final : public SPSCQueueBase<PCMSlot, int16_t> {
 public:
     PCMQueue(uint32_t blocks, uint32_t frames_per_slot)
-        : SPSCQueueBase(blocks, frames_per_slot), frames_per_slot_(frames_per_slot) {}
+        : SPSCQueueBase(blocks, frames_per_slot), wake(std::make_shared<WakeState>()) {}
+
+    void reset() {
+        // Existing tokens continue to own the previous session's semaphore.
+        wake = std::make_shared<WakeState>();
+        SPSCQueueBase::reset();
+    }
+
+    void end() noexcept {
+        SPSCQueueBase::end();
+        dispatch_semaphore_signal(wake->semaphore);
+    }
+
+    std::shared_ptr<WakeState> wake;
 
     bool push(
         const int16_t *source,
@@ -418,10 +483,11 @@ public:
         if (!reserve_write(position, slot)) {
             return false;
         }
-        std::memcpy(slot->samples.get(), source, frames * sizeof(int16_t));
+        std::memcpy(samples(position), source, frames * sizeof(int16_t));
         slot->frames = frames;
         slot->rms = rms;
         publish_write(position);
+        dispatch_semaphore_signal(wake->semaphore);
         return true;
     }
 
@@ -434,7 +500,17 @@ public:
     ) noexcept {
         uint64_t position = 0;
         PCMSlot *slot = nullptr;
-        const ReadState state = wait_for_read(position, slot, timeout_ms);
+        const auto deadline = dispatch_time(
+            DISPATCH_TIME_NOW, static_cast<int64_t>(timeout_ms) * NSEC_PER_MSEC);
+        if (dispatch_semaphore_wait(wake->semaphore, deadline) != 0) {
+            return ReadState::Timeout;
+        }
+        // There is one semaphore credit per PCM block, END, and coalesced
+        // control wake. A control wake leaves queued audio for the next read.
+        if (wake->pending.exchange(false, std::memory_order_acq_rel)) {
+            return ReadState::Timeout;
+        }
+        const ReadState state = try_read(position, slot);
         if (state != ReadState::Data) {
             return state;
         }
@@ -444,22 +520,20 @@ public:
             // large enough destination. Returning Timeout without restoring
             // the token would wedge this published block forever.
             frames = slot->frames;
-            restore_read_wakeup();
+            dispatch_semaphore_signal(wake->semaphore);
             return ReadState::DestinationTooSmall;
         }
         frames = slot->frames;
         rms = slot->rms;
-        std::memcpy(destination, slot->samples.get(), frames * sizeof(int16_t));
+        std::memcpy(destination, samples(position), frames * sizeof(int16_t));
         publish_read(position);
         return ReadState::Data;
     }
 
     bool has_stale_wakeup_for_test() noexcept {
-        return consume_immediate_wakeup_for_test();
+        return dispatch_semaphore_wait(wake->semaphore, DISPATCH_TIME_NOW) == 0;
     }
 
-private:
-    uint32_t frames_per_slot_;
 };
 
 struct BiquadSection {
@@ -503,31 +577,73 @@ struct ButterworthHighpass4 {
     static constexpr double kQ1 = 0.541196100146197;
     static constexpr double kQ2 = 1.3065629648763766;
 
+    explicit ButterworthHighpass4(uint32_t capacity) : work(capacity) {}
+
     BiquadSection stage1;
     BiquadSection stage2;
     double configured_rate = 0.0;
     double configured_cutoff = 0.0;
+    std::unique_ptr<vDSP_biquad_SetupStructD, decltype(&vDSP_biquad_DestroySetupD)>
+        setup{nullptr, vDSP_biquad_DestroySetupD};
+    std::vector<double> work;
+    double delay[6] = {};
+    uint32_t transition_samples = 0;
 
     void ensure_configured(double sample_rate, double cutoff_hz) noexcept {
-        if (std::abs(sample_rate - configured_rate) > 1.0e-6 ||
-            std::abs(cutoff_hz - configured_cutoff) > 1.0e-6) {
-            stage1.configure_highpass(sample_rate, cutoff_hz, kQ1);
-            stage2.configure_highpass(sample_rate, cutoff_hz, kQ2);
-            configured_rate = sample_rate;
-            configured_cutoff = cutoff_hz;
+        if (std::abs(sample_rate - configured_rate) <= 1.0e-6 &&
+            std::abs(cutoff_hz - configured_cutoff) <= 1.0e-6) {
+            return;
         }
+        if (setup && transition_samples == 0) {
+            // Recover the old transposed filter state before changing its
+            // coefficients. Applying new coefficients to old vDSP history
+            // directly would change the transient at every cutoff adjustment.
+            restore_state(stage1, delay);
+            restore_state(stage2, delay + 2);
+        }
+        if (configured_rate != 0.0) transition_samples = 2;
+        stage1.configure_highpass(sample_rate, cutoff_hz, kQ1);
+        stage2.configure_highpass(sample_rate, cutoff_hz, kQ2);
+        const double coefficients[] = {
+            stage1.b0, stage1.b1, stage1.b2, stage1.a1, stage1.a2,
+            stage2.b0, stage2.b1, stage2.b2, stage2.a1, stage2.a2,
+        };
+        setup.reset(vDSP_biquad_CreateSetupD(coefficients, 2));
+        configured_rate = sample_rate;
+        configured_cutoff = cutoff_hz;
     }
 
     void reset() noexcept {
         stage1.reset();
         stage2.reset();
+        std::fill_n(delay, 6, 0.0);
+        transition_samples = 0;
     }
 
     void process_in_place(float *samples, uint32_t frames) noexcept {
-        for (uint32_t index = 0; index < frames; ++index) {
-            const double y1 = stage1.process(static_cast<double>(samples[index]));
-            samples[index] = static_cast<float>(stage2.process(y1));
+        // Two scalar samples establish history under the new coefficients.
+        while (frames > 0 && (!setup || transition_samples > 0)) {
+            const double x = *samples;
+            const double y1 = stage1.process(x);
+            const double y2 = stage2.process(y1);
+            delay[0] = delay[1]; delay[1] = x;
+            delay[2] = delay[3]; delay[3] = y1;
+            delay[4] = delay[5]; delay[5] = y2;
+            *samples++ = static_cast<float>(y2);
+            --frames;
+            if (transition_samples > 0) --transition_samples;
         }
+        if (frames == 0) return;
+        vDSP_vspdp(samples, 1, work.data(), 1, frames);
+        vDSP_biquadD(setup.get(), delay, work.data(), 1, work.data(), 1, frames);
+        vDSP_vdpsp(work.data(), 1, samples, 1, frames);
+    }
+
+private:
+    static void restore_state(BiquadSection &stage, const double *history) noexcept {
+        stage.z2 = stage.b2 * history[1] - stage.a2 * history[3];
+        stage.z1 = stage.b1 * history[1] - stage.a1 * history[3] +
+                   (stage.b2 * history[0] - stage.a2 * history[2]);
     }
 };
 
@@ -535,12 +651,16 @@ struct ButterworthHighpass4 {
 // preserves quiet whispers linearly while smoothly taming plosives and loud peaks.
 struct LowVoiceDynamics {
     float envelope = 0.0F;
+    float configured_rate = 0.0F;
+    float attack = 0.0F;
+    float release = 0.0F;
 
     void reset() noexcept {
         envelope = 0.0F;
     }
 
     void process_in_place(float *samples, uint32_t frames, float sample_rate) noexcept {
+        constexpr float kKneeStartLinear = 0.11220185F;
         constexpr float kThresholdDb = -16.0F;
         constexpr float kKneeWidthDb = 6.0F;
         constexpr float kHalfKneeDb = kKneeWidthDb * 0.5F;
@@ -551,8 +671,11 @@ struct LowVoiceDynamics {
         constexpr float kLimiterHeadroom = kLimiterCeiling - kLimiterKnee;
 
         const float rate = std::max(8000.0F, sample_rate);
-        const float attack = std::exp(-1.0F / (0.005F * rate));
-        const float release = std::exp(-1.0F / (0.090F * rate));
+        if (rate != configured_rate) {
+            attack = std::exp(-1.0F / (0.005F * rate));
+            release = std::exp(-1.0F / (0.090F * rate));
+            configured_rate = rate;
+        }
 
         float env = envelope;
         for (uint32_t index = 0; index < frames; ++index) {
@@ -561,7 +684,7 @@ struct LowVoiceDynamics {
             const float coeff = level > env ? attack : release;
             env = coeff * env + (1.0F - coeff) * level;
 
-            if (env > 1.0e-5F) {
+            if (env > kKneeStartLinear) {
                 const float env_db = 20.0F * std::log10(env);
                 const float over_db = env_db - kThresholdDb;
                 float gain_db = 0.0F;
@@ -572,7 +695,7 @@ struct LowVoiceDynamics {
                     gain_db = kInvSlope * (delta * delta) / (2.0F * kKneeWidthDb);
                 }
                 if (gain_db < 0.0F) {
-                    sample *= std::pow(10.0F, gain_db / 20.0F);
+                    sample *= std::exp(gain_db * 0.1151292546F);
                 }
             }
 
@@ -597,14 +720,13 @@ void convert_float_to_pcm(
     bool soft_limiter,
     float sample_rate,
     LowVoiceDynamics *dynamics,
-    float &rms
+    float &rms,
+    bool pcm_rms = false
 ) noexcept {
-    vDSP_rmsqv(source, 1, &rms, frames);
-    std::memcpy(work, source, frames * sizeof(float));
-    if (std::abs(gain - 1.0F) > 1.0e-6F) {
-        vDSP_vsmul(work, 1, &gain, work, 1, frames);
-    }
-    if (soft_limiter && std::abs(gain - 1.0F) > 1.0e-6F) {
+    const bool apply_gain = std::abs(gain - 1.0F) > 1.0e-6F;
+    if (!pcm_rms) vDSP_rmsqv(source, 1, &rms, frames);
+    if (apply_gain) vDSP_vsmul(source, 1, &gain, work, 1, frames);
+    if (soft_limiter && apply_gain) {
         if (dynamics != nullptr) {
             dynamics->process_in_place(work, frames, sample_rate);
         } else {
@@ -614,16 +736,24 @@ void convert_float_to_pcm(
     }
     const float lower = -1.0F;
     const float upper = 1.0F;
-    vDSP_vclip(work, 1, &lower, &upper, work, 1, frames);
+    vDSP_vclip(apply_gain ? work : source, 1, &lower, &upper, work, 1, frames);
     const float scale = 32767.0F;
     vDSP_vsmul(work, 1, &scale, work, 1, frames);
     vDSP_vfix16(work, 1, destination, 1, frames);
-    if (std::abs(gain - 1.0F) > 1.0e-6F) {
+    if (pcm_rms) {
+        vDSP_vflt16(destination, 1, work, 1, frames);
+        vDSP_rmsqv(work, 1, &rms, frames);
+        rms *= 1.0F / 32768.0F;
+    } else if (apply_gain) {
         rms = std::min(1.0F, rms * gain);
     }
 }
 
 }  // namespace
+
+struct vm_audio_wake {
+    std::shared_ptr<WakeState> state;
+};
 
 struct vm_audio_stream {
     vm_audio_stream(
@@ -646,8 +776,8 @@ struct vm_audio_stream {
           soft_limiter(requested_limiter),
           pcm_queue(std::make_unique<PCMQueue>(requested_queue_blocks, requested_block_frames)),
           pending(requested_block_frames, 0.0F),
-          work(requested_block_frames, 0.0F),
-          pcm_work(requested_block_frames, 0) {}
+          pcm_work(requested_block_frames, 0),
+          highpass_filter(requested_block_frames) {}
 
     int32_t target_sample_rate;
     uint32_t block_frames;
@@ -656,6 +786,9 @@ struct vm_audio_stream {
     bool voice_processing = true;
     NSString *__strong input_device = nil;
     uint32_t capture_channels = 1;
+    AudioDeviceID selected_device = kAudioObjectUnknown;
+    NSString *__strong route_uid = nil;
+    UInt32 route_channels = 0;
     std::atomic<float> gain;
     std::atomic<bool> highpass_enabled;
     std::atomic<float> highpass_frequency;
@@ -673,7 +806,6 @@ struct vm_audio_stream {
 
     std::vector<float> pending;
     uint32_t pending_frames = 0;
-    std::vector<float> work;
     std::vector<int16_t> pcm_work;
     ButterworthHighpass4 highpass_filter;
     LowVoiceDynamics dynamics;
@@ -689,6 +821,8 @@ struct vm_audio_stream {
     std::mutex lifecycle_mutex;
     uint32_t native_buffer_frames = 0;
     uint32_t raw_capacity = 0;
+    uint32_t tap_channels = 0;
+    bool pcm_rms = false;
     bool paused = false;
     bool stop_completed = false;
 };
@@ -726,27 +860,23 @@ void publish_pending(vm_audio_stream *stream, uint32_t frames) noexcept {
     float rms = 0.0F;
     convert_float_to_pcm(
         stream->pending.data(),
-        stream->work.data(),
+        stream->pending.data(),
         stream->pcm_work.data(),
         frames,
         gain,
         limiter,
         static_cast<float>(stream->target_sample_rate),
         &stream->dynamics,
-        rms
+        rms,
+        stream->pcm_rms
     );
-    if (stream->pcm_queue->push(stream->pcm_work.data(), frames, rms)) {
-        uint64_t expected = 0;
+    if (stream->first_pcm_latency_ns.load(std::memory_order_relaxed) == 0) {
         const uint64_t started = stream->start_time_ns.load(std::memory_order_acquire);
         const uint64_t now = monotonic_now_ns();
         const uint64_t latency = now > started ? now - started : 1;
-        stream->first_pcm_latency_ns.compare_exchange_strong(
-            expected,
-            latency,
-            std::memory_order_release,
-            std::memory_order_relaxed
-        );
+        stream->first_pcm_latency_ns.store(latency, std::memory_order_release);
     }
+    stream->pcm_queue->push(stream->pcm_work.data(), frames, rms);
 }
 
 void consume_converted(
@@ -833,43 +963,42 @@ void worker_main(vm_audio_stream *stream, uint32_t raw_capacity) noexcept {
         try {
             @try {
                 bool conversion_failed = false;
-                while (true) {
+                float *const *input_channels = stream->converter_input.floatChannelData;
+                float *input = input_channels == nullptr ? nullptr : input_channels[0];
+                const double rate = stream->source_sample_rate.load(std::memory_order_relaxed);
+                const bool converting = stream->converter != nil;
+                if (input == nullptr) {
+                    record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_CONVERTER_INPUT_UNAVAILABLE);
+                    conversion_failed = true;
+                }
+                auto backoff = std::chrono::microseconds(1000);
+                while (!conversion_failed) {
+                    uint32_t frames = 0;
+                    const auto state = stream->raw_queue->pop(input, raw_capacity, frames);
+                    if (state == RawQueue::ReadState::End) break;
+                    if (state == RawQueue::ReadState::Timeout) {
+                        std::this_thread::sleep_for(
+                            stream->first_pcm_latency_ns.load(std::memory_order_relaxed) == 0
+                                ? std::chrono::microseconds(1000) : backoff);
+                        continue;
+                    }
+                    // Poll at a fraction of the most recent block's arrival
+                    // interval. Small buffers retain the original 1 ms poll.
+                    backoff = std::chrono::microseconds(std::clamp<int64_t>(
+                        static_cast<int64_t>(frames * 125000.0 / rate), 1000, 5000));
+                    if (!converting) {
+                        consume_converted(stream, input, frames);
+                        continue;
+                    }
                     @autoreleasepool {
-                        uint32_t frames = 0;
-                        float *const *input_channels =
-                            stream->converter_input.floatChannelData;
-                        if (input_channels == nullptr || input_channels[0] == nullptr) {
-                            record_runtime_fault(
-                                stream,
-                                VM_AUDIO_RUNTIME_FAULT_CONVERTER_INPUT_UNAVAILABLE
-                            );
-                            conversion_failed = true;
-                            break;
-                        }
-                        const auto state = stream->raw_queue->pop(
-                            input_channels[0],
-                            raw_capacity,
-                            frames
-                        );
-                        if (state == RawQueue::ReadState::Timeout) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                            continue;
-                        }
-                        if (state == RawQueue::ReadState::End) {
-                            break;
-                        }
                         stream->converter_input.frameLength = frames;
                         if (!run_converter(stream, stream->converter_input, false)) {
-                            record_runtime_fault(
-                                stream,
-                                VM_AUDIO_RUNTIME_FAULT_CONVERTER_FAILED
-                            );
+                            record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_CONVERTER_FAILED);
                             conversion_failed = true;
-                            break;
                         }
                     }
                 }
-                if (!conversion_failed && !run_converter(stream, nil, true)) {
+                if (!conversion_failed && converting && !run_converter(stream, nil, true)) {
                     record_runtime_fault(
                         stream,
                         VM_AUDIO_RUNTIME_FAULT_CONVERTER_FAILED
@@ -905,8 +1034,14 @@ void stop_accepting_tap_callbacks(
         return;
     }
     tap_context->accepting.store(false, std::memory_order_seq_cst);
+    unsigned yields = 0;
     while (tap_context->callbacks_in_flight.load(std::memory_order_seq_cst) != 0) {
-        std::this_thread::yield();
+        if (yields < 64) {
+            ++yields;
+            std::this_thread::yield();
+        } else {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
     }
 }
 
@@ -917,7 +1052,7 @@ bool install_session_locked(
 ) {
     AVAudioEngine *engine = stream->engine;
     AVAudioInputNode *input_node = stream->input_node;
-    if (engine == nil || input_node == nil || stream->converter == nil ||
+    if (engine == nil || input_node == nil || stream->converter_input == nil ||
         stream->raw_capacity == 0 || stream->native_buffer_frames == 0) {
         write_error(error_buffer, error_capacity, "Native audio graph is unavailable");
         return false;
@@ -930,14 +1065,15 @@ bool install_session_locked(
     stream->highpass_filter.reset();
     stream->dynamics.reset();
     [stream->converter reset];
-    stream->pcm_queue = std::make_unique<PCMQueue>(
-        stream->queue_blocks,
-        stream->block_frames
-    );
-    stream->raw_queue = std::make_unique<RawQueue>(
-        stream->queue_blocks,
-        stream->raw_capacity
-    );
+    stream->pcm_queue->reset();
+    stream->raw_queue->reset();
+    AVAudioFormat *tap_format = [input_node outputFormatForBus:0];
+    const uint32_t capture_channels = std::min(stream->capture_channels, tap_format.channelCount);
+    if (capture_channels != stream->tap_channels ||
+        std::abs(tap_format.sampleRate - stream->source_sample_rate.load(std::memory_order_relaxed)) >= 1e-3) {
+        write_error(error_buffer, error_capacity, "Native audio tap format changed");
+        return false;
+    }
     stream->tap_context = std::make_shared<RealtimeTapContext>(
         stream->raw_queue.get(),
         stream->start_time_ns.load(std::memory_order_acquire)
@@ -945,10 +1081,11 @@ bool install_session_locked(
     stream->tap_context->accepting.store(true, std::memory_order_seq_cst);
     const std::shared_ptr<RealtimeTapContext> captured_context =
         stream->tap_context;
-    const uint32_t capture_channels = stream->capture_channels;
+    // Allow the pause path to clean up any partially installed tap or worker.
+    stream->started.store(true, std::memory_order_release);
     [input_node installTapOnBus:0
         bufferSize:stream->native_buffer_frames
-        format:nil
+        format:tap_format
         block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
             (void)when;
             RealtimeTapCallbackScope callback_scope(captured_context.get());
@@ -960,24 +1097,17 @@ bool install_session_locked(
             if (frames == 0 || channels == nullptr || channels[0] == nullptr) {
                 return;
             }
-            uint64_t expected = 0;
-            const uint64_t now = monotonic_now_ns();
-            const uint64_t latency = now > captured_context->start_time_ns
-                ? now - captured_context->start_time_ns
-                : 1;
-            captured_context->first_tap_latency_ns.compare_exchange_strong(
-                expected,
-                latency,
-                std::memory_order_release,
-                std::memory_order_relaxed
-            );
-            captured_context->queue->push_channels(channels,
-                std::min(capture_channels, buffer.format.channelCount), frames);
+            if (captured_context->first_tap_latency_ns.load(std::memory_order_relaxed) == 0) {
+                const uint64_t now = monotonic_now_ns();
+                const uint64_t latency = now > captured_context->start_time_ns
+                    ? now - captured_context->start_time_ns : 1;
+                uint64_t expected = 0;
+                captured_context->first_tap_latency_ns.compare_exchange_strong(
+                    expected, latency, std::memory_order_release, std::memory_order_relaxed);
+            }
+            captured_context->queue->push_channels(channels, capture_channels, frames);
         }];
     stream->worker = std::thread(worker_main, stream, stream->raw_capacity);
-    // Mark the session active before starting the engine so the unified pause
-    // path can dismantle a partially installed tap/worker on start failure.
-    stream->started.store(true, std::memory_order_release);
     [engine prepare];
     NSError *start_error = nil;
     if (![engine startAndReturnError:&start_error]) {
@@ -1047,7 +1177,6 @@ bool pause_session_locked(vm_audio_stream *stream) noexcept {
     }
     stream->started.store(false, std::memory_order_release);
     stream->tap_context.reset();
-    stream->raw_queue.reset();
     stream->paused = true;
     return true;
 }
@@ -1079,6 +1208,12 @@ bool stop_stream_locked(vm_audio_stream *stream) noexcept {
         }
     }
     stop_accepting_tap_callbacks(tap_context);
+    if (tap_context != nullptr) {
+        stream->first_tap_latency_ns.store(
+            tap_context->first_tap_latency_ns.load(std::memory_order_acquire),
+            std::memory_order_release
+        );
+    }
     if (stream->raw_queue != nullptr) {
         stream->raw_queue->end();
     }
@@ -1132,6 +1267,48 @@ uint32_t vm_audio_abi_version(void) {
     return kABIVersion;
 }
 
+uint64_t vm_audio_route_epoch(void) {
+    try {
+        static const RouteListener listener;
+        return listener.epoch();
+    } catch (...) {
+        return 0;
+    }
+}
+
+bool vm_audio_route_matches(vm_audio_stream *stream) {
+    if (stream == nullptr || stream->route_uid.length == 0 || stream->route_channels == 0) {
+        return false;
+    }
+    return run_abi_guarded([&]() -> int32_t {
+        @autoreleasepool {
+            const AudioDeviceID device = stream->selected_device == kAudioObjectUnknown
+                ? default_input_device() : stream->selected_device;
+            return device != kAudioObjectUnknown &&
+                [stream->route_uid isEqualToString:device_string(device, kAudioDevicePropertyDeviceUID)] &&
+                input_channel_count(device) == stream->route_channels;
+        }
+    }, nullptr, 0) == 1;
+}
+
+vm_audio_wake *vm_audio_wake_create(vm_audio_stream *stream) {
+    return stream == nullptr ? nullptr : new (std::nothrow) vm_audio_wake{stream->pcm_queue->wake};
+}
+
+void vm_audio_wake_signal(vm_audio_wake *wake) {
+    if (wake != nullptr) wake->state->signal();
+}
+
+void vm_audio_wake_destroy(vm_audio_wake *wake) {
+    delete wake;
+}
+
+void vm_audio_enable_pcm_rms(vm_audio_stream *stream) {
+    if (stream != nullptr && !stream->started.load(std::memory_order_acquire)) {
+        stream->pcm_rms = true;
+    }
+}
+
 int32_t vm_audio_list_devices(char *json_buffer, size_t capacity) {
     if (json_buffer == nullptr || capacity == 0) return -1;
     return run_abi_guarded([&]() -> int32_t {
@@ -1156,8 +1333,11 @@ int32_t vm_audio_test_downmix(const float *const *channels, uint32_t channel_cou
     if (channels == nullptr || destination == nullptr || channel_count < 1 || channel_count > 3 ||
         frames == 0 || frames > kMaximumNativeBufferFrames) return -1;
     for (uint32_t c = 0; c < channel_count; ++c) if (channels[c] == nullptr) return -1;
-    coherent_downmix(channels, channel_count, frames, destination);
-    return 0;
+    return run_abi_guarded([&]() -> int32_t {
+        std::vector<double> scratch(3 * static_cast<size_t>(frames));
+        coherent_downmix(channels, channel_count, frames, destination, scratch.data());
+        return 0;
+    }, nullptr, 0);
 }
 
 vm_audio_stream *vm_audio_create(
@@ -1300,6 +1480,7 @@ int32_t vm_audio_prepare(
                                     return -1;
                                 }
                             }
+                            AudioDeviceID route_device = default_input_device();
                             if (stream->input_device.length > 0) {
                                 AudioDeviceID selected = kAudioObjectUnknown;
                                 for (NSDictionary *device in input_devices()) {
@@ -1316,6 +1497,12 @@ int32_t vm_audio_prepare(
                                     write_error(error_buffer, error_capacity, "Selected input device is unavailable");
                                     return -1;
                                 }
+                                stream->selected_device = selected;
+                                route_device = selected;
+                            }
+                            if (route_device != kAudioObjectUnknown) {
+                                stream->route_uid = device_string(route_device, kAudioDevicePropertyDeviceUID);
+                                stream->route_channels = input_channel_count(route_device);
                             }
 
                             AVAudioFormat *hardware_format =
@@ -1357,31 +1544,24 @@ int32_t vm_audio_prepare(
                             stream->raw_capacity = raw_capacity;
                             AVAudioFormat *source_format = [[AVAudioFormat alloc]
                                 initStandardFormatWithSampleRate:source_rate channels:1];
-                            AVAudioFormat *target_format = [[AVAudioFormat alloc]
-                                initStandardFormatWithSampleRate:
-                                    stream->target_sample_rate
-                                channels:1];
-                            AVAudioConverter *converter = [[AVAudioConverter alloc]
-                                initFromFormat:source_format toFormat:target_format];
-                            if (converter == nil) {
-                                write_error(
-                                    error_buffer,
-                                    error_capacity,
-                                    "AVAudioConverter could not be created"
-                                );
-                                return -1;
+                            const bool same_rate =
+                                std::abs(source_rate - stream->target_sample_rate) < 1.0e-3;
+                            AVAudioConverter *converter = nil;
+                            AVAudioPCMBuffer *converter_output = nil;
+                            if (!same_rate) {
+                                AVAudioFormat *target_format = [[AVAudioFormat alloc]
+                                    initStandardFormatWithSampleRate:stream->target_sample_rate channels:1];
+                                converter = [[AVAudioConverter alloc]
+                                    initFromFormat:source_format toFormat:target_format];
+                                converter.sampleRateConverterQuality = AVAudioQualityHigh;
+                                converter_output = [[AVAudioPCMBuffer alloc]
+                                    initWithPCMFormat:target_format
+                                    frameCapacity:std::max<uint32_t>(stream->block_frames * 4, 4096)];
                             }
-                            converter.sampleRateConverterQuality = AVAudioQualityHigh;
                             AVAudioPCMBuffer *converter_input = [[AVAudioPCMBuffer alloc]
-                                initWithPCMFormat:source_format
-                                frameCapacity:raw_capacity];
-                            AVAudioPCMBuffer *converter_output = [[AVAudioPCMBuffer alloc]
-                                initWithPCMFormat:target_format
-                                frameCapacity:std::max<uint32_t>(
-                                    stream->block_frames * 4,
-                                    4096
-                                )];
-                            if (converter_input == nil || converter_output == nil) {
+                                initWithPCMFormat:source_format frameCapacity:raw_capacity];
+                            if (converter_input == nil ||
+                                (!same_rate && (converter == nil || converter_output == nil))) {
                                 write_error(
                                     error_buffer,
                                     error_capacity,
@@ -1390,6 +1570,10 @@ int32_t vm_audio_prepare(
                                 return -1;
                             }
 
+                            stream->tap_channels =
+                                std::min(stream->capture_channels, hardware_format.channelCount);
+                            stream->raw_queue = std::make_unique<RawQueue>(
+                                stream->queue_blocks, raw_capacity, stream->tap_channels);
                             stream->converter = converter;
                             stream->converter_input = converter_input;
                             stream->converter_output = converter_output;
@@ -1708,7 +1892,7 @@ int32_t vm_audio_test_highpass(
     }
     try {
         std::memcpy(destination, source, frames * sizeof(float));
-        ButterworthHighpass4 filter;
+        ButterworthHighpass4 filter(frames);
         filter.ensure_configured(static_cast<double>(sample_rate), static_cast<double>(cutoff_hz));
         filter.process_in_place(destination, frames);
         return 0;

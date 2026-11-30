@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Tahoe settings palettes and effective UI preferences.
 use anyhow::{Context, Result};
-use gpui_kit::component::{Theme, ThemeConfig, ThemeMode, ThemeSet};
+use gpui_kit::component::{Theme, ThemeMode, ThemeSet};
 use gpui_kit::{App, Window, WindowBackgroundAppearance};
 use objc2_app_kit::NSWorkspace;
 use serde_json::Value;
@@ -42,19 +42,20 @@ impl UiPreferences {
     }
 }
 
-fn palette(mode: ThemeMode) -> Result<ThemeConfig> {
-    let set: ThemeSet = serde_json::from_str(include_str!("../assets/themes/geist.json"))
-        .context("Tahoe theme file is invalid")?;
-    set.themes
-        .into_iter()
-        .find(|theme| theme.mode.is_dark() == mode.is_dark())
-        .context("Tahoe theme file lacks a palette")
-}
-
 /// Call once after `gpui_kit::init`, before opening windows.
 pub fn install(cx: &mut App) -> Result<()> {
-    let light = palette(ThemeMode::Light)?;
-    let dark = palette(ThemeMode::Dark)?;
+    let set: ThemeSet = serde_json::from_str(include_str!("../assets/themes/geist.json"))
+        .context("Tahoe theme file is invalid")?;
+    let (mut light, mut dark) = (None, None);
+    for theme in set.themes {
+        if theme.mode.is_dark() {
+            dark.get_or_insert(theme);
+        } else {
+            light.get_or_insert(theme);
+        }
+    }
+    let light = light.context("Tahoe theme file lacks a light palette")?;
+    let dark = dark.context("Tahoe theme file lacks a dark palette")?;
     let theme = Theme::global_mut(cx);
     theme.light_theme = Rc::new(light);
     theme.dark_theme = Rc::new(dark);

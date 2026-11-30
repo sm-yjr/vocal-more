@@ -14,7 +14,7 @@ def notices(toolchain: str) -> str:
     metadata = json.loads(subprocess.check_output(command, text=True))
     packages = {package["id"]: package for package in metadata["packages"]}
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-    todo = [package["id"] for package in packages.values() if package["name"] in {"vocal-more-desktop", "vocal-more-backend"}]
+    todo = [package["id"] for package in packages.values() if package["name"] == "vocal-more-desktop"]
     reachable = set()
     while todo:
         identity = todo.pop()

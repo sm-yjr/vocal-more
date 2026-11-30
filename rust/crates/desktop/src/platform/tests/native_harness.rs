@@ -68,7 +68,7 @@ fn pump(platform: &mut Platform, time: Duration) {
         if let Some(result) = platform.poll_paste() {
             result.expect("native paste delivery");
         }
-        platform.tick();
+        platform.tick(true);
         std::thread::sleep(Duration::from_millis(2));
     }
 }
