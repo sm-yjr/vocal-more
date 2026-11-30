@@ -1,0 +1,50 @@
+name: Bug Report
+description: Report a crash, audio issue, or unexpected behavior in Vocal More
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please fill in the details below so we can reproduce and fix it quickly.
+  - type: input
+    id: version
+    attributes:
+      label: Vocal More Version
+      description: Found in Settings → General (e.g. 0.8.1+12)
+      placeholder: "0.8.1+12"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform & OS
+      options:
+        - macOS 15 / 26 (Apple Silicon)
+        - macOS 14 (Apple Silicon)
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Hold Fn in VS Code / Cursor
+        2. Speak softly in Whisper Mode
+        3. Release Fn and observe...
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context (Model, Microphone, Logs)
+      description: Remember to redact your API key before pasting logs.

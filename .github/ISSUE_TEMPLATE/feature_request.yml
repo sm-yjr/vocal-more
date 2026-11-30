@@ -1,0 +1,32 @@
+name: Feature / Provider Request
+description: Suggest a new feature, ASR/LLM provider (OpenAI, Groq, local Whisper, etc.), or workflow improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - New ASR / LLM Provider (OpenAI, Groq, Deepgram, Local Whisper/SenseVoice, etc.)
+        - Low-Voice Audio / DSP
+        - Screen / Cursor Context & Dictionary
+        - UI / UX / Shortcuts
+        - Windows / Cross-Platform
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow friction are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How would you like this to work?
+    validations:
+      required: true

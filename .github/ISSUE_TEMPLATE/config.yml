@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: ⬇️ Download Latest Release
+    url: https://github.com/sm-yjr/vocal-more/releases/latest
+    about: Grab the latest signed & Apple-notarized macOS DMG.
