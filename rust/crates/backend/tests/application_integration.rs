@@ -238,7 +238,9 @@ async fn every_shipped_model_runs_through_application_dictionary_history_and_pas
         let history = app.call("list_recordings", json!({})).await?;
         let record = &history[0];
         assert_eq!(record["status"], "success");
-        assert_eq!(record["transcript"], result["raw_text"]);
+        assert_eq!(record["transcript"], result["text"]);
+        assert_eq!(record["final_text"], result["text"]);
+        assert_eq!(record["raw_text"], result["raw_text"]);
         assert_eq!(record["duration_seconds"], 0.2);
         assert!(record["billing"].is_object());
     }
@@ -463,6 +465,34 @@ async fn commit_journal_failure_still_delivers_text_and_reports_false_durability
         assert_ne!(frame["method"], "paste_requested");
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn delete_rejects_active_offline_result_producer() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.stall.store(true, Ordering::Relaxed);
+    let dir = tempfile::tempdir()?;
+    let app = fixture.app(dir.path()).await?;
+    app.call("set_asr_model", json!({"model":"qwen3.5-omni-plus"}))
+        .await?;
+    let started = audio(&app).await?;
+    timeout(Duration::from_secs(5), fixture.arrived.notified()).await?;
+    let id = &started["recording_id"];
+    let error = app
+        .call("delete_recording", json!({"id":id}))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("still processing"));
+    app.call("cancel", json!({})).await?;
+    idle(&app).await?;
+    assert_eq!(
+        app.call("delete_recording", json!({"id":id})).await?["ok"],
+        true
+    );
+    app.close().await?;
+    let app = fixture.app(dir.path()).await?;
+    assert_eq!(app.call("list_recordings", json!({})).await?, json!([]));
+    app.close().await
 }
 
 #[tokio::test]

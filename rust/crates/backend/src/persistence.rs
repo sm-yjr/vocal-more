@@ -31,9 +31,18 @@ pub(crate) fn write_yaml_with_sync_hook(
     value: &impl serde::Serialize,
     before_sync: Option<&DirectorySyncHook>,
 ) -> Result<Durability> {
-    let text = serde_saphyr::to_string(value).context("cannot serialize settings document")?;
+    let text = encode_yaml(value)?;
     prepare_atomic_write_limited(path, text.as_bytes(), MAX_DOCUMENT_BYTES)?
         .commit_with_sync_hook(before_sync)
+}
+
+pub(crate) fn encode_yaml(value: &impl serde::Serialize) -> Result<String> {
+    let text = serde_saphyr::to_string(value).context("cannot serialize settings document")?;
+    ensure!(
+        text.len() as u64 <= MAX_DOCUMENT_BYTES,
+        "document exceeds 2 MiB"
+    );
+    Ok(text)
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {

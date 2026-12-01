@@ -9,7 +9,7 @@ use crate::{
     },
     context::{self, RecentHistory},
     dictionary::Dictionary,
-    history::{CommitJournal, History, PublishFailure, SaveFailure},
+    history::{CommitJournal, History, PublishFailure, SaveFailure, delivered_transcript},
     http::Completion,
     learning::{self, Decision},
     learning_store::{self, DictionarySnapshot, Job, LearningStore, LearningWorker},
@@ -59,6 +59,8 @@ pub struct Options {
     observation_projection_hook: Option<crate::observation::ProjectionHook>,
     #[cfg(test)]
     diagnostics_publish_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    before_close_drain: Option<fn(&mut State) -> Result<()>>,
 }
 impl Options {
     pub fn new(data_dir: PathBuf) -> Self {
@@ -78,6 +80,8 @@ impl Options {
             observation_projection_hook: None,
             #[cfg(test)]
             diagnostics_publish_hook: None,
+            #[cfg(test)]
+            before_close_drain: None,
         }
     }
 
@@ -674,8 +678,12 @@ impl Application {
                 }
             }
             drop(receiver);
+            #[cfg(test)]
+            if let Some(hook) = state.options.before_close_drain.take() {
+                hook(&mut state).expect("prepare close regression fixture");
+            }
             incoming.close();
-            state.drain_terminal_dictations(&mut incoming).await;
+            state.drain_terminal_results(&mut incoming).await;
             drop(incoming);
 
             let result = state.close().await;
@@ -1800,16 +1808,14 @@ impl State {
             let id = required(params, "id")?;
             ensure!(crate::history::safe_basename(id), "invalid recording ID");
             ensure!(
-                !(self
-                    .active
+                self.active
                     .as_ref()
-                    .is_some_and(|a| !a.microphone_test && !a.core_done)
+                    .is_none_or(|active| active.recording_id != id)
                     && self
-                        .host
-                        .status()
-                        .recording_id
-                        .is_some_and(|recording| recording.to_string() == id)),
-                "Recording is still being saved"
+                        .retry
+                        .as_ref()
+                        .is_none_or(|(recording, _)| recording != id),
+                "Recording is still processing"
             );
             let permit = self
                 .storage_edits
@@ -1825,11 +1831,6 @@ impl State {
                 return;
             }
         };
-        if let Some((active, cancel)) = &self.retry
-            && *active == id
-        {
-            cancel.cancel();
-        }
         let tracked = self.blocking_jobs.token();
         let completions = self.storage_completions.clone();
         let deleted_id = id.clone();
@@ -2303,7 +2304,7 @@ impl State {
             "copy_transcript" => {
                 let id = required(&params, "id")?;
                 let record = self.history.get(id).context("Recording not found")?;
-                let data = json!({"id":id,"text":record["transcript"].as_str().unwrap_or("")});
+                let data = json!({"id":id,"text":delivered_transcript(&record)});
                 self.emit("copy_transcript", data.clone());
                 Ok(data)
             }
@@ -2439,9 +2440,9 @@ impl State {
         // Retry is the original offline transcription operation, independent of
         // the current microphone model and of live dictation polishing.
         Arc::make_mut(&mut provider.config).apply_update("enable_polish", &json!(false))?;
-        self.history.pin(id);
         self.history
             .queue_update((None, id), "pending", None, None, None)?;
+        self.history.pin(id);
         let cancel = self.shutdown.child_token();
         self.retry = Some((id.into(), cancel.clone()));
         let history = self.history.clone();
@@ -2460,6 +2461,89 @@ impl State {
         });
         Ok(json!({"ok":true,"status":"accepted"}))
     }
+    fn finish_retry(&mut self, id: String, result: Result<Completion>) -> Result<()> {
+        let Some((_, cancel)) = self.retry.take_if(|(current, _)| *current == id) else {
+            return Ok(());
+        };
+        let record = self.history.get(&id);
+        let saved = if let Some(record) = record {
+            let completion = if cancel.is_cancelled() {
+                Err(anyhow::anyhow!("Retry cancelled"))
+            } else {
+                result
+            };
+            self.save_retry_result(&id, &record, completion)
+        } else {
+            Ok(())
+        };
+        self.history.unpin(&id);
+        saved?;
+        self.emit(
+            "recordings_changed",
+            json!({
+                "recordings":self.history.list(),"storage":self.history.storage_summary()
+            }),
+        );
+        Ok(())
+    }
+
+    fn save_retry_result(
+        &self,
+        id: &str,
+        record: &Value,
+        result: Result<Completion>,
+    ) -> Result<()> {
+        let result = result.and_then(|completed| {
+            ensure!(!completed.text.trim().is_empty(), "Empty transcription");
+            Ok(completed)
+        });
+        match result {
+            Ok(completed) => {
+                let bills = workflow::completion_billing(
+                    &completed,
+                    record["duration_seconds"].as_f64().unwrap_or_default(),
+                );
+                let text = completed.text.trim();
+                let bill = billing::merge(&bills);
+                let journal = CommitJournal {
+                    recording_id: id.into(),
+                    generation: self.generation,
+                    commit_id: Some(Uuid::new_v4()),
+                    status: "success".into(),
+                    raw_text: text.into(),
+                    final_text: text.into(),
+                    billing: bill.clone(),
+                    mode: record["mode"].as_str().unwrap_or_default().into(),
+                    language: record["language"].as_str().unwrap_or("auto").into(),
+                };
+                let journal_written = match self.history.write_journal(&journal) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        self.history_failure(SaveFailure {
+                            generation: None,
+                            recording_id: Some(id.into()),
+                            message: format!("retry commit journal save failed: {error:#}"),
+                        });
+                        false
+                    }
+                };
+                self.history
+                    .queue_result(None, &journal, journal_written, Box::new(|_| {}))?;
+                self.emit(
+                    "retry_completed",
+                    json!({"id":id,"transcript":text,"billing":bill}),
+                );
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.history
+                    .queue_update((None, id), "failed", None, Some(&message), None)?;
+                self.emit("retry_failed", json!({"id":id,"error":message}));
+            }
+        }
+        Ok(())
+    }
+
     fn start_model_check(&mut self) {
         if self.checking_models {
             return;
@@ -2671,6 +2755,7 @@ impl State {
             .map(|result| CommitJournal {
                 recording_id: id.clone(),
                 generation,
+                commit_id: Some(Uuid::new_v4()),
                 status: "success".into(),
                 raw_text: result.raw_text.clone(),
                 final_text: result.final_text.clone(),
@@ -2887,65 +2972,7 @@ impl State {
                     return Err(error);
                 }
             }
-            Internal::Retry(id, result) => {
-                self.history.unpin(&id);
-                let Some((current, cancel)) = self.retry.take() else {
-                    return Ok(());
-                };
-                if current != id {
-                    self.retry = Some((current, cancel));
-                    return Ok(());
-                }
-                if cancel.is_cancelled() || self.history.get(&id).is_none() {
-                    self.history.queue_update(
-                        (None, &id),
-                        "failed",
-                        None,
-                        Some("Retry cancelled"),
-                        None,
-                    )?;
-                    self.emit("retry_failed", json!({"id":id,"error":"Retry cancelled"}));
-                } else {
-                    match result {
-                        Ok(completed) if !completed.text.trim().is_empty() => {
-                            let bills = workflow::completion_billing(
-                                &completed,
-                                self.history
-                                    .get(&id)
-                                    .and_then(|r| r["duration_seconds"].as_f64())
-                                    .unwrap_or(0.0),
-                            );
-                            let bill = billing::merge(&bills);
-                            self.history.queue_update(
-                                (None, &id),
-                                "success",
-                                Some(completed.text.trim()),
-                                None,
-                                Some(bill.clone()),
-                            )?;
-                            self.emit(
-                                "retry_completed",
-                                json!({"id":id,"transcript":completed.text.trim(),"billing":bill}),
-                            );
-                        }
-                        result => {
-                            let error = result
-                                .err()
-                                .map(|e| e.to_string())
-                                .unwrap_or("Empty transcription".into());
-                            self.history.queue_update(
-                                (None, &id),
-                                "failed",
-                                None,
-                                Some(&error),
-                                None,
-                            )?;
-                            self.emit("retry_failed", json!({"id":id,"error":error}));
-                        }
-                    }
-                }
-                self.emit("recordings_changed",json!({"recordings":self.history.list(),"storage":self.history.storage_summary()}));
-            }
+            Internal::Retry(id, result) => self.finish_retry(id, result)?,
             Internal::CompactReady => self.begin_compaction(),
             Internal::Compact(result) => {
                 self.compacting = false;
@@ -3072,13 +3099,23 @@ impl State {
                             if let Some(decision) = &job.result {
                                 // Legacy journal rows must replay the recorded
                                 // choice before evaluating current policy.
-                                store.apply(
+                                if let Err(error) = store.apply(
                                     &job,
                                     decision,
                                     dictionary,
                                     &job.apply_origin,
                                     now(),
-                                )?;
+                                ) {
+                                    if !store.owns_claim(&job)? {
+                                        return Err(error);
+                                    }
+                                    store.failure(
+                                        &job,
+                                        &error.to_string(),
+                                        learning_store::retryable(&error),
+                                        now(),
+                                    )?;
+                                }
                                 return Ok(());
                             }
                             if !allowed && job.apply_origin != "review" {
@@ -3382,12 +3419,14 @@ impl State {
         });
         Ok(())
     }
-    async fn drain_terminal_dictations(&mut self, incoming: &mut mpsc::Receiver<Internal>) {
+    async fn drain_terminal_results(&mut self, incoming: &mut mpsc::Receiver<Internal>) {
         // Revoking delivery prevents a fresh Cmd-V while the host is quitting.
         // Preserve results already produced by local/async workflows.
         self.paste_blocked = true;
+        self.pending_pastes.clear();
+        self.claimed_paste = None;
         while let Ok(message) = incoming.try_recv() {
-            if (matches!(&message, Internal::Finished(..))
+            if (matches!(&message, Internal::Finished(..) | Internal::Retry(..))
                 || matches!(&message, Internal::Core(_, status) if status.phase.terminal()))
                 && let Err(error) = self.handle_internal(message).await
             {
@@ -3630,6 +3669,104 @@ fn ui_method(action: &str) -> Result<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn close_persists_queued_dictation_and_retry_without_paste() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let recordings = dir.path().join("recordings");
+        let history = History::open_directory(&recordings).await?;
+        let mut ids = Vec::new();
+        for generation in 1..=2 {
+            let mut writer = history.store().create(generation, "fixture").await?;
+            writer.append(&[1, 0, 2, 0]).await?;
+            let record = writer.finish("completed", "old raw".into(), None).await?;
+            history.register_completed(
+                &record,
+                "realtime_long",
+                "auto",
+                "old wording",
+                Value::Null,
+            )?;
+            ids.push(record.id.to_string());
+        }
+        history.close().await?;
+        drop(history);
+
+        let mut options = Options::new(dir.path().into());
+        options.before_close_drain = Some(|state| {
+            let rows = state.history.list();
+            let dictation = rows[1]["id"].as_str().unwrap();
+            let retry = rows[0]["id"].as_str().unwrap().to_owned();
+            let path = state
+                .history
+                .store()
+                .directory()
+                .join(format!("{dictation}.json"));
+            let record: Recording = serde_json::from_slice(&std::fs::read(path)?)?;
+            state.active = Some(Active {
+                generation: 1,
+                core_generation: 1,
+                active_gesture_id: None,
+                cancel: state.shutdown.child_token(),
+                provider: Arc::new(state.provider("")),
+                mode: "realtime_long".into(),
+                microphone_test: false,
+                is_native: false,
+                mic_started: true,
+                finish_at: None,
+                tail_finish: None,
+                core_done: true,
+                recording_id: dictation.into(),
+                last_speech_at: None,
+                speech_present: false,
+                last_coach_at: None,
+                partial: String::new(),
+                screen_context: false,
+            });
+            state.retry = Some((retry.clone(), state.shutdown.child_token()));
+            state
+                .internal
+                .try_send(Internal::Finished(
+                    1,
+                    Arc::new(record),
+                    Ok(Outcome {
+                        raw_text: "dictated raw".into(),
+                        final_text: "Finished dictation.".into(),
+                        paste_text: Some("Finished dictation.".into()),
+                        billing: Value::Null,
+                        warnings: Vec::new(),
+                    }),
+                ))
+                .map_err(|_| anyhow::anyhow!("fixture mailbox is full"))?;
+            state
+                .internal
+                .try_send(Internal::Retry(
+                    retry,
+                    Ok(Completion {
+                        text: "Finished retry.".into(),
+                        ..Completion::default()
+                    }),
+                ))
+                .map_err(|_| anyhow::anyhow!("fixture mailbox is full"))?;
+            Ok(())
+        });
+        let app = Application::open(options).await?;
+        let mut events = app.subscribe();
+        app.close().await?;
+        while let Ok(event) = events.try_recv() {
+            assert_ne!(event["method"], "paste_requested");
+        }
+        let reopened = Application::open(Options::new(dir.path().into())).await?;
+        for (id, expected) in ids.iter().zip(["Finished dictation.", "Finished retry."]) {
+            let copied = reopened.call("copy_transcript", json!({"id":id})).await?;
+            assert_eq!(copied["text"], expected);
+        }
+        let rows = reopened.call("list_recordings", json!({})).await?;
+        assert_eq!(rows[0]["transcript"], rows[0]["final_text"]);
+        assert_eq!(rows[0]["raw_text"], "Finished retry.");
+        assert_eq!(rows[1]["raw_text"], "dictated raw");
+        reopened.close().await
+    }
 
     #[tokio::test]
     async fn shutdown_reports_stalled_diagnostics_and_prevents_late_publication() -> Result<()> {

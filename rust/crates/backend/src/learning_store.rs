@@ -2,7 +2,7 @@
 //! Compatible SQLite queue. Call on the owned blocking application lane;
 //! network classification occurs outside its lock and outside transactions.
 use crate::{
-    dictionary::{Dictionary, DictionaryEdit, Mutation, UndoIdentity},
+    dictionary::{Dictionary, DictionaryEdit, InvalidDictionaryEdit, Mutation, UndoIdentity},
     learning::{self, Decision, LEARNING_MODEL, LEARNING_PROMPT_VERSION},
 };
 use anyhow::{Context, Result, ensure};
@@ -686,36 +686,14 @@ impl LearningStore {
         if job.status == "processing" {
             ensure!(self.owns_claim(job)?, "learning processing lease expired");
         }
-        // Older builds stored a named mutation in the job. Once recovered,
-        // give it stable undo ownership like a newly staged mutation.
-        if job.status == "processing"
-            && let Some(previously_journaled) = &job.result
-        {
-            dictionary.add(
-                &previously_journaled.term,
-                &json!(previously_journaled.aliases),
-            )?;
-            let mutation = Mutation {
-                term: previously_journaled.term.clone(),
-                term_created: job.term_created,
-                aliases_added: job.aliases_added.clone(),
-            };
-            let ownership = dictionary.identity_for_legacy(&mutation);
-            let tx = self.connection.unchecked_transaction()?;
-            self.finish_apply(
-                job,
-                previously_journaled,
-                &mutation,
-                ownership.as_ref(),
-                None,
-                now,
-            )?;
-            tx.commit()?;
-            return Ok(());
-        }
-
-        dictionary.ensure_identities()?;
+        // Legacy rows carry a decision but no identity proof. Stage a fresh
+        // edit so only the aliases and terms this replay creates are undoable.
+        let persisted = job.result.as_ref().filter(|_| job.status == "processing");
+        let decision = persisted.unwrap_or(decision);
+        let origin = persisted.map_or(origin, |_| job.apply_origin.as_str());
         let (mutation, edit) = dictionary.plan_add(&decision.term, &json!(decision.aliases))?;
+        dictionary.validate_edit(&edit)?;
+        dictionary.ensure_identities()?;
         let staged = StagedMutation::Apply {
             edit,
             previous: previous.cloned(),
@@ -792,12 +770,13 @@ impl LearningStore {
                 let installed = dictionary.apply_edit(&edit)?;
                 let tx = self.connection.unchecked_transaction()?;
                 if installed {
-                    let ownership = UndoIdentity::capture(&edit.after, &mutation);
+                    let ownership = (mutation.term_created || !mutation.aliases_added.is_empty())
+                        .then(|| UndoIdentity::capture(&edit.after, &mutation));
                     self.finish_apply(
                         &job,
                         decision,
                         &mutation,
-                        Some(&ownership),
+                        ownership.as_ref(),
                         previous.as_ref(),
                         now,
                     )?;
@@ -851,7 +830,28 @@ impl LearningStore {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (id, json) in staged {
-            self.replay(&id, serde_json::from_str(&json)?, dictionary, now)?;
+            let replay = serde_json::from_str(&json)
+                .map_err(|_| InvalidDictionaryEdit::invalid_stage().into())
+                .and_then(|stage| self.replay(&id, stage, dictionary, now));
+            match replay {
+                Ok(_) => {}
+                Err(error) if error.is::<InvalidDictionaryEdit>() => {
+                    let tx = self.connection.unchecked_transaction()?;
+                    let count = self.connection.execute(
+                        "UPDATE dictionary_learning_jobs
+                         SET status='failed',updated_at=?1,error=?2,evidence_json=?3,
+                             term_created=0,aliases_added_json='[]'
+                         WHERE id=?4 AND status='applying'",
+                        params![now, error.to_string(), REDACTED, id],
+                    )?;
+                    self.clear_stage(&id)?;
+                    tx.commit()?;
+                    if count == 0 {
+                        eprintln!("Discarded invalid staged dictionary rename {id}: {error}");
+                    }
+                }
+                Err(error) => return Err(error),
+            }
         }
         self.recover_undos(dictionary, now)
     }
@@ -869,8 +869,9 @@ impl LearningStore {
             dictionary.update(old_term, term, raw_aliases, expected)?;
             return Ok(0);
         }
-        dictionary.ensure_identities()?;
         let edit = dictionary.plan_update(old_term, term, raw_aliases, expected)?;
+        dictionary.validate_edit(&edit)?;
+        dictionary.ensure_identities()?;
         let id = Uuid::new_v4().to_string();
         let staged = StagedMutation::Rename(edit);
         self.stage(&id, &staged)?;
@@ -1310,6 +1311,125 @@ mod tests {
         Ok(store
             .enqueue(&[json!({"observation_id":observation})], now)?
             .remove(0))
+    }
+
+    fn near_limit_dictionary(path: &Path) -> Result<Dictionary> {
+        let make =
+            |term: String| json!({"term":term,"_identity":{"id":Uuid::new_v4(),"aliases":{}}});
+        let short = make("old".into());
+        let initial = crate::persistence::encode_yaml(&json!({"entries":[short]}))?.len();
+        let entry_bytes = crate::persistence::encode_yaml(&json!({
+            "entries":[short, make("x".repeat(1000))]
+        }))?
+        .len()
+            - initial;
+        let limit = crate::persistence::MAX_DOCUMENT_BYTES as usize;
+        let full_entries = (limit - initial - 128) / entry_bytes;
+        let mut entries = vec![short];
+        entries.extend((0..full_entries).map(|i| make(format!("{i:04}{}", "x".repeat(996)))));
+        let left = limit - initial - full_entries * entry_bytes;
+        if left > 128 {
+            let padding = (left - 128).min(1000);
+            entries.push(make(format!("p{}", "x".repeat(padding - 1))));
+        }
+        let encoded = crate::persistence::encode_yaml(&json!({"entries":entries}))?;
+        assert!(limit - encoded.len() < 500);
+        std::fs::write(path, encoded)?;
+        Dictionary::open(path)
+    }
+
+    #[test]
+    fn oversized_dictionary_is_rejected_before_staging_and_old_bad_stages_are_retired() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dictionary.yaml");
+        let db = dir.path().join("learning.sqlite3");
+        let mut dictionary = near_limit_dictionary(&path)?;
+        let mut store = LearningStore::open(&db, 0.0)?;
+        let job = enqueue(&mut store, "oversize", 0.0)?;
+        let choice = decision(&format!("new{}", "y".repeat(996)), "alias");
+        let renamed = format!("rename{}", "z".repeat(990));
+        let before = std::fs::read(&path)?;
+        let staged_count = |store: &LearningStore| -> Result<u64> {
+            Ok(store.connection.query_row(
+                "SELECT COUNT(*) FROM dictionary_mutations",
+                [],
+                |row| row.get(0),
+            )?)
+        };
+        assert!(
+            store
+                .apply(&job, &choice, &mut dictionary, "automatic", 1.0)
+                .unwrap_err()
+                .is::<InvalidDictionaryEdit>()
+        );
+        assert!(
+            store
+                .update_dictionary(&mut dictionary, "old", &renamed, &Value::Null, None, 1.0)
+                .unwrap_err()
+                .is::<InvalidDictionaryEdit>()
+        );
+        assert_eq!(staged_count(&store)?, 0);
+        assert_eq!(std::fs::read(&path)?, before);
+        assert_eq!(store.get(&job.id)?.unwrap().status, "pending");
+
+        // Simulate a stage written by a version that did not preflight YAML.
+        let (mutation, edit) = dictionary.plan_add(&choice.term, &json!(choice.aliases))?;
+        store.journal(&job.id, &choice, &mutation, "automatic", 1.0)?;
+        store.stage(
+            &job.id,
+            &StagedMutation::Apply {
+                edit,
+                previous: None,
+            },
+        )?;
+        let rename = dictionary.plan_update("old", &renamed, &Value::Null, None)?;
+        store.stage("old-rename-stage", &StagedMutation::Rename(rename))?;
+        drop(store);
+        for current_time in [2.0, 3.0] {
+            let mut store = LearningStore::open(&db, current_time)?;
+            let mut dictionary = Dictionary::open(&path)?;
+            store.recover_dictionary(&mut dictionary, current_time)?;
+            assert_eq!(staged_count(&store)?, 0);
+            let job = store.get(&job.id)?.unwrap();
+            assert_eq!(job.status, "failed");
+            assert!(job.error.contains("2 MiB"));
+            assert_eq!(dictionary.entries[0].term, "old");
+        }
+        assert_eq!(std::fs::read(&path)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_replay_undo_owns_only_ids_it_added_to_a_rebuilt_term() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dictionary.yaml");
+        let db = dir.path().join("learning.sqlite3");
+        let mut store = LearningStore::open(&db, 0.0)?;
+        let job = enqueue(&mut store, "legacy", 0.0)?;
+        let mut decision = decision("GitHub", "github");
+        decision.aliases.push("git hub".into());
+        let mut dictionary = Dictionary::open(&path)?;
+        dictionary.add_journaled("GitHub", &json!(decision.aliases), |mutation| {
+            store.journal(&job.id, &decision, mutation, "automatic", 0.0)
+        })?;
+        dictionary.remove("GitHub")?;
+        dictionary.add("GitHub", &json!(["github"]))?;
+        drop(store);
+        drop(dictionary);
+
+        let mut dictionary = Dictionary::open(&path)?;
+        let mut store = LearningStore::open(&db, 1.0)?;
+        let replayed = store.claim(1.0)?.unwrap();
+        assert!(replayed.term_created);
+        store.apply(&replayed, &decision, &mut dictionary, "automatic", 1.0)?;
+        let applied = store.get(&job.id)?.unwrap();
+        assert!(!applied.term_created);
+        assert_eq!(applied.aliases_added, ["git hub"]);
+        assert!(store.undo(&job.id, &mut dictionary, 2.0)?);
+        assert_eq!(dictionary.entries[0].term, "GitHub");
+        assert_eq!(dictionary.entries[0].aliases, ["github"]);
+        Ok(())
     }
 
     #[test]

@@ -347,6 +347,7 @@ impl RecordingStore {
                     && !accounted.contains(stem)
                     && entry.file_type().await?.is_file()
                     && entry.metadata().await?.len() == 0
+                    && !self.directory().join(format!("{stem}.wav")).exists()
                 {
                     fs::remove_file(entry.path()).await?;
                     // A coexisting WAV and its sidecar may still be recoverable.
@@ -432,8 +433,11 @@ impl RecordingStore {
             }
             let meta = fs::metadata(&path).await?;
             if meta.len() == 0 {
-                fs::remove_file(&path).await?;
-                self.remove_orphan_metadata(id).await?;
+                // History owns integrity decisions when two audio copies exist.
+                if !self.directory().join(format!("{id}.flac")).exists() {
+                    fs::remove_file(&path).await?;
+                    self.remove_orphan_metadata(id).await?;
+                }
                 continue;
             }
             let mut file = File::open(&path).await?;

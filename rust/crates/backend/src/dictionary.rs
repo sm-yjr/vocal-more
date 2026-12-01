@@ -360,6 +360,23 @@ impl UndoIdentity {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct InvalidDictionaryEdit(String);
+
+impl std::fmt::Display for InvalidDictionaryEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidDictionaryEdit {}
+
+impl InvalidDictionaryEdit {
+    pub(crate) fn invalid_stage() -> Self {
+        Self("invalid staged dictionary edit".into())
+    }
+}
+
 pub struct Dictionary {
     pub entries: Arc<[Entry]>,
     pub(crate) folded: crate::learning::FoldedIndex,
@@ -426,14 +443,6 @@ impl Dictionary {
         Ok(())
     }
 
-    pub(crate) fn identity_for_legacy(&self, mutation: &Mutation) -> Option<UndoIdentity> {
-        let index = self
-            .entries
-            .iter()
-            .position(|entry| entry.term == mutation.term)?;
-        Some(UndoIdentity::capture(&self.identified(index), mutation))
-    }
-
     fn refresh(&mut self, entries: Vec<Entry>) {
         if self.entries.as_ref() != entries {
             self.folded = crate::learning::folded_index(&entries);
@@ -462,23 +471,35 @@ impl Dictionary {
         self.install(entries, identities)
     }
 
+    fn encode_entries(entries: &[Entry], identities: &[EntryIdentity]) -> Result<String> {
+        let encode = || {
+            for entry in entries {
+                validate_entry(entry)?;
+            }
+            let stored = entries
+                .iter()
+                .zip(identities)
+                .map(|(entry, identity)| {
+                    let mut row = json!({"term":entry.term,"_identity":identity});
+                    if !entry.aliases.is_empty() {
+                        row["aliases"] = json!(entry.aliases);
+                    }
+                    row
+                })
+                .collect::<Vec<_>>();
+            persistence::encode_yaml(&json!({"entries":stored}))
+        };
+        encode().map_err(|error| InvalidDictionaryEdit(error.to_string()).into())
+    }
+
     fn install(&mut self, entries: Vec<Entry>, identities: Vec<EntryIdentity>) -> Result<()> {
-        for entry in &entries {
-            validate_entry(entry)?;
-        }
-        let stored = entries
-            .iter()
-            .zip(&identities)
-            .map(|(entry, identity)| {
-                let mut row = json!({"term":entry.term,"_identity":identity});
-                if !entry.aliases.is_empty() {
-                    row["aliases"] = json!(entry.aliases);
-                }
-                row
-            })
-            .collect::<Vec<_>>();
-        let durability =
-            persistence::write_yaml_with_sync_hook(&self.path, &json!({"entries":stored}), None)?;
+        let yaml = Self::encode_entries(&entries, &identities)?;
+        let durability = persistence::prepare_atomic_write_limited(
+            &self.path,
+            yaml.as_bytes(),
+            persistence::MAX_DOCUMENT_BYTES,
+        )?
+        .commit_with_sync_hook(None)?;
         self.refresh(entries);
         self.identities = identities;
         self.identities_persisted = true;
@@ -496,6 +517,7 @@ impl Dictionary {
         before_apply: impl FnOnce(&Mutation) -> Result<()>,
     ) -> Result<Mutation> {
         let (mutation, edit) = self.plan_add(term, raw_aliases)?;
+        self.validate_edit(&edit)?;
         before_apply(&mutation)?;
         self.apply_edit(&edit)?;
         Ok(mutation)
@@ -537,41 +559,65 @@ impl Dictionary {
         ))
     }
 
+    /// Build the same candidate used during replay, including all IDs and
+    /// YAML escaping, before making any durable transaction stage visible.
+    pub(crate) fn validate_edit(&self, edit: &DictionaryEdit) -> Result<()> {
+        if let Some((entries, identities)) = self.edited_entries(edit) {
+            Self::encode_entries(&entries, &identities)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn apply_edit(&mut self, edit: &DictionaryEdit) -> Result<bool> {
-        let position = self
+        if self
             .entries
             .iter()
-            .position(|entry| entry.term == edit.after.entry.term);
-        if position.is_some_and(|index| self.identified(index) == edit.after) {
+            .zip(&self.identities)
+            .any(|(entry, identity)| *entry == edit.after.entry && *identity == edit.after.identity)
+        {
             // A retry after rename but before directory sync must confirm it
             // before the SQLite stage is advanced.
             persistence::sync_directory(self.path.parent().unwrap_or(Path::new(".")))?;
             return Ok(true);
         }
-        let mut entries = self.entries.to_vec();
-        let mut identities = self.identities.clone();
-        if let Some(before) = &edit.before {
-            let Some(index) = identities
+        let Some((entries, identities)) = self.edited_entries(edit) else {
+            return Ok(false);
+        };
+        self.install(entries, identities)?;
+        Ok(true)
+    }
+
+    fn edited_entries(&self, edit: &DictionaryEdit) -> Option<(Vec<Entry>, Vec<EntryIdentity>)> {
+        let position = self
+            .entries
+            .iter()
+            .position(|entry| entry.term == edit.after.entry.term);
+        let index = if let Some(before) = &edit.before {
+            let index = self
+                .identities
                 .iter()
-                .position(|identity| identity.id == before.identity.id)
-            else {
-                return Ok(false);
-            };
+                .position(|identity| identity.id == before.identity.id)?;
             if self.identified(index) != *before || position.is_some_and(|current| current != index)
             {
-                return Ok(false);
+                return None;
             }
+            Some(index)
+        } else {
+            if position.is_some() {
+                return None;
+            }
+            None
+        };
+        let mut entries = self.entries.to_vec();
+        let mut identities = self.identities.clone();
+        if let Some(index) = index {
             entries[index] = edit.after.entry.clone();
             identities[index] = edit.after.identity.clone();
         } else {
-            if position.is_some() {
-                return Ok(false);
-            }
             entries.push(edit.after.entry.clone());
             identities.push(edit.after.identity.clone());
         }
-        self.install(entries, identities)?;
-        Ok(true)
+        Some((entries, identities))
     }
 
     pub(crate) fn undo_identified(&mut self, ownership: &UndoIdentity) -> Result<bool> {
@@ -679,6 +725,7 @@ impl Dictionary {
         before_apply: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let edit = self.plan_update(old_term, new_term, raw_aliases, expected_aliases)?;
+        self.validate_edit(&edit)?;
         before_apply()?;
         self.apply_edit(&edit)?;
         Ok(())

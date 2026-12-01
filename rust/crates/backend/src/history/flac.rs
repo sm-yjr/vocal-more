@@ -76,8 +76,24 @@ impl Drop for AudioFile {
     }
 }
 
-fn check(status: i32, operation: &str) -> Result<()> {
-    ensure!(status == 0, "{operation} failed (OSStatus {status})");
+#[derive(Debug)]
+pub(super) struct CodecStatus {
+    status: i32,
+    operation: &'static str,
+}
+
+impl std::fmt::Display for CodecStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} failed (OSStatus {})", self.operation, self.status)
+    }
+}
+
+impl std::error::Error for CodecStatus {}
+
+fn check(status: i32, operation: &'static str) -> Result<()> {
+    if status != 0 {
+        return Err(CodecStatus { status, operation }.into());
+    }
     Ok(())
 }
 
@@ -87,6 +103,41 @@ pub(super) fn verify(
     expected_digest: &[u8],
     cancel: &CancellationToken,
 ) -> Result<()> {
+    let digest = decode_digest(path, u64::from(expected_frames), cancel)?;
+    ensure!(
+        digest == expected_digest,
+        "lossless PCM verification failed"
+    );
+    Ok(())
+}
+
+pub(super) fn declared_digest(path: &Path, cancel: &CancellationToken) -> Result<(u64, [u8; 32])> {
+    use std::io::Read;
+    let mut header = [0u8; 42];
+    std::fs::File::open(path)?.read_exact(&mut header)?;
+    ensure!(
+        &header[..4] == b"fLaC" && header[4] & 0x7f == 0 && header[5..8] == [0, 0, 34],
+        "missing FLAC STREAMINFO"
+    );
+    let min_block = u16::from_be_bytes(header[8..10].try_into()?);
+    let max_block = u16::from_be_bytes(header[10..12].try_into()?);
+    let fields = u64::from_be_bytes(header[18..26].try_into()?);
+    ensure!(
+        min_block >= 16 && max_block >= min_block && fields >> 44 > 0,
+        "invalid FLAC STREAMINFO"
+    );
+    let frames = fields & ((1 << 36) - 1);
+    if frames == 0 {
+        return Err(super::UnverifiedAudioFormat.into());
+    }
+    Ok((frames, decode_digest(path, frames, cancel)?))
+}
+
+fn decode_digest(
+    path: &Path,
+    expected_frames: u64,
+    cancel: &CancellationToken,
+) -> Result<[u8; 32]> {
     let bytes = path.as_os_str().as_bytes();
     // SAFETY: The byte slice stays live for the call. The returned URL is
     // released after OpenURL, which does not transfer the caller's reference.
@@ -121,12 +172,13 @@ pub(super) fn verify(
         "inspect FLAC format",
     )?;
     ensure!(
-        size == size_of::<StreamFormat>() as u32 && format.format_id == FLAC
-            && format.sample_rate == 16_000.0 && format.channels == 1
-            // For FLAC, format flags specify the source bit depth.
-            && format.flags == 1,
+        size == size_of::<StreamFormat>() as u32 && format.format_id == FLAC,
         "unexpected FLAC source format"
     );
+    // For FLAC, format flags specify the source bit depth.
+    if format.sample_rate != 16_000.0 || format.channels != 1 || format.flags != 1 {
+        return Err(super::UnverifiedAudioFormat.into());
+    }
     let pcm = StreamFormat {
         sample_rate: 16_000.0,
         format_id: LINEAR_PCM,
@@ -172,19 +224,13 @@ pub(super) fn verify(
         }
         ensure!(list.buffer.size == frames * 2, "invalid FLAC byte count");
         total += u64::from(frames);
-        ensure!(
-            total <= u64::from(expected_frames),
-            "decoded FLAC has excess frames"
-        );
+        ensure!(total <= expected_frames, "decoded FLAC has excess frames");
         // SAFETY: These are the initialized bytes written by ExtAudioFileRead.
         let bytes = unsafe {
             std::slice::from_raw_parts(buffer.as_ptr().cast(), list.buffer.size as usize)
         };
         digest.update(bytes);
     }
-    ensure!(
-        total == u64::from(expected_frames) && &digest.finalize()[..] == expected_digest,
-        "lossless PCM verification failed"
-    );
-    Ok(())
+    ensure!(total == expected_frames, "incomplete FLAC decode");
+    Ok(digest.finalize().into())
 }

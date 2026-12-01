@@ -120,6 +120,32 @@ from `stop_admitted_at`, and a 3 s tap-progress watchdog covers live capture.
 Core runs WAV sealing on every exit before waiting for bounded external ASR
 cancellation or aborting the runner.
 
+Completed recordings persist a per-record commit journal (`sync_data()`) before
+emitting `result_durable` and unlocking paste, while the shared history index
+updates asynchronously with `F_FULLFSYNC`. Startup isolates corrupt sidecars
+while recovering valid sealed WAVs and verifies both WAV and FLAC before
+retiring either file. FLAC archiving follows encode -> streaming decode verify
+-> fsync -> atomic install + directory sync -> index publish -> WAV deletion.
+Dictionary learning stages YAML mutations behind a durable journal with pre-stage
+2 MiB validation, recoverable startup validation failure handling, exact
+replay-created undo ownership, and structured transient/permanent SQLite and
+network failure classification with expired `processing` lease reclamation.
+`Application::close()` drains queued `Internal::Finished` and `Internal::Retry`
+completions without pasting before cancelling unfinished work, and history
+deletion rejects recordings with active workflows or retries. Standalone
+`vocal-more-backend` RPC stdout delivery coalesces telemetry and uses bounded
+reply backpressure rather than aborting live recordings on transient pipe stalls.
+Paste delivery enforces tiered target binding (`Blocked`, `AxTextElement` with
+`CFEqual`, or `PidAndWindow` with higher-layer same-app floating-window
+ambiguity rejection), prefers `CGEventPostToPid` with foreground-revalidated
+`CGEventPost` fallback, converges generic `Cmd-V` paste to single-shot guarded
+delivery with monotonic `paste_seq` resync ordering, retains a 600 ms clipboard
+grace window (waking immediately on fast paste) over 16 MiB bounded multi-type
+`NSPasteboardItem` snapshots with positive empty-clipboard enumeration and
+native `kPasteboardFlavorPromised` pre-checks, and bounds AX handles with TTL
+leases and fail-closed timeouts. `DriverExit::DriverLost` supervises backend
+driver thread panics and surfaces terminal recovery state cleanly.
+
 An eligible hotkey press shows a reversible `starting` capsule before its
 backend reply. Acceptance binds the capsule to the generation. Cancellation,
 rejection or authoritative idle clears the provisional state. App Nap

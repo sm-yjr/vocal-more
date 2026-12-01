@@ -117,7 +117,7 @@ fn independent_confirmation_persists_and_undo_preserves_manual_edits() -> Result
 }
 
 #[test]
-fn interrupted_journal_keeps_original_undo_and_retry_deadlines() -> Result<()> {
+fn interrupted_legacy_journal_preserves_existing_entries_and_retry_deadlines() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let db = temp.path().join("learning.sqlite3");
     let mut dictionary = Dictionary::open(&temp.path().join("dictionary.yaml"))?;
@@ -137,10 +137,11 @@ fn interrupted_journal_keeps_original_undo_and_retry_deadlines() -> Result<()> {
     let recovered = store.claim(1.0)?.unwrap();
     assert!(recovered.term_created);
     store.apply(&recovered, &d, &mut dictionary, "automatic", 1.0)?;
-    assert_eq!(store.claim_notification("o1")?, Some(vec!["GitHub".into()]));
+    assert_eq!(store.claim_notification("o1")?, Some(vec![]));
     assert_eq!(store.claim_notification("o1")?, None);
     assert!(store.undo(&job.id, &mut dictionary, 2.0)?);
-    assert!(dictionary.entries.is_empty());
+    assert_eq!(dictionary.entries[0].term, "GitHub");
+    assert_eq!(dictionary.entries[0].aliases, ["github"]);
     store.enqueue(
         &learning::split(&evidence("github", "GitHub", "r2", "o2"), "o2"),
         3.0,

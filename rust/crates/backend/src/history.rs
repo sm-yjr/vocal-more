@@ -31,6 +31,8 @@ const PUBLISH_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) struct CommitJournal {
     pub recording_id: String,
     pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_id: Option<uuid::Uuid>,
     pub status: String,
     pub raw_text: String,
     pub final_text: String,
@@ -39,28 +41,63 @@ pub(crate) struct CommitJournal {
     pub language: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct JournalVersion {
+    generation: u64,
+    id: Option<uuid::Uuid>,
+}
+
 impl CommitJournal {
+    fn version(&self) -> JournalVersion {
+        JournalVersion {
+            generation: self.generation,
+            id: self.commit_id,
+        }
+    }
+
     fn valid(&self, id: &str) -> bool {
         self.recording_id == id
-            && id.parse::<uuid::Uuid>().is_ok()
+            && safe_basename(id)
             && self.status == "success"
             && (!self.final_text.trim().is_empty() || !self.raw_text.trim().is_empty())
+    }
+
+    fn already_indexed(&self, row: &Value) -> bool {
+        match self.commit_id {
+            Some(id) => row["commit_id"] == json!(id),
+            None => row["commit_generation"].as_u64() == Some(self.generation),
+        }
     }
 
     fn apply(&self, row: &mut Value) {
         row["status"] = json!(self.status);
         row["commit_generation"] = json!(self.generation);
-        row["transcript"] = json!(if self.raw_text.trim().is_empty() {
-            &self.final_text
-        } else {
+        row["commit_id"] = json!(self.commit_id);
+        let delivered = if self.final_text.trim().is_empty() {
             &self.raw_text
-        });
-        row["final_text"] = json!(self.final_text);
+        } else {
+            &self.final_text
+        };
+        set_transcript(row, delivered, &self.raw_text);
         row["billing"] = self.billing.clone();
         row["mode"] = json!(self.mode);
         row["language"] = json!(self.language);
         row["error"] = Value::Null;
     }
+}
+
+pub(crate) fn delivered_transcript(row: &Value) -> &str {
+    row["final_text"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| row["transcript"].as_str())
+        .unwrap_or_default()
+}
+
+fn set_transcript(row: &mut Value, delivered: &str, raw: &str) {
+    row["transcript"] = json!(delivered);
+    row["final_text"] = json!(delivered);
+    row["raw_text"] = json!(raw);
 }
 
 // Only changed rows are copied. Both views and queued edits share immutable
@@ -96,7 +133,7 @@ struct Index {
     #[serde(skip)]
     registrations: HashMap<String, Arc<PendingRegistration>>,
     #[serde(skip)]
-    verified_startup_archives: HashSet<String>,
+    startup_redundant: Vec<PathBuf>,
 }
 
 #[derive(Clone, Default)]
@@ -269,7 +306,7 @@ struct Write {
     edit: IndexEdit,
     recording: Option<(Option<u64>, String)>,
     remove_source: Option<PathBuf>,
-    journal: bool,
+    journal: Option<JournalVersion>,
     replies: Vec<(Option<PendingWrite>, PublishReply)>,
     bytes: usize,
 }
@@ -291,7 +328,7 @@ impl Write {
                 delete: None
             }
         ) && self.remove_source.is_none()
-            && !self.journal
+            && self.journal.is_none()
     }
 }
 
@@ -489,7 +526,7 @@ impl Publisher {
                             } = *write;
                             let mut replies = replies;
                             let on_durable = || {
-                                if journal {
+                                if journal.is_some() {
                                     for (pending, reply) in std::mem::take(&mut replies) {
                                         drop(pending);
                                         reply(Ok(()));
@@ -575,7 +612,7 @@ fn publish_edit(
     edit: IndexEdit,
     recording: Option<&(Option<u64>, String)>,
     remove_source: Option<PathBuf>,
-    journal: bool,
+    journal: Option<JournalVersion>,
     on_durable: impl FnOnce(),
 ) -> WriteResult {
     let mut deletion = None;
@@ -646,14 +683,14 @@ fn publish_edit(
                     Arc::make_mut(&mut live).resolve_registrations();
                 } else if index.recordings.iter().any(|old| old["id"] == *id) {
                     upsert(index, id, row);
-                } else if journal {
+                } else if journal.is_some() {
                     return Err(PublishFailure::PreInstall(
                         "recording was removed before publication".into(),
                     ));
                 } else {
                     return Ok(());
                 }
-            } else if journal {
+            } else if journal.is_some() {
                 return Err(PublishFailure::PreInstall(
                     "recording was deleted before publication".into(),
                 ));
@@ -701,18 +738,23 @@ fn publish_edit(
         .map_err(|error| PublishFailure::DurabilityUncertain(format!("{error:#}")))?;
     // A receipt for dictation reports index durability independently of
     // maintenance. Cleanup failures still go to the shutdown/error summary.
-    if journal && matches!(recording, Some((Some(_), _))) {
+    if journal.is_some() && matches!(recording, Some((Some(_), _))) {
         vocal_more_core::diagnostics::record(
             vocal_more_core::diagnostics::Stage::ResultDurable,
             Duration::ZERO,
         );
     }
     on_durable();
-    if journal
-        && let Some((Some(_), id)) = recording
-        && let Err(error) = remove_if_present(&journal_path(store.directory(), id))
-    {
-        eprintln!("Saved recording {id}; commit journal cleanup pending: {error}");
+    if let (Some(version), Some((_, id))) = (journal, recording) {
+        // A retry may have installed a newer journal while this edit was
+        // waiting for the index. Compare and unlink under journal admission.
+        let _admission = state.lock().unwrap();
+        let path = journal_path(store.directory(), id);
+        if read_commit(&path, id).is_ok_and(|commit| commit.version() == version)
+            && let Err(error) = remove_if_present(&path)
+        {
+            eprintln!("Saved recording {id}; commit journal cleanup pending: {error}");
+        }
     }
     let mut cleanup_error = None;
     let mut cleaned = Vec::new();
@@ -771,6 +813,17 @@ fn upsert(index: &mut Index, id: &str, row: Arc<Value>) {
 
 fn journal_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.commit.json"))
+}
+
+fn read_commit(path: &Path, id: &str) -> Result<CommitJournal> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        meta.is_file() && meta.len() <= persistence::MAX_DOCUMENT_BYTES,
+        "invalid commit journal file"
+    );
+    let journal: CommitJournal = serde_json::from_slice(&fs::read(path)?)?;
+    ensure!(journal.valid(id), "invalid recording commit");
+    Ok(journal)
 }
 
 fn clean_recording(dir: &Path, id: &str) -> Result<()> {
@@ -895,53 +948,74 @@ impl History {
                 dirty = true;
                 return false;
             }
+            let delivered = delivered_transcript(row);
+            if !delivered.is_empty()
+                && (row["transcript"] != delivered
+                    || row
+                        .get("final_text")
+                        .is_some_and(|final_text| final_text != delivered))
+            {
+                let delivered = delivered_transcript(row).to_owned();
+                let raw = row["raw_text"]
+                    .as_str()
+                    .or_else(|| row["transcript"].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                set_transcript(row, &delivered, &raw);
+                dirty = true;
+            }
             if file.is_empty() {
-                return row["status"] == "success"
-                    && row["transcript"]
-                        .as_str()
-                        .is_some_and(|s| !s.trim().is_empty());
+                return row["status"] == "success" && !delivered_transcript(row).trim().is_empty();
             }
+            let audio = dir.join(&file);
+            let wav = audio.with_extension("wav");
+            let flac = audio.with_extension("flac");
+            let regular = |path: &Path| {
+                fs::symlink_metadata(path)
+                    .ok()
+                    .filter(|meta| meta.is_file())
+            };
+            let wav_meta = regular(&wav);
+            let flac_meta = regular(&flac);
             let mut file = file;
-            if let Some(id) = file.strip_suffix(".flac") {
-                let wav = dir.join(format!("{id}.wav"));
-                let flac = dir.join(&file);
-                if fs::symlink_metadata(&wav).is_ok_and(|meta| meta.is_file()) {
-                    let usable_archive = fs::symlink_metadata(&flac)
-                        .is_ok_and(|meta| meta.is_file() && meta.len() > 0);
-                    let verification = usable_archive
-                        .then(|| verify_archive(&wav, &flac, &CancellationToken::new()));
-                    match verification {
-                        Some(Ok(())) => {
-                            if fs::File::open(&flac)
-                                .and_then(|file| file.sync_all())
-                                .is_ok()
-                                && persistence::sync_directory(dir).is_ok()
-                            {
-                                index.verified_startup_archives.insert(file.clone());
-                                // Reconfirm the index before removing its fallback,
-                                // including indexes left visible by an interrupted sync.
-                                dirty = true;
-                            }
-                        }
-                        Some(Err(error)) if error.is::<UnusableWavReference>() => {
-                            eprintln!("Retained both audio files for {id}: {error}");
-                        }
-                        _ => {
-                            file = format!("{id}.wav");
-                            row["filename"] = json!(file);
-                            dirty = true;
-                        }
-                    }
-                }
+            let paired = wav_meta.is_some() && flac_meta.is_some();
+            if paired
+                && let Some((keep, obsolete)) = verify_audio_pair(&wav, &flac)
+                && (keep != audio || obsolete.is_some())
+                && fs::File::open(keep)
+                    .and_then(|file| file.sync_all())
+                    .is_ok()
+                && persistence::sync_directory(dir).is_ok()
+            {
+                file = keep.file_name().unwrap().to_string_lossy().into_owned();
+                row["filename"] = json!(file);
+                // Reconfirm the index before unlinking either file.
+                dirty = true;
+                index
+                    .startup_redundant
+                    .extend(obsolete.map(Path::to_path_buf));
             }
-            let Ok(meta) = fs::symlink_metadata(dir.join(&file)) else {
+            // An index can still name a failed or missing archive after an
+            // interruption. Preserve its text when the WAV survives.
+            if !paired
+                && file.ends_with(".flac")
+                && flac_meta.as_ref().is_none_or(|meta| meta.len() == 0)
+                && wav_meta.is_some()
+                && wav_digest(&wav, &CancellationToken::new()).is_ok()
+            {
+                file = wav.file_name().unwrap().to_string_lossy().into_owned();
+                row["filename"] = json!(file);
+                dirty = true;
+            }
+            let meta = if file.ends_with(".flac") {
+                flac_meta
+            } else {
+                wav_meta
+            };
+            let Some(meta) = meta.filter(|meta| paired || meta.len() > 0) else {
                 dirty = true;
                 return false;
             };
-            if !meta.is_file() || meta.len() == 0 {
-                dirty = true;
-                return false;
-            }
             let format = if file.ends_with(".flac") {
                 "flac"
             } else {
@@ -1000,7 +1074,7 @@ impl History {
                 let row = Arc::make_mut(row);
                 if completed {
                     row["status"] = json!("success");
-                    row["transcript"] = json!(record.transcript);
+                    set_transcript(row, &record.transcript, &record.transcript);
                     row["error"] = Value::Null;
                 } else {
                     row["status"] = json!("failed");
@@ -1020,20 +1094,10 @@ impl History {
             else {
                 continue;
             };
-            if index.deleted.contains(id) || id.parse::<uuid::Uuid>().is_err() {
+            if index.deleted.contains(id) || !safe_basename(id) {
                 continue;
             }
-            let journal = (|| -> Result<CommitJournal> {
-                let meta = fs::symlink_metadata(entry.path())?;
-                ensure!(
-                    meta.is_file() && meta.len() <= persistence::MAX_DOCUMENT_BYTES,
-                    "invalid commit journal file"
-                );
-                let journal: CommitJournal = serde_json::from_slice(&fs::read(entry.path())?)?;
-                ensure!(journal.valid(id), "invalid recording commit");
-                Ok(journal)
-            })();
-            let journal = match journal {
+            let journal = match read_commit(&entry.path(), id) {
                 Ok(journal) => journal,
                 Err(_) => {
                     eprintln!("Ignored invalid commit journal for recording {id}");
@@ -1041,11 +1105,11 @@ impl History {
                 }
             };
             if let Some(row) = index.recordings.iter_mut().find(|row| row["id"] == id) {
-                if row["commit_generation"].as_u64() != Some(journal.generation) {
+                if !journal.already_indexed(row) {
                     journal.apply(Arc::make_mut(row));
                     dirty = true;
                 }
-            } else {
+            } else if id.parse::<uuid::Uuid>().is_ok() {
                 let mut row = json!({
                     "id":id,"filename":null,"timestamp":"","duration_seconds":0,
                     "storage_format":"wav","stored_bytes":0,"original_bytes":0
@@ -1064,29 +1128,7 @@ impl History {
                 dirty = true;
             }
         }
-        // A WAV row keeps the recovery source. Only verified FLAC rows can
-        // retire their WAV, after this startup confirms index durability.
-        let mut redundant = Vec::new();
-        for row in &index.recordings {
-            let (Some(id), Some(filename)) = (row["id"].as_str(), row["filename"].as_str()) else {
-                continue;
-            };
-            if !safe_basename(id) {
-                continue;
-            }
-            let other = if filename.ends_with(".flac") {
-                if !index.verified_startup_archives.remove(filename) {
-                    continue;
-                }
-                "wav"
-            } else {
-                "flac"
-            };
-            let path = store.directory().join(format!("{id}.{other}"));
-            if filename != format!("{id}.{other}") && path.exists() {
-                redundant.push(path);
-            }
-        }
+        let redundant = std::mem::take(&mut index.startup_redundant);
         if index.recordings.len() > HISTORY_LIMIT {
             dirty = true;
         }
@@ -1116,7 +1158,21 @@ impl History {
             }
         }
         for source in redundant {
-            let _ = remove_if_present(&source);
+            let still_indexed = source
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    history
+                        .state
+                        .lock()
+                        .unwrap()
+                        .recordings
+                        .iter()
+                        .any(|row| row["filename"] == name)
+                });
+            if !still_indexed {
+                let _ = remove_if_present(&source);
+            }
         }
         for id in journal_ids {
             let _ = remove_if_present(&journal_path(history.store.directory(), &id));
@@ -1210,7 +1266,7 @@ impl History {
             edit,
             recording,
             remove_source,
-            false,
+            None,
             Box::new(move |result| {
                 let _ = reply.send(result);
             }),
@@ -1235,7 +1291,7 @@ impl History {
         edit: IndexEdit,
         recording: Option<(Option<u64>, String)>,
         remove_source: Option<PathBuf>,
-        journal: bool,
+        journal: Option<JournalVersion>,
         reply: PublishReply,
     ) -> Result<()> {
         let bytes = match &edit {
@@ -1281,14 +1337,21 @@ impl History {
             journal.valid(&journal.recording_id),
             "invalid recording commit"
         );
-        {
-            let index = self.state.lock().unwrap();
-            ensure!(
-                !index.pending_deletes.contains_key(&journal.recording_id)
-                    && !index.deleted.contains(&journal.recording_id),
-                "recording deletion is pending"
-            );
-        }
+        let id = &journal.recording_id;
+        let index = self.state.lock().unwrap();
+        ensure!(
+            !index.pending_deletes.contains_key(id) && !index.deleted.contains(id),
+            "recording deletion is pending"
+        );
+        ensure!(
+            index.recordings.iter().any(|row| row["id"] == *id)
+                || (id.parse::<uuid::Uuid>().is_ok()
+                    && fs::symlink_metadata(self.store.directory().join(format!("{id}.wav")))
+                        .is_ok_and(|meta| meta.is_file())),
+            "recording no longer exists"
+        );
+        // Hold admission through the journal rename. A delete admitted later
+        // owns cleanup of this journal even if publication cannot be queued.
         persistence::write_commit_journal(
             &journal_path(self.store.directory(), &journal.recording_id),
             journal,
@@ -1303,6 +1366,7 @@ impl History {
         reply: PublishReply,
     ) -> Result<()> {
         let id = &journal.recording_id;
+        let generation = record.map(|_| journal.generation);
         let mut index = self.state.lock().unwrap();
         let mut next = index.as_ref().clone();
         next.resolve_registrations();
@@ -1317,9 +1381,9 @@ impl History {
             journal.apply(Arc::make_mut(row));
             self.publish_with_reply(
                 Self::row_edit(&next, id),
-                Some((Some(journal.generation), id.clone())),
+                Some((generation, id.clone())),
                 None,
-                journal_written,
+                journal_written.then(|| journal.version()),
                 reply,
             )?;
         } else if let Some(delete) = next.pending_deletes.get(id) {
@@ -1333,9 +1397,9 @@ impl History {
                     registration: None,
                     delete: None,
                 },
-                Some((Some(journal.generation), id.clone())),
+                Some((generation, id.clone())),
                 None,
-                journal_written,
+                journal_written.then(|| journal.version()),
                 reply,
             )?;
             *row = updated;
@@ -1504,7 +1568,7 @@ impl History {
                 .unwrap();
             let item = Arc::make_mut(item);
             item["status"] = json!("success");
-            item["transcript"] = json!(transcript);
+            set_transcript(item, transcript, transcript);
             item["billing"] = billing;
             item["error"] = Value::Null;
         }
@@ -1544,7 +1608,11 @@ impl History {
         let apply = |item: &mut Value| {
             item["status"] = json!(status);
             if let Some(text) = transcript {
-                item["transcript"] = json!(text);
+                if status == "success" {
+                    set_transcript(item, text, text);
+                } else {
+                    item["transcript"] = json!(text);
+                }
             }
             if status == "success" || error.is_some() {
                 item["error"] = json!(error);
@@ -1578,7 +1646,7 @@ impl History {
             },
             Some((generation, id.into())),
             None,
-            false,
+            None,
             Box::new(move |result| {
                 let _ = reply.send(result);
             }),
@@ -1635,7 +1703,7 @@ impl History {
             },
             Some((None, id.into())),
             None,
-            false,
+            None,
             Box::new(move |result| {
                 reply(result.map(|()| true).map_err(Into::into));
             }),
@@ -1969,16 +2037,63 @@ async fn convert(
     }
 }
 
-#[derive(Debug)]
-struct UnusableWavReference;
-
-impl std::fmt::Display for UnusableWavReference {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("could not verify the WAV recovery copy")
+// Matching PCM proves it is safe to retire the WAV. A complete FLAC
+// decode can provide playable audio when the WAV is damaged, but without
+// matching PCM keep the damaged source available for recovery.
+#[cfg(target_os = "macos")]
+fn verify_audio_pair<'a>(wav: &'a Path, flac: &'a Path) -> Option<(&'a Path, Option<&'a Path>)> {
+    let cancel = CancellationToken::new();
+    match (
+        wav_digest(wav, &cancel),
+        flac::declared_digest(flac, &cancel),
+    ) {
+        (Ok((frames, wav_hash)), Ok((flac_frames, flac_hash)))
+            if u64::from(frames) == flac_frames && wav_hash == flac_hash =>
+        {
+            Some((flac, Some(wav)))
+        }
+        (Ok(_), Err(error)) => Some((wav, invalid_audio(&error).then_some(flac))),
+        (Err(error), Ok(_)) if invalid_audio(&error) => Some((flac, None)),
+        _ => None,
     }
 }
 
-impl std::error::Error for UnusableWavReference {}
+#[cfg(target_os = "macos")]
+fn invalid_audio(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{InvalidData, UnexpectedEof};
+    if error.is::<UnverifiedAudioFormat>()
+        || error.is::<flac::CodecStatus>()
+        || matches!(
+            error.downcast_ref::<hound::Error>(),
+            Some(hound::Error::Unsupported)
+        )
+    {
+        return false;
+    }
+    if let Some(error) = error.downcast_ref::<std::io::Error>() {
+        return matches!(error.kind(), InvalidData | UnexpectedEof);
+    }
+    if let Some(hound::Error::IoError(error)) = error.downcast_ref::<hound::Error>() {
+        return matches!(error.kind(), InvalidData | UnexpectedEof);
+    }
+    true
+}
+
+#[derive(Debug)]
+struct UnverifiedAudioFormat;
+
+impl std::fmt::Display for UnverifiedAudioFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unsupported audio verification format")
+    }
+}
+
+impl std::error::Error for UnverifiedAudioFormat {}
+
+#[cfg(not(target_os = "macos"))]
+fn verify_audio_pair<'a>(_: &'a Path, _: &'a Path) -> Option<(&'a Path, Option<&'a Path>)> {
+    None
+}
 
 #[cfg(not(target_os = "macos"))]
 fn verify_archive(_: &Path, _: &Path, _: &CancellationToken) -> Result<()> {
@@ -1987,11 +2102,10 @@ fn verify_archive(_: &Path, _: &Path, _: &CancellationToken) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn verify_archive(source: &Path, encoded: &Path, cancel: &CancellationToken) -> Result<()> {
-    let (duration, digest) = wav_digest(source, cancel).context(UnusableWavReference)?;
+    let (duration, digest) = wav_digest(source, cancel)?;
     flac::verify(encoded, duration, &digest, cancel)
 }
 
-#[cfg(target_os = "macos")]
 fn wav_digest(source: &Path, cancel: &CancellationToken) -> Result<(u32, [u8; 32])> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
@@ -1999,13 +2113,14 @@ fn wav_digest(source: &Path, cancel: &CancellationToken) -> Result<(u32, [u8; 32
     let reader = hound::WavReader::open(source)?;
     let spec = reader.spec();
     let duration = reader.duration();
-    ensure!(
-        spec.sample_format == hound::SampleFormat::Int
-            && spec.bits_per_sample == 16
-            && spec.sample_rate == 16_000
-            && spec.channels == 1,
-        "unsupported PCM verification format"
-    );
+    ensure!(duration > 0, "WAV has no declared audio frames");
+    if spec.sample_format != hound::SampleFormat::Int
+        || spec.bits_per_sample != 16
+        || spec.sample_rate != 16_000
+        || spec.channels != 1
+    {
+        return Err(UnverifiedAudioFormat.into());
+    }
     let mut remaining = reader.len() as u64 * 2;
     let mut source = reader.into_inner();
     let mut digest = Sha256::new();
@@ -2038,6 +2153,7 @@ mod tests {
         let journal = CommitJournal {
             recording_id: record.id.to_string(),
             generation: 42,
+            commit_id: None,
             status: "success".into(),
             raw_text: "raw transcript".into(),
             final_text: "Final transcript.".into(),
@@ -2054,7 +2170,8 @@ mod tests {
             let history = History::open_directory(dir.path()).await?;
             let rows = history.list();
             assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0]["transcript"], journal.raw_text);
+            assert_eq!(rows[0]["transcript"], journal.final_text);
+            assert_eq!(rows[0]["raw_text"], journal.raw_text);
             assert_eq!(rows[0]["final_text"], journal.final_text);
             assert_eq!(rows[0]["billing"], journal.billing);
             assert_eq!(rows[0]["language"], "en");
@@ -2164,6 +2281,185 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn wav_index_never_discards_valid_flac_with_truncated_or_different_wav() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let history = History::open_directory(dir.path()).await?;
+        let pcm: Vec<_> = (0..16_000)
+            .flat_map(|i| ((i % 40) as i16 * 10).to_le_bytes())
+            .collect();
+        let mut writer = history.store().create(1, "fixture").await?;
+        writer.append(&pcm).await?;
+        let record = writer
+            .finish("completed", "audio transcript".into(), None)
+            .await?;
+        history.register_completed(
+            &record,
+            "realtime_long",
+            "auto",
+            "audio transcript",
+            Value::Null,
+        )?;
+        let id = record.id.to_string();
+        let wav = history.path(&id).unwrap();
+        let flac = wav.with_extension("flac");
+        history.close().await?;
+        drop(history);
+        convert(&wav, &flac, true, &CancellationToken::new()).await?;
+        let mut different_wav = fs::read(&wav)?;
+        different_wav[44] ^= 1;
+        fs::write(&wav, &different_wav)?;
+        let history = History::open_directory(dir.path()).await?;
+        assert_eq!(history.path(&id), Some(wav.clone()));
+        assert!(flac.is_file() && wav.is_file());
+        history.close().await?;
+        drop(history);
+
+        fs::write(&wav, &different_wav[..58])?;
+        for _ in 0..2 {
+            let history = History::open_directory(dir.path()).await?;
+            assert_eq!(history.path(&id), Some(flac.clone()));
+            assert!(flac.is_file() && wav.is_file());
+            assert_eq!(history.get(&id).unwrap()["transcript"], "audio transcript");
+            history.close().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retry_journal_replays_for_a_migrated_recording_id() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let history = History::open_directory(dir.path()).await?;
+        history.close().await?;
+        drop(history);
+        let id = "2026-11-30T09-00-00";
+        let filename = format!("{id}.wav");
+        fs::write(
+            dir.path().join(&filename),
+            crate::wave::wav_bytes(&[1, 0, 2, 0])?,
+        )?;
+        fs::write(
+            dir.path().join("history.json"),
+            serde_json::to_vec(&json!({
+                "schema_version":1, "recordings":[{"id":id,"filename":filename,
+                    "status":"success","transcript":"old",
+                    "stored_bytes":48,"original_bytes":48,"storage_format":"wav"}]
+            }))?,
+        )?;
+        let history = History::open_directory(dir.path()).await?;
+        let journal = CommitJournal {
+            recording_id: id.into(),
+            generation: 0,
+            commit_id: Some(uuid::Uuid::new_v4()),
+            status: "success".into(),
+            raw_text: "updated".into(),
+            final_text: "Updated.".into(),
+            billing: Value::Null,
+            mode: "realtime_long".into(),
+            language: "auto".into(),
+        };
+        history.write_journal(&journal)?;
+        history.close().await?;
+        drop(history);
+        let history = History::open_directory(dir.path()).await?;
+        assert_eq!(history.list().len(), 1);
+        assert_eq!(history.get(id).unwrap()["final_text"], "Updated.");
+        assert_eq!(history.get(id).unwrap()["transcript"], "Updated.");
+        history.close().await
+    }
+
+    #[tokio::test]
+    async fn older_publication_cannot_remove_newer_retry_journal_of_same_generation() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let history = History::open_directory(dir.path()).await?;
+        let mut writer = history.store().create(1, "fixture").await?;
+        writer.append(&[1, 0, 2, 0]).await?;
+        let record = writer.finish("completed", "old raw".into(), None).await?;
+        let id = record.id.to_string();
+        let mut journal = CommitJournal {
+            recording_id: id.clone(),
+            generation: 1,
+            commit_id: Some(uuid::Uuid::new_v4()),
+            status: "success".into(),
+            raw_text: "old raw".into(),
+            final_text: "Old delivered.".into(),
+            billing: Value::Null,
+            mode: "realtime_long".into(),
+            language: "auto".into(),
+        };
+        history.register(&record, &journal.mode, &journal.language)?;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release, gate) = mpsc::channel();
+        let gate = Mutex::new(Some(gate));
+        let waiting = entered.clone();
+        history.set_write_hook_for_test(Some(Arc::new(move || {
+            if let Some(gate) = gate.lock().unwrap().take() {
+                waiting.notify_one();
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        })));
+        history.write_journal(&journal)?;
+        history.queue_result(Some(&record), &journal, true, Box::new(|_| {}))?;
+        tokio::time::timeout(Duration::from_secs(2), entered.notified()).await?;
+        journal.commit_id = Some(uuid::Uuid::new_v4());
+        journal.final_text = "New retry.".into();
+        journal.raw_text = journal.final_text.clone();
+        history.write_journal(&journal)?;
+        release.send(())?;
+        history.close().await?;
+        drop(history);
+        assert_eq!(
+            read_commit(&journal_path(dir.path(), &id), &id)?.commit_id,
+            journal.commit_id
+        );
+        let history = History::open_directory(dir.path()).await?;
+        assert_eq!(history.get(&id).unwrap()["transcript"], "New retry.");
+        assert_eq!(history.get(&id).unwrap()["final_text"], "New retry.");
+        history.close().await
+    }
+
+    #[tokio::test]
+    async fn fully_cleaned_delete_rejects_late_commit_journal_across_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let history = History::open_directory(dir.path()).await?;
+        let mut writer = history.store().create(3, "fixture").await?;
+        writer.append(&[1, 0, 2, 0]).await?;
+        let record = writer.finish("completed", "raw".into(), None).await?;
+        history.register_completed(&record, "realtime_long", "auto", "original", Value::Null)?;
+        let id = record.id.to_string();
+        let journal = CommitJournal {
+            recording_id: id.clone(),
+            generation: 3,
+            commit_id: Some(uuid::Uuid::new_v4()),
+            status: "success".into(),
+            raw_text: "late".into(),
+            final_text: "Late.".into(),
+            billing: Value::Null,
+            mode: "realtime_long".into(),
+            language: "auto".into(),
+        };
+        assert!(history.delete_async(&id).await?);
+        let index = history.state.lock().unwrap().clone();
+        assert!(!index.deleted.contains(&id) && !index.pending_deletes.contains_key(&id));
+        assert!(
+            history
+                .write_journal(&journal)
+                .unwrap_err()
+                .to_string()
+                .contains("no longer exists")
+        );
+        let receipt = history.publish_edit(IndexEdit::Persist, None, None)?;
+        tokio::task::spawn_blocking(move || wait_for_write(receipt)).await??;
+        history.close().await?;
+        drop(history);
+        assert!(!journal_path(dir.path(), &id).exists());
+        let history = History::open_directory(dir.path()).await?;
+        assert!(history.get(&id).is_none());
+        history.close().await
+    }
+
     #[tokio::test]
     async fn publisher_bounds_queued_bytes_and_count_and_coalesces_receipts() -> Result<()> {
         let queue = PublicationQueue::default();
@@ -2179,7 +2475,7 @@ mod tests {
                     delete: None,
                 },
                 remove_source: None,
-                journal: false,
+                journal: None,
                 replies: vec![(None, Box::new(|_| {}))],
                 bytes,
             }))
