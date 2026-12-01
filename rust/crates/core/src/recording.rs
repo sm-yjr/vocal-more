@@ -451,6 +451,7 @@ pub(crate) struct ArchiveOptions {
     pub(crate) byte_budget: u32,
     pub(crate) before_first_write:
         Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send + Sync>>>,
+    pub(crate) subsequent_write_delay: std::time::Duration,
 }
 
 impl Default for ArchiveOptions {
@@ -458,6 +459,7 @@ impl Default for ArchiveOptions {
         Self {
             byte_budget: ARCHIVE_BYTE_BUDGET,
             before_first_write: None,
+            subsequent_write_delay: std::time::Duration::ZERO,
         }
     }
 }
@@ -486,9 +488,12 @@ impl ArchiveWriter {
         let worker_failure = failure.clone();
         let worker = tokio::spawn(async move {
             let mut before_first_write = options.before_first_write;
+            let subsequent_write_delay = options.subsequent_write_delay;
             while let Some((pcm, _permit)) = queue.recv().await {
                 if let Some(stall) = before_first_write.take() {
                     stall.await;
+                } else if !subsequent_write_delay.is_zero() {
+                    tokio::time::sleep(subsequent_write_delay).await;
                 }
                 if let Err(error) = writer.append(&pcm).await {
                     Self::fail(

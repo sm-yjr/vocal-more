@@ -2,8 +2,11 @@
 #include <functional>
 #define VM_AUDIO_PIPELINE_PROBE
 #include "../src/VocalMoreAudio.mm"
+#include "Wave2NumberedCapture.h"
 
 #include <cassert>
+#include <cinttypes>
+#include <cstdio>
 #include <limits>
 
 @interface ProbeInputNode : NSObject
@@ -265,9 +268,11 @@ void verify_nonfinite_limiter_input() {
 }
 
 void verify_resampled_whisper_drain() {
-    constexpr uint32_t source_frames = 4809;
-    constexpr uint32_t raw_capacity = 512;
-    constexpr uint32_t block_frames = 127;
+    constexpr uint32_t block_frames = wave2::block_frames;
+    constexpr uint32_t source_frames = 3 * (wave2::slots * block_frames + wave2::tail_frames);
+    constexpr uint32_t raw_capacity = 2040;
+    constexpr uint32_t callbacks = (source_frames + raw_capacity - 1) / raw_capacity;
+    static_assert(callbacks == wave2::slots - 1);
     constexpr float rate = 16000.0F;
     constexpr float gain = 31.6227766F;
     const float cutoff = std::nextafter(173.0F, 174.0F);
@@ -280,7 +285,7 @@ void verify_resampled_whisper_drain() {
     input.frameLength = source_frames;
     float *samples = input.floatChannelData[0];
     for (uint32_t i = 0; i < source_frames; ++i) {
-        const float amplitude = i < 600 ? 0.0316227766F : (i < 3300 ? 0.055F : 0.0018F);
+        const float amplitude = i < 600 ? 0.0316227766F : (i < source_frames - 1500 ? 0.055F : 0.0018F);
         samples[i] = amplitude * std::sin(2.0 * M_PI * 800.0 * i / 48000.0);
     }
     samples[0] = 0.0316227766F; // -30 dBFS onset impulse.
@@ -291,7 +296,7 @@ void verify_resampled_whisper_drain() {
     // worker's fragmented input and separate drain.
     AVAudioConverter *reference = [[AVAudioConverter alloc] initFromFormat:source_format toFormat:target_format];
     AVAudioPCMBuffer *resampled = [[AVAudioPCMBuffer alloc]
-        initWithPCMFormat:target_format frameCapacity:4096];
+        initWithPCMFormat:target_format frameCapacity:source_frames / 3 + 1];
     assert(reference && resampled);
     reference.sampleRateConverterQuality = AVAudioQualityHigh;
     __block bool supplied = false;
@@ -319,8 +324,8 @@ void verify_resampled_whisper_drain() {
     }
     assert(converted.size() == source_frames / 3);
 
-    vm_audio_stream stream(rate, block_frames, 4, false, gain, true, cutoff, true);
-    stream.raw_queue = std::make_unique<RawQueue>(32, raw_capacity);
+    vm_audio_stream stream(rate, block_frames, wave2::slots, false, gain, true, cutoff, true);
+    stream.raw_queue = std::make_unique<RawQueue>(wave2::slots, raw_capacity);
     stream.converter_input = [[AVAudioPCMBuffer alloc] initWithPCMFormat:source_format frameCapacity:raw_capacity];
     stream.converter_output = [[AVAudioPCMBuffer alloc] initWithPCMFormat:target_format frameCapacity:4096];
     stream.converter = [[AVAudioConverter alloc] initFromFormat:source_format toFormat:target_format];
@@ -331,14 +336,14 @@ void verify_resampled_whisper_drain() {
         assert(dsp.gain == gain && dsp.highpass_enabled && dsp.highpass_frequency == cutoff && dsp.soft_limiter);
     };
     for (uint32_t offset = 0; offset < source_frames;) {
-        const uint32_t frames = std::min(401U, source_frames - offset);
+        const uint32_t frames = std::min(raw_capacity, source_frames - offset);
         assert(stream.raw_queue->push(samples + offset, frames));
         offset += frames;
     }
 
     stream.started.store(true);
     assert(vm_audio_begin_drain(&stream, 1) == 0);
-    stream.worker = std::thread(worker_main, &stream, raw_capacity);
+    wave2::start_worker_and_wait_for_full_ring(stream, raw_capacity);
     std::vector<int16_t> pcm;
     uint32_t last_frames = 0;
     bool control_wake_seen = false;
@@ -372,13 +377,62 @@ void verify_resampled_whisper_drain() {
     first.configure_highpass(rate, cutoff, ButterworthHighpass4::kQ1);
     second.configure_highpass(rate, cutoff, ButterworthHighpass4::kQ2);
     float envelope = 0.0F;
+    int max_error = 0;
     for (size_t i = 0; i < pcm.size(); ++i) {
         const float filtered = static_cast<float>(second.process(first.process(converted[i])));
         const float limited = reference_dynamics(filtered * gain, envelope, rate);
         const auto expected = static_cast<int16_t>(32767.0F * limited);
-        assert(std::abs(pcm[i] - expected) <= 1 && std::abs(pcm[i]) < 32767);
+        max_error = std::max(max_error, std::abs(pcm[i] - expected));
+        assert(std::abs(pcm[i]) < 32767);
     }
+    assert(max_error <= 1);
     assert(std::abs(pcm.front()) > 1000 && std::abs(pcm.back()) > 100);
+    std::printf("resampled: %u raw callbacks, %u input frames, %zu PCM16 samples, %u tail, "
+        "onset=%d, end=%d, max reference error=%d LSB, cleanup=0x%x, discarded=0, dropped=0\n",
+        callbacks, source_frames, pcm.size(), last_frames, pcm.front(), pcm.back(), max_error, flags);
+}
+
+void verify_numbered_full_ring_drain() {
+    constexpr uint32_t frames = wave2::slots * wave2::block_frames + wave2::tail_frames;
+    vm_audio_stream stream(16000, wave2::block_frames, wave2::slots, false, 1, false, 0, false);
+    wave2::queue_numbered_input(stream, frames);
+    wave2::prime_pcm_ring(stream, wave2::slots);
+    assert(vm_audio_begin_drain(&stream, 1) == 0);
+    wave2::start_worker_and_wait_for_full_ring(stream, wave2::block_frames);
+
+    uint64_t digest = 0xcbf29ce484222325ULL;
+    uint32_t offset = 0;
+    bool control_wake_seen = false;
+    for (;;) {
+        int16_t block[wave2::block_frames];
+        uint32_t count = 0;
+        float rms = 0;
+        const auto state = vm_audio_read(&stream, block, wave2::block_frames, &count, &rms, 500, nullptr, 0);
+        if (state == VM_AUDIO_READ_END) break;
+        if (state == VM_AUDIO_READ_TIMEOUT) {
+            assert(!control_wake_seen && offset == 0);
+            control_wake_seen = true;
+            continue;
+        }
+        assert(state == VM_AUDIO_READ_DATA && offset < frames);
+        assert(count == std::min(wave2::block_frames, frames - offset));
+        for (uint32_t i = 0; i < count; ++i) {
+            assert(block[i] == wave2::numbered_sample(offset + i));
+            const auto sample = static_cast<uint16_t>(block[i]);
+            digest = (digest ^ (sample & 0xff)) * 0x100000001b3ULL;
+            digest = (digest ^ (sample >> 8)) * 0x100000001b3ULL;
+        }
+        offset += count;
+    }
+    uint32_t flags = 0;
+    assert(vm_audio_finish_drain(&stream, 1, &flags) == 0 && flags == VM_AUDIO_CLEANUP_ALL);
+    vm_audio_frame_stats_t stats{};
+    assert(vm_audio_frame_stats(&stream, &stats) == 0);
+    assert(offset == frames && stats.accepted_frames == frames && stats.drained_frames == frames);
+    assert(stats.discarded_frames == 0 && stats.rejected_tap_frames == 0);
+    assert(vm_audio_dropped_blocks(&stream) == 0 && vm_audio_runtime_fault_count(&stream) == 0);
+    std::printf("native numbered: %u PCM16 samples, %u tail, FNV-1a-64=%016" PRIx64
+        ", cleanup=0x%x, discarded=0, dropped=0\n", offset, wave2::tail_frames, digest, flags);
 }
 
 void verify_tap_validation() {
@@ -869,8 +923,14 @@ void verify_warm_resume_fault_codes() {
         (VM_AUDIO_DISCONTINUITY_CONFIG_CHANGE | VM_AUDIO_DISCONTINUITY_FORMAT_MISMATCH));
     assert(vm_audio_take_discontinuity(&stream) == 0);
     input.format = stream.prepared_tap_format;
+    // A reused graph can carry counters from a previous session.
+    const float previous_session[8] = {};
+    assert(stream.raw_queue->push(previous_session, 8));
     assert(vm_audio_resume(&stream, nullptr, 0) == -1);
     assert(vm_audio_runtime_fault_code(&stream) == VM_AUDIO_RUNTIME_FAULT_CONFIG_CHANGE);
+    vm_audio_frame_stats_t stats{};
+    assert(vm_audio_frame_stats(&stream, &stats) == 0);
+    assert(stats.accepted_frames == 0 && stats.drained_frames == 0);
     assert(vm_audio_stop(&stream, nullptr, 0) == 0);
 }
 
@@ -883,6 +943,7 @@ int main() {
         verify_unity_gain_limiter();
         verify_nonfinite_limiter_input();
         verify_resampled_whisper_drain();
+        verify_numbered_full_ring_drain();
         verify_tap_validation();
         verify_tap_subclass_dispatch();
         verify_raw_ring_budget();

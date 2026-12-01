@@ -1452,14 +1452,14 @@ bool install_session_locked(
     stream->dynamics.reset();
     [stream->converter reset];
     stream->pcm_queue->reset();
+    stream->raw_queue->reset();
+    stream->drain_end_read = false;
     observe_configuration_changes(stream);
     if (stream->configuration->changed.load(std::memory_order_acquire)) {
         record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_CONFIG_CHANGE);
         write_error(error_buffer, error_capacity, "Native audio engine configuration changed");
         return false;
     }
-    stream->raw_queue->reset();
-    stream->drain_end_read = false;
     AVAudioFormat *tap_format = [input_node outputFormatForBus:0];
     const uint32_t capture_channels = std::min(stream->capture_channels, tap_format.channelCount);
     if (capture_channels != stream->tap_channels || ![tap_format isEqual:stream->prepared_tap_format]) {

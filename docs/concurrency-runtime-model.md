@@ -100,6 +100,26 @@ text. The separate, one-slot
 screen worker tags JPEGs by start request, epoch and generation. Its first
 image waits for that start's acceptance. PCM stays with the audio backend.
 
+The additive audio ABI v2 closes tap admission with `vm_audio_begin_drain`,
+reads PCM through END, and verifies all four `vm_audio_finish_drain` cleanup
+bits before warm reuse. The native owner preserves failure diagnostics and
+`vm_audio_frame_stats` across teardown and releases its lease before sending
+the terminal input to Core. The tap validates planar Float32 under a
+single-producer guard and writes to a compact raw ring capped at 2 MiB.
+`worker_main` performs coherent downmix off the tap. Each PCM block uses one
+atomic DSP snapshot, including soft limiting at unity gain. Core publishes
+first PCM and RMS as soon as it observes input, independently of the bounded
+8 MiB FIFO archive writer. `seal_audio` can retry a partial seal and syncs the
+directory after rename. Archive failure blocks fallback and automatic paste.
+`AVAudioEngineConfigurationChangeNotification` atomically flags the change
+and wakes the owner, which consumes it via `vm_audio_take_discontinuity`.
+Before first PCM, one cold rebuild is allowed within the startup budget if
+zero frames were admitted. A mid-session change drains admitted audio and
+publishes `audio_discontinuity`. Stop has an absolute 500 ms drain deadline
+from `stop_admitted_at`, and a 3 s tap-progress watchdog covers live capture.
+Core runs WAV sealing on every exit before waiting for bounded external ASR
+cancellation or aborting the runner.
+
 An eligible hotkey press shows a reversible `starting` capsule before its
 backend reply. Acceptance binds the capsule to the generation. Cancellation,
 rejection or authoritative idle clears the provisional state. App Nap

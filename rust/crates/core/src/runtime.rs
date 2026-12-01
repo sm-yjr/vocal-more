@@ -408,6 +408,16 @@ impl Host {
         self.archive_options = ArchiveOptions {
             byte_budget,
             before_first_write: Some(Box::pin(release.cancelled_owned())),
+            ..ArchiveOptions::default()
+        };
+    }
+
+    #[doc(hidden)]
+    pub fn delay_archive_writes_for_test(&mut self, first: Duration, subsequent: Duration) {
+        self.archive_options = ArchiveOptions {
+            before_first_write: Some(Box::pin(async move { tokio::time::sleep(first).await })),
+            subsequent_write_delay: subsequent,
+            ..ArchiveOptions::default()
         };
     }
 
@@ -1446,57 +1456,6 @@ mod tests {
     use tokio::sync::oneshot;
 
     #[tokio::test]
-    async fn first_pcm_publication_is_independent_of_a_250_ms_disk_stall() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut host = Host::new(RecordingStore::open(dir.path()).await?, None, None);
-        let mut samples = Vec::new();
-        for _ in 0..30 {
-            host.archive_options.before_first_write = Some(Box::pin(async {
-                tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(250)))
-                    .await
-                    .unwrap();
-            }));
-            let start = host.start(StartRequest::default()).await?;
-            assert_eq!(start.phase, Phase::Starting);
-            let mut state = host.subscribe().unwrap();
-            let started = Instant::now();
-            host.append(start.generation, Bytes::from_static(&[0, 64, 0, 64]))?;
-            let first = timeout(
-                Duration::from_secs(1),
-                state.wait_for(|s| s.phase == Phase::Recording),
-            )
-            .await??
-            .clone();
-            samples.push(started.elapsed().as_secs_f64() * 1000.0);
-            assert_eq!(first.audio_rms, 0.5);
-            assert!(first.startup_timing_ms.first_pcm_ms.is_some());
-            assert_eq!(first.observed_pcm_bytes, 4);
-            assert_eq!(first.archived_pcm_bytes, 0);
-            assert_eq!(first.sealed_pcm_bytes, 0);
-            let id = start.recording_id.unwrap();
-            assert!(!dir.path().join(format!("{id}.wav.part")).exists());
-            host.finish(start.generation)?;
-            let done = wait_terminal(&host, Duration::from_secs(3)).await?;
-            assert_eq!(done.phase, Phase::Completed);
-            assert_eq!(done.archived_pcm_bytes, 4);
-            assert_eq!(done.sealed_pcm_bytes, 4);
-        }
-        host.shutdown().await?;
-        samples.sort_by(f64::total_cmp);
-        let percentile = |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1];
-        println!(
-            "First PCM publication (n={}, 250 ms first-write stall): p50={:.3} ms, p95={:.3} ms, p99={:.3} ms, max={:.3} ms",
-            samples.len(),
-            percentile(50),
-            percentile(95),
-            percentile(99),
-            percentile(100),
-        );
-        assert!(percentile(99) <= 10.0);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn archive_budget_exhaustion_keeps_only_the_admitted_prefix() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut host = Host::new(RecordingStore::open(dir.path()).await?, None, None);
@@ -1509,6 +1468,7 @@ mod tests {
                     let _ = entered.send(());
                     let _ = stall.await;
                 })),
+                ..ArchiveOptions::default()
             };
             let start = host.start(StartRequest::default()).await?;
             let id = start.recording_id.unwrap();
