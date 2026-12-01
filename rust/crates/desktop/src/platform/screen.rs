@@ -16,10 +16,6 @@ use std::{
 };
 
 pub use vocal_more_core::runtime::MAX_SCREEN_JPEG_BYTES as MAX_JPEG_BYTES;
-/// Minimum active window intersection size (in display points) worth cropping to;
-/// smaller popups or toolbars fall back to their full containing display.
-const MIN_WINDOW_CROP_WIDTH: f64 = 240.0;
-const MIN_WINDOW_CROP_HEIGHT: f64 = 160.0;
 const FINGERPRINT_DIM: usize = 16;
 pub const FINGERPRINT_LEN: usize = FINGERPRINT_DIM * FINGERPRINT_DIM;
 
@@ -36,7 +32,7 @@ pub struct CapturedFrame {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScreenSource {
     Window(u32),
-    Display(Option<u32>),
+    WindowCrop(u32),
 }
 
 pub(crate) type ScreenFingerprint = (ScreenSource, [u8; FINGERPRINT_LEN]);
@@ -74,6 +70,10 @@ fn capture_frame(
     unchanged: impl FnOnce(ScreenSource, &[u8; FINGERPRINT_LEN]) -> bool,
 ) -> Result<Option<(CapturedFrame, ScreenSource)>> {
     autoreleasepool(|_| unsafe {
+        let target = frontmost_window();
+        if target.is_none() {
+            return Ok(None);
+        }
         if !ffi::CGPreflightScreenCaptureAccess() {
             if request_permission {
                 ffi::CGRequestScreenCaptureAccess();
@@ -82,21 +82,12 @@ fn capture_frame(
                 "需要屏幕录制权限；请在系统设置 → 隐私与安全性 → 屏幕录制中允许 Vocal More，然后重试"
             );
         }
-        let target = frontmost_window();
-        let window_id = target.map(|window| window.id);
-        let captured = window_id.and_then(|id| capture_window(id).map(|image| (id, image)));
-        // Focus may change during asynchronous enumeration/capture. Never
-        // submit the previous window or fall back to its old screen region.
-        if window_id != frontmost_window().map(|window| window.id) {
+        let Some((image, source)) =
+            capture_focused(target, frontmost_window, capture_window, |bounds| {
+                capture_cropped_display(bounds)
+            })
+        else {
             return Ok(None);
-        }
-        let (image, source) = match captured {
-            Some((id, image)) => (image, ScreenSource::Window(id)),
-            None => (
-                capture_cropped_display(target.map(|window| window.bounds))
-                    .context("未能读取当前屏幕画面")?,
-                ScreenSource::Display(window_id),
-            ),
         };
         let source_width = ffi::CGImageGetWidth(image.as_ptr());
         let source_height = ffi::CGImageGetHeight(image.as_ptr());
@@ -292,6 +283,27 @@ unsafe fn compute_fingerprint(image: ffi::Ref, space: ffi::Ref) -> Option<[u8; F
     Some(luma)
 }
 
+fn capture_focused<T>(
+    target: Option<FocusedWindow>,
+    mut focus: impl FnMut() -> Option<FocusedWindow>,
+    capture_window: impl FnOnce(u32) -> Option<T>,
+    capture_crop: impl FnOnce(ffi::Rect) -> Option<T>,
+) -> Option<(T, ScreenSource)> {
+    let target = target?;
+    let image = capture_window(target.id);
+    // Enumeration and capture are asynchronous. Validate the target again
+    // before using its pixels or cropping the current visible window bounds.
+    let current = focus().filter(|window| window.id == target.id)?;
+    if let Some(image) = image {
+        return Some((image, ScreenSource::Window(target.id)));
+    }
+    let image = capture_crop(current.bounds)?;
+    // A composited crop is only valid for the same, unmoved focused window.
+    let after = focus()?;
+    (after.id == current.id && after.bounds == current.bounds)
+        .then_some((image, ScreenSource::WindowCrop(current.id)))
+}
+
 // Keep the framework resident: ScreenCaptureKit can invoke a copied block
 // after our deadline. Only the worker waits, and both native stages share it.
 fn capture_window(id: u32) -> Option<ffi::Owned> {
@@ -328,12 +340,6 @@ fn capture_window(id: u32) -> Option<ffi::Owned> {
         };
         unsafe {
             let frame: CGRect = msg_send![&*window, frame];
-            if frame.size.width < MIN_WINDOW_CROP_WIDTH
-                || frame.size.height < MIN_WINDOW_CROP_HEIGHT
-            {
-                let _ = sender.try_send(None);
-                return;
-            }
             let filter: objc2::rc::Allocated<AnyObject> = msg_send![filter_class, alloc];
             let filter: Option<Retained<AnyObject>> =
                 msg_send![filter, initWithDesktopIndependentWindow: &*window];
@@ -342,10 +348,9 @@ fn capture_window(id: u32) -> Option<ffi::Owned> {
                 return;
             };
             let scale: f32 = msg_send![&*filter, pointPixelScale];
-            let Some((width, height)) = scaled_dimensions(
-                (frame.size.width * f64::from(scale.max(1.0))) as usize,
-                (frame.size.height * f64::from(scale.max(1.0))) as usize,
-            ) else {
+            let Some((width, height)) =
+                window_capture_dimensions(frame.size.width, frame.size.height, scale)
+            else {
                 let _ = sender.try_send(None);
                 return;
             };
@@ -373,42 +378,27 @@ fn capture_window(id: u32) -> Option<ffi::Owned> {
     unsafe { ffi::Owned::retain(CFRetained::as_ptr(&image).as_ptr().cast()) }
 }
 
-unsafe fn capture_cropped_display(bounds: Option<ffi::Rect>) -> Option<ffi::Owned> {
-    let main_display = unsafe { ffi::CGMainDisplayID() };
-    if let Some(window_rect) = bounds {
-        let mut display_ids = [0u32; 8];
-        let mut count = 0u32;
-        let err = unsafe {
-            ffi::CGGetDisplaysWithRect(
-                window_rect,
-                display_ids.len() as u32,
-                display_ids.as_mut_ptr(),
-                &mut count,
-            )
-        };
-        if err == 0 && count > 0 {
-            let displays: Vec<(u32, ffi::Rect)> = display_ids
-                .iter()
-                .take(count as usize)
-                .map(|&id| (id, unsafe { ffi::CGDisplayBounds(id) }))
-                .collect();
-            let (display_id, local_crop) =
-                select_capture_region(Some(window_rect), &displays, main_display);
-            if let Some(crop) = local_crop
-                && let Some(cropped) = unsafe {
-                    ffi::Owned::from_create(ffi::CGDisplayCreateImageForRect(display_id, crop))
-                }
-            {
-                return Some(cropped);
-            }
-            if let Some(full) =
-                unsafe { ffi::Owned::from_create(ffi::CGDisplayCreateImage(display_id)) }
-            {
-                return Some(full);
-            }
-        }
+unsafe fn capture_cropped_display(bounds: ffi::Rect) -> Option<ffi::Owned> {
+    let mut display_ids = [0u32; 8];
+    let mut count = 0u32;
+    let err = unsafe {
+        ffi::CGGetDisplaysWithRect(
+            bounds,
+            display_ids.len() as u32,
+            display_ids.as_mut_ptr(),
+            &mut count,
+        )
+    };
+    if err != 0 {
+        return None;
     }
-    unsafe { ffi::Owned::from_create(ffi::CGDisplayCreateImage(main_display)) }
+    let displays: Vec<_> = display_ids
+        .iter()
+        .take(count as usize)
+        .map(|&id| (id, unsafe { ffi::CGDisplayBounds(id) }))
+        .collect();
+    let (display_id, crop) = select_capture_region(bounds, &displays)?;
+    unsafe { ffi::Owned::from_create(ffi::CGDisplayCreateImageForRect(display_id, crop)) }
 }
 
 #[derive(Clone, Copy)]
@@ -425,10 +415,7 @@ fn frontmost_window() -> Option<FocusedWindow> {
     let front_pid: i32 = front_app
         .map(|app| unsafe { msg_send![&*app, processIdentifier] })
         .unwrap_or(0);
-    let own_pid = std::process::id() as i32;
-    if front_pid <= 0 || front_pid == own_pid {
-        return None;
-    }
+    let front_pid = external_foreground_pid(front_pid, std::process::id() as i32)?;
 
     let list = unsafe {
         ffi::Owned::from_create(ffi::CGWindowListCopyWindowInfo(
@@ -495,7 +482,9 @@ fn frontmost_window() -> Option<FocusedWindow> {
         }
         .and_then(|number| u32::try_from(number).ok())
         .filter(|id| *id != 0);
-        if let Some(id) = id {
+        if let Some(id) = id
+            && valid_window_bounds(rect)
+        {
             normal_windows.push(FocusedWindow { id, bounds: rect });
         }
     }
@@ -511,6 +500,32 @@ fn frontmost_window() -> Option<FocusedWindow> {
         return Some(focused);
     }
     Some(front)
+}
+
+fn external_foreground_pid(pid: i32, own_pid: i32) -> Option<i32> {
+    (pid > 0 && pid != own_pid).then_some(pid)
+}
+
+fn valid_window_bounds(bounds: ffi::Rect) -> bool {
+    bounds.origin.x.is_finite()
+        && bounds.origin.y.is_finite()
+        && positive_dimension(bounds.size.width)
+        && positive_dimension(bounds.size.height)
+}
+
+fn positive_dimension(value: f64) -> bool {
+    value.is_finite() && value > 0.0
+}
+
+fn window_capture_dimensions(width: f64, height: f64, scale: f32) -> Option<(usize, usize)> {
+    if !positive_dimension(width) || !positive_dimension(height) {
+        return None;
+    }
+    let scale = f64::from(scale.max(1.0));
+    scaled_dimensions(
+        (width * scale).round().max(1.0) as usize,
+        (height * scale).round().max(1.0) as usize,
+    )
 }
 
 fn matching_bounds(window: ffi::Rect, focused: ffi::Rect) -> bool {
@@ -649,30 +664,20 @@ fn rect_intersection(a: ffi::Rect, b: ffi::Rect) -> Option<ffi::Rect> {
     })
 }
 
-/// Chooses the target display (the one holding the largest visible area of the
-/// active window) and an optional display-local crop rectangle.
+/// Chooses the visible portion of the window on the display with the largest
+/// intersection. Convert the intersection to display-local coordinates.
 fn select_capture_region(
-    window: Option<ffi::Rect>,
+    window: ffi::Rect,
     displays: &[(u32, ffi::Rect)],
-    main_display: u32,
-) -> (u32, Option<ffi::Rect>) {
-    let Some(window) = window else {
-        return (main_display, None);
-    };
-    let best = displays
+) -> Option<(u32, ffi::Rect)> {
+    let (display_id, bounds, inter, _) = displays
         .iter()
         .filter_map(|&(id, bounds)| {
             let inter = rect_intersection(window, bounds)?;
             let area = inter.size.width * inter.size.height;
             Some((id, bounds, inter, area))
         })
-        .max_by(|a, b| a.3.total_cmp(&b.3));
-    let Some((display_id, bounds, inter, _)) = best else {
-        return (main_display, None);
-    };
-    if inter.size.width < MIN_WINDOW_CROP_WIDTH || inter.size.height < MIN_WINDOW_CROP_HEIGHT {
-        return (display_id, None);
-    }
+        .max_by(|a, b| a.3.total_cmp(&b.3))?;
     let local = ffi::Rect {
         origin: ffi::Point {
             x: inter.origin.x - bounds.origin.x,
@@ -680,7 +685,7 @@ fn select_capture_region(
         },
         size: inter.size,
     };
-    (display_id, Some(local))
+    Some((display_id, local))
 }
 
 fn scaled_dimensions(width: usize, height: usize) -> Option<(usize, usize)> {
@@ -757,9 +762,8 @@ mod tests {
         ];
         // Window sits mostly on the secondary display (id = 2)
         let (display, crop) =
-            select_capture_region(Some(rect(2100.0, 100.0, 1200.0, 900.0)), &displays, 1);
+            select_capture_region(rect(2100.0, 100.0, 1200.0, 900.0), &displays).unwrap();
         assert_eq!(display, 2);
-        let crop = crop.expect("large window should crop");
         assert!((crop.origin.x - 180.0).abs() < 0.01);
         assert!((crop.origin.y - 100.0).abs() < 0.01);
         assert!((crop.size.width - 1200.0).abs() < 0.01);
@@ -767,15 +771,99 @@ mod tests {
     }
 
     #[test]
-    fn small_popup_falls_back_to_its_display_without_tiny_crop() {
+    fn small_popup_is_captured_by_id_or_as_a_window_crop() {
+        let bounds = rect(2000.0, 100.0, 120.0, 80.0);
+        let target = FocusedWindow { id: 42, bounds };
+        assert!(valid_window_bounds(bounds));
+        assert_eq!(
+            window_capture_dimensions(120.0, 80.0, 2.0),
+            Some((240, 160))
+        );
+        assert_eq!(window_capture_dimensions(0.0, 80.0, 2.0), None);
+        assert_eq!(
+            capture_focused(
+                Some(target),
+                || Some(target),
+                Some,
+                |_| panic!("a successful isolated capture needs no crop"),
+            ),
+            Some((42, ScreenSource::Window(42))),
+        );
+
         let displays = [
             (1, rect(0.0, 0.0, 1920.0, 1080.0)),
             (2, rect(1920.0, 0.0, 2560.0, 1440.0)),
         ];
-        let (display, crop) =
-            select_capture_region(Some(rect(2000.0, 100.0, 180.0, 120.0)), &displays, 1);
-        assert_eq!(display, 2);
-        assert!(crop.is_none());
+        assert_eq!(
+            capture_focused(
+                Some(target),
+                || Some(target),
+                |_| None,
+                |bounds| select_capture_region(bounds, &displays),
+            ),
+            Some((
+                (2, rect(80.0, 100.0, 120.0, 80.0)),
+                ScreenSource::WindowCrop(42)
+            )),
+        );
+    }
+
+    #[test]
+    fn absent_or_own_foreground_target_skips_both_capture_paths() {
+        for pid in [0, 7] {
+            assert_eq!(
+                capture_focused(
+                    external_foreground_pid(pid, 7).map(|_| FocusedWindow {
+                        id: 42,
+                        bounds: rect(0.0, 0.0, 120.0, 80.0),
+                    }),
+                    || panic!("no initial target needs no focus recheck"),
+                    |_| panic!("no external target may not reach window capture"),
+                    |_| panic!("no external target may not reach display capture"),
+                ),
+                None::<((), _)>,
+            );
+        }
+    }
+
+    #[test]
+    fn disappeared_target_or_failed_crop_skips_frame() {
+        let target = FocusedWindow {
+            id: 42,
+            bounds: rect(0.0, 0.0, 120.0, 80.0),
+        };
+        assert_eq!(
+            capture_focused(
+                Some(target),
+                || None,
+                |_| Some(()),
+                |_| panic!("a disappeared target may not reach display capture"),
+            ),
+            None
+        );
+        assert_eq!(
+            capture_focused(
+                Some(target),
+                || Some(target),
+                |_| None,
+                |bounds| select_capture_region(bounds, &[])
+            ),
+            None
+        );
+        let moved = FocusedWindow {
+            bounds: rect(160.0, 0.0, 120.0, 80.0),
+            ..target
+        };
+        let mut focus = [Some(target), Some(moved)].into_iter();
+        assert_eq!(
+            capture_focused(
+                Some(target),
+                || focus.next().unwrap(),
+                |_| None,
+                |_| Some(())
+            ),
+            None
+        );
     }
 
     #[test]

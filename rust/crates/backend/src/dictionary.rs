@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -796,10 +796,14 @@ impl Dictionary {
     }
     pub fn batch_add(&mut self, items: &[(String, Value)]) -> Result<BatchAddSummary> {
         anyhow::ensure!(
-            items.len() <= 500,
+            items.len() <= 10_000,
             "too many dictionary entries in one batch"
         );
         let mut entries = self.entries.to_vec();
+        let mut positions = HashMap::with_capacity(entries.len() + items.len());
+        for (index, entry) in self.entries.iter().enumerate() {
+            positions.entry(entry.term.as_str()).or_insert(index);
+        }
         let mut summary = BatchAddSummary {
             added_terms: 0,
             updated_terms: 0,
@@ -816,7 +820,8 @@ impl Dictionary {
                 .into_iter()
                 .filter(|alias| alias != term)
                 .collect();
-            if let Some(entry) = entries.iter_mut().find(|entry| entry.term == term) {
+            if let Some(&index) = positions.get(term) {
+                let entry = &mut entries[index];
                 let added: Vec<String> = normalized
                     .into_iter()
                     .filter(|alias| !entry.aliases.contains(alias))
@@ -831,6 +836,7 @@ impl Dictionary {
             } else {
                 summary.added_terms += 1;
                 summary.added_aliases += normalized.len();
+                positions.insert(term, entries.len());
                 entries.push(Entry {
                     term: term.into(),
                     aliases: normalized,
@@ -984,6 +990,30 @@ mod tests {
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+
+    #[test]
+    fn imports_600_entries_atomically_in_one_batch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dictionary.yaml");
+        let mut dict = Dictionary::open(&path)?;
+        let items: Vec<_> = (0..600)
+            .map(|i| (format!("Entry {i}"), json!([])))
+            .collect();
+        let mut invalid = items.clone();
+        invalid[599].0 = "x".repeat(MAX_TERM_BYTES + 1);
+        assert!(dict.batch_add(&invalid).is_err());
+        assert!(dict.entries.is_empty());
+        assert!(!path.exists());
+        assert_eq!(dict.batch_add(&items)?.added_terms, 600);
+        assert_eq!(Dictionary::open(&path)?.entries.len(), 600);
+        let summary = dict.batch_add(&[
+            ("Entry 599".into(), json!(["alias one"])),
+            ("Entry 599".into(), json!(["alias one", "alias two"])),
+        ])?;
+        assert_eq!(summary.updated_terms, 2);
+        assert_eq!(dict.entries[599].aliases, ["alias one", "alias two"]);
+        Ok(())
+    }
 
     #[test]
     fn unchanged_entries_reuse_compiled_revision_and_skip_disk_write() -> Result<()> {

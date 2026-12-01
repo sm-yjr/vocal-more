@@ -21,6 +21,7 @@ use std::{
 };
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
+use vocal_more_core::runtime::FINISH_OPERATION_BUDGET;
 
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
 const MULTIMODAL: &str = "/api/v1/services/aigc/multimodal-generation/generation";
@@ -192,7 +193,7 @@ impl Provider {
             cancel,
             partial,
             None,
-            Instant::now() + Duration::from_secs(120),
+            Instant::now() + FINISH_OPERATION_BUDGET,
         )
         .await
     }
@@ -206,6 +207,10 @@ impl Provider {
         range: Option<Range<u64>>,
         deadline: Instant,
     ) -> Result<Completion> {
+        ensure!(
+            Instant::now() < deadline,
+            "file transcription deadline exceeded"
+        );
         tokio::select! {
             biased;
             _ = cancel.cancelled() => bail!("file transcription cancelled"),
@@ -492,22 +497,49 @@ impl Provider {
         cancel: &CancellationToken,
         partial: Option<TextCallback>,
     ) -> Result<Completion> {
+        self.polish_normalized_until(
+            normalized,
+            cancel,
+            partial,
+            Instant::now() + FINISH_OPERATION_BUDGET,
+        )
+        .await
+    }
+
+    pub(crate) async fn polish_normalized_until(
+        &self,
+        normalized: &str,
+        cancel: &CancellationToken,
+        partial: Option<TextCallback>,
+        deadline: Instant,
+    ) -> Result<Completion> {
         if normalized.trim().is_empty() {
             return Ok(Completion {
                 text: normalized.into(),
                 ..Default::default()
             });
         }
-        let mut response = self
-            .request_json(
+        ensure!(
+            Instant::now() < deadline,
+            "text polishing deadline exceeded"
+        );
+        let body = serde_json::to_vec(&self.polish_request(normalized, true))?;
+        let mut response = timeout_at(
+            deadline,
+            self.request_body(
                 MULTIMODAL,
-                self.polish_request(normalized, true),
-                true,
-                false,
+                body,
+                ResponseMode {
+                    streaming: true,
+                    compatible: false,
+                },
                 cancel,
+                deadline,
                 partial,
-            )
-            .await?;
+            ),
+        )
+        .await
+        .context("text polishing deadline exceeded")??;
         response.text = text::structured(&response.text, &self.config);
         ensure!(
             !response.text.trim().is_empty(),
@@ -534,7 +566,7 @@ impl Provider {
                 compatible,
             },
             cancel,
-            Instant::now() + Duration::from_secs(120),
+            Instant::now() + FINISH_OPERATION_BUDGET,
             partial,
         )
         .await
@@ -553,11 +585,17 @@ impl Provider {
             matches!(path, MULTIMODAL | "/compatible-mode/v1/chat/completions"),
             "unsupported provider API path"
         );
+        ensure!(
+            Instant::now() < deadline,
+            "provider request deadline exceeded"
+        );
         let client = self.http_client()?;
         let compatible = mode.compatible;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "provider request deadline exceeded");
         let mut request = client
             .post(format!("{}{path}", self.http_base_url()))
-            .timeout(deadline.saturating_duration_since(Instant::now()))
+            .timeout(remaining)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body);
         if let Some(key) = self.api_key()? {

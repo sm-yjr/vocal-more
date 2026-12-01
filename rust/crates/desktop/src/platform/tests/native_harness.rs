@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Isolated, real Cocoa acceptance. Never types into another application's UI.
 //! Run the dedicated binary from a trusted macOS terminal; it needs AX access.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use async_channel::Receiver;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use objc2::{
@@ -453,16 +453,26 @@ fn run() -> Result<()> {
     platform.end_observation("native-observation")?;
     println!("PASS exact AX target retention across focus changes + Unicode selection");
     verify_playback(&mut platform, &events, &directory)?;
-    match platform::capture_screen(false) {
-        Ok(frame) => {
-            ensure!(
-                frame.jpeg.starts_with(&[0xff, 0xd8, 0xff])
-                    && frame.jpeg.len() <= platform::MAX_JPEG_BYTES,
-                "screen frame violates JPEG/190 KiB contract"
-            );
-            println!("PASS real focused-screen JPEG {} bytes", frame.jpeg.len());
-        }
-        Err(error) => bail!("screen capture permission/runtime verification failed: {error}"),
+    window.focus(&window.second, &mut platform)?;
+    ensure!(
+        platform::screen::capture_changed_screen(false, None)?.is_none(),
+        "screen capture included this process's foreground window"
+    );
+    println!("PASS own foreground window skipped by screen capture");
+    drop(window);
+    pump(&mut platform, Duration::from_millis(250));
+    if let Some(frame) = platform::screen::capture_changed_screen(false, None)? {
+        ensure!(
+            frame.jpeg.starts_with(&[0xff, 0xd8, 0xff])
+                && frame.jpeg.len() <= platform::MAX_JPEG_BYTES,
+            "screen frame violates JPEG/190 KiB contract"
+        );
+        println!(
+            "PASS real external focused-window JPEG {} bytes",
+            frame.jpeg.len()
+        );
+    } else {
+        println!("SKIP native JPEG capture without a stable external window");
     }
     ensure!(
         platform.status()["hotkeys"]["fn_suppressed"] == false,
@@ -475,7 +485,6 @@ fn run() -> Result<()> {
         std::thread::sleep(Duration::from_millis(10));
     }
     ensure!(driver.finished(), "backend driver did not terminate");
-    drop(window);
     drop(clipboard);
     drop(driver);
     drop(scratch);

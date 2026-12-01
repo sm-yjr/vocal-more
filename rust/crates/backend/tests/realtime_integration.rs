@@ -24,6 +24,7 @@ use tokio_tungstenite::{
     },
 };
 use vocal_more_backend::{
+    application::{Application, Options},
     catalog::CONTRACT,
     config::Config,
     provider::{Endpoints, Provider},
@@ -476,6 +477,13 @@ async fn rollover_after_segment_one(error_code: Option<&'static str>) -> Result<
     let jpeg = vec![0xff, 0xd8, 0xff, 0xe0, 0x01];
     let (second_started, second_ready) = tokio::sync::oneshot::channel();
     let expected_jpeg = jpeg.clone();
+    let first_blocks = if error_code == Some("503") { 32 } else { 3 };
+    let first_text = if error_code == Some("503") {
+        "kept text ".repeat(10)
+    } else {
+        "  哈哈 好的好的 no no".into()
+    };
+    let server_text = first_text.clone();
     let server = tokio::spawn(async move {
         let mut sockets = Vec::new();
         for index in 0..2 {
@@ -499,7 +507,7 @@ async fn rollover_after_segment_one(error_code: Option<&'static str>) -> Result<
                     send(
                         &mut first,
                         json!({"type":"response.done","response":{"status":"completed",
-                        "output":[{"id":"s1","content":[{"text":"  哈哈 好的好的 no no"}]}]}}),
+                        "output":[{"id":"s1","content":[{"text":server_text}]}]}}),
                     )
                     .await?;
                     return Ok::<_, anyhow::Error>(());
@@ -551,59 +559,106 @@ async fn rollover_after_segment_one(error_code: Option<&'static str>) -> Result<
         Ok::<_, anyhow::Error>(())
     });
 
-    let fallback = (error_code == Some("503")).then(|| tokio::spawn(async move {
-        let (stream, _) = http.accept().await?;
-        let mut stream = BufReader::new(stream);
-        let mut content_length = None;
-        loop {
-            let mut line = String::new();
-            ensure!(stream.read_line(&mut line).await? > 0, "truncated HTTP header");
-            if line == "\r\n" {
-                break;
-            }
-            if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                content_length = Some(length.trim().parse::<usize>()?);
-            }
+    let fallback = error_code.map(|_| {
+        tokio::spawn(async move {
+            let (stream, _) = http.accept().await?;
+            serve_file_asr(stream, &[0x77; 1280], "no no 哈哈").await
+        })
+    });
+
+    if error_code == Some("InvalidApiKey") {
+        let dir = tempfile::tempdir()?;
+        let mut options = Options::new(dir.path().into());
+        options.endpoints =
+            Endpoints::loopback(&http_endpoint, &endpoint)?.with_fixture_rollover_bytes(3840)?;
+        options.allow_test_sources = true;
+        options.environment_key = Some("fixture-key".into());
+        let app = Application::open(options.clone()).await?;
+        app.call(
+            "set_asr_model",
+            json!({"model":"qwen3.8-omni-flash-realtime"}),
+        )
+        .await?;
+        let mut events = app.subscribe();
+        let started = app
+            .call("start", json!({"source":{"kind":"stream"}}))
+            .await?;
+        for byte in [0x11, 0x11, 0x11, 0x77] {
+            app.call("append", json!({"generation":started["generation"], "pcm_base64":STANDARD.encode([byte;1280])})).await?;
         }
-        let mut body = vec![0; content_length.context("missing HTTP length")?];
-        stream.read_exact(&mut body).await?;
-        let payload: Value = serde_json::from_slice(&body)?;
-        let wav = payload["messages"].as_array().and_then(|messages| messages.last())
-            .and_then(|message| message["content"][0]["input_audio"]["data"].as_str())
-            .or_else(|| payload["input"]["messages"].as_array().and_then(|messages| messages.last())
-                .and_then(|message| message["content"][0]["input_audio"]["data"].as_str()
-                    .or_else(|| message["content"][0]["audio"].as_str())))
-            .context("missing fallback audio")?;
-        let pcm = STANDARD.decode(wav.split_once(',').context("invalid data URL")?.1)?;
-        assert_eq!(&pcm[44..], &[0x77; 1280], "fallback touched committed segment audio");
-        let (mime, body) = if payload["stream"] == true {
-            ("text/event-stream", format!("data: {}\n\ndata: [DONE]\n\n",
-                json!({"choices":[{"delta":{"content":"no no 哈哈"}}]})))
-        } else {
-            ("application/json", json!({"output":{"choices":[{"message":{"content":[{"text":"no no 哈哈"}]}}]}}).to_string())
-        };
-        stream.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await?;
-        Ok::<_, anyhow::Error>(())
-    }));
+        timeout(Duration::from_secs(2), second_ready).await??;
+        app.call("finish", json!({})).await?;
+        let failure = app_event(&mut events, "error").await?;
+        assert!(
+            failure["message"]
+                .as_str()
+                .unwrap()
+                .contains("InvalidApiKey")
+        );
+        app_event(&mut events, "recordings_changed").await?;
+        let id = started["recording_id"].as_str().unwrap();
+        let failed = app.call("list_recordings", json!({})).await?[0].clone();
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["transcript"], first_text);
+        assert_eq!(
+            failed["segment_recovery"]["committed"][0]["pcm"],
+            json!({"start":0,"end":3840})
+        );
+        assert_eq!(failed["segment_recovery"]["pcm_bytes"], 5120);
+        assert!(
+            !fallback.as_ref().unwrap().is_finished(),
+            "permanent error started an automatic fallback"
+        );
+        app.close().await?;
+        drop(app);
+        let store = RecordingStore::open(dir.path().join("recordings")).await?;
+        let saved = store.recording_recovery(id.parse()?).await?.unwrap();
+        assert_eq!(saved.committed[0].text, first_text);
+        drop(store);
+
+        let index = dir.path().join("recordings/history.json");
+        let index_value: Value = serde_json::from_slice(&std::fs::read(&index)?)?;
+        assert_eq!(index_value["recordings"][0]["transcript"], first_text);
+        std::fs::remove_file(&index)?;
+        let app = Application::open(options).await?;
+        let mut events = app.subscribe();
+        let failed = app.call("list_recordings", json!({})).await?[0].clone();
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["transcript"], first_text);
+        assert_eq!(
+            app.call("retry_transcription", json!({"id":id})).await?["status"],
+            "accepted"
+        );
+        let completed = app_event(&mut events, "retry_completed").await?;
+        assert_eq!(completed["transcript"], format!("{first_text}\nno no 哈哈"));
+        let success = app.call("list_recordings", json!({})).await?[0].clone();
+        assert_eq!(success["status"], "success");
+        assert!(success.get("segment_recovery").is_none());
+        app.close().await?;
+        server.await??;
+        timeout(Duration::from_secs(2), fallback.unwrap()).await???;
+        return Ok(());
+    }
 
     let mut config = Config::default();
     config.apply_update("asr.model", &json!("qwen3.8-omni-flash-realtime"))?;
-    config.apply_update("enable_polish", &json!(false))?;
+    config.apply_update("enable_polish", &json!(error_code == Some("503")))?;
     let mut provider = Provider::new(
         config,
         vec![],
         "",
-        Endpoints::loopback(&http_endpoint, &endpoint)?.with_fixture_rollover_bytes(3840)?,
+        Endpoints::loopback(&http_endpoint, &endpoint)?
+            .with_fixture_rollover_bytes(first_blocks * 1280)?,
         None,
     );
     provider.enable_screen_context()?;
     let dir = tempfile::tempdir()?;
     let mut host = Host::new(RecordingStore::open(dir.path()).await?, None, None);
     let generation = host
-        .start_external(Source::Stream, provider.external()?)
+        .start_external(Source::Stream, provider.clone().external()?)
         .await?
         .generation;
-    for _ in 0..3 {
+    for _ in 0..first_blocks {
         host.append(generation, vec![0x11; 1280].into())?;
     }
     host.append(generation, vec![0x77; 1280].into())?;
@@ -613,30 +668,186 @@ async fn rollover_after_segment_one(error_code: Option<&'static str>) -> Result<
     }
     host.finish(generation)?;
     let result = wait_terminal(&host, Duration::from_secs(3)).await?;
-    match error_code {
-        None => {
-            assert_eq!(result.phase, Phase::Completed, "{:?}", result.error);
-            assert_eq!(result.transcript, "  哈哈 好的好的 no no\n哈哈");
-        }
-        Some("503") => {
-            assert_eq!(result.phase, Phase::Completed, "{:?}", result.error);
-            assert_eq!(result.transcript, "  哈哈 好的好的 no no\nno no 哈哈");
-        }
-        Some(_) => {
-            assert_eq!(result.phase, Phase::Failed);
-            assert!(
-                result
-                    .error
-                    .as_deref()
-                    .unwrap()
-                    .starts_with("Segmented ASR failed")
-            );
-        }
+    assert_eq!(result.phase, Phase::Completed, "{:?}", result.error);
+    if error_code.is_none() {
+        assert_eq!(result.transcript, format!("{first_text}\n哈哈"));
+    } else {
+        let combined = format!("{first_text}\nno no 哈哈");
+        assert_eq!(result.transcript, combined);
+        assert!(
+            result.raw_transcript.is_empty(),
+            "raw tail has no coverage of the first segment"
+        );
+        assert_eq!(
+            vocal_more_backend::guard::detect_answer_drift(
+                &combined,
+                "no no 哈哈",
+                &provider.config
+            ),
+            Some(vocal_more_backend::guard::DriftReason::RunawayExpansion),
+        );
+        let outcome = vocal_more_backend::workflow::finish(
+            provider,
+            result,
+            dir.path(),
+            "",
+            &tokio_util::sync::CancellationToken::new(),
+            Arc::new(|_| {}),
+            None,
+        )
+        .await?;
+        assert_eq!(outcome.raw_text, combined);
+        assert!(outcome.final_text.contains("kept text"));
+        assert!(outcome.final_text.contains("no no"));
+        assert!(outcome.warnings.is_empty());
     }
     server.await??;
     if let Some(fallback) = fallback {
         timeout(Duration::from_secs(2), fallback).await???;
     }
+    host.shutdown().await?;
+    Ok(())
+}
+
+async fn app_event(
+    events: &mut tokio::sync::broadcast::Receiver<Value>,
+    method: &str,
+) -> Result<Value> {
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let event = events.recv().await?;
+            if event["method"] == method {
+                return Ok(event["params"].clone());
+            }
+        }
+    })
+    .await?
+}
+
+async fn serve_file_asr(stream: TcpStream, expected_pcm: &[u8], text: &str) -> Result<()> {
+    let mut stream = BufReader::new(stream);
+    let mut content_length = None;
+    loop {
+        let mut line = String::new();
+        ensure!(
+            stream.read_line(&mut line).await? > 0,
+            "truncated HTTP header"
+        );
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            content_length = Some(length.trim().parse::<usize>()?);
+        }
+    }
+    let mut body = vec![0; content_length.context("missing HTTP length")?];
+    stream.read_exact(&mut body).await?;
+    let payload: Value = serde_json::from_slice(&body)?;
+    let wav = payload["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .and_then(|message| message["content"][0]["input_audio"]["data"].as_str())
+        .or_else(|| {
+            payload["input"]["messages"]
+                .as_array()
+                .and_then(|messages| messages.last())
+                .and_then(|message| {
+                    message["content"][0]["input_audio"]["data"]
+                        .as_str()
+                        .or_else(|| message["content"][0]["audio"].as_str())
+                })
+        })
+        .context("missing fallback audio")?;
+    let pcm = STANDARD.decode(wav.split_once(',').context("invalid data URL")?.1)?;
+    assert_eq!(
+        &pcm[44..],
+        expected_pcm,
+        "file ASR received audio outside the missing range"
+    );
+    let (mime, body) = if payload["stream"] == true {
+        (
+            "text/event-stream",
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[{"delta":{"content":text}}]})
+            ),
+        )
+    } else {
+        (
+            "application/json",
+            json!({"output":{"choices":[{"message":{"content":[{"text":text}]}}]}}).to_string(),
+        )
+    };
+    stream.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_segment_fills_its_own_queue_and_recovers_the_archived_range() -> Result<()> {
+    use vocal_more_core::{AUDIO_QUEUE_BLOCKS, BLOCK_BYTES};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("ws://{}", listener.local_addr()?);
+    let http = TcpListener::bind("127.0.0.1:0").await?;
+    let http_endpoint = format!("http://{}", http.local_addr()?);
+    let blocks = AUDIO_QUEUE_BLOCKS + 8;
+    let (admitted, admission) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let mut socket = tokio_tungstenite::accept_async(stream).await?;
+        let update: Value = serde_json::from_str(next(&mut socket).await?.to_text()?)?;
+        assert_eq!(update["type"], "session.update");
+        admitted.send(()).unwrap();
+        // Withhold session.updated so the segment cannot drain any PCM.
+        assert!(next(&mut socket).await.is_err());
+        Ok::<_, anyhow::Error>(())
+    });
+    let file = tokio::spawn(async move {
+        let (stream, _) = http.accept().await?;
+        serve_file_asr(
+            stream,
+            &vec![0x46; blocks * BLOCK_BYTES],
+            "entire missing segment",
+        )
+        .await
+    });
+
+    let mut config = Config::default();
+    config.apply_update("asr.model", &json!("qwen3.8-omni-flash-realtime"))?;
+    config.apply_update("enable_polish", &json!(false))?;
+    let provider = Provider::new(
+        config,
+        vec![],
+        "",
+        Endpoints::loopback(&http_endpoint, &endpoint)?.with_fixture_rollover_bytes(512_000)?,
+        None,
+    );
+    let dir = tempfile::tempdir()?;
+    let mut host = Host::new(RecordingStore::open(dir.path()).await?, None, None);
+    let generation = host
+        .start_external(Source::Stream, provider.external()?)
+        .await?
+        .generation;
+    timeout(Duration::from_secs(2), admission).await??;
+    let mut status = host.subscribe().unwrap();
+    for n in 1..=blocks {
+        host.append(generation, bytes::Bytes::from_static(&[0x46; BLOCK_BYTES]))?;
+        timeout(
+            Duration::from_secs(2),
+            status.wait_for(|s| s.observed_pcm_bytes >= (n * BLOCK_BYTES) as u64),
+        )
+        .await??;
+        tokio::task::yield_now().await;
+    }
+    // The segment sees overflow and is cancelled while the outer runner stays
+    // alive, before Finish gives it the sealed archive path.
+    timeout(Duration::from_secs(2), peer).await???;
+    assert!(host.status().error.is_none(), "{:?}", host.status().error);
+    host.finish(generation)?;
+    let status = wait_terminal(&host, Duration::from_secs(3)).await?;
+    assert_eq!(status.phase, Phase::Completed, "{:?}", status.error);
+    assert_eq!(status.transcript, "entire missing segment");
+    timeout(Duration::from_secs(2), file).await???;
     host.shutdown().await?;
     Ok(())
 }

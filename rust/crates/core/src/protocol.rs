@@ -145,6 +145,20 @@ impl std::fmt::Display for ConnectFailure {
 }
 impl std::error::Error for ConnectFailure {}
 
+#[derive(Debug)]
+pub struct ProxyConnectStatus(pub u16);
+
+impl std::fmt::Display for ProxyConnectStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP proxy rejected the tunnel (HTTP {})", self.0)
+    }
+}
+impl std::error::Error for ProxyConnectStatus {}
+
+pub const fn is_transient_http_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500..=599)
+}
+
 pub async fn connect_url_with_proxy(
     url: Url,
     api_key: Option<&str>,
@@ -193,9 +207,16 @@ pub async fn connect_url_with_proxy(
     } else {
         TcpStream::connect((host, port)).await.map_err(Into::into)
     };
-    let stream = stream_result.map_err(|error| ConnectFailure {
-        message: "WebSocket connection failed",
-        transient: error.is::<std::io::Error>(),
+    let stream = stream_result.map_err(|error| {
+        if error.is::<ProxyConnectStatus>() {
+            error
+        } else {
+            ConnectFailure {
+                message: "WebSocket connection failed",
+                transient: error.is::<std::io::Error>(),
+            }
+            .into()
+        }
     })?;
     stream
         .set_nodelay(true)
@@ -206,7 +227,7 @@ pub async fn connect_url_with_proxy(
         .map_err(|error| {
             use tokio_tungstenite::tungstenite::Error;
             let transient = match error {
-                Error::Http(response) => matches!(response.status().as_u16(), 408 | 429 | 500 | 502 | 503 | 504),
+                Error::Http(response) => is_transient_http_status(response.status().as_u16()),
                 Error::Io(_) | Error::ConnectionClosed |
                     Error::Protocol(tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake) => true,
                 _ => false,
@@ -297,11 +318,15 @@ async fn connect_http_tunnel(
         .split(|byte| *byte == b'\n')
         .next()
         .unwrap_or_default();
-    let accepted = std::str::from_utf8(status)
+    let status: u16 = std::str::from_utf8(status)
         .ok()
         .and_then(|line| line.split_whitespace().nth(1))
-        == Some("200");
-    ensure!(accepted, "HTTP proxy rejected the tunnel");
+        .filter(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|code| code.parse().ok())
+        .context("invalid HTTP proxy response status")?;
+    if status != 200 {
+        return Err(ProxyConnectStatus(status).into());
+    }
     Ok(stream)
 }
 
@@ -638,6 +663,38 @@ impl Transcript {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn http_proxy_connect_preserves_transient_and_permanent_statuses() -> Result<()> {
+        for (code, transient) in [(503, true), (407, false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let proxy = format!("http://{}", listener.local_addr()?);
+            let peer = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await?;
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await?);
+                }
+                assert!(request.starts_with(b"CONNECT provider.test:443 "));
+                stream
+                    .write_all(format!("HTTP/1.1 {code} Test\r\n\r\n").as_bytes())
+                    .await?;
+                Ok::<_, anyhow::Error>(())
+            });
+            let error = connect_url_with_proxy(
+                Url::parse("wss://provider.test")?,
+                Some("fixture"),
+                Some(&proxy),
+            )
+            .await
+            .unwrap_err();
+            let status = error.downcast_ref::<ProxyConnectStatus>().unwrap();
+            assert_eq!(status.0, code);
+            assert_eq!(is_transient_http_status(status.0), transient);
+            peer.await??;
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn terminal_event_is_read_while_websocket_write_is_backpressured() -> Result<()> {

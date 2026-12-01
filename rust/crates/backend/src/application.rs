@@ -36,9 +36,10 @@ use uuid::Uuid;
 use vocal_more_core::{
     audio::{DeviceOptions, Dsp, NativeAudio, Source},
     diagnostics::{self, Span, Stage},
-    recording::{Recording, RecordingStore},
+    recording::{Recording, RecordingRecovery, RecordingStore},
     runtime::{
-        CommitOutcome, Host, Phase, SPEECH_RMS_THRESHOLD, ScreenImage, StartRequest, Status,
+        ARCHIVE_RECOVERY_FAILURE, CommitOutcome, FINISH_OPERATION_BUDGET, Host, Phase,
+        SPEECH_RMS_THRESHOLD, ScreenImage, StartRequest, Status,
     },
 };
 
@@ -1310,7 +1311,9 @@ impl State {
         if active.finish_at.is_some() {
             return Ok(json!({"ok":true}));
         }
-        active.finish_at = Some(Instant::now());
+        let started = Instant::now();
+        active.finish_at = Some(started);
+        let deadline = (started + FINISH_OPERATION_BUDGET).into();
         if !active.core_done {
             let tail_ms = if !active.microphone_test && active.is_native {
                 active
@@ -1347,7 +1350,7 @@ impl State {
                 }
             } else {
                 let generation = active.core_generation;
-                if let Err(error) = self.active_host().finish(generation) {
+                if let Err(error) = self.active_host().finish_until(generation, deadline) {
                     self.active.as_mut().unwrap().finish_at = None;
                     return Err(error);
                 }
@@ -2454,6 +2457,15 @@ impl State {
         // Retry is the original offline transcription operation, independent of
         // the current microphone model and of live dictation polishing.
         Arc::make_mut(&mut provider.config).apply_update("enable_polish", &json!(false))?;
+        let recovery: Option<RecordingRecovery> = record
+            .get("segment_recovery")
+            .cloned()
+            .map(serde_json::from_value::<RecordingRecovery>)
+            .transpose()?;
+        if let Some(plan) = &recovery {
+            plan.validate()?;
+        }
+        let deadline = tokio::time::Instant::now() + FINISH_OPERATION_BUDGET;
         self.history
             .queue_update((None, id), "pending", None, None, None)?;
         self.history.pin(id);
@@ -2466,9 +2478,20 @@ impl State {
         self.tasks.spawn(async move {
             let result = async {
                 let path = history.path(&id).context("recording file not found")?;
-                provider
-                    .transcribe_file(&path, "qwen3.5-omni-plus", &cancel, None)
-                    .await
+                if let Some(recovery) = recovery {
+                    workflow::retry_segments(&provider, &path, recovery, &cancel, deadline).await
+                } else {
+                    provider
+                        .transcribe_file_until(
+                            &path,
+                            "qwen3.5-omni-plus",
+                            &cancel,
+                            None,
+                            None,
+                            deadline,
+                        )
+                        .await
+                }
             }
             .await;
             let _ = internal.send(Internal::Retry(id, result)).await;
@@ -2517,7 +2540,11 @@ impl State {
                     &completed,
                     record["duration_seconds"].as_f64().unwrap_or_default(),
                 );
-                let text = completed.text.trim();
+                let text = if record.get("segment_recovery").is_some() {
+                    completed.text.as_str()
+                } else {
+                    completed.text.trim()
+                };
                 let bill = billing::merge(&bills);
                 let journal = CommitJournal {
                     recording_id: id.into(),
@@ -2865,6 +2892,12 @@ impl State {
                         _ => "Recording cancelled".into(),
                     };
                     if let Some(record) = record {
+                        if let Some(recovery) = self.host.recording_recovery(record.generation) {
+                            self.history.queue_failed_recovery(
+                                record, &mode, language, &recovery, generation,
+                            )?;
+                            return Ok(());
+                        }
                         self.history.queue_registration(
                             record,
                             &mode,
@@ -2969,7 +3002,7 @@ impl State {
                 }
             }
             Internal::TailFinish(generation) => {
-                let core_generation = self
+                let core_finish = self
                     .active
                     .as_mut()
                     .filter(|a| {
@@ -2977,10 +3010,13 @@ impl State {
                     })
                     .and_then(|a| {
                         a.tail_finish.take()?;
-                        Some(a.core_generation)
+                        Some((
+                            a.core_generation,
+                            (a.finish_at? + FINISH_OPERATION_BUDGET).into(),
+                        ))
                     });
-                if let Some(core_generation) = core_generation
-                    && let Err(error) = self.active_host().finish(core_generation)
+                if let Some((core_generation, deadline)) = core_finish
+                    && let Err(error) = self.active_host().finish_until(core_generation, deadline)
                 {
                     self.active.as_mut().unwrap().finish_at = None;
                     return Err(error);
@@ -3325,6 +3361,9 @@ impl State {
             return Ok(());
         }
         active.core_done = true;
+        let stop_deadline = active
+            .finish_at
+            .map(|time| tokio::time::Instant::from_std(time + FINISH_OPERATION_BUDGET));
         let cancel = active.cancel.clone();
         let provider = active.provider.as_ref().clone();
         let mode = active.mode.clone();
@@ -3372,10 +3411,36 @@ impl State {
             return Ok(());
         };
         let path = self.host.store().directory().join(&record.filename);
+        let deadline = self
+            .host
+            .operation_deadline(status.generation)
+            .into_iter()
+            .chain(stop_deadline)
+            .min()
+            .unwrap_or_else(|| tokio::time::Instant::now() + FINISH_OPERATION_BUDGET);
+        if let Some(error) = status
+            .error
+            .as_deref()
+            .filter(|error| error.starts_with(ARCHIVE_RECOVERY_FAILURE))
+        {
+            self.finish_result(
+                generation,
+                DictationOutcome::Workflow(Err(anyhow::anyhow!(error.to_owned()))),
+                Some(&record),
+            );
+            return Ok(());
+        }
         if !cancelled && workflow::finishes_locally(&provider, &status, "") {
-            let result =
-                workflow::finish(provider, status, &path, "", &cancel, Arc::new(|_| {}), None)
-                    .await;
+            let result = workflow::finish_until(
+                provider,
+                status,
+                &path,
+                "",
+                &cancel,
+                deadline,
+                (Arc::new(|_| {}), None),
+            )
+            .await;
             self.finish_result(
                 generation,
                 DictationOutcome::Workflow(result),
@@ -3411,22 +3476,25 @@ impl State {
         let partial = internal.clone();
         self.tasks.spawn(async move {
             let last_partial = std::sync::Mutex::new(None::<Instant>);
-            let result = workflow::finish(
+            let result = workflow::finish_until(
                 provider,
                 status,
                 &path,
                 "",
                 &cancel,
-                Arc::new(move |value| {
-                    let _ = stage.try_send(Internal::Stage(generation, value.into()));
-                }),
-                Some(Arc::new(move |value| {
-                    let mut last = last_partial.lock().unwrap();
-                    if last.is_none_or(|at| at.elapsed() >= Duration::from_millis(35)) {
-                        *last = Some(Instant::now());
-                        let _ = partial.try_send(Internal::Partial(generation, value.into()));
-                    }
-                })),
+                deadline,
+                (
+                    Arc::new(move |value| {
+                        let _ = stage.try_send(Internal::Stage(generation, value.into()));
+                    }),
+                    Some(Arc::new(move |value| {
+                        let mut last = last_partial.lock().unwrap();
+                        if last.is_none_or(|at| at.elapsed() >= Duration::from_millis(35)) {
+                            *last = Some(Instant::now());
+                            let _ = partial.try_send(Internal::Partial(generation, value.into()));
+                        }
+                    })),
+                ),
             )
             .await;
             let _ = internal

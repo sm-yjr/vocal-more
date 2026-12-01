@@ -12,6 +12,7 @@ use super::{
     pages::titled,
     schema::{self, get},
 };
+use crate::bridge::{CommandSink, RequestError};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable,
@@ -80,13 +81,23 @@ pub(super) struct DeletedTermUndo {
 }
 
 type BatchEntries = Vec<(String, Vec<String>)>;
-const BATCH_RPC_LIMIT: usize = 500;
+const BATCH_RPC_LIMIT: usize = 10_000;
+const BATCH_IMPORT_ACTION: &str = "batchAddDictEntries";
 
-#[derive(Default)]
-struct BatchSubmission {
-    sent: usize,
-    counts: (u64, u64),
-    request: u64,
+fn request_batch_import(
+    commands: &CommandSink,
+    entries: &[(String, Vec<String>)],
+) -> Result<Option<u64>, RequestError> {
+    if !(1..=BATCH_RPC_LIMIT).contains(&entries.len()) {
+        return Ok(None);
+    }
+    let entries: Vec<Value> = entries
+        .iter()
+        .map(|(term, aliases)| json!({"term": term, "aliases": aliases}))
+        .collect();
+    commands
+        .request_checked("batch_add_dict_entries", json!({"entries": entries}))
+        .map(Some)
 }
 
 #[derive(Default)]
@@ -150,7 +161,7 @@ pub(super) struct State {
     batch_entries: BatchEntries,
     batch_revision: u64,
     batch_preview_task: Option<Task<()>>,
-    batch_submission: Option<BatchSubmission>,
+    batch_request: Option<u64>,
     batch_counts: (usize, usize),
     pub batch_open: bool,
     batch_input: Option<Entity<TextareaState>>,
@@ -203,7 +214,7 @@ impl State {
         }
         let batch_input = cx.new(|cx| TextareaState::new(window, cx));
         cx.subscribe(&batch_input, |this, input, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) && this.dict.batch_submission.is_none() {
+            if matches!(event, InputEvent::Change) && this.dict.batch_request.is_none() {
                 let text = input.read(cx).value().to_string();
                 this.prepare_batch_preview(text, cx);
                 cx.notify();
@@ -522,24 +533,21 @@ impl Settings {
         }));
     }
 
-    fn submit_batch_chunk(&mut self, cx: &mut Context<Self>) {
-        let Some(submission) = &self.dict.batch_submission else {
+    fn submit_batch_import(&mut self, cx: &mut Context<Self>) {
+        if self.dict.batch_request.is_some() {
             return;
-        };
-        let start = submission.sent;
-        let end = (start + BATCH_RPC_LIMIT).min(self.dict.batch_entries.len());
-        let payload: Vec<Value> = self.dict.batch_entries[start..end]
-            .iter()
-            .map(|(term, aliases)| json!({"term":term, "aliases":aliases}))
-            .collect();
-        let request = self.action("batchAddDictEntries", json!({"entries":payload}), cx);
-        if request == 0 {
-            self.dict.batch_submission = None;
-        } else if let Some(submission) = &mut self.dict.batch_submission {
-            submission.sent = end;
-            submission.request = request;
         }
+        match request_batch_import(&self.commands, &self.dict.batch_entries) {
+            Ok(Some(request)) => {
+                self.pending.insert(request, BATCH_IMPORT_ACTION.into());
+                self.dict.batch_request = Some(request);
+            }
+            Ok(None) => return,
+            Err(error) => self.error = Some(error.to_string()),
+        }
+        cx.notify();
     }
+
     pub(super) fn show_dictionary_notice(
         &mut self,
         message: impl Into<String>,
@@ -853,23 +861,17 @@ impl Settings {
                 let message = self.text("词条已更新", "Term updated").to_owned();
                 self.show_dictionary_notice(message, Tone::Success, window, cx);
             }
-            "batchAddDictEntries" => {
-                let Some(submission) = self
+            BATCH_IMPORT_ACTION => {
+                if self
                     .dict
-                    .batch_submission
-                    .as_mut()
-                    .filter(|submission| submission.request == request_id)
-                else {
-                    return;
-                };
-                submission.counts.0 += result["summary"]["added_terms"].as_u64().unwrap_or(0);
-                submission.counts.1 += result["summary"]["updated_terms"].as_u64().unwrap_or(0);
-                if submission.sent < self.dict.batch_entries.len() {
-                    self.submit_batch_chunk(cx);
+                    .batch_request
+                    .take_if(|id| *id == request_id)
+                    .is_none()
+                {
                     return;
                 }
-                let (added, updated) = submission.counts;
-                self.dict.batch_submission = None;
+                let added = result["summary"]["added_terms"].as_u64().unwrap_or(0);
+                let updated = result["summary"]["updated_terms"].as_u64().unwrap_or(0);
                 self.dict.batch_open = false;
                 self.dict.batch_entries.clear();
                 self.dict.batch_counts = (0, 0);
@@ -972,9 +974,7 @@ impl Settings {
     }
 
     pub(super) fn on_dictionary_rpc_error(&mut self, request_id: u64, action: Option<&str>) {
-        self.dict
-            .batch_submission
-            .take_if(|batch| batch.request == request_id);
+        self.dict.batch_request.take_if(|id| *id == request_id);
 
         if let Some(editor) = self.dict.term_editor.as_mut()
             && (editor.pending_request_id == Some(request_id) || action == Some("updateDictEntry"))
@@ -1377,15 +1377,17 @@ impl Settings {
         if self.dict.batch_open {
             let (new_count, updated_count) = self.dict.batch_counts;
             let total_parsed = self.dict.batch_entries.len();
-            let importing = self.dict.batch_submission.is_some();
-            let can_import = !importing && (new_count > 0 || updated_count > 0);
-            let preview = if let Some(batch) = &self.dict.batch_submission {
-                format!(
-                    "{} {}/{}",
-                    self.text("正在导入", "Importing"),
-                    batch.sent,
-                    total_parsed
+            let importing = self.dict.batch_request.is_some();
+            let over_limit = total_parsed > BATCH_RPC_LIMIT;
+            let can_import = !importing && !over_limit && (new_count > 0 || updated_count > 0);
+            let preview = if over_limit {
+                self.text(
+                    "每次最多批量导入 10,000 条词典记录",
+                    "You can import up to 10,000 dictionary entries at a time.",
                 )
+                .into()
+            } else if importing {
+                self.text("正在导入…", "Importing…").into()
             } else if self.dict.batch_preview_task.is_some() {
                 self.text("正在解析词条…", "Parsing terms…").into()
             } else if total_parsed == 0 {
@@ -1420,7 +1422,11 @@ impl Settings {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(if over_limit {
+                                    cx.theme().danger
+                                } else {
+                                    cx.theme().muted_foreground
+                                })
                                 .child(preview),
                         ),
                 )
@@ -1439,15 +1445,9 @@ impl Settings {
                                 .primary()
                                 .disabled(!can_import)
                                 .label(self.text("导入词条", "Import terms"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if this.dict.batch_submission.is_none()
-                                        && !this.dict.batch_entries.is_empty()
-                                    {
-                                        this.dict.batch_submission =
-                                            Some(BatchSubmission::default());
-                                        this.submit_batch_chunk(cx);
-                                    }
-                                })),
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.submit_batch_import(cx)),
+                                ),
                         )
                         .child(
                             Button::new("dictionary-batch-cancel")
@@ -2728,6 +2728,71 @@ mod tests {
         let index = super::DictionaryIndex::new(&existing);
         assert_eq!(index.preview(&entries), (5_000, 5_000));
         assert_eq!(index.search[123], ("term 123".into(), vec!["a123".into()]));
+    }
+
+    #[test]
+    fn six_hundred_entries_use_one_checked_request_and_survive_quit() -> anyhow::Result<()> {
+        use crate::bridge::{BackendDriver, UiEvent, durable_request};
+        use std::time::{Duration, Instant};
+        use vocal_more_backend::{application::Options, dictionary::Dictionary};
+
+        let data = tempfile::tempdir()?;
+        let (driver, commands, ui) = BackendDriver::start(Options::new(data.path().into()))?;
+        let entries: Vec<_> = (0..600)
+            .map(|i| (format!("Term {i}"), vec![format!("Alias {i}")]))
+            .collect();
+        let id = super::request_batch_import(&commands, &entries)?.expect("batch is admitted");
+        let requests: Vec<_> = std::iter::from_fn(|| ui.events.try_recv().ok())
+            .filter_map(|event| match event {
+                UiEvent::Request(request) => Some(request),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.id, id);
+        assert_eq!(request.method, "batch_add_dict_entries");
+        assert!(durable_request(request));
+        let payload = request.params["entries"].as_array().unwrap();
+        assert_eq!(payload.len(), entries.len());
+        for (entry, (term, aliases)) in payload.iter().zip(&entries) {
+            assert_eq!(entry, &serde_json::json!({"term":term,"aliases":aliases}));
+        }
+
+        driver.close_with_requests(requests)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !driver.finished() {
+            assert!(Instant::now() < deadline, "batch import shutdown timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!driver.shutdown_failures().any());
+        let dictionary = Dictionary::open(&data.path().join("dictionary.yaml"))?;
+        assert_eq!(dictionary.entries.len(), 600);
+        assert_eq!(dictionary.entries[599].term, "Term 599");
+        assert_eq!(dictionary.entries[599].aliases, ["Alias 599"]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_batch_is_rejected_before_queue_admission() -> anyhow::Result<()> {
+        use crate::bridge::{BackendDriver, UiEvent};
+        use vocal_more_backend::application::Options;
+
+        let data = tempfile::tempdir()?;
+        let (driver, commands, ui) = BackendDriver::start(Options::new(data.path().into()))?;
+        let text: String = (0..=super::BATCH_RPC_LIMIT)
+            .map(|i| format!("Term {i}\n"))
+            .collect();
+        let entries = parse_batch_lines(&text);
+        assert_eq!(entries.len(), 10_001);
+        assert!(super::request_batch_import(&commands, &entries)?.is_none());
+        assert!(
+            std::iter::from_fn(|| ui.events.try_recv().ok())
+                .all(|event| !matches!(event, UiEvent::Request(_)))
+        );
+        driver.close();
+        Ok(())
     }
 
     #[test]

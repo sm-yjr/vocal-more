@@ -2,7 +2,10 @@
 use crate::{
     audio::{self, NativeAudio, SessionWake, Source},
     protocol::{self, RealtimeConfig, Transcript},
-    recording::{ArchiveOptions, ArchiveProgress, ArchiveWriter, Recording, RecordingStore},
+    recording::{
+        ArchiveOptions, ArchiveProgress, ArchiveWriter, CommittedSegment, Recording,
+        RecordingRecovery, RecordingStore,
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -11,6 +14,8 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
+    collections::BTreeMap,
+    ops::Range,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -31,7 +36,7 @@ pub const ARCHIVE_RECOVERY_FAILURE: &str = "Segmented ASR failed";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
-const COMPLETION_TIMEOUT: Duration = Duration::from_secs(120);
+pub const FINISH_OPERATION_BUDGET: Duration = Duration::from_secs(120);
 const SOURCE_START_TIMEOUT: Duration = Duration::from_secs(3);
 const STOP_DRAIN_BUDGET: Duration = Duration::from_millis(500);
 const EXTERNAL_QUEUE_SEND_BUDGET: Duration = Duration::from_millis(500);
@@ -384,6 +389,7 @@ pub struct NetworkReporter {
     finish_budget: Arc<Mutex<Duration>>,
     finish: Arc<OnceLock<NetworkFinish>>,
     owns_archive_recovery: Arc<AtomicBool>,
+    committed_segments: Arc<Mutex<BTreeMap<u64, CommittedSegment>>>,
     updates: NetworkUpdates,
     partial: watch::Sender<Arc<str>>,
 }
@@ -392,7 +398,7 @@ impl NetworkReporter {
     /// Transports with their own response deadlines can allow longer normal
     /// completion. Cancellation and archive sealing have independent budgets.
     pub fn set_finish_budget(&self, budget: Duration) {
-        *self.finish_budget.lock().unwrap() = budget.min(COMPLETION_TIMEOUT);
+        *self.finish_budget.lock().unwrap() = budget.min(FINISH_OPERATION_BUDGET);
     }
 
     pub fn ready(&self) {
@@ -423,6 +429,7 @@ impl NetworkReporter {
             finish_budget: self.finish_budget.clone(),
             finish: self.finish.clone(),
             owns_archive_recovery: self.owns_archive_recovery.clone(),
+            committed_segments: self.committed_segments.clone(),
             updates: self.updates.clone(),
             partial: self.partial.clone(),
         }
@@ -435,6 +442,18 @@ impl NetworkReporter {
     /// timeout or queue fault must not start a second whole-archive recovery.
     pub fn own_archive_recovery(&self) {
         self.owns_archive_recovery.store(true, Ordering::Release);
+    }
+
+    pub fn commit_segment(&self, pcm: Range<u64>, text: &str) {
+        if !pcm.is_empty() && !text.trim().is_empty() {
+            self.committed_segments.lock().unwrap().insert(
+                pcm.start,
+                CommittedSegment {
+                    pcm,
+                    text: text.to_owned(),
+                },
+            );
+        }
     }
 
     pub fn finish(&self) -> Option<&NetworkFinish> {
@@ -527,6 +546,8 @@ struct Active {
     cancel: CancellationToken,
     stop: CancellationToken,
     stop_admitted_at: Arc<OnceLock<Instant>>,
+    operation_deadline: Arc<OnceLock<Instant>>,
+    recording_recovery: Arc<OnceLock<Arc<RecordingRecovery>>>,
     wake: SessionWake,
     // The acceptance barrier makes "cancel accepted" mutually exclusive with
     // publishing a successful terminal commit.
@@ -697,6 +718,24 @@ impl Host {
         })
     }
 
+    pub fn operation_deadline(&self, generation: u64) -> Option<Instant> {
+        self.active
+            .as_ref()
+            .filter(|active| active.generation == generation)?
+            .operation_deadline
+            .get()
+            .copied()
+    }
+
+    pub fn recording_recovery(&self, generation: u64) -> Option<Arc<RecordingRecovery>> {
+        self.active
+            .as_ref()
+            .filter(|active| active.generation == generation)?
+            .recording_recovery
+            .get()
+            .cloned()
+    }
+
     /// Report admission after validation and reservation, before PCM can arrive.
     pub async fn start_with_acceptance(
         &mut self,
@@ -774,6 +813,8 @@ impl Host {
         let cancel = CancellationToken::new();
         let stop = CancellationToken::new();
         let stop_admitted_at = Arc::new(OnceLock::new());
+        let operation_deadline = Arc::new(OnceLock::new());
+        let recording_recovery = Arc::new(OnceLock::new());
         let wake = SessionWake::default();
         let committing = Arc::new(Mutex::new(false));
         let asr_ready = Arc::new(AtomicBool::new(false));
@@ -794,6 +835,8 @@ impl Host {
             cancel: cancel.clone(),
             stop: stop.clone(),
             stop_admitted_at: stop_admitted_at.clone(),
+            operation_deadline: operation_deadline.clone(),
+            recording_recovery: recording_recovery.clone(),
             wake: wake.clone(),
             committing: committing.clone(),
             asr_ready: asr_ready.clone(),
@@ -815,6 +858,8 @@ impl Host {
             cancel,
             stop,
             stop_admitted_at,
+            operation_deadline,
+            recording_recovery,
             wake,
             committing,
             input_high_watermark,
@@ -894,6 +939,10 @@ impl Host {
     }
 
     pub fn finish(&mut self, generation: u64) -> Result<()> {
+        self.finish_until(generation, Instant::now() + FINISH_OPERATION_BUDGET)
+    }
+
+    pub fn finish_until(&mut self, generation: u64, deadline: Instant) -> Result<()> {
         let stop_admitted_at = Instant::now();
         let active = self.active_for(generation)?;
         if active.finishing || active.state.borrow().phase == Phase::Finishing {
@@ -907,6 +956,9 @@ impl Host {
             .stop_admitted_at
             .set(stop_admitted_at)
             .expect("first accepted stop");
+        let _ = active
+            .operation_deadline
+            .set(deadline.min(stop_admitted_at + FINISH_OPERATION_BUDGET));
         crate::diagnostics::record(crate::diagnostics::Stage::StopAdmitted, Duration::ZERO);
         active.stop.cancel();
         active.wake.signal();
@@ -1010,6 +1062,8 @@ struct Session {
     cancel: CancellationToken,
     stop: CancellationToken,
     stop_admitted_at: Arc<OnceLock<Instant>>,
+    operation_deadline: Arc<OnceLock<Instant>>,
+    recording_recovery: Arc<OnceLock<Arc<RecordingRecovery>>>,
     wake: SessionWake,
     committing: Arc<Mutex<bool>>,
     asr_ready: Arc<AtomicBool>,
@@ -1028,11 +1082,12 @@ impl Session {
         let (network_tx, network_rx) = PcmSender::channel();
         let finish = Arc::new(OnceLock::new());
         let owns_archive_recovery = Arc::new(AtomicBool::new(false));
+        let committed_segments = Arc::new(Mutex::new(BTreeMap::new()));
         let recover_network_failure = self.external.is_some();
         let finish_budget = Arc::new(Mutex::new(if recover_network_failure {
             EXTERNAL_FINISH_BUDGET
         } else {
-            COMPLETION_TIMEOUT
+            FINISH_OPERATION_BUDGET
         }));
         let cloud_audio_limit = self
             .external
@@ -1052,6 +1107,7 @@ impl Session {
             finish_budget: finish_budget.clone(),
             finish: finish.clone(),
             owns_archive_recovery: owns_archive_recovery.clone(),
+            committed_segments: committed_segments.clone(),
             updates: self.updates.clone(),
             partial: self.partial.clone(),
         };
@@ -1095,6 +1151,9 @@ impl Session {
         }
         .await;
         let finish_at = Instant::now();
+        let operation_deadline = *self
+            .operation_deadline
+            .get_or_init(|| finish_at + FINISH_OPERATION_BUDGET);
         // Stop admissions and wake any producer waiting on the bounded queue.
         source_cancel.cancel();
         self.stop.cancel();
@@ -1165,7 +1224,7 @@ impl Session {
         let outcome = match (outcome, network) {
             (Ok(()), Some(task)) if seal.is_ok() && archive_error.is_none() => {
                 let budget = *finish_budget.lock().unwrap();
-                let deadline = finish_at + budget;
+                let deadline = operation_deadline.min(finish_at + budget);
                 let record = seal
                     .as_ref()
                     .unwrap()
@@ -1242,6 +1301,27 @@ impl Session {
         let id = record.id;
         let generation = record.generation;
         let pcm_bytes = record.pcm_bytes;
+        let recovery = if phase == Phase::Failed
+            && archive_error.is_none()
+            && owns_archive_recovery.load(Ordering::Acquire)
+        {
+            let committed = std::mem::take(&mut *committed_segments.lock().unwrap())
+                .into_values()
+                .collect();
+            let plan = RecordingRecovery {
+                pcm_bytes,
+                committed,
+            };
+            if !plan.committed.is_empty() && plan.validate().is_ok() {
+                let plan = Arc::new(plan);
+                let _ = self.recording_recovery.set(plan.clone());
+                Some(plan)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let receipt = self.store.begin_commit(id);
         let store = self.store;
         let failures = self.commit_failures;
@@ -1250,7 +1330,9 @@ impl Session {
         let task = tokio::spawn(async move {
             let _commit_span =
                 crate::diagnostics::Span::new(crate::diagnostics::Stage::DurableCommit);
-            let result = writer.finish(status, commit_text, commit_error).await;
+            let result = writer
+                .finish_with_recovery(status, commit_text, commit_error, recovery.as_deref())
+                .await;
             store.end_commit(id);
             drop(receipt);
             let error = result.err().map(|error| error.to_string());
@@ -1752,9 +1834,10 @@ mod tests {
             active_epoch: Arc::default(),
             epoch: 0,
             state: watch::channel(Status::default()).0,
-            finish_budget: Arc::new(Mutex::new(COMPLETION_TIMEOUT)),
+            finish_budget: Arc::new(Mutex::new(FINISH_OPERATION_BUDGET)),
             finish: Arc::default(),
             owns_archive_recovery: Arc::default(),
+            committed_segments: Arc::default(),
             updates: update_rx,
             partial: watch::channel(Arc::from("")).0,
         };

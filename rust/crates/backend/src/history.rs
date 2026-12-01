@@ -18,7 +18,10 @@ use std::{
 };
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
-use vocal_more_core::recording::{Recording, RecordingStore};
+use vocal_more_core::{
+    recording::{Recording, RecordingRecovery, RecordingStore},
+    runtime::ARCHIVE_RECOVERY_FAILURE,
+};
 
 #[cfg(target_os = "macos")]
 pub(crate) mod flac;
@@ -71,6 +74,7 @@ impl CommitJournal {
     }
 
     fn apply(&self, row: &mut Value) {
+        row.as_object_mut().unwrap().remove("segment_recovery");
         row["status"] = json!(self.status);
         row["commit_generation"] = json!(self.generation);
         row["commit_id"] = json!(self.commit_id);
@@ -93,6 +97,27 @@ pub(crate) fn delivered_transcript(row: &Value) -> &str {
         .filter(|text| !text.trim().is_empty())
         .or_else(|| row["transcript"].as_str())
         .unwrap_or_default()
+}
+
+fn set_incomplete_recording(
+    row: &mut Value,
+    record: &Recording,
+    recovery: &RecordingRecovery,
+) -> Result<()> {
+    recovery.validate()?;
+    ensure!(
+        recovery.pcm_bytes == record.pcm_bytes,
+        "segmented recovery audio length mismatch"
+    );
+    let mut committed = String::new();
+    for segment in &recovery.committed {
+        crate::provider::append_segment_text(&mut committed, &segment.text)?;
+    }
+    row["status"] = json!("failed");
+    row["error"] = json!(record.error);
+    row["transcript"] = json!(committed);
+    row["segment_recovery"] = serde_json::to_value(recovery)?;
+    Ok(())
 }
 
 fn set_transcript(row: &mut Value, delivered: &str, raw: &str) {
@@ -1191,6 +1216,22 @@ impl History {
             if record.pcm_bytes == 0 {
                 continue;
             }
+            let recovery = if record.status == "failed"
+                && record
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.starts_with(ARCHIVE_RECOVERY_FAILURE))
+            {
+                match store.recording_recovery(record.id).await {
+                    Ok(recovery) => recovery,
+                    Err(error) => {
+                        eprintln!("Could not read segmented recovery for recording {id}: {error}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let completed = record.status == "completed" && !record.transcript.trim().is_empty();
             if !index.recordings.iter().any(|row| row["id"] == id) {
                 Self::push_registration(&mut index, &record, "realtime_long", "auto", None);
@@ -1203,6 +1244,11 @@ impl History {
                     row["status"] = json!("success");
                     set_transcript(row, &record.transcript, &record.transcript);
                     row["error"] = Value::Null;
+                } else if let Some(recovery) = recovery
+                    .as_ref()
+                    .filter(|plan| plan.pcm_bytes == record.pcm_bytes)
+                {
+                    set_incomplete_recording(row, &record, recovery)?;
                 } else {
                     row["status"] = json!("failed");
                     row["error"] = json!("Previous processing was interrupted");
@@ -1630,14 +1676,45 @@ impl History {
         result: Option<(&str, Value)>,
         generation: Option<u64>,
     ) -> Result<Option<Receipt>> {
+        self.queue_registration_with(record, mode, language, result, generation, |_| Ok(()))
+    }
+
+    pub(crate) fn queue_failed_recovery(
+        &self,
+        record: &Recording,
+        mode: &str,
+        language: &str,
+        recovery: &RecordingRecovery,
+        generation: u64,
+    ) -> Result<Option<Receipt>> {
+        self.queue_registration_with(record, mode, language, None, Some(generation), |row| {
+            set_incomplete_recording(row, record, recovery)
+        })
+    }
+
+    fn queue_registration_with(
+        &self,
+        record: &Recording,
+        mode: &str,
+        language: &str,
+        result: Option<(&str, Value)>,
+        generation: Option<u64>,
+        decorate: impl FnOnce(&mut Value) -> Result<()>,
+    ) -> Result<Option<Receipt>> {
         let mut index = self.state.lock().unwrap();
         let mut next = index.as_ref().clone();
         next.resolve_registrations();
         if !Self::push_registration(&mut next, record, mode, language, result) {
             return Ok(None);
         }
-        next.refresh_storage();
         let id = record.id.to_string();
+        let row = next
+            .recordings
+            .iter_mut()
+            .find(|row| row["id"] == id)
+            .unwrap();
+        decorate(Arc::make_mut(row))?;
+        next.refresh_storage();
         Self::mark_registration(&mut next, &id);
         let receipt = self.publish(&next, (generation, id), None)?;
         *index = Arc::new(next);

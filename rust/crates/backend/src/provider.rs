@@ -676,6 +676,9 @@ impl Provider {
                         ensure!(buffered_text <= MAX_TEXT_BYTES && buffered_raw <= MAX_TEXT_BYTES,
                             "ASR text exceeds size limit");
                     }
+                    if let Ok(result) = &result && let Some(range) = ranges.get(index) {
+                        reporter.commit_segment(range.clone(), &result.text);
+                    }
                     results.insert(index, result);
                 }
                 next = input.recv(), if !input_finished => {
@@ -750,6 +753,7 @@ impl Provider {
 
         let mut text = String::new();
         let mut raw = String::new();
+        let mut raw_complete = true;
         let mut usage = json!({});
         let mut failure = None;
         let final_reporter = reporter.segment(ranges.len());
@@ -757,6 +761,7 @@ impl Provider {
             let result = results
                 .remove(&index)
                 .context("missing realtime segment outcome")?;
+            let mut recovered_range = None;
             let result = match result {
                 Ok(result) => result,
                 Err(error)
@@ -772,16 +777,19 @@ impl Provider {
                             &self.fallback_model(),
                             &cancel,
                             None,
-                            Some(range),
+                            Some(range.clone()),
                             finish.deadline,
                         )
                         .await
                     {
-                        Ok(recovered) if !recovered.text.trim().is_empty() => RealtimeResult {
-                            raw: recovered.text.clone(),
-                            text: recovered.text,
-                            usage: recovered.usage,
-                        },
+                        Ok(recovered) if !recovered.text.trim().is_empty() => {
+                            recovered_range = Some(range);
+                            RealtimeResult {
+                                raw: recovered.text.clone(),
+                                text: recovered.text,
+                                usage: recovered.usage,
+                            }
+                        }
                         Ok(_) => {
                             failure
                                 .get_or_insert_with(|| anyhow::anyhow!("empty recovered segment"));
@@ -799,15 +807,25 @@ impl Provider {
                 }
             };
             append_segment_text(&mut text, &result.text)?;
-            append_segment_text(&mut raw, &result.raw)?;
+            if let Some(range) = recovered_range {
+                reporter.commit_segment(range, &result.text);
+            }
+            if !result.text.trim().is_empty() && result.raw.trim().is_empty() {
+                raw_complete = false;
+            }
+            if raw_complete {
+                append_segment_text(&mut raw, &result.raw)?;
+            }
             merge_usage(&mut usage, &result.usage);
         }
         final_reporter.usage(usage);
         if let Some(error) = failure {
-            final_reporter.transcript(if raw.is_empty() { &text } else { &raw });
+            final_reporter.transcript(&text);
             return Err(error);
         }
-        final_reporter.transcript(&raw);
+        // A suffix-only reference looks like an expanded or fabricated answer
+        // to the whole-dictation drift guard.
+        final_reporter.transcript(if raw_complete { &raw } else { "" });
         ensure!(
             !text.trim().is_empty(),
             "ASR returned an empty segmented response"
@@ -1167,8 +1185,14 @@ impl SegmentFeed {
     }
 
     fn pcm(&self, pcm: Bytes, cancelled: &mut std::collections::HashSet<usize>) {
-        if !self.cancel.is_cancelled()
-            && let Err(error) = self.tx.try_send(pcm)
+        if self.cancel.is_cancelled() || self.tx.is_closed() {
+            return;
+        }
+        // The incoming Bytes owns the outer FIFO permit. Release it before
+        // charging the independent segment FIFO, including when it is full.
+        let segment_pcm = Bytes::copy_from_slice(&pcm);
+        drop(pcm);
+        if let Err(error) = self.tx.try_send(segment_pcm)
             && error.to_string().contains("queue full")
         {
             cancelled.insert(self.index);
@@ -1199,15 +1223,15 @@ impl std::error::Error for RealtimeDeadline {}
 
 fn transient_ws_error(error: &anyhow::Error) -> bool {
     use tokio_tungstenite::tungstenite::Error;
+    if let Some(status) = error.downcast_ref::<protocol::ProxyConnectStatus>() {
+        return protocol::is_transient_http_status(status.0);
+    }
     if let Some(err) = error.downcast_ref::<protocol::ConnectFailure>() {
         return err.is_transient();
     }
     if let Some(err) = error.downcast_ref::<Error>() {
         return match err {
-            Error::Http(response) => matches!(
-                response.status().as_u16(),
-                408 | 429 | 500 | 502 | 503 | 504
-            ),
+            Error::Http(response) => protocol::is_transient_http_status(response.status().as_u16()),
             Error::Io(_)
             | Error::ConnectionClosed
             | Error::AlreadyClosed
@@ -1307,7 +1331,7 @@ fn should_soft_rollover(current_bytes: u64, limit_bytes: u64, silence_bytes: u64
 
 // The server does not reliably timestamp the recognized text within the
 // overlap. Preserve ambiguous repetitions and never edit committed text.
-fn append_segment_text(acc: &mut String, next: &str) -> Result<()> {
+pub(crate) fn append_segment_text(acc: &mut String, next: &str) -> Result<()> {
     if next.trim().is_empty() {
         return Ok(());
     }

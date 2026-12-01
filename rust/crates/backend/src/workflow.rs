@@ -2,15 +2,19 @@
 use crate::{
     billing, guard,
     http::{Completion, TextCallback},
-    provider::Provider,
+    provider::{Provider, append_segment_text},
     text,
 };
 use anyhow::{Result, ensure};
 use serde::Serialize;
 use serde_json::Value;
 use std::{path::Path, sync::Arc};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use vocal_more_core::runtime::{ARCHIVE_RECOVERY_FAILURE, Phase, Status};
+use vocal_more_core::{
+    recording::RecordingRecovery,
+    runtime::{ARCHIVE_RECOVERY_FAILURE, FINISH_OPERATION_BUDGET, Phase, Status},
+};
 
 pub type StageCallback = Arc<dyn Fn(&str) + Send + Sync>;
 #[derive(Clone, Debug, Serialize)]
@@ -77,6 +81,27 @@ pub async fn finish(
     stage: StageCallback,
     partial: Option<TextCallback>,
 ) -> Result<Outcome> {
+    finish_until(
+        provider,
+        status,
+        path,
+        streamed,
+        cancel,
+        Instant::now() + FINISH_OPERATION_BUDGET,
+        (stage, partial),
+    )
+    .await
+}
+
+pub(crate) async fn finish_until(
+    provider: Provider,
+    status: Status,
+    path: &Path,
+    streamed: &str,
+    cancel: &CancellationToken,
+    deadline: Instant,
+    (stage, partial): (StageCallback, Option<TextCallback>),
+) -> Result<Outcome> {
     let _timing = vocal_more_core::diagnostics::Timing::new("workflow");
     ensure!(!cancel.is_cancelled(), "recording cancelled");
     ensure!(status.pcm_bytes >= 3200, "Recording is too short");
@@ -118,7 +143,7 @@ pub async fn finish(
         let model = provider.fallback_model();
         let started = std::time::Instant::now();
         let completion = provider
-            .transcribe_file(path, &model, cancel, partial.clone())
+            .transcribe_file_until(path, &model, cancel, partial.clone(), None, deadline)
             .await?;
         vocal_more_core::diagnostics::record(
             vocal_more_core::diagnostics::Stage::ProviderFinal,
@@ -146,11 +171,15 @@ pub async fn finish(
         && (provider.needs_second_stage_polish() || fallback_needs_polish)
         && streamed.is_empty()
     {
-        stage("polishing");
-        match provider
-            .polish_normalized(&normalized, cancel, partial)
-            .await
-        {
+        let polished = if Instant::now() < deadline {
+            stage("polishing");
+            provider
+                .polish_normalized_until(&normalized, cancel, partial, deadline)
+                .await
+        } else {
+            Err(anyhow::anyhow!("dictation deadline exceeded"))
+        };
+        match polished {
             Ok(polished) => {
                 if let Some(reason) =
                     guard::detect_answer_drift(&polished.text, &raw, &provider.config)
@@ -202,11 +231,155 @@ pub async fn finish(
     })
 }
 
+pub(crate) async fn retry_segments(
+    provider: &Provider,
+    path: &Path,
+    recovery: RecordingRecovery,
+    cancel: &CancellationToken,
+    deadline: Instant,
+) -> Result<Completion> {
+    let model = "qwen3.5-omni-plus";
+    let mut result = Completion {
+        model: model.into(),
+        ..Default::default()
+    };
+    let mut cursor = 0;
+    let end = recovery.pcm_bytes;
+    for segment in recovery
+        .committed
+        .into_iter()
+        .map(Some)
+        .chain(std::iter::once(None))
+    {
+        let next = segment.as_ref().map_or(end, |segment| segment.pcm.start);
+        if cursor < next {
+            let recovered = provider
+                .transcribe_file_until(path, model, cancel, None, Some(cursor..next), deadline)
+                .await?;
+            ensure!(
+                !recovered.text.trim().is_empty(),
+                "Empty transcription for missing recording audio"
+            );
+            append_segment_text(&mut result.text, &recovered.text)?;
+            result.parts.extend(recovered.parts);
+        }
+        if let Some(segment) = segment {
+            append_segment_text(&mut result.text, &segment.text)?;
+            cursor = segment.pcm.end;
+        }
+    }
+    ensure!(!cancel.is_cancelled(), "Retry cancelled");
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{config::Config, provider::Endpoints};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn shared_finish_deadline_bounds_fallback_and_delivers_text_when_polish_stalls()
+    -> Result<()> {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+            time::timeout,
+        };
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("fixture.wav");
+        std::fs::write(&path, crate::wave::wav_bytes(&[1; 64_000])?)?;
+        let cancel = CancellationToken::new();
+        let text = "This is the available original transcription.";
+        for file_completes in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let endpoints = Endpoints::loopback(
+                &format!("http://{}", listener.local_addr()?),
+                "ws://127.0.0.1:1",
+            )?;
+            let mut config = Config::default();
+            config.apply_update("enable_polish", &json!(true))?;
+            let provider = Provider::new(config, vec![], "", endpoints, None);
+            let peer = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await?;
+                let mut socket = BufReader::new(socket);
+                let mut length = None;
+                loop {
+                    let mut line = String::new();
+                    ensure!(
+                        socket.read_line(&mut line).await? > 0,
+                        "incomplete file-ASR headers"
+                    );
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = Some(value.trim().parse::<usize>()?);
+                    }
+                }
+                let mut request = vec![0; length.unwrap()];
+                socket.read_exact(&mut request).await?;
+                if file_completes {
+                    let body =
+                        json!({"output":{"choices":[{"message":{"content":[{"text":text}]}}]}})
+                            .to_string();
+                    socket.get_mut().write_all(format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ).as_bytes()).await?;
+                    drop(socket);
+                    let (mut polish, _) = listener.accept().await?;
+                    let mut byte = [0];
+                    assert_eq!(polish.read(&mut byte).await?, 1);
+                    // Neither return a JSON response nor close the connection.
+                    let mut body = Vec::new();
+                    let _ = polish.read_to_end(&mut body).await;
+                } else {
+                    let mut response = [0];
+                    assert_eq!(socket.read(&mut response).await?, 0);
+                }
+                Ok::<_, anyhow::Error>(())
+            });
+
+            let deadline = Instant::now() + std::time::Duration::from_millis(500);
+            let result = timeout(
+                std::time::Duration::from_secs(2),
+                finish_until(
+                    provider,
+                    Status {
+                        phase: Phase::Failed,
+                        pcm_bytes: 64_000,
+                        ..Default::default()
+                    },
+                    &path,
+                    "",
+                    &cancel,
+                    deadline,
+                    (Arc::new(|_| {}), None),
+                ),
+            )
+            .await?;
+            if file_completes {
+                let outcome = result?;
+                assert_eq!(outcome.final_text, text);
+                assert_eq!(outcome.raw_text, text);
+                assert!(
+                    outcome
+                        .warnings
+                        .iter()
+                        .any(|warning| warning.starts_with("Text polishing failed"))
+                );
+            } else {
+                assert!(
+                    format!("{:#}", result.unwrap_err()).contains("timed out")
+                        || Instant::now() >= deadline
+                );
+            }
+            timeout(std::time::Duration::from_secs(2), peer).await???;
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn omni_assistant_reply_drift_falls_back_to_bypass_transcript() -> Result<()> {

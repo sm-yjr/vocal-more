@@ -20,19 +20,19 @@ pub struct Range {
     pub length: isize,
 }
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Point {
     pub x: f64,
     pub y: f64,
 }
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Size {
     pub width: f64,
     pub height: f64,
 }
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
     pub origin: Point,
     pub size: Size,
@@ -186,9 +186,7 @@ unsafe extern "C" {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
-    pub fn CGMainDisplayID() -> u32;
     pub fn CGSessionCopyCurrentDictionary() -> Ref;
-    pub fn CGDisplayCreateImage(display: u32) -> Ref;
     pub fn CGDisplayCreateImageForRect(display: u32, rect: Rect) -> Ref;
     pub fn CGDisplayBounds(display: u32) -> Rect;
     pub fn CGGetDisplaysWithRect(

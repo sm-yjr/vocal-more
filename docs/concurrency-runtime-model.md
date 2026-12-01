@@ -146,6 +146,38 @@ native `kPasteboardFlavorPromised` pre-checks, and bounds AX handles with TTL
 leases and fail-closed timeouts. `DriverExit::DriverLost` supervises backend
 driver thread panics and surfaces terminal recovery state cleanly.
 
+Core's outbound PCM queue enforces a byte/duration budget (6.4 s) isolated from
+independent latest-wins single-slot mailboxes for screen frames and cursor
+context; the segment router releases outer PCM permits at handoff so a stalled
+segment triggers missing-range recovery rather than cancelling the runner.
+WebSocket sessions split reader and writer concurrently under a single absolute
+Stop operation deadline shared across realtime completion, file fallback, and
+optional polish (degrading to unpolished text if polish budget expires); SSE
+streams close within a 200 ms post-terminal usage window instead of waiting for
+peer EOF, HTTP proxy `CONNECT` preserves numeric status codes for transient
+classification, and HTTP clients construct outside a bounded cache lock.
+Offline FLAC/WAV retries stream-decode without full temporary WAV copies; failed
+later rollover segments persist already-committed text and missing audio ranges
+so Retry transcribes only missing ranges, and the whole-transcript drift guard
+requires full raw coverage across all segments. Dictionary compilation/prompt
+caching keys off revision, single-request atomic batch imports handle up to
+10,000 entries in `O(B + D)`, learning bulk reject runs linearly with bounded
+backlog/maintenance, and history caches uncompressible WAV skips while cleaning
+orphaned previews. Desktop screen context follows the focused external window
+via `SCScreenshotManager` (skipping frames when no external target exists rather
+than capturing the full display), hands off one coalesced frame at a time, and
+advances its dedupe fingerprint only after backend receipt confirmation. The
+floating capsule coalesces incremental UTF-16 `NSTextStorage` updates and stops
+its 60 Hz display timer once silence and geometry settle, waking immediately on
+new input. Settings dispatches config changes per watched field without
+reloading themes, menus, or hotkeys on unrelated edits, virtualizes long lists
+with cached search indices, and materializes tab controls lazily. Hotkeys
+announce readiness asynchronously without a 300 ms main-thread wait and check
+the live `AppleFnUsageType` before restoring it on teardown, playback replaces
+250 ms polling with native completion notifications and off-main-thread preview
+decoding, external file open uses AppKit `NSWorkspace`, and `AXUIElementIsAttributeSettable`
+passes a `u8` `Boolean` pointer.
+
 An eligible hotkey press shows a reversible `starting` capsule before its
 backend reply. Acceptance binds the capsule to the generation. Cancellation,
 rejection or authoritative idle clears the provisional state. App Nap

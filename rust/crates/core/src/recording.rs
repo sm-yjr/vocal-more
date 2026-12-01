@@ -41,6 +41,52 @@ pub struct Recording {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CommittedSegment {
+    pub pcm: std::ops::Range<u64>,
+    pub text: String,
+}
+
+/// Committed spans of a sealed, incomplete recording. Gaps in the ordered
+/// spans are the only audio that still needs transcription.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RecordingRecovery {
+    pub pcm_bytes: u64,
+    pub committed: Vec<CommittedSegment>,
+}
+
+impl RecordingRecovery {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.pcm_bytes > 0
+                && self.pcm_bytes <= MAX_PCM_BYTES
+                && self.pcm_bytes.is_multiple_of(2)
+                && self.committed.len() <= 4096,
+            "invalid segmented recording recovery"
+        );
+        let mut end = 0;
+        let mut text_bytes = 0;
+        for segment in &self.committed {
+            ensure!(
+                segment.pcm.start >= end
+                    && segment.pcm.start < segment.pcm.end
+                    && segment.pcm.end <= self.pcm_bytes
+                    && segment.pcm.start.is_multiple_of(2)
+                    && segment.pcm.end.is_multiple_of(2)
+                    && !segment.text.trim().is_empty(),
+                "invalid committed segment"
+            );
+            end = segment.pcm.end;
+            text_bytes += segment.text.len() + usize::from(text_bytes > 0);
+            ensure!(
+                text_bytes <= crate::protocol::MAX_TRANSCRIPT_BYTES,
+                "segmented transcript exceeds size limit"
+            );
+        }
+        Ok(())
+    }
+}
+
 struct StoreInner {
     dir: PathBuf,
     // An OS lock is released on process death, allowing crash recovery.
@@ -188,6 +234,25 @@ impl RecordingStore {
             .await
     }
 
+    pub async fn recording_recovery(&self, id: Uuid) -> Result<Option<RecordingRecovery>> {
+        #[derive(Deserialize)]
+        struct StoredRecovery {
+            #[serde(default)]
+            segment_recovery: Option<RecordingRecovery>,
+        }
+        let path = self.directory().join(format!("{id}.json"));
+        let metadata = fs::symlink_metadata(&path).await?;
+        ensure!(
+            metadata.is_file() && metadata.len() <= MAX_METADATA_BYTES as u64,
+            "invalid recording metadata file"
+        );
+        let stored: StoredRecovery = serde_json::from_slice(&fs::read(path).await?)?;
+        if let Some(recovery) = &stored.segment_recovery {
+            recovery.validate()?;
+        }
+        Ok(stored.segment_recovery)
+    }
+
     pub async fn list(&self) -> Result<Vec<Recording>> {
         self.list_unindexed(&HashSet::new()).await
     }
@@ -269,8 +334,26 @@ impl RecordingStore {
     }
 
     async fn save_metadata(&self, record: &Recording) -> Result<()> {
+        self.save_metadata_with_recovery(record, None).await
+    }
+
+    async fn save_metadata_with_recovery(
+        &self,
+        record: &Recording,
+        recovery: Option<&RecordingRecovery>,
+    ) -> Result<()> {
+        #[derive(Serialize)]
+        struct Metadata<'a> {
+            #[serde(flatten)]
+            record: &'a Recording,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            segment_recovery: Option<&'a RecordingRecovery>,
+        }
         let _timing = crate::diagnostics::Timing::new("core_metadata");
-        let encoded = serde_json::to_vec_pretty(record)?;
+        let encoded = serde_json::to_vec_pretty(&Metadata {
+            record,
+            segment_recovery: recovery,
+        })?;
         ensure!(
             encoded.len() <= MAX_METADATA_BYTES,
             "recording metadata exceeds size limit"
@@ -803,10 +886,21 @@ impl RecordingWriter {
     }
 
     pub async fn finish(
+        self,
+        status: &str,
+        transcript: String,
+        error: Option<String>,
+    ) -> Result<Recording> {
+        self.finish_with_recovery(status, transcript, error, None)
+            .await
+    }
+
+    pub(crate) async fn finish_with_recovery(
         mut self,
         status: &str,
         transcript: String,
         error: Option<String>,
+        recovery: Option<&RecordingRecovery>,
     ) -> Result<Recording> {
         ensure!(
             matches!(status, "completed" | "cancelled" | "failed"),
@@ -820,7 +914,9 @@ impl RecordingWriter {
             String::new()
         };
         self.record.error = error;
-        self.store.save_metadata(&self.record).await?;
+        self.store
+            .save_metadata_with_recovery(&self.record, recovery)
+            .await?;
         Ok(self.record)
     }
 }

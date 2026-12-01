@@ -955,6 +955,9 @@ struct FnGuard {
     clean_verified: bool,
 }
 const PREF_DOMAIN: &str = "com.sm-yjr.vocal-more";
+const FN_DOMAIN: &str = "com.apple.HIToolbox";
+const FN_KEY: &str = "AppleFnUsageType";
+const SUPPRESSED_FN_VALUE: i32 = 0;
 const RECOVERY: [&str; 3] = [
     "FnSystemActionGuardActive",
     "FnSystemActionGuardOriginalValue",
@@ -1006,15 +1009,16 @@ fn boolean(value: bool) -> Retained<AnyObject> {
     unsafe { msg_send![class(c"NSNumber"),numberWithBool:value] }
 }
 fn integer(value: &ffi::Owned) -> Option<isize> {
+    const SINT64_TYPE: isize = 4;
+    let mut exact = 0_i64;
     unsafe {
-        if ffi::CFGetTypeID(value.as_ptr()) != ffi::CFNumberGetTypeID() {
+        if ffi::CFGetTypeID(value.as_ptr()) != ffi::CFNumberGetTypeID()
+            || !ffi::CFNumberGetValue(value.as_ptr(), SINT64_TYPE, (&mut exact as *mut i64).cast())
+        {
             return None;
         }
-        Some(msg_send![
-            &*(value.as_ptr().cast::<AnyObject>()),
-            integerValue
-        ])
     }
+    isize::try_from(exact).ok()
 }
 fn truth(value: &ffi::Owned) -> Option<bool> {
     unsafe {
@@ -1055,6 +1059,40 @@ fn valid_saved_fn(value: Option<isize>, explicit: Option<bool>) -> Option<(i32, 
     Some((value as i32, explicit?))
 }
 
+fn finish_fn_recovery(
+    live: Option<isize>,
+    restore: impl FnOnce() -> bool,
+    clear_recovery: impl FnOnce() -> bool,
+) -> bool {
+    (live != Some(SUPPRESSED_FN_VALUE as isize) || restore()) && clear_recovery()
+}
+
+#[test]
+fn fn_teardown_restores_owned_value_or_preserves_a_new_user_choice() {
+    use std::cell::Cell;
+
+    for (live, expected, writes) in [(0, 1, 1), (2, 2, 0)] {
+        let live = Cell::new(live);
+        let saved = Cell::new(Some(1));
+        let system_writes = Cell::new(0);
+        assert!(finish_fn_recovery(
+            Some(live.get()),
+            || {
+                system_writes.set(system_writes.get() + 1);
+                live.set(saved.get().unwrap());
+                true
+            },
+            || {
+                saved.set(None);
+                true
+            },
+        ));
+        assert_eq!(live.get(), expected);
+        assert_eq!(system_writes.get(), writes);
+        assert_eq!(saved.get(), None);
+    }
+}
+
 #[test]
 fn fn_restore_requires_a_valid_saved_value_and_explicitness() {
     assert_eq!(valid_saved_fn(None, Some(false)), None);
@@ -1086,7 +1124,7 @@ impl FnGuard {
                 if !(0..4).contains(&effective) {
                     return false;
                 }
-                let original_pref = copy_pref("AppleFnUsageType", "com.apple.HIToolbox");
+                let original_pref = copy_pref(FN_KEY, FN_DOMAIN);
                 let saved = original_pref
                     .as_ref()
                     .and_then(integer)
@@ -1114,8 +1152,8 @@ impl FnGuard {
                 }
             }
             unsafe {
-                set(0);
-                get() == 0
+                set(SUPPRESSED_FN_VALUE);
+                get() == SUPPRESSED_FN_VALUE
             }
         })();
         unsafe {
@@ -1135,27 +1173,37 @@ impl FnGuard {
             self.clean_verified = true;
             return true;
         };
+        // Reload the preferences domain before reading so an edit from
+        // System Settings takes precedence over this process's cached value.
+        if !synchronize(FN_DOMAIN) {
+            return false;
+        }
         let Some((handle, get, set)) = tis() else {
             return false;
         };
-        unsafe {
-            set(original);
-        }
-        let implicit_ok = explicit || {
-            set_pref("AppleFnUsageType", ptr::null(), "com.apple.HIToolbox");
-            synchronize("com.apple.HIToolbox")
+        let live = match copy_pref(FN_KEY, FN_DOMAIN) {
+            Some(value) => integer(&value),
+            None => Some(unsafe { get() } as isize),
         };
-        let restored = implicit_ok && unsafe { get() == original };
-        unsafe {
-            ffi::dlclose(handle);
-        }
+        let restored = finish_fn_recovery(
+            live,
+            || {
+                unsafe { set(original) };
+                let implicit_ok = explicit || {
+                    set_pref(FN_KEY, ptr::null(), FN_DOMAIN);
+                    synchronize(FN_DOMAIN)
+                };
+                implicit_ok && unsafe { get() == original }
+            },
+            || {
+                for key in RECOVERY {
+                    set_pref(key, ptr::null(), PREF_DOMAIN);
+                }
+                synchronize(PREF_DOMAIN)
+            },
+        );
+        unsafe { ffi::dlclose(handle) };
         if !restored {
-            return false;
-        }
-        for key in RECOVERY {
-            set_pref(key, ptr::null(), PREF_DOMAIN);
-        }
-        if !synchronize(PREF_DOMAIN) {
             return false;
         }
         self.suppressed = false;
