@@ -84,6 +84,64 @@ extern "C-unwind" fn reopen(
 }
 
 const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const ENVIRONMENT_REFRESH_RETRY: Duration = Duration::from_millis(50);
+
+struct ConsoleSession {
+    screen_locked: Option<bool>,
+    on_console: Option<bool>,
+}
+impl ConsoleSession {
+    fn current() -> Self {
+        let session = unsafe { ffi::Owned::from_create(ffi::CGSessionCopyCurrentDictionary()) };
+        let get_flag = |key: &str| -> Option<bool> {
+            let dictionary = session.as_ref()?;
+            let key = ns(key);
+            unsafe {
+                let value = ffi::CFDictionaryGetValue(
+                    dictionary.as_ptr(),
+                    (&*key as *const NSString).cast(),
+                );
+                if value.is_null() || ffi::CFGetTypeID(value) != ffi::CFBooleanGetTypeID() {
+                    return None;
+                }
+                Some(msg_send![&*(value.cast::<AnyObject>()), boolValue])
+            }
+        };
+        Self {
+            screen_locked: get_flag("CGSSessionScreenIsLocked"),
+            // The CGSession.h macro kCGSessionOnConsoleKey expands to this string.
+            on_console: get_flag("kCGSSessionOnConsoleKey"),
+        }
+    }
+    fn inactive(&self) -> bool {
+        self.screen_locked == Some(true) || self.on_console == Some(false)
+    }
+    fn confirmed_active(&self) -> bool {
+        !self.inactive() && (self.on_console == Some(true) || self.screen_locked == Some(false))
+    }
+}
+
+#[derive(Default)]
+struct WakeRecovery {
+    wake_pending: Arc<AtomicBool>,
+    refresh_environment_pending: bool,
+}
+impl WakeRecovery {
+    fn take_wake(&mut self) -> bool {
+        let woke = self.wake_pending.swap(false, Ordering::AcqRel);
+        self.refresh_environment_pending |= woke;
+        woke
+    }
+    fn retry_refresh(&mut self, commands: &CommandSink) {
+        if self.refresh_environment_pending
+            && commands
+                .request_checked("refresh_environment", json!({}))
+                .is_ok()
+        {
+            self.refresh_environment_pending = false;
+        }
+    }
+}
 
 struct StatusPoll {
     last_recovery_poll: Instant,
@@ -216,7 +274,8 @@ pub struct Platform {
     status_dirty: bool,
     refresh_permissions: bool,
     lifecycle_observer: Option<SystemLifecycleObserver>,
-    wake_pending: Arc<AtomicBool>,
+    wake_recovery: WakeRecovery,
+    initial_session_inactive: bool,
     closed: bool,
 }
 impl Platform {
@@ -226,17 +285,23 @@ impl Platform {
         config: &Value,
         no_hotkeys: bool,
     ) -> Result<Self> {
+        let initial_session_inactive = ConsoleSession::current().inactive();
         let hotkeys = Arc::new(Mutex::new(hotkeys::Hotkeys::new(
             commands.clone(),
             config,
             no_hotkeys,
+            initial_session_inactive,
         )));
+        let wake_recovery = WakeRecovery::default();
+        let lifecycle_observer = SystemLifecycleObserver::new(
+            commands.clone(),
+            &hotkeys,
+            wake_recovery.wake_pending.clone(),
+        );
+        hotkeys.lock().unwrap().start();
         let menu = menu::Menu::new(mtm, commands.clone(), !no_hotkeys);
         let playback = playback::Playback::new(commands.clone());
         let updater = updater::Updater::new(mtm, config);
-        let wake_pending = Arc::new(AtomicBool::new(false));
-        let lifecycle_observer =
-            SystemLifecycleObserver::new(commands.clone(), &hotkeys, wake_pending.clone());
         Ok(Self {
             _main_thread: mtm,
             commands,
@@ -254,7 +319,8 @@ impl Platform {
             status_dirty: true,
             refresh_permissions: false,
             lifecycle_observer: Some(lifecycle_observer),
-            wake_pending,
+            wake_recovery,
+            initial_session_inactive,
             closed: false,
         })
     }
@@ -365,29 +431,13 @@ impl Platform {
                 let pid: i32 = msg_send![&*app, processIdentifier];
                 pid
             });
-            let session = ffi::Owned::from_create(ffi::CGSessionCopyCurrentDictionary());
-            let session_boolean = |key: &str| -> Option<bool> {
-                let dictionary = session.as_ref()?;
-                let key = ns(key);
-                let value = ffi::CFDictionaryGetValue(
-                    dictionary.as_ptr(),
-                    (&*key as *const NSString).cast(),
-                );
-                if value.is_null() || ffi::CFGetTypeID(value) != ffi::CFBooleanGetTypeID() {
-                    return None;
-                }
-                let value: bool = msg_send![&*(value.cast::<AnyObject>()), boolValue];
-                Some(value)
-            };
-            json!({"active":active,"running":running,"activation_policy":policy,"key_window":key.is_some(),"main_window":main.is_some(),"foreground_pid":pid,"self_pid":std::process::id(),"screen_locked":session_boolean("CGSSessionScreenIsLocked"),"on_console":session_boolean("kCGSessionOnConsoleKey")})
+            let session = ConsoleSession::current();
+            json!({"active":active,"running":running,"activation_policy":policy,"key_window":key.is_some(),"main_window":main.is_some(),"foreground_pid":pid,"self_pid":std::process::id(),"screen_locked":session.screen_locked,"on_console":session.on_console})
         }
     }
     pub fn begin_hotkey_capture(&mut self) -> Option<u64> {
         let mut hotkeys = self.hotkeys.as_ref()?.lock().unwrap();
-        if hotkeys.is_suspended() {
-            return None;
-        }
-        let lease_id = hotkeys.begin_capture();
+        let lease_id = hotkeys.begin_capture()?;
         drop(hotkeys);
         self.invalidate_status(false);
         Some(lease_id)
@@ -399,15 +449,14 @@ impl Platform {
         self.invalidate_status(false);
     }
     pub fn system_wake(&mut self) {
-        if !self.wake_pending.swap(false, Ordering::AcqRel) {
-            return;
+        if self.wake_recovery.take_wake() {
+            if let Some(hotkeys) = &self.hotkeys {
+                hotkeys.lock().unwrap().handle_wake();
+            }
+            self.status_poll.last_recovery_poll = Instant::now();
+            self.invalidate_status(false);
         }
-        if let Some(hotkeys) = &self.hotkeys {
-            hotkeys.lock().unwrap().handle_wake();
-        }
-        self.status_poll.last_recovery_poll = Instant::now();
-        self.invalidate_status(false);
-        self.commands.request("refresh_environment", json!({}));
+        self.wake_recovery.retry_refresh(&self.commands);
     }
     pub fn capture_focused(&mut self, request_id: Value) -> Result<()> {
         self.ax()?.capture(request_id)
@@ -543,6 +592,12 @@ impl Platform {
             let mut hotkeys = hotkeys.lock().unwrap();
             self.status_dirty |= hotkeys.expire_capture(now);
             if recover {
+                // A launch while the screen is locked can precede any workspace
+                // transition. Allow the recovery poll to observe the unlock.
+                if self.initial_session_inactive && ConsoleSession::current().confirmed_active() {
+                    self.initial_session_inactive = false;
+                    hotkeys.set_session_inactive(false);
+                }
                 hotkeys.tick();
                 self.status_poll.last_recovery_poll = Instant::now();
             } else if self.status_dirty {
@@ -570,7 +625,8 @@ impl Platform {
     }
     pub fn next_tick_delay(&self, idle: bool) -> Duration {
         let now = Instant::now();
-        let status = if self.status_dirty || self.wake_pending.load(Ordering::Acquire) {
+        let status = if self.status_dirty || self.wake_recovery.wake_pending.load(Ordering::Acquire)
+        {
             Duration::from_millis(1)
         } else {
             self.status_poll.next_delay(now)
@@ -584,6 +640,9 @@ impl Platform {
         });
         [
             Some(status),
+            self.wake_recovery
+                .refresh_environment_pending
+                .then_some(ENVIRONMENT_REFRESH_RETRY),
             capture,
             self.clipboard.next_tick_delay(),
             self.playback.next_tick_delay(),
@@ -777,6 +836,55 @@ pub fn measure_status_updates(mtm: MainThreadMarker, commands: CommandSink) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::{BackendDriver, UiEvent};
+    use vocal_more_backend::application::Options;
+
+    #[test]
+    fn wake_refresh_retries_after_bulk_saturation_without_recovering_the_tap_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_driver, commands, ui) =
+            BackendDriver::start(Options::new(directory.path().into())).unwrap();
+        while commands.emit("fixture_bulk", json!({})) {}
+        assert!(ui.events.is_full());
+
+        let mut recovery = WakeRecovery::default();
+        recovery.wake_pending.store(true, Ordering::Release);
+        assert!(recovery.take_wake());
+        recovery.retry_refresh(&commands);
+        assert!(recovery.refresh_environment_pending);
+        while ui.events.try_recv().is_ok() {}
+        assert!(!recovery.take_wake());
+
+        recovery.retry_refresh(&commands);
+        assert!(!recovery.refresh_environment_pending);
+        let admitted = std::iter::from_fn(|| ui.events.try_recv().ok())
+            .filter(|event| matches!(event, UiEvent::Request(request) if request.method == "refresh_environment"))
+            .count();
+        assert_eq!(admitted, 1);
+        recovery.retry_refresh(&commands);
+        assert!(!std::iter::from_fn(|| ui.events.try_recv().ok())
+            .any(|event| matches!(event, UiEvent::Request(request) if request.method == "refresh_environment")));
+    }
+
+    #[test]
+    fn initial_session_flags_detect_both_lock_and_console_switch() {
+        for (screen_locked, on_console, inactive) in [
+            (Some(true), Some(true), true),
+            (None, Some(false), true),
+            (None, Some(true), false),
+            (None, None, false),
+        ] {
+            let session = ConsoleSession {
+                screen_locked,
+                on_console,
+            };
+            assert_eq!(session.inactive(), inactive);
+            assert_eq!(
+                session.confirmed_active(),
+                on_console == Some(true) && !inactive
+            );
+        }
+    }
 
     #[test]
     fn status_dirty_does_not_reset_recovery_poll_deadline() {

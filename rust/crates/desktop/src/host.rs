@@ -638,9 +638,27 @@ impl DesktopHost {
         }
         if request.method == "begin_hotkey_capture" {
             let lease_id = if request.id > self.capture_end_request && self.settings.is_some() {
-                self.platform
+                let lease_id = self
+                    .platform
                     .as_mut()
-                    .and_then(Platform::begin_hotkey_capture)
+                    .and_then(Platform::begin_hotkey_capture);
+                if lease_id.is_none() {
+                    let message = if language(&self.snapshot) == "zh" {
+                        "快捷键监听当前不可用。请检查辅助功能权限后重试。"
+                    } else {
+                        "Shortcut capture is unavailable. Check Accessibility permission and try again."
+                    };
+                    self.backend_event(
+                        "rpc_error",
+                        json!({
+                            "request_id":request.id,"_ui_epoch":request.epoch,
+                            "method":request.method,"durable":false,"message":message
+                        }),
+                        cx,
+                    );
+                    return;
+                }
+                lease_id
             } else {
                 None
             };

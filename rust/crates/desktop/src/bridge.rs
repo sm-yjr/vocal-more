@@ -339,48 +339,75 @@ impl CommandSink {
     /// Epoch revocation happens before the main-thread hop, so a queued paste
     /// cannot outrun a cancel received on the keyboard listener thread.
     pub fn request(&self, method: &str, params: Value) -> u64 {
-        self.unchecked(self.enqueue(method, params, Instant::now(), false, None))
+        self.unchecked(self.enqueue(method, params, Instant::now(), false))
     }
 
     pub fn send_control(&self, intent: ControlIntent) -> u64 {
-        let (method, edge_ms, admitted_at) = match intent {
+        self.send_control_guarded(intent, || true).unwrap()
+    }
+
+    pub(crate) fn send_control_if_current(
+        &self,
+        intent: ControlIntent,
+        lifecycle_epoch: &AtomicU64,
+        observed_epoch: u64,
+    ) {
+        let is_current = || lifecycle_epoch.load(Ordering::Acquire) == observed_epoch;
+        if is_current() {
+            self.send_control_guarded(intent, is_current);
+        }
+    }
+
+    fn send_control_guarded(
+        &self,
+        intent: ControlIntent,
+        is_current: impl FnOnce() -> bool,
+    ) -> Option<u64> {
+        let (method, params, admitted_at) = match intent {
             ControlIntent::HotkeyPressed {
                 edge_ms,
                 admitted_at,
-            } => ("hotkey_pressed", edge_ms, admitted_at),
+            } => ("hotkey_pressed", json!({"edge_ms":edge_ms}), admitted_at),
             ControlIntent::HotkeyReleased {
                 edge_ms,
                 admitted_at,
-            } => ("hotkey_released", edge_ms, admitted_at),
+            } => ("hotkey_released", json!({"edge_ms":edge_ms}), admitted_at),
             ControlIntent::HotkeyReconcileReleased {
                 edge_ms,
                 admitted_at,
-            } => ("hotkey_reconcile_released", edge_ms, admitted_at),
+            } => (
+                "hotkey_reconcile_released",
+                json!({"edge_ms":edge_ms}),
+                admitted_at,
+            ),
             ControlIntent::ToggleRecording {
                 edge_ms,
                 admitted_at,
-            } => ("toggle_recording", edge_ms, admitted_at),
+            } => ("toggle_recording", json!({"edge_ms":edge_ms}), admitted_at),
             ControlIntent::Cancel {
                 edge_ms,
                 admitted_at,
-            } => ("cancel", edge_ms, admitted_at),
-            ControlIntent::EndHotkeyCapture { lease_id } => {
-                return self.unchecked(self.enqueue(
-                    "end_hotkey_capture",
-                    json!({"lease_id":lease_id}),
-                    Instant::now(),
-                    false,
-                    Some(intent),
-                ));
-            }
+            } => ("cancel", json!({"edge_ms":edge_ms}), admitted_at),
+            ControlIntent::EndHotkeyCapture { lease_id } => (
+                "end_hotkey_capture",
+                json!({"lease_id":lease_id}),
+                Instant::now(),
+            ),
         };
-        self.unchecked(self.enqueue(
-            method,
-            json!({"edge_ms":edge_ms}),
-            admitted_at,
-            false,
-            Some(intent),
-        ))
+        let result = {
+            let _order = self
+                .shared
+                .control_admission
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // An edge can go stale while waiting behind another producer.
+            // Recheck before it can reopen the epoch revoked by sleep cancel.
+            if !is_current() {
+                return None;
+            }
+            self.enqueue_ordered(method, params, admitted_at, false, Some(intent))
+        };
+        Some(self.unchecked(result))
     }
 
     fn unchecked(&self, result: std::result::Result<u64, RequestError>) -> u64 {
@@ -407,7 +434,7 @@ impl CommandSink {
         method: &str,
         params: Value,
     ) -> std::result::Result<u64, RequestError> {
-        self.enqueue(method, params, Instant::now(), true, None)
+        self.enqueue(method, params, Instant::now(), true)
     }
 
     fn enqueue(
@@ -416,9 +443,8 @@ impl CommandSink {
         mut params: Value,
         admitted_at: Instant,
         checked: bool,
-        intent: Option<ControlIntent>,
     ) -> std::result::Result<u64, RequestError> {
-        let intent = intent.or_else(|| ControlIntent::from_rpc(method, &params, admitted_at));
+        let intent = ControlIntent::from_rpc(method, &params, admitted_at);
         if let Some(edge_ms) = intent.as_ref().and_then(ControlIntent::edge_ms) {
             if !params.is_object() {
                 params = json!({});
@@ -433,6 +459,17 @@ impl CommandSink {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
         });
+        self.enqueue_ordered(method, params, admitted_at, checked, intent)
+    }
+
+    fn enqueue_ordered(
+        &self,
+        method: &str,
+        params: Value,
+        admitted_at: Instant,
+        checked: bool,
+        intent: Option<ControlIntent>,
+    ) -> std::result::Result<u64, RequestError> {
         let id = self.shared.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         let closing = self.shared.closing.load(Ordering::Acquire);
         if !closing && matches!(method, "platform_quit" | "quit") {
@@ -1092,6 +1129,34 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
     use vocal_more_backend::{config::ConfigRepository, dictionary::Dictionary};
+
+    #[test]
+    fn guarded_control_rechecks_after_waiting_for_admission() {
+        let sink = sink();
+        let lifecycle_epoch = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            let admission = sink.shared.control_admission.lock().unwrap();
+            let (started, waiting) = std::sync::mpsc::channel();
+            let lifecycle_epoch = &lifecycle_epoch;
+            let sink = &sink;
+            let producer = scope.spawn(move || {
+                let epoch = lifecycle_epoch.load(Ordering::Acquire);
+                started.send(()).unwrap();
+                sink.send_control_guarded(
+                    ControlIntent::HotkeyPressed {
+                        edge_ms: 1,
+                        admitted_at: Instant::now(),
+                    },
+                    || lifecycle_epoch.load(Ordering::Acquire) == epoch,
+                )
+            });
+            waiting.recv().unwrap();
+            lifecycle_epoch.fetch_add(1, Ordering::AcqRel);
+            drop(admission);
+            assert!(producer.join().unwrap().is_none());
+        });
+        assert_eq!(sink.shared.sequence.load(Ordering::Relaxed), 0);
+    }
 
     fn wait_until(mut ready: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(20);

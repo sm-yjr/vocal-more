@@ -12,7 +12,7 @@ use std::{
     ptr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -44,6 +44,15 @@ struct EventOutcome {
     control: Option<ControlIntent>,
     capture: Option<CapturedKey>,
     ended: Option<u64>,
+}
+
+#[derive(Default)]
+struct TapEvent {
+    kind: u32,
+    code: u16,
+    flags: u64,
+    repeat: bool,
+    character: Option<char>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,15 +180,14 @@ impl State {
             None
         }
     }
-    fn event_at(
-        &mut self,
-        kind: u32,
-        code: u16,
-        flags: u64,
-        repeat: bool,
-        now: Instant,
-        edge_ms: u64,
-    ) -> EventOutcome {
+    fn event_at(&mut self, event: TapEvent, now: Instant, edge_ms: u64) -> EventOutcome {
+        let TapEvent {
+            kind,
+            code,
+            flags,
+            repeat,
+            character,
+        } = event;
         let mut output = EventOutcome {
             ended: self.expire_capture(now),
             ..EventOutcome::default()
@@ -198,7 +206,8 @@ impl State {
             return output;
         }
         if let Some(capture) = self.capture {
-            let close_chord = code == 13 && flags & SHORTCUT_MODIFIER_MASK == COMMAND_MASK;
+            let close_chord = matches!(character, Some('w' | 'W'))
+                && flags & SHORTCUT_MODIFIER_MASK == COMMAND_MASK;
             let escape = kind == 10 && code == 53;
             if close_chord || escape {
                 if escape || (kind == 10 && !repeat) {
@@ -322,8 +331,35 @@ fn modifier_down(code: u16, flags: u64, aggregate: u64) -> bool {
 struct TapContext {
     state: Arc<Mutex<State>>,
     running: Arc<AtomicBool>,
+    lifecycle_epoch: Arc<AtomicU64>,
     commands: CommandSink,
 }
+impl TapContext {
+    fn publish_control(&self, intent: ControlIntent, epoch: u64) {
+        if matches!(
+            intent,
+            ControlIntent::HotkeyPressed { .. } | ControlIntent::ToggleRecording { .. }
+        ) {
+            self.commands
+                .send_control_if_current(intent, &self.lifecycle_epoch, epoch);
+        } else {
+            self.commands.send_control(intent);
+        }
+    }
+}
+
+fn event_character(event: ffi::Ref) -> Option<char> {
+    let mut length = 0;
+    let mut utf16 = [0; 2];
+    // SAFETY: the tap owns a live keyboard event and the buffer has two units.
+    unsafe {
+        ffi::CGEventKeyboardGetUnicodeString(event, 2, &mut length, utf16.as_mut_ptr());
+    }
+    let mut chars = char::decode_utf16(utf16.get(..length as usize)?.iter().copied());
+    let character = chars.next()?.ok()?;
+    chars.next().is_none().then_some(character)
+}
+
 unsafe extern "C" fn callback(
     _: ffi::MutRef,
     kind: u32,
@@ -339,8 +375,11 @@ unsafe extern "C" fn callback(
         let edge_ms = monotonic_ms();
         let disabled = kind >= 0xffff_fffe;
         // Disable notifications need no CGEvent. Ignore our own clipboard keys.
-        let (code, flags, repeat) = if disabled {
-            (0, 0, false)
+        let key = if disabled {
+            TapEvent {
+                kind,
+                ..TapEvent::default()
+            }
         } else {
             if event.is_null()
                 || unsafe { ffi::CGEventGetIntegerValueField(event, 42) }
@@ -348,35 +387,43 @@ unsafe extern "C" fn callback(
             {
                 return event;
             }
-            (
-                unsafe { ffi::CGEventGetIntegerValueField(event, 9) as u16 },
-                unsafe { ffi::CGEventGetFlags(event) },
-                unsafe { ffi::CGEventGetIntegerValueField(event, 8) != 0 },
-            )
+            let flags = unsafe { ffi::CGEventGetFlags(event) };
+            TapEvent {
+                kind,
+                code: unsafe { ffi::CGEventGetIntegerValueField(event, 9) as u16 },
+                flags,
+                repeat: unsafe { ffi::CGEventGetIntegerValueField(event, 8) != 0 },
+                character: if matches!(kind, 10 | 11)
+                    && flags & SHORTCUT_MODIFIER_MASK == COMMAND_MASK
+                {
+                    event_character(event)
+                } else {
+                    None
+                },
+            }
         };
-        let (outcome, tap) = {
+        let (outcome, tap, epoch) = {
             let mut state = context.state.lock().unwrap_or_else(|p| p.into_inner());
             if state.stopping {
                 return event;
             }
-            let mut outcome = state.event_at(kind, code, flags, repeat, now, edge_ms);
-            // Publish while ordered with suspend/cancel. Admission uses a
-            // bounded try-send and short in-memory locks.
-            if let Some(intent) = outcome.control.take() {
-                context.commands.send_control(intent);
-            }
-            if let Some(lease_id) = outcome.ended {
-                context
-                    .commands
-                    .send_control(ControlIntent::EndHotkeyCapture { lease_id });
-            }
+            let epoch = context.lifecycle_epoch.load(Ordering::Acquire);
+            let outcome = state.event_at(key, now, edge_ms);
             let tap = if disabled && !state.suspended {
                 unsafe { ffi::Owned::retain(state.tap as ffi::Ref) }
             } else {
                 None
             };
-            (outcome, tap)
+            (outcome, tap, epoch)
         };
+        if let Some(intent) = outcome.control {
+            context.publish_control(intent, epoch);
+        }
+        if let Some(lease_id) = outcome.ended {
+            context
+                .commands
+                .send_control(ControlIntent::EndHotkeyCapture { lease_id });
+        }
         if let Some(key) = outcome.capture {
             context.commands.emit(
                 "hotkey_capture",
@@ -408,34 +455,49 @@ pub(super) fn invalidate_status(commands: &CommandSink, refresh_permissions: boo
     );
 }
 
+fn send_reconcile(commands: &CommandSink) {
+    commands.send_control(ControlIntent::HotkeyReconcileReleased {
+        edge_ms: monotonic_ms(),
+        admitted_at: Instant::now(),
+    });
+}
+
 pub struct Hotkeys {
     state: Arc<Mutex<State>>,
     commands: CommandSink,
     worker: Option<JoinHandle<()>>,
     exited: Option<mpsc::Receiver<()>>,
     running: Arc<AtomicBool>,
+    lifecycle_epoch: Arc<AtomicU64>,
     guard: FnGuard,
     disabled: bool,
     asleep: bool,
     session_inactive: bool,
 }
 impl Hotkeys {
-    pub fn new(commands: CommandSink, config: &Value, disabled: bool) -> Self {
-        let mut state = State::default();
+    pub fn new(
+        commands: CommandSink,
+        config: &Value,
+        disabled: bool,
+        session_inactive: bool,
+    ) -> Self {
+        let mut state = State {
+            suspended: session_inactive,
+            ..State::default()
+        };
         state.configure(config);
-        let mut this = Self {
+        Self {
             state: Arc::new(Mutex::new(state)),
             commands,
             worker: None,
             exited: None,
             running: Arc::new(AtomicBool::new(false)),
+            lifecycle_epoch: Arc::new(AtomicU64::new(0)),
             guard: FnGuard::default(),
             disabled,
             asleep: false,
-            session_inactive: false,
-        };
-        this.start();
-        this
+            session_inactive,
+        }
     }
     pub(super) fn sync_guard(&mut self) {
         if self.disabled {
@@ -460,7 +522,7 @@ impl Hotkeys {
             self.guard.restore();
         }
     }
-    fn start(&mut self) {
+    pub(super) fn start(&mut self) {
         if self.disabled || self.state.lock().unwrap().suspended {
             return;
         }
@@ -475,6 +537,7 @@ impl Hotkeys {
         let (ready, receiver) = mpsc::sync_channel(1);
         let (exit, exited) = mpsc::channel();
         let running = self.running.clone();
+        let lifecycle_epoch = self.lifecycle_epoch.clone();
         self.worker = thread::Builder::new()
             .name("vocal-more-event-tap".into())
             .spawn(move || {
@@ -483,6 +546,7 @@ impl Hotkeys {
                     let mut context = Box::new(TapContext {
                         state: state.clone(),
                         running: running.clone(),
+                        lifecycle_epoch,
                         commands,
                     });
                     let mask = (1u64 << 10) | (1u64 << 11) | (1u64 << 12);
@@ -534,19 +598,15 @@ impl Hotkeys {
                             unsafe { ffi::CFRunLoopRun() };
                         }
                     }
-                    {
+                    let reconcile = {
                         let mut s = state.lock().unwrap();
                         running.store(false, Ordering::Release);
                         s.tap = 0;
                         s.run_loop = 0;
-                        if s.clear_held() && !s.stopping {
-                            context
-                                .commands
-                                .send_control(ControlIntent::HotkeyReconcileReleased {
-                                    edge_ms: monotonic_ms(),
-                                    admitted_at: Instant::now(),
-                                });
-                        }
+                        s.clear_held() && !s.stopping
+                    };
+                    if reconcile {
+                        send_reconcile(&context.commands);
                     }
                     unsafe {
                         ffi::CGEventTapEnable(tap.as_ptr(), false);
@@ -566,34 +626,41 @@ impl Hotkeys {
         self.sync_guard();
     }
     pub fn configure(&mut self, config: &Value) {
-        {
+        let reconcile = {
             let mut state = self.state.lock().unwrap();
             let before = state.pressed();
             state.configure(config);
-            if before && !state.pressed() {
-                self.commands
-                    .send_control(ControlIntent::HotkeyReconcileReleased {
-                        edge_ms: monotonic_ms(),
-                        admitted_at: Instant::now(),
-                    });
-            }
+            before && !state.pressed()
+        };
+        if reconcile {
+            send_reconcile(&self.commands);
         }
         self.sync_guard();
     }
-    pub fn begin_capture(&mut self) -> u64 {
-        let lease_id = {
-            let mut state = self.state.lock().unwrap();
-            if state.clear_held() {
-                self.commands
-                    .send_control(ControlIntent::HotkeyReconcileReleased {
-                        edge_ms: monotonic_ms(),
-                        admitted_at: Instant::now(),
-                    });
+    pub fn begin_capture(&mut self) -> Option<u64> {
+        let tap = {
+            let state = self.state.lock().unwrap();
+            if state.suspended || !self.running.load(Ordering::Acquire) {
+                return None;
             }
-            state.begin_capture(Instant::now())
+            unsafe { ffi::Owned::retain(state.tap as ffi::Ref) }
+        }?;
+        if !unsafe { ffi::AXIsProcessTrusted() && ffi::CGEventTapIsEnabled(tap.as_ptr()) } {
+            return None;
+        }
+        let (lease_id, reconcile) = {
+            let mut state = self.state.lock().unwrap();
+            if state.tap != tap.as_ptr() as usize {
+                return None;
+            }
+            let reconcile = state.clear_held();
+            (state.begin_capture(Instant::now()), reconcile)
         };
+        if reconcile {
+            send_reconcile(&self.commands);
+        }
         self.sync_guard();
-        lease_id
+        Some(lease_id)
     }
     pub fn end_capture(&mut self, lease_id: Option<u64>) {
         self.state.lock().unwrap().end_capture(lease_id);
@@ -637,7 +704,8 @@ impl Hotkeys {
             self.resume_if_active();
         }
     }
-    pub(super) fn is_suspended(&self) -> bool {
+    #[cfg(test)]
+    fn is_suspended(&self) -> bool {
         self.state.lock().unwrap().suspended
     }
     pub fn handle_sleep_or_lock(&mut self) {
@@ -646,11 +714,12 @@ impl Hotkeys {
             state.suspended = true;
             state.clear_held();
             state.end_capture(None);
-            self.commands.send_control(ControlIntent::Cancel {
-                edge_ms: monotonic_ms(),
-                admitted_at: Instant::now(),
-            });
+            self.lifecycle_epoch.fetch_add(1, Ordering::AcqRel);
         }
+        self.commands.send_control(ControlIntent::Cancel {
+            edge_ms: monotonic_ms(),
+            admitted_at: Instant::now(),
+        });
         self.commands
             .send_control(ControlIntent::EndHotkeyCapture { lease_id: 0 });
         self.sync_guard();
@@ -1075,24 +1144,149 @@ mod tests {
     use crate::bridge::{BackendDriver, ControlEvent};
     use vocal_more_backend::application::Options;
 
+    fn key_event(kind: u32, code: u16, flags: u64, repeat: bool) -> TapEvent {
+        TapEvent {
+            kind,
+            code,
+            flags,
+            repeat,
+            character: None,
+        }
+    }
+
+    #[test]
+    fn sleep_epoch_suppresses_a_pre_sleep_press_and_toggle() {
+        let (mut listener, commands, ui, _driver, _directory) = listener_fixture(&json!({}));
+        let context = TapContext {
+            state: listener.state.clone(),
+            running: listener.running.clone(),
+            lifecycle_epoch: listener.lifecycle_epoch.clone(),
+            commands,
+        };
+        let now = Instant::now();
+        let (press, epoch) = {
+            let mut state = context.state.lock().unwrap();
+            let epoch = context.lifecycle_epoch.load(Ordering::Acquire);
+            let press = state
+                .event_at(key_event(12, 63, 0x800000, false), now, 42)
+                .control
+                .unwrap();
+            (press, epoch)
+        };
+        listener.set_asleep(true);
+        listener.set_asleep(false);
+        assert!(context.lifecycle_epoch.load(Ordering::Acquire) > epoch);
+        context.publish_control(press, epoch);
+        context.publish_control(
+            ControlIntent::ToggleRecording {
+                edge_ms: 42,
+                admitted_at: now,
+            },
+            epoch,
+        );
+        assert!(matches!(
+            ui.controls.try_recv(),
+            Ok(ControlEvent::Intent(ControlIntent::Cancel { .. }, _))
+        ));
+        assert!(matches!(
+            ui.controls.try_recv(),
+            Ok(ControlEvent::Intent(
+                ControlIntent::EndHotkeyCapture { .. },
+                _
+            ))
+        ));
+        assert!(ui.controls.is_empty());
+
+        let fresh = context
+            .state
+            .lock()
+            .unwrap()
+            .event_at(key_event(12, 63, 0x800000, false), now, 43)
+            .control
+            .unwrap();
+        context.publish_control(fresh, context.lifecycle_epoch.load(Ordering::Acquire));
+        assert!(matches!(
+            ui.controls.try_recv(),
+            Ok(ControlEvent::Intent(
+                ControlIntent::HotkeyPressed { edge_ms: 43, .. },
+                _
+            ))
+        ));
+    }
+
+    #[test]
+    fn translated_command_w_ends_capture_on_a_non_us_key_code() {
+        let mut state = State::default();
+        let now = Instant::now();
+        let lease_id = state.begin_capture(now);
+        let output = state.event_at(
+            TapEvent {
+                character: Some('w'),
+                ..key_event(10, 6, COMMAND_MASK, false)
+            },
+            now,
+            42,
+        );
+        assert!(!output.consume);
+        assert_eq!(output.ended, Some(lease_id));
+        assert!(output.capture.is_none());
+        assert!(state.capture.is_none());
+    }
+
+    #[test]
+    fn initially_inactive_session_keeps_the_listener_suspended() {
+        let (_listener, sink, _ui, _driver, _directory) = listener_fixture(&json!({}));
+        let mut listener = Hotkeys::new(sink, &json!({}), false, true);
+        listener.start();
+        let started = listener.worker.is_some();
+        // Keep the rest of the fixture independent of TCC and user preferences.
+        listener.disabled = true;
+        assert!(!started);
+        assert!(listener.is_suspended());
+        assert!(listener.begin_capture().is_none());
+        assert!(
+            listener
+                .state
+                .lock()
+                .unwrap()
+                .event_at(key_event(12, 63, 0x800000, false), Instant::now(), 42)
+                .control
+                .is_none()
+        );
+        listener.set_session_inactive(false);
+        assert!(!listener.is_suspended());
+    }
+
     #[test]
     fn capture_lease_auto_expires_and_passes_keys_after_15s() {
         let mut state = State::default();
         let start = Instant::now();
         let lease_id = state.begin_capture(start);
-        assert!(state.event_at(10, 0, 0, false, start, 42).consume);
         assert!(
             state
-                .event_at(10, 0, 0, false, start + Duration::from_millis(14_999), 42)
+                .event_at(key_event(10, 0, 0, false), start, 42)
                 .consume
         );
-        let expired = state.event_at(10, 0, 0, false, start + Duration::from_secs(15), 42);
+        assert!(
+            state
+                .event_at(
+                    key_event(10, 0, 0, false),
+                    start + Duration::from_millis(14_999),
+                    42
+                )
+                .consume
+        );
+        let expired = state.event_at(
+            key_event(10, 0, 0, false),
+            start + Duration::from_secs(15),
+            42,
+        );
         assert_eq!(expired.ended, Some(lease_id));
         assert!(!expired.consume);
         assert!(expired.capture.is_none());
 
         let (mut listener, _, ui, _driver, _directory) = listener_fixture(&json!({}));
-        let idle_lease = listener.begin_capture();
+        let idle_lease = listener.state.lock().unwrap().begin_capture(Instant::now());
         listener
             .state
             .lock()
@@ -1113,15 +1307,15 @@ mod tests {
     #[test]
     fn capture_escape_and_window_close_release_keyboard_immediately() {
         let (mut listener, sink, ui, _driver, _directory) = listener_fixture(&json!({}));
-        let escaping = listener.begin_capture();
+        let escaping = listener.state.lock().unwrap().begin_capture(Instant::now());
         while !ui.events.is_full() {
             sink.request("fixture_bulk", json!({}));
         }
-        let escape = listener
-            .state
-            .lock()
-            .unwrap()
-            .event_at(10, 53, 0, false, Instant::now(), 42);
+        let escape = listener.state.lock().unwrap().event_at(
+            key_event(10, 53, 0, false),
+            Instant::now(),
+            42,
+        );
         assert!(escape.consume);
         assert_eq!(escape.ended, Some(escaping));
         assert!(escape.control.is_none());
@@ -1130,32 +1324,33 @@ mod tests {
                 .state
                 .lock()
                 .unwrap()
-                .event_at(10, 0, 0, false, Instant::now(), 42)
+                .event_at(key_event(10, 0, 0, false), Instant::now(), 42)
                 .consume
         );
 
-        let closing = listener.begin_capture();
+        let closing = listener.state.lock().unwrap().begin_capture(Instant::now());
         assert!(closing > escaping);
         listener.end_capture(Some(escaping));
         assert_eq!(
             listener.state.lock().unwrap().capture.unwrap().lease_id,
             closing
         );
-        let close_chord =
-            listener
-                .state
-                .lock()
-                .unwrap()
-                .event_at(10, 13, 0x100000, false, Instant::now(), 42);
+        let mut close = key_event(10, 13, COMMAND_MASK, false);
+        close.character = Some('w');
+        let close_chord = listener
+            .state
+            .lock()
+            .unwrap()
+            .event_at(close, Instant::now(), 42);
         assert_eq!(close_chord.ended, Some(closing));
         assert!(!close_chord.consume);
 
-        let closing = listener.begin_capture();
+        let closing = listener.state.lock().unwrap().begin_capture(Instant::now());
         listener.end_capture(Some(closing));
         assert!(listener.state.lock().unwrap().capture.is_none());
         assert!(ui.events.is_full());
 
-        listener.begin_capture();
+        listener.state.lock().unwrap().begin_capture(Instant::now());
         listener.handle_app_deactivated();
         assert!(listener.state.lock().unwrap().capture.is_none());
         assert!(
@@ -1172,15 +1367,22 @@ mod tests {
         state.configure(&json!({}));
         let now = Instant::now();
         assert!(matches!(
-            state.event_at(12, 63, 0x800000, false, now, 42).control,
+            state.event_at(key_event(12, 63, 0x800000, false), now, 42).control,
             Some(ControlIntent::HotkeyPressed { admitted_at, edge_ms: 42 }) if admitted_at == now
         ));
         assert!(matches!(
-            state.event_at(0xffff_fffe, 0, 0, false, now, 42).control,
+            state
+                .event_at(key_event(0xffff_fffe, 0, 0, false), now, 42)
+                .control,
             Some(ControlIntent::HotkeyReconcileReleased { .. })
         ));
         assert!(!state.pressed());
-        assert!(state.event_at(12, 63, 0, false, now, 42).control.is_none());
+        assert!(
+            state
+                .event_at(key_event(12, 63, 0, false), now, 42)
+                .control
+                .is_none()
+        );
     }
 
     #[test]
@@ -1198,7 +1400,7 @@ mod tests {
                 .state
                 .lock()
                 .unwrap()
-                .event_at(kind, code, flags, repeat, at, 42)
+                .event_at(key_event(kind, code, flags, repeat), at, 42)
         };
         assert!(matches!(
             event(12, 63, 0x800000, false, now).control,
@@ -1231,13 +1433,15 @@ mod tests {
         ] {
             assert!(
                 state
-                    .event_at(kind, code, flags, repeat, wake, 42)
+                    .event_at(key_event(kind, code, flags, repeat), wake, 42)
                     .control
                     .is_none()
             );
         }
         assert!(matches!(
-            state.event_at(12, 63, 0x800000, false, wake, 42).control,
+            state
+                .event_at(key_event(12, 63, 0x800000, false), wake, 42)
+                .control,
             Some(ControlIntent::HotkeyPressed { .. })
         ));
     }
@@ -1255,7 +1459,7 @@ mod tests {
         let (driver, sink, ui) =
             BackendDriver::start(Options::new(directory.path().into())).unwrap();
         (
-            Hotkeys::new(sink.clone(), config, true),
+            Hotkeys::new(sink.clone(), config, true, false),
             sink,
             ui,
             driver,
@@ -1282,18 +1486,27 @@ mod tests {
         };
         let now = Instant::now();
         assert!(matches!(
-            s.event_at(12, 55, 0x100000, false, now, 42).control,
+            s.event_at(key_event(12, 55, 0x100000, false), now, 42)
+                .control,
             Some(ControlIntent::HotkeyPressed { .. })
         ));
-        assert!(s.event_at(10, 105, 0, false, now, 42).control.is_none());
-        assert!(s.event_at(10, 105, 0, true, now, 42).control.is_none());
         assert!(
-            s.event_at(12, 55, 0x100000, false, now, 42)
+            s.event_at(key_event(10, 105, 0, false), now, 42)
+                .control
+                .is_none()
+        );
+        assert!(
+            s.event_at(key_event(10, 105, 0, true), now, 42)
+                .control
+                .is_none()
+        );
+        assert!(
+            s.event_at(key_event(12, 55, 0x100000, false), now, 42)
                 .control
                 .is_none()
         );
         assert!(matches!(
-            s.event_at(11, 105, 0, false, now, 42).control,
+            s.event_at(key_event(11, 105, 0, false), now, 42).control,
             Some(ControlIntent::HotkeyReleased { .. })
         ));
     }
@@ -1302,19 +1515,26 @@ mod tests {
         let mut s = State::default();
         let now = Instant::now();
         let lease_id = s.begin_capture(now);
-        let output = s.event_at(12, 61, 0x80000, false, now, 42);
+        let output = s.event_at(key_event(12, 61, 0x80000, false), now, 42);
         assert!(output.consume);
         let key = output.capture.unwrap();
         assert_eq!(key.lease_id, lease_id);
         assert_eq!(key.name, "Right Option");
         assert!(
-            s.event_at(12, 61, 0x80000, false, now, 42)
+            s.event_at(key_event(12, 61, 0x80000, false), now, 42)
                 .capture
                 .is_none()
         );
-        assert!(s.event_at(10, 4, 0, true, now, 42).capture.is_none());
+        assert!(
+            s.event_at(key_event(10, 4, 0, true), now, 42)
+                .capture
+                .is_none()
+        );
         assert_eq!(
-            s.event_at(10, 4, 0, false, now, 42).capture.unwrap().code,
+            s.event_at(key_event(10, 4, 0, false), now, 42)
+                .capture
+                .unwrap()
+                .code,
             4
         );
     }
@@ -1333,16 +1553,13 @@ mod tests {
     }
     fn command_tap(state: &mut State, code: u16, release: Instant) -> Option<ControlIntent> {
         let output = state.event_at(
-            12,
-            code,
-            0x100000,
-            false,
+            key_event(12, code, 0x100000, false),
             release - Duration::from_millis(10),
             42,
         );
         assert!(!output.consume);
         assert!(output.control.is_none());
-        let output = state.event_at(12, code, 0, false, release, 42);
+        let output = state.event_at(key_event(12, code, 0, false), release, 42);
         assert!(!output.consume);
         output.control
     }
@@ -1382,19 +1599,29 @@ mod tests {
         let mut state = double_cmd_state(0.3);
         let now = std::time::Instant::now();
         assert!(command_tap(&mut state, 55, now).is_none());
-        state.event_at(12, 55, 0x100000, false, now, 42);
-        state.event_at(10, 9, 0x100000, false, now, 42); // Command+V
-        assert!(state.event_at(12, 55, 0, false, now, 42).control.is_none());
-        assert!(command_tap(&mut state, 55, now).is_none());
-        state.event_at(12, 55, 0x100000, false, now, 42);
-        state.event_at(12, 54, 0x100000, false, now, 42);
+        state.event_at(key_event(12, 55, 0x100000, false), now, 42);
+        state.event_at(key_event(10, 9, 0x100000, false), now, 42); // Command+V
         assert!(
             state
-                .event_at(12, 55, 0x100000, false, now, 42)
+                .event_at(key_event(12, 55, 0, false), now, 42)
                 .control
                 .is_none()
         );
-        assert!(state.event_at(12, 54, 0, false, now, 42).control.is_none());
+        assert!(command_tap(&mut state, 55, now).is_none());
+        state.event_at(key_event(12, 55, 0x100000, false), now, 42);
+        state.event_at(key_event(12, 54, 0x100000, false), now, 42);
+        assert!(
+            state
+                .event_at(key_event(12, 55, 0x100000, false), now, 42)
+                .control
+                .is_none()
+        );
+        assert!(
+            state
+                .event_at(key_event(12, 54, 0, false), now, 42)
+                .control
+                .is_none()
+        );
         assert!(command_tap(&mut state, 54, now).is_none());
     }
     #[test]
@@ -1403,13 +1630,13 @@ mod tests {
         state.configure(&json!({"hotkey":{"active_hotkeys":["double_cmd"],"custom_keys":[{"key_code":55,"is_modifier":true,"flag_mask":0x100000}]}}));
         let now = std::time::Instant::now();
         for _ in 0..2 {
-            let press = state.event_at(12, 55, 0x100000, false, now, 42);
+            let press = state.event_at(key_event(12, 55, 0x100000, false), now, 42);
             assert!(press.consume);
             assert!(matches!(
                 press.control,
                 Some(ControlIntent::HotkeyPressed { .. })
             ));
-            let release = state.event_at(12, 55, 0, false, now, 42);
+            let release = state.event_at(key_event(12, 55, 0, false), now, 42);
             assert!(release.consume);
             assert!(matches!(
                 release.control,
@@ -1435,10 +1662,14 @@ mod tests {
         )
         .unwrap();
         let before = PREFERENCE_OPERATIONS.load(std::sync::atomic::Ordering::SeqCst);
-        let mut listener = Hotkeys::new(sink, &json!({"hotkey":{"active_hotkeys":["fn"]}}), true);
+        let mut listener = Hotkeys::new(
+            sink,
+            &json!({"hotkey":{"active_hotkeys":["fn"]}}),
+            true,
+            false,
+        );
         listener.configure(&json!({"hotkey":{"active_hotkeys":[],"custom_keys":[]}}));
-        let lease_id = listener.begin_capture();
-        listener.end_capture(Some(lease_id));
+        assert!(listener.begin_capture().is_none());
         listener.tick();
         drop(listener);
         assert_eq!(
