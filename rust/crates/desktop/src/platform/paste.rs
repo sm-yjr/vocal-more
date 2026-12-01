@@ -13,7 +13,10 @@ use objc2::{
 use objc2_foundation::{NSArray, NSData, NSString};
 #[cfg(any(test, feature = "ui-test"))]
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::{
+    ptr,
+    time::{Duration, Instant},
+};
 
 pub const OWN_EVENT_TAG: i64 = 0x564d52555354;
 const CLIPBOARD_BUDGET: usize = 16 * 1024 * 1024;
@@ -23,6 +26,10 @@ const SNAPSHOT_TIME_BUDGET: Duration = Duration::from_millis(200);
 const RETRY_DELAY: Duration = Duration::from_millis(50);
 const RETRIES: u8 = 2;
 const TARGET_BUDGET: Duration = Duration::from_millis(40);
+// Pasteboard.h defines kPasteboardClipboard as a CFSTR, not a symbol.
+const GENERAL_PASTEBOARD: &str = "com.apple.pasteboard.clipboard";
+const PASTEBOARD_MODIFIED: u32 = 1 << 0;
+const FLAVOR_PROMISED: u32 = 1 << 9;
 
 pub(crate) type PasteTarget = TargetBinding<ffi::Owned>;
 
@@ -201,7 +208,7 @@ trait Pasteboard {
     fn restore(&mut self, count: isize, snapshot: &BoardItems) -> Result<()>;
 }
 
-struct SystemPasteboard(Retained<AnyObject>);
+struct SystemPasteboard(Retained<AnyObject>, Retained<NSString>);
 impl Pasteboard for SystemPasteboard {
     fn change_count(&self) -> isize {
         unsafe { msg_send![&*self.0, changeCount] }
@@ -209,18 +216,22 @@ impl Pasteboard for SystemPasteboard {
 
     fn snapshot(&self) -> Result<(isize, BoardItems)> {
         let count = self.change_count();
+        let deadline = Instant::now() + SNAPSHOT_TIME_BUDGET;
+        let native = open_native_clipboard(&self.1)?;
         let items: Option<Retained<NSArray<AnyObject>>> =
             unsafe { msg_send![&*self.0, pasteboardItems] };
-        let snapshot = if let Some(items) = items {
-            snapshot_items(items.iter(), Instant::now)?
-        } else {
-            let types: Option<Retained<NSArray<NSString>>> = unsafe { msg_send![&*self.0, types] };
-            ensure!(
-                types.is_none_or(|types| types.count() == 0),
-                "Could not read clipboard items"
-            );
-            Vec::new()
-        };
+        let snapshot = read_after_preflight(
+            items,
+            |items| {
+                preflight_native_clipboard(&native, items, deadline)?;
+                ensure!(
+                    count == self.change_count(),
+                    "Clipboard changed while it was being checked"
+                );
+                Ok(())
+            },
+            |items| snapshot_items(items.iter(), deadline, Instant::now),
+        )?;
         ensure!(
             count == self.change_count(),
             "Clipboard changed while it was being read"
@@ -237,8 +248,9 @@ impl Pasteboard for SystemPasteboard {
                 unsafe { msg_send![&*self.0, stringForType: &*ns("public.utf8-plain-text")] };
             text.is_some_and(|text| text == ns(expected))
         } else {
-            let types: Option<Retained<NSArray<NSString>>> = unsafe { msg_send![&*self.0, types] };
-            types.is_none_or(|types| types.count() == 0)
+            let items: Option<Retained<NSArray<AnyObject>>> =
+                unsafe { msg_send![&*self.0, pasteboardItems] };
+            items.is_some_and(|items| items.count() == 0)
         };
         same && self.change_count() == count
     }
@@ -273,11 +285,119 @@ impl Pasteboard for SystemPasteboard {
     }
 }
 
+fn read_after_preflight<T, R>(
+    items: Option<T>,
+    check: impl FnOnce(&T) -> Result<()>,
+    read: impl FnOnce(T) -> Result<R>,
+) -> Result<R> {
+    let items = items.context("Could not enumerate clipboard items")?;
+    check(&items)?;
+    read(items)
+}
+
+fn open_native_clipboard(name: &NSString) -> Result<ffi::Owned> {
+    let mut out = ptr::null();
+    let status = unsafe { ffi::PasteboardCreate((name as *const NSString).cast(), &mut out) };
+    let board = unsafe { ffi::Owned::from_create(out) };
+    ensure!(status == 0, "Could not inspect native clipboard flavors");
+    let board = board.context("Could not open the native clipboard")?;
+    unsafe { ffi::PasteboardSynchronize(board.as_ptr()) };
+    Ok(board)
+}
+
+fn preflight_native_clipboard(
+    board: &ffi::Owned,
+    items: &NSArray<AnyObject>,
+    deadline: Instant,
+) -> Result<()> {
+    let board = board.as_ptr();
+    let mut count = 0;
+    let status = unsafe { ffi::PasteboardGetItemCount(board, &mut count) };
+    ensure!(
+        status == 0 && count as usize == items.count(),
+        "Could not verify clipboard items"
+    );
+
+    for (index, item) in items.iter().enumerate() {
+        let mut id = ptr::null_mut();
+        let index = isize::try_from(index + 1)?;
+        let status = unsafe { ffi::PasteboardGetItemIdentifier(board, index, &mut id) };
+        ensure!(status == 0, "Could not verify a clipboard item identifier");
+
+        let mut out = ptr::null();
+        let status = unsafe { ffi::PasteboardCopyItemFlavors(board, id, &mut out) };
+        let flavors = unsafe { ffi::Owned::from_create(out) };
+        ensure!(status == 0, "Could not enumerate native clipboard flavors");
+        let flavors = flavors.context("Could not read native clipboard flavor metadata")?;
+        let flavors = flavors.as_ptr();
+        let flavor_count = unsafe { ffi::CFArrayGetCount(flavors) };
+        ensure!(
+            flavor_count > 0,
+            "Could not verify clipboard flavor metadata"
+        );
+
+        // Check every advertised flavor, including any absent from Cocoa's
+        // list, before reading bytes from any item.
+        for slot in 0..flavor_count {
+            let flavor = unsafe { ffi::CFArrayGetValueAtIndex(flavors, slot) };
+            verify_eager_flavor(native_flavor_flags(board, id, flavor, deadline))?;
+        }
+        let types: Option<Retained<NSArray<NSString>>> = unsafe { msg_send![&*item, types] };
+        let types = types.context("Could not enumerate Cocoa clipboard types")?;
+        for ty in &*types {
+            verify_eager_flavor(native_flavor_flags(
+                board,
+                id,
+                Retained::as_ptr(&ty).cast(),
+                deadline,
+            ))?;
+        }
+    }
+
+    ensure!(
+        unsafe { ffi::PasteboardSynchronize(board) } & PASTEBOARD_MODIFIED == 0,
+        "Clipboard changed while its flavors were being checked"
+    );
+    Ok(())
+}
+
+fn native_flavor_flags(
+    board: ffi::Ref,
+    id: ffi::MutRef,
+    flavor: ffi::Ref,
+    deadline: Instant,
+) -> Result<u32> {
+    ensure!(
+        Instant::now() < deadline,
+        "Clipboard flavor preflight timed out"
+    );
+    let name = ffi::cf_string(flavor).context("Missing native clipboard flavor")?;
+    ensure!(
+        !is_file_promise(&name),
+        "The clipboard contains a file promise"
+    );
+    let mut flags = 0;
+    let status = unsafe { ffi::PasteboardGetItemFlavorFlags(board, id, flavor, &mut flags) };
+    ensure!(
+        status == 0,
+        "Could not verify native clipboard flavor flags"
+    );
+    Ok(flags)
+}
+
+fn verify_eager_flavor(flags: Result<u32>) -> Result<()> {
+    ensure!(
+        flags? & FLAVOR_PROMISED == 0,
+        "The clipboard contains a promised representation"
+    );
+    Ok(())
+}
+
 fn snapshot_items(
     items: impl IntoIterator<Item = Retained<AnyObject>>,
+    deadline: Instant,
     now: impl Fn() -> Instant,
 ) -> Result<BoardItems> {
-    let deadline = now() + SNAPSHOT_TIME_BUDGET;
     let mut snapshot = Vec::new();
     let mut budget = CLIPBOARD_BUDGET;
     for item in items {
@@ -406,17 +526,24 @@ impl Clipboard {
 
     #[cfg(feature = "ui-test")]
     pub(super) fn set_fixture_recipient(&mut self, on_read: impl Fn(String) + 'static) {
-        self.fixture_board =
-            Some(unsafe { msg_send![class(c"NSPasteboard"), pasteboardWithUniqueName] });
+        let board: Retained<AnyObject> =
+            unsafe { msg_send![class(c"NSPasteboard"), pasteboardWithUniqueName] };
+        write_text(&board, "Vocal More fixture clipboard", None)
+            .expect("initialize fixture clipboard");
+        self.fixture_board = Some(board);
         self.fixture_read = Some(Rc::new(on_read));
     }
 
     fn delivery_board(&self) -> Result<SystemPasteboard> {
         #[cfg(feature = "ui-test")]
         if let Some(board) = &self.fixture_board {
-            return Ok(SystemPasteboard(board.clone()));
+            let name: Option<Retained<NSString>> = unsafe { msg_send![&**board, name] };
+            return Ok(SystemPasteboard(
+                board.clone(),
+                name.context("Missing clipboard name")?,
+            ));
         }
-        pasteboard().map(SystemPasteboard)
+        Ok(SystemPasteboard(pasteboard()?, ns(GENERAL_PASTEBOARD)))
     }
 
     pub fn next_tick_delay(&self) -> Option<Duration> {
@@ -762,7 +889,11 @@ mod tests {
             let now = Instant::now();
             Ok((
                 self.count,
-                snapshot_items(self.contents.iter().cloned(), || now)?,
+                snapshot_items(
+                    self.contents.iter().cloned(),
+                    now + SNAPSHOT_TIME_BUDGET,
+                    || now,
+                )?,
             ))
         }
         fn owns(&self, count: isize, expected: Option<&str>) -> bool {
@@ -811,6 +942,42 @@ mod tests {
             .iter()
             .map(|(ty, data)| (ns(ty), NSData::with_bytes(data)))
             .collect()
+    }
+
+    #[test]
+    fn failed_clipboard_enumeration_cannot_become_an_empty_backup() {
+        let missing: Result<BoardItems> = read_after_preflight(
+            None::<usize>,
+            |_| panic!("clipboard enumeration failed"),
+            |_| panic!("read must not produce a backup"),
+        );
+        assert!(missing.is_err());
+        let empty = read_after_preflight(
+            Some(0),
+            |count| {
+                assert_eq!(*count, 0);
+                Ok(())
+            },
+            Ok,
+        );
+        assert_eq!(empty.unwrap(), 0);
+    }
+
+    #[test]
+    fn promised_flavor_in_any_item_aborts_before_the_first_data_read() {
+        for flags in [
+            vec![Ok(0), Ok(FLAVOR_PROMISED | 8)],
+            vec![Ok(0), Err(anyhow::anyhow!("flavor status unavailable"))],
+        ] {
+            let backup = read_after_preflight(
+                Some([["public.png"], ["com.example.lazy-image"]]),
+                |_| flags.into_iter().try_for_each(verify_eager_flavor),
+                |_| -> Result<BoardItems> {
+                    panic!("dataForType called before all flags were verified")
+                },
+            );
+            assert!(backup.is_err());
+        }
     }
 
     #[test]

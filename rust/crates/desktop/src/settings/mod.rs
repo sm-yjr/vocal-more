@@ -170,6 +170,22 @@ pub fn open(
     .map_err(|error| anyhow::anyhow!(error.to_string()))
 }
 
+fn history_text(record: &Value) -> Option<&str> {
+    ["final_text", "transcript"]
+        .into_iter()
+        .filter_map(|key| record[key].as_str())
+        .find(|text| !text.is_empty())
+}
+
+fn history_copy_payload(snapshot: &Value, id: &Value) -> Option<Value> {
+    let id = id.as_str()?;
+    let row = snapshot["recordings"]
+        .as_array()?
+        .iter()
+        .find(|row| row["id"] == id)?;
+    Some(json!({"id": id, "text": history_text(row)?}))
+}
+
 impl Settings {
     fn new(
         mut snapshot: Value,
@@ -1207,6 +1223,13 @@ impl Settings {
             "openMicrophoneSettings" => self
                 .commands
                 .request_checked("open_microphone_settings", json!({})),
+            "copyTranscript" => {
+                let Some(payload) = history_copy_payload(&self.snapshot, &params["id"]) else {
+                    return 0;
+                };
+                self.commands
+                    .request_checked("platform_copy_history", payload)
+            }
             "checkForUpdates" => self
                 .commands
                 .request_checked("platform_check_updates", json!({})),
@@ -2031,7 +2054,13 @@ impl Settings {
                     }),
                 );
                 if method == "retry_completed" {
-                    changed |= replace_value(&mut recording["transcript"], &params["transcript"]);
+                    let transcript_changed =
+                        replace_value(&mut recording["transcript"], &params["transcript"]);
+                    changed |= transcript_changed;
+                    if params.get("final_text").is_some() || transcript_changed {
+                        changed |=
+                            replace_value(&mut recording["final_text"], &params["final_text"]);
+                    }
                     changed |= replace_value(&mut recording["error"], &Value::Null);
                 } else if method == "retry_failed" {
                     changed |= replace_value(&mut recording["error"], &params["error"]);
@@ -2369,8 +2398,36 @@ fn merge_config_patch(target: &mut Value, patch: &Value) {
 
 #[cfg(all(test, feature = "ui-test"))]
 mod tests {
+    #[test]
+    fn history_display_and_copy_share_the_recovered_wording() {
+        let snapshot = json!({"recordings":[
+            {"id":"recovered","final_text":"Polished wording", "transcript":"raw"},
+            {"id":"legacy","transcript":"legacy words"},
+            {"id":"empty-final","final_text":"", "transcript":"legacy fallback"},
+            {"id":"final-only","final_text":"Recovered after restart"},
+            {"id":"blank"}
+        ]});
+        for (index, (id, expected)) in [
+            ("recovered", "Polished wording"),
+            ("legacy", "legacy words"),
+            ("empty-final", "legacy fallback"),
+            ("final-only", "Recovered after restart"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(history_text(&snapshot["recordings"][index]), Some(expected));
+            assert_eq!(
+                history_copy_payload(&snapshot, &json!(id)),
+                Some(json!({"id": id, "text": expected}))
+            );
+        }
+        assert_eq!(history_copy_payload(&snapshot, &json!("blank")), None);
+        assert_eq!(history_copy_payload(&snapshot, &json!("missing")), None);
+    }
+
     use super::{
-        Control, InputEvent, MicState, calibration,
+        Control, InputEvent, MicState, calibration, history_copy_payload, history_text,
         schema::{get, put},
     };
     use crate::{

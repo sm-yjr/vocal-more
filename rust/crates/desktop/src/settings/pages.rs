@@ -219,6 +219,7 @@ fn history_matches(record: &Value, query: &str) -> bool {
     }
     query.is_empty()
         || [
+            "final_text",
             "transcript",
             "raw_text",
             "error",
@@ -1168,7 +1169,7 @@ impl Settings {
                     .unwrap_or_default();
                 let status = record["status"].as_str().unwrap_or("pending");
                 let (_, status_tone) = localized_status(status, self.english());
-                let transcript = record["transcript"].as_str().unwrap_or_default();
+                let transcript = super::history_text(record).unwrap_or_default();
                 let error = record["error"].as_str().unwrap_or_default();
                 let preview = if !transcript.is_empty() {
                     transcript.chars().take(120).collect::<String>()
@@ -1483,7 +1484,7 @@ impl Settings {
 
             // Recording actions
             let retrying = status == "retrying";
-            let no_text = record["transcript"].as_str().unwrap_or_default().is_empty();
+            let no_text = super::history_text(record).is_none();
             let play_id = id.clone();
             let retry_id = id.clone();
             let copy_id = id.clone();
@@ -1615,10 +1616,7 @@ impl Settings {
             );
 
             // Prominent transcript or error body
-            if let Some(transcript) = record["transcript"]
-                .as_str()
-                .filter(|text| !text.is_empty())
-            {
+            if let Some(transcript) = super::history_text(record) {
                 item = item.child(gpui_kit::base::SelectableText::new(
                     ("transcript", index),
                     transcript.to_owned(),

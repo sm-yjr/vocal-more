@@ -190,6 +190,7 @@ impl TestWindow {
                 let allocated: Allocated<AnyObject> = msg_send![class(c"NSTextView"), alloc];
                 let field: Retained<AnyObject> = msg_send![allocated,initWithFrame:NSRect::new(NSPoint::new(12.,y),NSSize::new(496.,112.))];
                 let _: () = msg_send![&*field,setEditable:true];
+                let _: () = msg_send![&*field,setAccessibilitySubrole:&*ns("AXStandardText")];
                 let _: () = msg_send![&*view,addSubview:&*field];
                 field
             };

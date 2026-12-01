@@ -762,8 +762,8 @@ impl Platform {
             )?,
             "stop_mic_test_playback" => self.stop_preview(),
             "recording_deleted" => self.stop_playback(data["id"].as_str()),
-            "copy_transcript" => {
-                self.copy_text(data["text"].as_str().unwrap_or_default())?;
+            "copy_transcript" | "platform_copy_history" => {
+                self.copy_text(data["text"].as_str().context("Missing transcript text")?)?;
                 self.commands.request(
                     "platform_event",
                     json!({"method":"copiedFeedback","params":{"id":data["id"]}}),

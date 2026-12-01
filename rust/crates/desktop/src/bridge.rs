@@ -1601,11 +1601,8 @@ fn run_driver(
         }
         // Also reached when close wakes a pending commands.recv(). Draining
         // only at the top of the loop would lose the handoff on that path.
-        // Revoke active audio/provider work before potentially many durable
-        // writes. A full 1088-write drain can take seconds on a synced disk.
-        if app.call("cancel", json!({})).await.is_err() {
-            failures.cleanup_failed = true;
-        }
+        // The local quit gate already revoked paste. Let Application::close
+        // persist queued completions before it cancels unfinished work.
         background.transient.abort_all();
         while let Some(result) = background.durable.join_next().await {
             match result {
@@ -1615,21 +1612,12 @@ fn run_driver(
             }
         }
         let requests = sink.shared.shutdown_requests.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-        for mut request in std::iter::from_fn(|| commands.try_recv().ok()).chain(requests) {
-            request.canonicalize();
-            if durable_request(&request) && app.call(&request.method, request.params).await.is_err() {
-                failures.record_durable_failure();
-            }
-        }
-        if let Err(error) = app.close().await {
-            if let Some(close) = error.downcast_ref::<CloseFailure>() {
-                failures.durability_uncertain_writes = close.durability_uncertain_writes;
-                // Config RPC failures were already delivered or counted above.
-                failures.cleanup_failed |= !close.configuration_only();
-            } else {
-                failures.cleanup_failed = true;
-            }
-        }
+        close_backend(
+            std::iter::from_fn(|| commands.try_recv().ok()).chain(requests),
+            failures,
+            async |method, params| app.call(method, params).await,
+            app.close(),
+        ).await;
         fatal.map_or(Ok(()), Err)
     });
     runtime
@@ -1638,6 +1626,29 @@ fn run_driver(
         .expect("driver runtime")
         .shutdown_timeout(std::time::Duration::from_secs(1));
     result
+}
+
+async fn close_backend(
+    requests: impl IntoIterator<Item = Request>,
+    failures: &mut ShutdownFailures,
+    mut call: impl AsyncFnMut(&str, Value) -> Result<Value>,
+    close: impl Future<Output = Result<()>>,
+) {
+    for mut request in requests {
+        request.canonicalize();
+        if durable_request(&request) && call(&request.method, request.params).await.is_err() {
+            failures.record_durable_failure();
+        }
+    }
+    if let Err(error) = close.await {
+        if let Some(close) = error.downcast_ref::<CloseFailure>() {
+            failures.durability_uncertain_writes = close.durability_uncertain_writes;
+            // Config RPC failures were already delivered or counted above.
+            failures.cleanup_failed |= !close.configuration_only();
+        } else {
+            failures.cleanup_failed = true;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1949,6 +1960,45 @@ mod tests {
         assert_eq!(fallback[0].1.id, release);
         assert!(fallback[0].1.permit.is_some());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn quit_handoff_drains_durable_edits_then_closes_without_a_cancel_rpc() {
+        let make_request = |id, method: &str, params| Request {
+            id,
+            method: method.into(),
+            params,
+            admitted_at: Instant::now(),
+            forwarded_at: Instant::now(),
+            epoch: 0,
+            permit: None,
+            #[cfg(feature = "perf-test")]
+            driver_timing: None,
+        };
+        let operations = std::cell::RefCell::new(Vec::new());
+        let mut failures = ShutdownFailures::default();
+        close_backend(
+            [
+                make_request(1, "set_config", json!({"key":"ui.language","value":"en"})),
+                make_request(2, "cancel", json!({})),
+                make_request(3, "platform_apply_audio_preset", json!({"preset":"quiet"})),
+            ],
+            &mut failures,
+            async |method: &str, _| {
+                operations.borrow_mut().push(method.to_owned());
+                Ok(Value::Null)
+            },
+            async {
+                operations.borrow_mut().push("close".into());
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(
+            operations.into_inner(),
+            ["set_config", "set_config_batch", "close"]
+        );
+        assert_eq!(failures, ShutdownFailures::default());
     }
 
     #[tokio::test]

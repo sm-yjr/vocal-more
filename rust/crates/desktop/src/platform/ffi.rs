@@ -139,6 +139,17 @@ unsafe extern "C" {
 pub type TapCallback = unsafe extern "C" fn(MutRef, u32, MutRef, MutRef) -> MutRef;
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
+    pub fn PasteboardCreate(name: Ref, out: *mut Ref) -> i32;
+    pub fn PasteboardSynchronize(pasteboard: Ref) -> u32;
+    pub fn PasteboardGetItemCount(pasteboard: Ref, count: *mut std::ffi::c_ulong) -> i32;
+    pub fn PasteboardGetItemIdentifier(pasteboard: Ref, index: isize, id: *mut MutRef) -> i32;
+    pub fn PasteboardCopyItemFlavors(pasteboard: Ref, id: MutRef, flavors: *mut Ref) -> i32;
+    pub fn PasteboardGetItemFlavorFlags(
+        pasteboard: Ref,
+        id: MutRef,
+        flavor: Ref,
+        flags: *mut u32,
+    ) -> i32;
     pub fn AXIsProcessTrusted() -> bool;
     pub fn AXIsProcessTrustedWithOptions(options: Ref) -> bool;
     pub fn AXUIElementCreateSystemWide() -> Ref;

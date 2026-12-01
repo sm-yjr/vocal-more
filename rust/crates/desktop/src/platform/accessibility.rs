@@ -43,10 +43,23 @@ const AX_VALUE_ERROR: u32 = 5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotError {
     Null,
-    Failed,
+    Unsupported,
+    NoValue,
+    Ax(i32),
+    Invalid,
 }
 
-type Attribute = Result<Option<ffi::Owned>, SlotError>;
+impl SlotError {
+    fn from_ax(error: i32) -> Self {
+        match error {
+            AX_ERROR_ATTRIBUTE_UNSUPPORTED => Self::Unsupported,
+            AX_ERROR_NO_VALUE => Self::NoValue,
+            _ => Self::Ax(error),
+        }
+    }
+}
+
+type Attribute = Result<ffi::Owned, SlotError>;
 
 fn batch<const N: usize>(
     element: ffi::Ref,
@@ -87,7 +100,7 @@ fn decode_batch<const N: usize>(values: ffi::Ref) -> Result<[Attribute; N], ()> 
     Ok(std::array::from_fn(|index| unsafe {
         let value = ffi::CFArrayGetValueAtIndex(values, index as isize);
         if value.is_null() {
-            return Err(SlotError::Failed);
+            return Err(SlotError::Invalid);
         }
         let kind = ffi::CFGetTypeID(value);
         if kind == ffi::CFNullGetTypeID() {
@@ -98,22 +111,16 @@ fn decode_batch<const N: usize>(values: ffi::Ref) -> Result<[Attribute; N], ()> 
         if kind == ffi::AXValueGetTypeID() && ffi::AXValueGetType(value) == AX_VALUE_ERROR {
             let mut error = 0_i32;
             if !ffi::AXValueGetValue(value, AX_VALUE_ERROR, (&mut error as *mut i32).cast()) {
-                return Err(SlotError::Failed);
+                return Err(SlotError::Invalid);
             }
-            return match error {
-                AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_NO_VALUE => Ok(None),
-                _ => Err(SlotError::Failed),
-            };
+            return Err(SlotError::from_ax(error));
         }
-        Ok(ffi::Owned::retain(value))
+        ffi::Owned::retain(value).ok_or(SlotError::Invalid)
     }))
 }
 
-fn string_slot(value: Attribute) -> Result<Option<String>, ()> {
-    value
-        .map_err(|_| ())?
-        .map(|value| ffi::cf_string(value.as_ptr()).ok_or(()))
-        .transpose()
+fn string_slot(value: Attribute) -> Result<String, SlotError> {
+    ffi::cf_string(value?.as_ptr()).ok_or(SlotError::Invalid)
 }
 
 fn range_slot(value: Attribute) -> Result<Option<ffi::Range>, ()> {
@@ -154,9 +161,9 @@ fn length_slot(value: Attribute) -> Result<Option<isize>, ()> {
 
 fn optional_metadata(value: Attribute) -> Result<Option<ffi::Owned>, ()> {
     match value {
-        Ok(value) => Ok(value),
-        Err(SlotError::Null) => Ok(None),
-        Err(SlotError::Failed) => Err(()),
+        Ok(value) => Ok(Some(value)),
+        Err(SlotError::Null | SlotError::Unsupported | SlotError::NoValue) => Ok(None),
+        Err(_) => Err(()),
     }
 }
 
@@ -171,12 +178,8 @@ fn check_timeout(deadline: Instant, set: impl FnOnce(f32) -> i32) -> Result<(), 
     (set(seconds) == 0).then_some(()).ok_or(())
 }
 
-fn attribute_checked(
-    element: ffi::Ref,
-    name: &str,
-    deadline: Instant,
-) -> Result<Option<ffi::Owned>, ()> {
-    set_timeout(element, deadline)?;
+fn attribute_slot(element: ffi::Ref, name: &str, deadline: Instant) -> Attribute {
+    set_timeout(element, deadline).map_err(|()| SlotError::Invalid)?;
     let mut out = ptr::null();
     let error = unsafe {
         ffi::AXUIElementCopyAttributeValue(
@@ -187,17 +190,25 @@ fn attribute_checked(
     };
     let value = unsafe { ffi::Owned::from_create(out) };
     if Instant::now() >= deadline {
-        return Err(());
+        return Err(SlotError::Invalid);
     }
-    if error == 0 {
-        Ok(value)
-    } else if matches!(
-        error,
-        AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_NO_VALUE | AX_ERROR_NOT_IMPLEMENTED
-    ) {
-        Ok(None)
-    } else {
-        Err(())
+    if error != 0 {
+        return Err(SlotError::from_ax(error));
+    }
+    value.ok_or(SlotError::Null)
+}
+
+fn attribute_checked(
+    element: ffi::Ref,
+    name: &str,
+    deadline: Instant,
+) -> Result<Option<ffi::Owned>, ()> {
+    match attribute_slot(element, name, deadline) {
+        Ok(value) => Ok(Some(value)),
+        Err(
+            SlotError::Unsupported | SlotError::NoValue | SlotError::Ax(AX_ERROR_NOT_IMPLEMENTED),
+        ) => Ok(None),
+        Err(_) => Err(()),
     }
 }
 fn attribute(element: ffi::Ref, name: &str, deadline: Instant) -> Option<ffi::Owned> {
@@ -221,46 +232,53 @@ fn is_attribute_settable(element: ffi::Ref, name: &str, deadline: Instant) -> Re
     }
     match error {
         0 => Ok(settable),
-        AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_NO_VALUE => Ok(false),
+        AX_ERROR_ATTRIBUTE_UNSUPPORTED => Ok(false),
         _ => Err(()),
     }
 }
-fn is_secure_field(
-    role: &Result<Option<String>, ()>,
-    subrole: &Result<Option<String>, ()>,
-) -> bool {
-    let Ok(Some(role)) = role else {
-        return true;
-    };
-    let Ok(subrole) = subrole else {
-        return true;
-    };
-    if subrole.is_none()
-        && matches!(
-            role.as_str(),
-            "AXTextField" | "AXSearchField" | "AXComboBox"
-        )
-    {
-        return true;
-    }
-    let marker = format!("{} {}", role, subrole.as_deref().unwrap_or("")).to_lowercase();
+fn is_secure_marker(value: &str) -> bool {
+    let marker = value.to_ascii_lowercase();
     marker.contains("secure") || marker.contains("password")
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldAccess {
+    Blocked,
+    Text,
+    NonText,
+}
+
+impl FieldAccess {
+    fn read_text<T>(self, read: impl FnOnce() -> T) -> Option<T> {
+        (self == Self::Text).then(read)
+    }
+
+    fn bind<E>(self, foreground: Foreground, element_ref: E) -> TargetBinding<E> {
+        match self {
+            Self::Blocked => TargetBinding::Blocked(
+                "The focused control is secure or its subrole could not be verified",
+            ),
+            Self::Text => TargetBinding::AxTextElement {
+                foreground,
+                element_ref,
+            },
+            Self::NonText => TargetBinding::PidAndWindow(foreground),
+        }
+    }
+}
+
 struct Field {
     role: String,
-    subrole: String,
+    subrole: Result<String, SlotError>,
     identifier: String,
-    secure: bool,
 }
+
 impl Field {
     fn classify(element: ffi::Ref, deadline: Instant) -> Self {
         Self::from_batch(
             |names| batch(element, names, deadline),
-            || {
-                // Some apps return CFNull for an unsupported subrole. Obtain
-                // an explicit single-attribute result before allowing text.
-                attribute_checked(element, "AXSubrole", deadline).map_err(|()| SlotError::Failed)
-            },
+            // A batch placeholder can omit the actual per-attribute error.
+            || attribute_slot(element, "AXSubrole", deadline),
         )
     }
 
@@ -269,30 +287,62 @@ impl Field {
         read_subrole: impl FnOnce() -> Attribute,
     ) -> Self {
         let [role, subrole, identifier] = read(["AXRole", "AXSubrole", "AXIdentifier"])
-            .unwrap_or_else(|()| std::array::from_fn(|_| Err(SlotError::Failed)));
-        let role = string_slot(role);
-        let subrole = string_slot(match subrole {
-            Err(SlotError::Null) => read_subrole(),
-            other => other,
-        });
-        let secure = is_secure_field(&role, &subrole);
+            .unwrap_or_else(|()| std::array::from_fn(|_| Err(SlotError::Invalid)));
+        let subrole = if matches!(subrole, Err(SlotError::Null)) {
+            read_subrole()
+        } else {
+            subrole
+        };
         Self {
-            role: role.ok().flatten().unwrap_or_default(),
-            subrole: subrole.ok().flatten().unwrap_or_default(),
-            identifier: string_slot(identifier).ok().flatten().unwrap_or_default(),
-            secure,
+            role: string_slot(role).unwrap_or_default(),
+            subrole: string_slot(subrole),
+            identifier: string_slot(identifier).unwrap_or_default(),
         }
     }
 
-    fn is_text_field(&self) -> bool {
-        matches!(
-            self.role.as_str(),
-            "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXWebArea"
-        )
+    fn access(&self, web_is_editable: impl FnOnce() -> Result<bool, ()>) -> FieldAccess {
+        if self.role.trim().is_empty()
+            || is_secure_marker(&self.role)
+            || self
+                .subrole
+                .as_ref()
+                .is_ok_and(|value| is_secure_marker(value))
+            || matches!(
+                self.subrole,
+                Err(SlotError::Null | SlotError::Ax(_) | SlotError::Invalid)
+            )
+        {
+            return FieldAccess::Blocked;
+        }
+        let text = match self.role.as_str() {
+            "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" => true,
+            "AXWebArea" => match web_is_editable() {
+                Ok(editable) => editable,
+                Err(()) => return FieldAccess::Blocked,
+            },
+            _ => false,
+        };
+        if !text {
+            FieldAccess::NonText
+        } else if self
+            .subrole
+            .as_ref()
+            .is_ok_and(|value| !value.trim().is_empty())
+        {
+            FieldAccess::Text
+        } else {
+            FieldAccess::Blocked
+        }
     }
 
-    fn read_text<T>(&self, read: impl FnOnce() -> T) -> Option<T> {
-        (!self.secure && self.is_text_field()).then(read)
+    fn access_on(&self, element: ffi::Ref, deadline: Instant) -> FieldAccess {
+        self.access(|| {
+            if is_attribute_settable(element, "AXValue", deadline)? {
+                Ok(true)
+            } else {
+                is_attribute_settable(element, "AXSelectedText", deadline)
+            }
+        })
     }
 }
 
@@ -317,33 +367,9 @@ pub(super) fn classify_target(
     if unsafe { ffi::AXUIElementGetPid(element.as_ptr(), &mut pid) } != 0 || pid != foreground.pid {
         return TargetBinding::Blocked("Paste target changed");
     }
-    let field = Field::classify(element.as_ptr(), deadline);
-    if field.secure {
-        return TargetBinding::Blocked(
-            "The focused control is secure or its subrole could not be verified",
-        );
-    }
-    // Web areas include canvas/terminal surfaces that implement their own
-    // keyboard handling. Only treat them as text elements when editable.
-    let editable = if field.role == "AXWebArea" {
-        is_attribute_settable(element.as_ptr(), "AXValue", deadline).and_then(|value| {
-            if value {
-                Ok(true)
-            } else {
-                is_attribute_settable(element.as_ptr(), "AXSelectedText", deadline)
-            }
-        })
-    } else {
-        Ok(field.is_text_field())
-    };
-    match editable {
-        Ok(true) => TargetBinding::AxTextElement {
-            foreground,
-            element_ref: element,
-        },
-        Ok(false) => TargetBinding::PidAndWindow(foreground),
-        Err(()) => TargetBinding::Blocked(UNREADABLE),
-    }
+    Field::classify(element.as_ptr(), deadline)
+        .access_on(element.as_ptr(), deadline)
+        .bind(foreground, element)
 }
 
 fn full_value(
@@ -380,7 +406,8 @@ fn snapshot(element: ffi::Owned, expected: Option<&Value>, deadline: Instant) ->
         return None;
     }
     let field = Field::classify(element.as_ptr(), deadline);
-    if !field.is_text_field() {
+    let access = field.access_on(element.as_ptr(), deadline);
+    if access == FieldAccess::NonText {
         return None;
     }
     let target_id = format!("{pid}:{}:{}", field.identifier, unsafe {
@@ -389,17 +416,11 @@ fn snapshot(element: ffi::Owned, expected: Option<&Value>, deadline: Instant) ->
     if expected.is_some_and(|v| v["target_id"] != target_id || v["pid"] != pid) {
         return None;
     }
-    let (value, range) = if field.secure {
+    let (value, range) = if access == FieldAccess::Blocked {
         (String::new(), None)
     } else {
-        field.read_text(|| {
+        access.read_text(|| {
             let element = element.as_ptr();
-            if field.role == "AXWebArea"
-                && !is_attribute_settable(element, "AXValue", deadline).ok()?
-                && !is_attribute_settable(element, "AXSelectedText", deadline).ok()?
-            {
-                return None;
-            }
             // Edit learning needs the full before/after value for its diff.
             let [length, range] = batch(
                 element,
@@ -444,8 +465,8 @@ fn snapshot(element: ffi::Owned, expected: Option<&Value>, deadline: Instant) ->
     }
     Some(Snapshot {
         element,
-        value: json!({"target_id":target_id,"pid":pid,"value":value,"role":field.role,"subrole":field.subrole,
-        "app_bundle_id":bundle,"app_name":name,"is_secure":field.secure,
+        value: json!({"target_id":target_id,"pid":pid,"value":value,"role":field.role,"subrole":field.subrole.unwrap_or_default(),
+        "app_bundle_id":bundle,"app_name":name,"is_secure":access == FieldAccess::Blocked,
         "selection_start":range.map(|v|v.0),"selection_length":range.map(|v|v.1)}),
     })
 }
@@ -517,10 +538,10 @@ fn cursor_context_snapshot(deadline: Instant) -> Value {
         })
         .unwrap_or_default()
     };
-    let field = focused_el
-        .as_ref()
-        .map(|el| Field::classify(el.as_ptr(), deadline));
-    if field.as_ref().is_some_and(|field| field.secure) {
+    let access = focused_el.as_ref().map_or(FieldAccess::NonText, |el| {
+        Field::classify(el.as_ptr(), deadline).access_on(el.as_ptr(), deadline)
+    });
+    if access == FieldAccess::Blocked {
         return json!({
             "is_secure": true,
             "app_bundle_id": bundle,
@@ -530,8 +551,7 @@ fn cursor_context_snapshot(deadline: Instant) -> Value {
 
     let text = focused_el
         .as_ref()
-        .zip(field.as_ref())
-        .and_then(|(element, field)| field.read_text(|| cursor_text(element.as_ptr(), deadline)))
+        .and_then(|element| access.read_text(|| cursor_text(element.as_ptr(), deadline)))
         .unwrap_or_default();
     let window_title = focused_app
         .as_ref()
@@ -1034,15 +1054,23 @@ mod tests {
         .unwrap()
     }
 
+    fn text_slot(text: &str) -> Attribute {
+        let text = ns(text);
+        unsafe { ffi::Owned::retain(objc2::rc::Retained::as_ptr(&text).cast()) }
+            .ok_or(SlotError::Invalid)
+    }
+
     #[test]
-    fn batch_decodes_text_unsupported_ipc_error_and_cf_null_separately() {
-        let role = ns("AXTextArea");
+    fn batch_distinguishes_empty_success_unsupported_no_value_ipc_error_and_placeholder() {
+        let empty = ns("");
         let unsupported = ax_error(AX_ERROR_ATTRIBUTE_UNSUPPORTED);
+        let no_value = ax_error(AX_ERROR_NO_VALUE);
         let cannot_complete = ax_error(-25204);
         let null: objc2::rc::Retained<AnyObject> = unsafe { msg_send![class(c"NSNull"), null] };
         let slots = [
-            objc2::rc::Retained::as_ptr(&role).cast(),
+            objc2::rc::Retained::as_ptr(&empty).cast(),
             unsupported.as_ptr(),
+            no_value.as_ptr(),
             cannot_complete.as_ptr(),
             objc2::rc::Retained::as_ptr(&null).cast(),
         ];
@@ -1050,46 +1078,102 @@ mod tests {
             ffi::Owned::from_create(ffi::CFArrayCreate(
                 ptr::null(),
                 slots.as_ptr(),
-                4,
+                slots.len() as isize,
                 ptr::null(),
             ))
         }
         .unwrap();
-        let [role, unsupported, failed, null] = decode_batch(values.as_ptr()).unwrap();
-        assert_eq!(string_slot(role), Ok(Some("AXTextArea".into())));
-        assert_eq!(string_slot(unsupported), Ok(None));
-        assert!(matches!(failed, Err(SlotError::Failed)));
+        let [empty, unsupported, no_value, failed, null] = decode_batch(values.as_ptr()).unwrap();
+        assert_eq!(string_slot(empty), Ok(String::new()));
+        assert!(matches!(unsupported, Err(SlotError::Unsupported)));
+        assert!(matches!(no_value, Err(SlotError::NoValue)));
+        assert!(matches!(failed, Err(SlotError::Ax(-25204))));
         assert!(matches!(null, Err(SlotError::Null)));
     }
 
     #[test]
-    fn secure_field_and_unclassified_subrole_never_request_ax_value() {
-        for subrole in [Some("AXSecureTextField"), None] {
-            let requests = std::cell::RefCell::new(Vec::new());
-            let field = Field::from_batch(
-                |names| {
-                    requests.borrow_mut().extend(names.map(str::to_owned));
-                    let role = ns("AXTextField");
-                    let subrole = subrole.map(ns);
-                    Ok([
-                        Ok(unsafe {
-                            ffi::Owned::retain(objc2::rc::Retained::as_ptr(&role).cast())
-                        }),
-                        subrole.as_ref().map_or(Err(SlotError::Failed), |subrole| {
-                            Ok(unsafe {
-                                ffi::Owned::retain(objc2::rc::Retained::as_ptr(subrole).cast())
-                            })
-                        }),
-                        Ok(None),
-                    ])
-                },
-                || panic!("explicit subrole error must fail closed"),
-            );
-            assert!(field.secure);
-            field.read_text(|| requests.borrow_mut().push("AXValue".into()));
+    fn indeterminate_and_secure_text_controls_block_reads_and_paste() {
+        let foreground = Foreground {
+            pid: 10,
+            window_id: 1,
+        };
+        for role in ["AXTextField", "AXTextArea", "AXWebArea"] {
+            for subrole in [
+                text_slot("AXSecureTextField"),
+                text_slot("AXPasswordField"),
+                text_slot(""),
+                Err(SlotError::Unsupported),
+                Err(SlotError::NoValue),
+                Err(SlotError::Ax(-25204)),
+                Err(SlotError::Null),
+            ] {
+                let field = Field::from_batch(
+                    |names| {
+                        assert_eq!(names, ["AXRole", "AXSubrole", "AXIdentifier"]);
+                        Ok([text_slot(role), subrole, Err(SlotError::Unsupported)])
+                    },
+                    || Err(SlotError::NoValue),
+                );
+                let access = field.access(|| Ok(true));
+                assert!(matches!(
+                    access.bind(foreground, ()),
+                    TargetBinding::Blocked(_)
+                ));
+                assert_eq!(
+                    access.read_text(|| panic!("unexpected AXValue read")),
+                    None::<()>
+                );
+            }
+        }
+        let secure_role = Field {
+            role: "AXSecureTextField".into(),
+            subrole: Err(SlotError::Unsupported),
+            identifier: String::new(),
+        };
+        assert_eq!(secure_role.access(|| unreachable!()), FieldAccess::Blocked);
+    }
+
+    #[test]
+    fn verified_editor_and_non_text_terminal_keep_their_paste_tiers() {
+        let foreground = Foreground {
+            pid: 10,
+            window_id: 1,
+        };
+        let editor = Field::from_batch(
+            |_| {
+                Ok([
+                    text_slot("AXTextArea"),
+                    Err(SlotError::Null),
+                    Err(SlotError::Unsupported),
+                ])
+            },
+            || text_slot("AXStandardText"),
+        );
+        assert!(matches!(
+            editor.access(|| unreachable!()).bind(foreground, 7),
+            TargetBinding::AxTextElement { element_ref: 7, .. }
+        ));
+        let uncertain_web_area = Field {
+            role: "AXWebArea".into(),
+            subrole: Err(SlotError::NoValue),
+            identifier: String::new(),
+        };
+        assert_eq!(uncertain_web_area.access(|| Err(())), FieldAccess::Blocked);
+        for role in ["AXGroup", "AXWebArea"] {
+            let non_text = Field {
+                role: role.into(),
+                subrole: Err(SlotError::Unsupported),
+                identifier: String::new(),
+            };
+            assert!(matches!(
+                non_text.access(|| Ok(false)).bind(foreground, ()),
+                TargetBinding::PidAndWindow(_)
+            ));
             assert_eq!(
-                requests.into_inner(),
-                ["AXRole", "AXSubrole", "AXIdentifier"]
+                non_text
+                    .access(|| Ok(false))
+                    .read_text(|| panic!("unexpected AXValue read")),
+                None::<()>
             );
         }
     }
@@ -1187,21 +1271,5 @@ mod tests {
         assert_eq!(utf16_range("a🦀中b", 2, 1), None);
         assert_eq!(utf16_range("a🦀中b", 0, 9), None);
         assert_eq!(utf16_range("", 0, 0), Some((0, 0)));
-    }
-    #[test]
-    fn cursor_security_allows_plain_text_areas_without_subrole_and_fails_closed_on_secure_or_ipc_error()
-     {
-        assert!(!is_secure_field(&Ok(Some("AXTextArea".into())), &Ok(None)));
-        assert!(!is_secure_field(&Ok(Some("AXWebArea".into())), &Ok(None)));
-        assert!(is_secure_field(
-            &Ok(Some("AXTextField".into())),
-            &Ok(Some("AXSecureTextField".into()))
-        ));
-        assert!(is_secure_field(
-            &Ok(Some("AXSecureTextField".into())),
-            &Ok(None)
-        ));
-        assert!(is_secure_field(&Ok(Some("AXTextField".into())), &Err(())));
-        assert!(is_secure_field(&Err(()), &Ok(None)));
     }
 }

@@ -356,8 +356,7 @@ unsafe fn frontmost_window_bounds() -> Option<ffi::Rect> {
     fallback
 }
 
-/// Window Server lists windows from front to back. Only a normal window
-/// belonging to the foreground application may supply a paste identity.
+/// The WindowServer reports stacking order, not which window accepts keys.
 pub(super) fn front_window_id(pid: i32) -> Option<u32> {
     let list = unsafe {
         ffi::Owned::from_create(ffi::CGWindowListCopyWindowInfo(
@@ -370,18 +369,62 @@ pub(super) fn front_window_id(pid: i32) -> Option<u32> {
     let number = ns("kCGWindowNumber");
     let key =
         |string: &objc2_foundation::NSString| (string as *const objc2_foundation::NSString).cast();
-    (0..unsafe { ffi::CFArrayGetCount(list.as_ptr()) }).find_map(|index| unsafe {
+    let overlays = if i32::try_from(std::process::id()).ok() == Some(pid) {
+        own_non_key_windows()
+    } else {
+        Vec::new()
+    };
+    let windows = (0..unsafe { ffi::CFArrayGetCount(list.as_ptr()) }).filter_map(|index| unsafe {
         let window = ffi::CFArrayGetValueAtIndex(list.as_ptr(), index);
-        if window.is_null()
-            || dict_i64(window, key(&owner)) != Some(i64::from(pid))
-            || dict_i64(window, key(&layer)) != Some(0)
-        {
+        if window.is_null() || dict_i64(window, key(&owner)) != Some(i64::from(pid)) {
             return None;
         }
-        u32::try_from(dict_i64(window, key(&number))?)
-            .ok()
-            .filter(|id| *id != 0)
-    })
+        let id = dict_i64(window, key(&number))
+            .and_then(|number| u32::try_from(number).ok())
+            .filter(|id| *id != 0);
+        Some((id, dict_i64(window, key(&layer))))
+    });
+    unambiguous_front_window(windows, &overlays)
+}
+
+fn own_non_key_windows() -> Vec<u32> {
+    let app: Retained<AnyObject> = unsafe { msg_send![class(c"NSApplication"), sharedApplication] };
+    let windows: Retained<objc2_foundation::NSArray<AnyObject>> =
+        unsafe { msg_send![&*app, windows] };
+    windows
+        .iter()
+        .filter_map(|window| {
+            let can_become_key: bool = unsafe { msg_send![&*window, canBecomeKeyWindow] };
+            let is_key: bool = unsafe { msg_send![&*window, isKeyWindow] };
+            if can_become_key || is_key {
+                return None;
+            }
+            let number: isize = unsafe { msg_send![&*window, windowNumber] };
+            u32::try_from(number).ok()
+        })
+        .collect()
+}
+
+fn unambiguous_front_window(
+    windows: impl IntoIterator<Item = (Option<u32>, Option<i64>)>,
+    overlays: &[u32],
+) -> Option<u32> {
+    let mut front = None;
+    for (id, layer) in windows {
+        if id.is_some_and(|id| overlays.contains(&id)) {
+            continue;
+        }
+        match layer? {
+            layer if layer < 0 => {}
+            0 => {
+                let id = id?;
+                front.get_or_insert(id);
+            }
+            // A floating panel can become key without moving the normal windows.
+            _ => return None,
+        }
+    }
+    front
 }
 
 #[cfg(feature = "ui-test")]
@@ -487,6 +530,21 @@ fn scaled_dimensions(width: usize, height: usize) -> Option<(usize, usize)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_higher_layer_window_blocks_the_same_pid_even_behind_the_candidate() {
+        let normal = (Some(10), Some(0));
+        let panel = (Some(20), Some(8));
+        assert_eq!(unambiguous_front_window([normal, panel], &[]), None);
+        assert_eq!(unambiguous_front_window([panel, normal], &[]), None);
+        assert_eq!(unambiguous_front_window([panel], &[]), None);
+        assert_eq!(unambiguous_front_window([panel, normal], &[20]), Some(10));
+        assert_eq!(unambiguous_front_window([normal, (None, None)], &[]), None);
+        assert_eq!(
+            unambiguous_front_window([normal, (Some(11), Some(0))], &[]),
+            Some(10)
+        );
+    }
+
     use super::*;
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> ffi::Rect {
