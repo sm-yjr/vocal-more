@@ -172,10 +172,13 @@ type Read = unsafe extern "C" fn(
 ) -> i32;
 type Destroy = unsafe extern "C" fn(*mut c_void);
 type Counter = unsafe extern "C" fn(*mut c_void) -> u64;
+type FaultCode = unsafe extern "C" fn(*mut c_void) -> i32;
 type BeginDrain = unsafe extern "C" fn(*mut c_void, i32) -> i32;
 type FinishDrain = unsafe extern "C" fn(*mut c_void, i32, *mut u32) -> i32;
 type FrameStats = unsafe extern "C" fn(*const c_void, *mut NativeFrameStats) -> i32;
 const VM_AUDIO_CLEANUP_ALL: u32 = 0x0f;
+// ABI 2 reserves codes 3 through 5 for tap, engine, and voice-processing cleanup.
+const VM_AUDIO_CLEANUP_FAULT_CODES: std::ops::RangeInclusive<i32> = 3..=5;
 
 #[derive(Clone, Copy, Default, Serialize)]
 #[repr(C)]
@@ -367,6 +370,7 @@ struct NativeSymbols {
     destroy: Destroy,
     dropped: Counter,
     faults: Counter,
+    fault_code: Option<FaultCode>,
     busy: AtomicBool,
     quarantined: AtomicBool,
     path: PathBuf,
@@ -458,6 +462,10 @@ impl NativeAudio {
                 destroy: *library.get(b"vm_audio_destroy\0")?,
                 dropped: *library.get(b"vm_audio_dropped_blocks\0")?,
                 faults: *library.get(b"vm_audio_runtime_fault_count\0")?,
+                fault_code: library
+                    .get(b"vm_audio_runtime_fault_code\0")
+                    .ok()
+                    .map(|v| *v),
                 _library: Box::leak(Box::new(library)),
                 busy: AtomicBool::new(false),
                 quarantined: AtomicBool::new(false),
@@ -656,23 +664,76 @@ impl Drop for NativeLease {
         }
     }
 }
+enum TerminalCleanup {
+    Pending,
+    Verified,
+    Failed,
+}
+
 struct Handle<'a> {
     raw: *mut c_void,
     symbols: &'a NativeSymbols,
     session_success: Option<bool>,
-    terminal_cleanup_verified: bool,
+    terminal_cleanup: TerminalCleanup,
 }
 impl Handle<'_> {
-    fn finish_drain(&mut self, finish: FinishDrain, keep_warm: bool) -> Result<()> {
+    fn stop_legacy(&self) -> Result<()> {
+        // Legacy stop can return zero after recording a cleanup fault.
+        // SAFETY: the stream and its counters are owned by this thread.
+        let (code, before, after, fault_code) = unsafe {
+            let before = (self.symbols.faults)(self.raw);
+            let code = (self.symbols.stop)(self.raw, std::ptr::null_mut(), 0);
+            let after = (self.symbols.faults)(self.raw);
+            let fault_code = self.symbols.fault_code.map(|read| read(self.raw));
+            (code, before, after, fault_code)
+        };
+        let cleanup_fault =
+            fault_code.is_some_and(|code| VM_AUDIO_CLEANUP_FAULT_CODES.contains(&code));
+        ensure!(
+            code == 0 && after <= before && !cleanup_fault,
+            "native audio legacy stop failed (status {code}, runtime faults {before} -> {after}, fault code {fault_code:?})"
+        );
+        Ok(())
+    }
+
+    fn finish_drain(&self, finish: FinishDrain, keep_warm: bool) -> Result<()> {
         let mut flags = 0;
         // SAFETY: the owner thread serializes lifecycle and PCM reads.
         let code = unsafe { finish(self.raw, i32::from(keep_warm), &mut flags) };
-        ensure!(
-            code == 0 && flags == VM_AUDIO_CLEANUP_ALL,
-            "native audio finish drain failed (status {code}, cleanup flags {flags:#04x})"
-        );
-        self.terminal_cleanup_verified = !keep_warm;
-        Ok(())
+        if code == 0 && flags == VM_AUDIO_CLEANUP_ALL {
+            return Ok(());
+        }
+        let failure =
+            format!("native audio finish drain failed (status {code}, cleanup flags {flags:#04x})");
+        // Older drain implementations could reject a cold abort before
+        // touching the live graph. Issue a stop for safety and keep the
+        // failed checked cleanup as the terminal result.
+        if !keep_warm
+            && flags == 0
+            && let Err(error) = self.stop_legacy()
+        {
+            bail!("{failure}. Safety fallback: {error}");
+        }
+        bail!(failure);
+    }
+
+    fn close_cold(&mut self, finish: Option<FinishDrain>) -> Result<()> {
+        match self.terminal_cleanup {
+            TerminalCleanup::Verified => return Ok(()),
+            TerminalCleanup::Failed => bail!("native audio terminal cleanup already failed"),
+            TerminalCleanup::Pending => {}
+        }
+        let result = if let Some(finish) = finish {
+            self.finish_drain(finish, false)
+        } else {
+            self.stop_legacy()
+        };
+        self.terminal_cleanup = if result.is_ok() {
+            TerminalCleanup::Verified
+        } else {
+            TerminalCleanup::Failed
+        };
+        result
     }
 }
 impl Drop for Handle<'_> {
@@ -680,13 +741,10 @@ impl Drop for Handle<'_> {
         // SAFETY: only this thread touches the handle. Prove callbacks stopped
         // before calling the void destroy ABI; otherwise keep the lease busy
         // and its code pinned until process exit, avoiding another active graph.
-        let stopped = if self.terminal_cleanup_verified {
-            true
-        } else if let Some(finish) = self.symbols.finish_drain {
-            self.finish_drain(finish, false).is_ok()
-        } else {
-            unsafe { (self.symbols.stop)(self.raw, std::ptr::null_mut(), 0) == 0 }
-        };
+        if matches!(self.terminal_cleanup, TerminalCleanup::Pending) {
+            let _ = self.close_cold(self.symbols.finish_drain);
+        }
+        let stopped = matches!(self.terminal_cleanup, TerminalCleanup::Verified);
         if let Some(success) = self.session_success {
             self.symbols
                 .finish_session(success && stopped, Some(self.symbols.snapshot(self.raw)));
@@ -858,7 +916,7 @@ fn create_handle<'a>(
         raw,
         symbols,
         session_success: None,
-        terminal_cleanup_verified: false,
+        terminal_cleanup: TerminalCleanup::Pending,
     })
 }
 
@@ -956,9 +1014,7 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
                 );
                 drain = Some((finish, keep_warm));
             } else {
-                let code = unsafe { (symbols.stop)(handle.raw, error.as_mut_ptr(), error.len()) };
-                ensure!(code == 0, "native audio stop failed");
-                handle.terminal_cleanup_verified = symbols.finish_drain.is_none();
+                handle.close_cold(None)?;
             }
             stopping = true;
         }
@@ -1028,7 +1084,11 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
         }
     }
     let warm_finished = if let Some((finish, keep_warm)) = drain {
-        handle.finish_drain(finish, keep_warm)?;
+        if keep_warm {
+            handle.finish_drain(finish, true)?;
+        } else {
+            handle.close_cold(Some(finish))?;
+        }
         keep_warm
     } else {
         false

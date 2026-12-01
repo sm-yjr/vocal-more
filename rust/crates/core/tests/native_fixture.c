@@ -13,6 +13,8 @@ struct vm_audio_stream {
     pthread_t owner;
     int mode, stopped, prepared, blocks, saved_route, saved_channels;
     uint32_t frames;
+    uint64_t runtime_faults;
+    int32_t runtime_fault_code;
     vm_audio_wake *wake;
 #ifdef VM_TEST_WARM
     int draining, keep_warm, tail_read, end_read;
@@ -22,11 +24,13 @@ struct vm_audio_stream {
 static _Atomic int released = 0;
 static _Atomic int entered = 0;
 static _Atomic int creates = 0, destroys = 0, starts = 0, prepares = 0, reads = 0, route = 0;
-static _Atomic int enumerations = 0, channel_changes = 0;
+static _Atomic int enumerations = 0, channel_changes = 0, legacy_stops = 0;
+int vm_test_legacy_stops(void) { return atomic_load(&legacy_stops); }
 #if defined(VM_TEST_WARM) && !defined(VM_TEST_LEGACY_WARM)
-static _Atomic int checked_aborts = 0, drain_timeouts = 0;
+static _Atomic int checked_aborts = 0, drain_timeouts = 0, warm_finishes = 0;
 int vm_test_checked_aborts(void) { return atomic_load(&checked_aborts); }
 int vm_test_drain_timeouts(void) { return atomic_load(&drain_timeouts); }
+int vm_test_warm_finishes(void) { return atomic_load(&warm_finishes); }
 #endif
 void vm_test_release(void) { atomic_store(&released, 1); }
 int vm_test_entered(void) { return atomic_load(&entered); }
@@ -187,13 +191,20 @@ int32_t vm_audio_finish_drain(vm_audio_stream *s, int32_t keep_warm, uint32_t *f
     if (keep_warm && !drained) abort();
     if (s->mode == 3 && drained) block_until_released();
     if (!drained) atomic_fetch_add(&checked_aborts, 1);
+    if (s->mode == 16 && !drained) {
+        // ABI-2 drain versions predating checked abort refused before END.
+        if (flags) *flags = 0;
+        return -1;
+    }
     const bool partial = s->mode == 6 || s->mode == 13 ||
+                         (!keep_warm && s->mode == 17) ||
                          (keep_warm && (s->mode == 11 || s->mode == 12));
     if (flags) {
         *flags = partial ? VM_AUDIO_CLEANUP_ALL & ~VM_AUDIO_CLEANUP_ENGINE_STOPPED
                          : VM_AUDIO_CLEANUP_ALL;
     }
     if (partial && s->mode != 12) return -1;
+    if (keep_warm) atomic_fetch_add(&warm_finishes, 1);
     s->draining = 0;
     s->end_read = 0;
     s->stopped = 1;
@@ -211,8 +222,16 @@ int32_t vm_audio_frame_stats(const vm_audio_stream *s, vm_audio_frame_stats_t *o
 }
 #endif
 int32_t vm_audio_stop(vm_audio_stream *s, char *error, size_t size) {
+    check(s);
+    atomic_fetch_add(&legacy_stops, 1);
     if (s->mode == 6) return -1;
-    check(s); if (s->mode == 3 && !s->stopped) block_until_released(); s->stopped = 1; return 0;
+    if (s->mode == 3 && !s->stopped) block_until_released();
+    if (s->mode == 15 || s->mode == 18) {
+        s->runtime_fault_code = VM_AUDIO_RUNTIME_FAULT_ENGINE_STOP_FAILED;
+        if (s->mode == 15) s->runtime_faults++;
+    }
+    s->stopped = 1;
+    return 0;
 }
 int32_t vm_audio_read(vm_audio_stream *s, int16_t *dst, uint32_t capacity,
     uint32_t *frames, float *rms, uint32_t timeout, char *error, size_t size) {
@@ -221,6 +240,11 @@ int32_t vm_audio_read(vm_audio_stream *s, int16_t *dst, uint32_t capacity,
     if (capacity != s->frames) abort();
 #ifdef VM_TEST_WARM
 #ifndef VM_TEST_LEGACY_WARM
+    if (s->draining && s->mode == 17 && !s->tail_read) {
+        s->tail_read = 1;
+        block_until_released();
+        return VM_AUDIO_READ_TIMEOUT;
+    }
     if (s->draining && s->mode == 14) {
         atomic_fetch_add(&drain_timeouts, 1);
         usleep(10000);
@@ -273,7 +297,16 @@ void vm_audio_destroy(vm_audio_stream *s) {
     free(s);
 }
 uint64_t vm_audio_dropped_blocks(vm_audio_stream *s) { check(s); return 0; }
-uint64_t vm_audio_runtime_fault_count(vm_audio_stream *s) { check(s); return 0; }
+uint64_t vm_audio_runtime_fault_count(vm_audio_stream *s) {
+    check(s);
+    return s->runtime_faults;
+}
+#ifndef VM_TEST_NO_FAULT_CODE
+int32_t vm_audio_runtime_fault_code(vm_audio_stream *s) {
+    check(s);
+    return s->runtime_fault_code;
+}
+#endif
 
 double vm_audio_source_sample_rate(vm_audio_stream *s) { check(s); return 48000; }
 bool vm_audio_agc_enabled(vm_audio_stream *s) { check(s); return false; }

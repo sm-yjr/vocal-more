@@ -383,6 +383,109 @@ async fn legacy_warm_symbols_without_drain_pair_cold_start_each_capture() -> Res
 }
 
 #[tokio::test]
+async fn legacy_stop_quarantines_on_fault_evidence_despite_zero_status() -> Result<()> {
+    for (gain, cancel, flags) in [
+        (15.0, false, &["-DVM_TEST_NO_FAULT_CODE"][..]),
+        (18.0, true, &[][..]),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let (native, gate) = fixture_with_flags(temp.path(), flags)?;
+        let mut host = Host::new(
+            RecordingStore::open(temp.path().join("store")).await?,
+            Some(native.clone()),
+            None,
+        );
+        let generation = host.start(request(gain)).await?.generation;
+        until(&host, |h| h.status().pcm_bytes > 0).await?;
+        if cancel {
+            host.cancel(generation)?;
+        } else {
+            host.finish(generation)?;
+        }
+        let status = wait_terminal(&host, Duration::from_secs(2)).await?;
+        if cancel {
+            assert_eq!(status.phase, Phase::Cancelled);
+        } else {
+            assert_eq!(status.phase, Phase::Failed);
+            assert!(
+                status
+                    .error
+                    .unwrap()
+                    .contains("status 0, runtime faults 0 -> 1")
+            );
+        }
+        until(&host, |h| {
+            h.status().native_quarantined || !h.status().native_busy
+        })
+        .await?;
+        assert!(native.quarantined() && native.busy());
+        assert_eq!(native.diagnostics()["phase"], "failed");
+        assert_eq!(gate.count("vm_test_legacy_stops"), 1);
+        assert_eq!(gate.count("vm_test_destroys"), 0);
+        assert!(host.start(request(1.0)).await.is_err());
+        host.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn checked_abort_rejected_without_flags_issues_a_safety_stop() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (native, gate) = fixture_mode(temp.path(), true)?;
+    let mut host = Host::new(
+        RecordingStore::open(temp.path().join("store")).await?,
+        Some(native.clone()),
+        None,
+    );
+    let generation = host.start(request(16.0)).await?.generation;
+    until(&host, |h| h.status().pcm_bytes > 0).await?;
+    host.cancel(generation)?;
+    assert_eq!(
+        wait_terminal(&host, Duration::from_secs(2)).await?.phase,
+        Phase::Cancelled
+    );
+    until(&host, |h| {
+        h.status().native_quarantined || !h.status().native_busy
+    })
+    .await?;
+    assert!(native.quarantined() && native.busy());
+    assert_eq!(gate.count("vm_test_checked_aborts"), 1);
+    assert_eq!(gate.count("vm_test_legacy_stops"), 1);
+    assert_eq!(gate.count("vm_test_destroys"), 0);
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dsp_change_during_drain_reports_cold_cleanup_failure() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (native, gate) = milestone_fixture(temp.path())?;
+    let mut host = Host::new(
+        RecordingStore::open(temp.path().join("store")).await?,
+        Some(native.clone()),
+        None,
+    );
+    let generation = host.start(request(17.0)).await?.generation;
+    until(&host, |h| h.status().pcm_bytes > 0).await?;
+    host.finish(generation)?;
+    until(&host, |_| gate.entered()).await?;
+    native.preview_dsp(Dsp::default())?;
+    gate.release();
+    let status = wait_terminal(&host, Duration::from_secs(2)).await?;
+    assert_eq!(status.phase, Phase::Failed);
+    assert!(status.error.unwrap().contains("cleanup flags 0x07"));
+    assert!(status.native_quarantined && status.native_busy);
+    assert_eq!(gate.count("vm_test_dsp_updates"), 1);
+    assert_eq!(gate.count("vm_test_warm_finishes"), 1);
+    assert_eq!(gate.count("vm_test_checked_aborts"), 1);
+    assert_eq!(gate.count("vm_test_destroys"), 0);
+    assert_eq!(native.diagnostics()["phase"], "failed");
+    assert_eq!(native.diagnostics()["warm_prepared"], false);
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn repeated_drain_read_timeouts_leave_failed_native_diagnostics_after_clean_abort()
 -> Result<()> {
     let temp = tempfile::tempdir()?;

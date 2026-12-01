@@ -245,7 +245,7 @@ fn run(
                         || request.stop.is_cancelled()
                         || closed.is_cancelled()
                     {
-                        return Ok(());
+                        return handle.close_cold(symbols.finish_drain);
                     }
                     let captured = capture(&mut handle, &request, reused);
                     let success = captured.is_ok() && !request.wake.deadline_exceeded();
@@ -269,6 +269,8 @@ fn run(
                             route,
                             retained_at: Instant::now(),
                         });
+                    } else {
+                        handle.close_cold(symbols.finish_drain)?;
                     }
                     Ok(())
                 })();
