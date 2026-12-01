@@ -1,3 +1,6 @@
+#[path = "fixtures/wave3_paste.rs"]
+mod wave3_paste;
+
 // SPDX-License-Identifier: GPL-3.0-only
 use anyhow::Result;
 use serde_json::json;
@@ -45,7 +48,6 @@ async fn history_retention_restart_delete_and_late_retry_do_not_resurrect_audio(
 }
 
 #[tokio::test]
-#[ignore = "Wave 3 target"]
 async fn repro_wave3_recovery_ignores_completed_sidecar_and_post_claim_paste_loses_prefix()
 -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -60,9 +62,6 @@ async fn repro_wave3_recovery_ignores_completed_sidecar_and_post_claim_paste_los
     drop(store);
     assert!(!dir.path().join("history.json").exists());
 
-    // Wave 3 upgrades open_recovered to reconcile completed Core sidecar transcripts
-    // and updates the adjacent legacy test assertion. Wave 3 delivery work tests
-    // post-claim streaming paste sequencing.
     let history = History::open_directory(dir.path()).await?;
     let id = completed.id.to_string();
     let row = history.get(&id).expect("missing recovered history row");
@@ -73,7 +72,7 @@ async fn repro_wave3_recovery_ignores_completed_sidecar_and_post_claim_paste_los
         (&json!("success"), &json!(transcript)),
         "recovery discarded the completed sidecar status or transcript"
     );
-    Ok(())
+    wave3_paste::assert_prefix_delivered_once().await
 }
 
 #[tokio::test]
@@ -83,15 +82,15 @@ async fn interrupted_core_commit_is_recovered_as_retryable_without_publishing_ra
     let store = RecordingStore::open(dir.path()).await?;
     let mut writer = store.create(1, "test").await?;
     writer.append(&[1, 0, 2, 0]).await?;
-    let completed = writer
-        .finish("completed", "must-not-be-final".into(), None)
-        .await?;
+    writer.seal_audio().await?;
+    let id = writer.id().to_string();
+    drop(writer);
     drop(store);
     let history = History::open(RecordingStore::open(dir.path()).await?).await?;
-    let item = history.get(&completed.id.to_string()).unwrap();
+    let item = history.get(&id).unwrap();
     assert_eq!(item["status"], "failed");
     assert!(item["transcript"].is_null());
-    assert!(history.path(&completed.id.to_string()).is_some());
+    assert!(history.path(&id).is_some());
     Ok(())
 }
 
@@ -176,13 +175,15 @@ async fn abandoned_index_write_is_removed_and_never_replayed_as_success() -> Res
     let history = History::open(RecordingStore::open(dir.path()).await?).await?;
     let mut writer = history.store().create(1, "test").await?;
     writer.append(&[1, 0, 2, 0]).await?;
-    let completed = writer.finish("completed", "raw".into(), None).await?;
+    writer.seal_audio().await?;
+    let id = writer.id().to_string();
+    drop(writer);
     let abandoned = dir.path().join(".history-prepared-stale.tmp");
     fs::write(&abandoned, b"an incomplete index")?;
     history.close().await?;
     drop(history);
     let reopened = History::open_directory(dir.path()).await?;
-    let row = reopened.get(&completed.id.to_string()).unwrap();
+    let row = reopened.get(&id).unwrap();
     assert_eq!(row["status"], "failed");
     assert!(row["transcript"].is_null());
     assert!(!abandoned.exists());

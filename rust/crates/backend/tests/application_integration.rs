@@ -7,7 +7,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -40,6 +40,7 @@ struct Fixture {
     stall: Arc<AtomicBool>,
     arrived: Arc<Notify>,
     classification_gate: Arc<Mutex<Option<Arc<Notify>>>>,
+    classification_failures: Arc<AtomicUsize>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 impl Drop for Fixture {
@@ -94,19 +95,27 @@ impl Fixture {
             stall: Arc::new(AtomicBool::new(false)),
             arrived: Arc::new(Notify::new()),
             classification_gate: Arc::default(),
+            classification_failures: Arc::default(),
             tasks: vec![],
         };
         let requests = fixture.requests.clone();
         let stall = fixture.stall.clone();
         let arrived = fixture.arrived.clone();
         let classification_gate = fixture.classification_gate.clone();
+        let classification_failures = fixture.classification_failures.clone();
         fixture.tasks.push(tokio::spawn(async move {
             let mut clients=tokio::task::JoinSet::new();
-            loop {tokio::select!{client=http.accept()=>{let Ok((mut stream,_))=client else{break};let requests=requests.clone();let stall=stall.clone();let arrived=arrived.clone();let classification_gate=classification_gate.clone();
+            loop {tokio::select!{client=http.accept()=>{let Ok((mut stream,_))=client else{break};let requests=requests.clone();let stall=stall.clone();let arrived=arrived.clone();let classification_gate=classification_gate.clone();let classification_failures=classification_failures.clone();
                 clients.spawn(async move {
                     let (headers,payload)=request(&mut stream).await.unwrap();requests.lock().unwrap().push(payload.clone());arrived.notify_one();
                     if stall.load(Ordering::Relaxed){let mut byte=[0];let _=stream.read(&mut byte).await;return}
                     let classify=payload["model"]==vocal_more_backend::learning::LEARNING_MODEL && payload["response_format"]["type"]=="json_object";
+                    if classify && classification_failures.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+                        |remaining| remaining.checked_sub(1)).is_ok()
+                    {
+                        let _=stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        return;
+                    }
                     let gate = if classify { classification_gate.lock().unwrap().clone() } else { None };
                     if let Some(gate) = gate { gate.notified().await; }
                     let compatible=headers.contains("compatible-mode");
@@ -374,10 +383,85 @@ async fn broken_realtime_falls_back_without_losing_audio_and_retry_is_independen
     event(&mut events, "retry_completed").await?;
     {
         let requests = fixture.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[1]["model"], "qwen3.5-omni-plus");
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests[1]["input"]["messages"][1]["content"][0]["text"].is_string(),
+            "unpolished fallback needs the secondary polish stage"
+        );
+        assert_eq!(requests[2]["model"], "qwen3.5-omni-plus");
     }
     app.call("shutdown", json!({})).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn successful_inline_fallback_skips_secondary_polish() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.fail_ws.store(true, Ordering::Relaxed);
+    let dir = tempfile::tempdir()?;
+    let app = fixture.app(dir.path()).await?;
+    app.call(
+        "set_asr_model",
+        json!({"model":"qwen3.5-omni-plus-realtime"}),
+    )
+    .await?;
+    app.call("set_config", json!({"key":"enable_polish","value":true}))
+        .await?;
+    let mut events = app.subscribe();
+    audio(&app).await?;
+    let result = event(&mut events, "final_result").await?;
+    assert!(result["billing"]["polish"].is_null());
+    assert_eq!(fixture.requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        fixture.requests.lock().unwrap()[0]["model"],
+        "qwen3.5-omni-plus"
+    );
+    app.close().await
+}
+
+#[tokio::test]
+async fn commit_journal_failure_still_delivers_text_and_reports_false_durability() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let dir = tempfile::tempdir()?;
+    let app = fixture.app(dir.path()).await?;
+    let mut events = app.subscribe();
+    let started = app
+        .call("start", json!({"source":{"kind":"stream"}}))
+        .await?;
+    let id = started["recording_id"]
+        .as_str()
+        .context("missing recording ID")?;
+    std::fs::create_dir(
+        dir.path()
+            .join("recordings")
+            .join(format!("{id}.commit.json")),
+    )?;
+    for _ in 0..5 {
+        app.call(
+            "append",
+            json!({"generation":started["generation"],"pcm_base64":STANDARD.encode([7; 1280])}),
+        )
+        .await?;
+    }
+    app.call("finish", json!({})).await?;
+    let result = event(&mut events, "final_result").await?;
+    let paste = event(&mut events, "paste_requested").await?;
+    assert_eq!(result["text"], paste["text"]);
+    let durable = event(&mut events, "result_durable").await?;
+    assert_eq!(durable["recording_id"], id);
+    assert_eq!(durable["generation"], started["generation"]);
+    assert_eq!(durable["durable"], false);
+    assert!(
+        durable["error"]
+            .as_str()
+            .unwrap()
+            .contains("commit journal save failed")
+    );
+    app.close().await?;
+    while let Ok(frame) = events.try_recv() {
+        assert_ne!(frame["method"], "result_durable");
+        assert_ne!(frame["method"], "paste_requested");
+    }
     Ok(())
 }
 
@@ -519,7 +603,7 @@ async fn application_close_waits_past_the_archive_progress_notice() -> Result<()
 }
 
 #[tokio::test]
-async fn archive_seal_failure_revokes_an_unclaimed_streaming_paste() -> Result<()> {
+async fn archive_seal_failure_does_not_publish_a_final_paste() -> Result<()> {
     use vocal_more_core::BLOCK_BYTES;
 
     let fixture = Fixture::new().await?;
@@ -549,10 +633,12 @@ async fn archive_seal_failure_revokes_an_unclaimed_streaming_paste() -> Result<(
         )
         .await?;
     }
-    let paste = event(&mut events, "paste_requested").await?;
-    assert_eq!(paste["streaming"], true);
-    assert_eq!(paste["generation"], *generation);
-    assert_eq!(paste["text"], "已识别的句子");
+    let partial = event(&mut events, "partial_result").await?;
+    assert_eq!(partial["text"], "已识别的句子");
+    assert_eq!(
+        app.call("snapshot", json!({})).await?["pending_pastes"],
+        json!([])
+    );
 
     let id = started["recording_id"].as_str().context("recording ID")?;
     tokio::fs::create_dir(temp.path().join("recordings").join(format!("{id}.wav"))).await?;
@@ -569,10 +655,13 @@ async fn archive_seal_failure_revokes_an_unclaimed_streaming_paste() -> Result<(
         app.call("status", json!({})).await?["core"]["archive_error"],
         failed["message"]
     );
-    let claimed = app
-        .call("claim_paste", json!({"token":paste["token"]}))
-        .await?;
-    assert_eq!(claimed, json!({"cancelled":true}));
+    assert_eq!(
+        app.call("snapshot", json!({})).await?["pending_pastes"],
+        json!([])
+    );
+    while let Ok(frame) = events.try_recv() {
+        assert_ne!(frame["method"], "paste_requested");
+    }
     assert!(app.close().await.is_err());
     Ok(())
 }
@@ -973,10 +1062,10 @@ async fn failed_commit(history_failure: bool) -> Result<()> {
         .find(|row| row["id"] == id)
         .unwrap()
         .clone();
-    assert_eq!(
-        row["status"],
-        if history_failure { "failed" } else { "success" }
-    );
+    assert_eq!(row["status"], "success");
+    if history_failure {
+        assert!(!row["final_text"].as_str().unwrap().is_empty());
+    }
     assert_eq!(
         std::fs::metadata(recordings.join(format!("{id}.wav")))?.len(),
         6444
@@ -2646,6 +2735,44 @@ async fn manual_rename_during_classification_does_not_recreate_the_old_term() ->
         app.call("get_dictionary", json!({})).await?,
         json!([{"term":"Forge","aliases":[]}])
     );
+    app.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn learning_wakes_again_after_structured_transient_http_failure() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.classification_failures.store(1, Ordering::Relaxed);
+    let dir = tempfile::tempdir()?;
+    let app = fixture.app(dir.path()).await?;
+    app.call(
+        "set_config",
+        json!({"key":"dictionary_learning.enabled","value":true}),
+    )
+    .await?;
+    let mut events = app.subscribe();
+    app.call("submit_correction", json!({"evidence":{
+        "raw_text":"github","pasted_text":"github","baseline_text":"github","edited_text":"GitHub",
+        "recording_id":"retry-r","observation_id":"retry-o"
+    }})).await?;
+    let (retry, applied) = timeout(Duration::from_secs(8), async {
+        let mut saw_retry = false;
+        loop {
+            let update = event(&mut events, "dictionary_learning_changed").await?;
+            if update["source"] != "automatic" {
+                continue;
+            }
+            match update["status"].as_str() {
+                Some("retry") => saw_retry = true,
+                Some("applied") => break Ok::<_, anyhow::Error>((saw_retry, update)),
+                other => panic!("unexpected learning state {other:?}"),
+            }
+        }
+    })
+    .await??;
+    assert!(retry);
+    assert_eq!(applied["term"], "GitHub");
+    assert_eq!(fixture.requests.lock().unwrap().len(), 2);
     app.close().await?;
     Ok(())
 }

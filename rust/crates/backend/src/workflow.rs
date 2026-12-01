@@ -85,37 +85,40 @@ pub async fn finish(
     let mut warnings = vec![];
     let realtime = provider.model_info()["transport"] == "realtime_ws";
     let bypass_raw = status.raw_transcript.trim().to_owned();
-    let completion =
-        if realtime && status.phase == Phase::Completed && !status.transcript.trim().is_empty() {
-            let mut primary = status.transcript;
-            if !bypass_raw.is_empty()
-                && primary.trim() != bypass_raw
-                && let Some(reason) =
-                    guard::detect_answer_drift(&primary, &bypass_raw, &provider.config)
-            {
-                warnings.push(reason.warning().into());
-                primary = bypass_raw.clone();
-            }
-            Completion {
-                text: primary,
-                model: provider.model().into(),
-                usage: status.usage,
-                inline_polished: provider.model_info()["handles_inline_polish"] == true
-                    && provider.config.get("enable_polish") == true,
-                ..Default::default()
-            }
-        } else {
-            let model = provider.fallback_model();
-            let started = std::time::Instant::now();
-            let completion = provider
-                .transcribe_file(path, &model, cancel, partial.clone())
-                .await?;
-            vocal_more_core::diagnostics::record(
-                vocal_more_core::diagnostics::Stage::ProviderFinal,
-                started.elapsed(),
-            );
-            completion
-        };
+    let realtime_completed =
+        realtime && status.phase == Phase::Completed && !status.transcript.trim().is_empty();
+    let completion = if realtime_completed {
+        let mut primary = status.transcript;
+        let mut inline_polished = provider.model_info()["handles_inline_polish"] == true
+            && provider.config.get("enable_polish") == true;
+        if !bypass_raw.is_empty()
+            && primary.trim() != bypass_raw
+            && let Some(reason) =
+                guard::detect_answer_drift(&primary, &bypass_raw, &provider.config)
+        {
+            warnings.push(reason.warning().into());
+            primary = bypass_raw.clone();
+            inline_polished = false;
+        }
+        Completion {
+            text: primary,
+            model: provider.model().into(),
+            usage: status.usage,
+            inline_polished,
+            ..Default::default()
+        }
+    } else {
+        let model = provider.fallback_model();
+        let started = std::time::Instant::now();
+        let completion = provider
+            .transcribe_file(path, &model, cancel, partial.clone())
+            .await?;
+        vocal_more_core::diagnostics::record(
+            vocal_more_core::diagnostics::Stage::ProviderFinal,
+            started.elapsed(),
+        );
+        completion
+    };
     ensure!(!cancel.is_cancelled(), "recording cancelled");
     let raw = completion.text.trim().to_owned();
     ensure!(!raw.is_empty(), "Empty transcription");
@@ -130,7 +133,12 @@ pub async fn finish(
     // hybrid_asr in default minimal dictation) skip the second LLM hop.
     // Cascade models and hybrid_asr with advanced polish/prompt/translation
     // settings route the accurate ASR transcript through the polish LLM.
-    if provider.needs_second_stage_polish() && streamed.is_empty() {
+    let fallback_needs_polish =
+        realtime && !realtime_completed && provider.config.get("enable_polish") == true;
+    if !completion.inline_polished
+        && (provider.needs_second_stage_polish() || fallback_needs_polish)
+        && streamed.is_empty()
+    {
         stage("polishing");
         match provider
             .polish_normalized(&normalized, cancel, partial)

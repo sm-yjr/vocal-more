@@ -2,18 +2,29 @@
 //! Compatible SQLite queue. Call on the owned blocking application lane;
 //! network classification occurs outside its lock and outside transactions.
 use crate::{
-    dictionary::{Dictionary, Mutation},
+    dictionary::{Dictionary, DictionaryEdit, Mutation, UndoIdentity},
     learning::{self, Decision, LEARNING_MODEL, LEARNING_PROMPT_VERSION},
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, path::Path, time::Duration};
 use uuid::Uuid;
 
 type ReviewMetadata = std::collections::HashMap<String, (u64, Option<String>)>;
+
+const PROCESSING_LEASE_SECONDS: f64 = 120.0;
+
+#[derive(Deserialize, Serialize)]
+enum StagedMutation {
+    Apply {
+        edit: DictionaryEdit,
+        previous: Option<Decision>,
+    },
+    Rename(DictionaryEdit),
+}
 
 const REDACTED: &str =
     r#"{"raw_text":"","pasted_text":"","original_text":"","baseline_text":"","edited_text":""}"#;
@@ -155,10 +166,13 @@ impl LearningStore {
             "CREATE INDEX IF NOT EXISTS idx_dictionary_learning_due ON dictionary_learning_jobs(status,next_retry_at,created_at);
             CREATE INDEX IF NOT EXISTS idx_dictionary_learning_observation ON dictionary_learning_jobs(observation_id,candidate_index);
             CREATE INDEX IF NOT EXISTS idx_learning_created ON dictionary_learning_jobs(created_at DESC, id DESC);
-            CREATE INDEX IF NOT EXISTS idx_learning_confirmations_alias ON dictionary_learning_confirmations(alias, created_at DESC);",
+            CREATE INDEX IF NOT EXISTS idx_learning_confirmations_alias ON dictionary_learning_confirmations(alias, created_at DESC);
+            CREATE TABLE IF NOT EXISTS dictionary_mutations (id TEXT PRIMARY KEY, staged_json TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS dictionary_learning_ownership (job_id TEXT PRIMARY KEY REFERENCES dictionary_learning_jobs(id) ON DELETE CASCADE, entry_id TEXT NOT NULL, undo_json TEXT NOT NULL);",
         )?;
         connection.execute(
-            "UPDATE dictionary_learning_jobs SET status='retry',updated_at=?1,error='interrupted' WHERE status IN ('processing','applying')",
+            "UPDATE dictionary_learning_jobs SET status='retry',updated_at=?1,error='interrupted'
+             WHERE status='applying' AND id NOT IN (SELECT id FROM dictionary_mutations)",
             [now],
         )?;
         let store = Self {
@@ -322,21 +336,27 @@ impl LearningStore {
                 "UPDATE dictionary_learning_jobs
              SET status='processing',updated_at=?1,attempt_count=attempt_count+1,error=''
              WHERE id=(SELECT id FROM dictionary_learning_jobs
-                       WHERE status IN ('pending','retry') AND next_retry_at<=?1
+                       WHERE (status IN ('pending','retry') AND next_retry_at<=?1)
+                          OR (status='processing' AND updated_at<=?2)
                        ORDER BY created_at,candidate_index,id LIMIT 1)
              RETURNING *",
             )?
-            .query_row([now], row)
+            .query_row([now, now - PROCESSING_LEASE_SECONDS], row)
             .optional()?)
+    }
+    pub(crate) fn owns_claim(&self, job: &Job) -> Result<bool> {
+        Ok(self.connection.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM dictionary_learning_jobs WHERE id=?1 AND status='processing' AND attempt_count=?2)",
+        )?.query_row(params![job.id, job.attempt_count], |row| row.get(0))?)
     }
     pub fn next_due(&self) -> Result<Option<f64>> {
         Ok(self
             .connection
             .prepare_cached(
-                "SELECT MIN(next_retry_at) FROM dictionary_learning_jobs
-             WHERE status IN ('pending','retry')",
+                "SELECT MIN(CASE WHEN status='processing' THEN updated_at+?1 ELSE next_retry_at END)
+             FROM dictionary_learning_jobs WHERE status IN ('pending','retry','processing')",
             )?
-            .query_row([], |r| r.get(0))?)
+            .query_row([PROCESSING_LEASE_SECONDS], |r| r.get(0))?)
     }
     pub fn failure(&self, job: &Job, error: &str, retryable: bool, now: f64) -> Result<()> {
         let retry = retryable && job.attempt_count < 5;
@@ -345,7 +365,8 @@ impl LearningStore {
             .prepare_cached(
                 "UPDATE dictionary_learning_jobs
              SET status=?1,updated_at=?2,next_retry_at=?3,error=?4,
-                 evidence_json=CASE WHEN ?5 THEN evidence_json ELSE ?6 END WHERE id=?7",
+                 evidence_json=CASE WHEN ?5 THEN evidence_json ELSE ?6 END
+             WHERE id=?7 AND status='processing' AND attempt_count=?8",
             )?
             .execute(params![
                 if retry { "retry" } else { "failed" },
@@ -354,7 +375,8 @@ impl LearningStore {
                 error.chars().take(2000).collect::<String>(),
                 retry,
                 REDACTED,
-                job.id
+                job.id,
+                job.attempt_count
             ])?;
         Ok(())
     }
@@ -661,28 +683,198 @@ impl LearningStore {
         previous: Option<&Decision>,
     ) -> Result<()> {
         self.prune_if_due(now)?;
-        let mutation = if job.result.is_some() && job.status == "processing" {
-            // A recovered apply already journaled the original mutation. An
-            // idempotent add must not replace it with an empty undo record.
-            dictionary.add(&decision.term, &json!(decision.aliases))?;
-            Mutation {
-                term: decision.term.clone(),
+        if job.status == "processing" {
+            ensure!(self.owns_claim(job)?, "learning processing lease expired");
+        }
+        // Older builds stored a named mutation in the job. Once recovered,
+        // give it stable undo ownership like a newly staged mutation.
+        if job.status == "processing"
+            && let Some(previously_journaled) = &job.result
+        {
+            dictionary.add(
+                &previously_journaled.term,
+                &json!(previously_journaled.aliases),
+            )?;
+            let mutation = Mutation {
+                term: previously_journaled.term.clone(),
                 term_created: job.term_created,
                 aliases_added: job.aliases_added.clone(),
-            }
-        } else {
-            dictionary.add_journaled(&decision.term, &json!(decision.aliases), |m| {
-                self.journal(&job.id, decision, m, origin, now)
-            })?
+            };
+            let ownership = dictionary.identity_for_legacy(&mutation);
+            let tx = self.connection.unchecked_transaction()?;
+            self.finish_apply(
+                job,
+                previously_journaled,
+                &mutation,
+                ownership.as_ref(),
+                None,
+                now,
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
+
+        dictionary.ensure_identities()?;
+        let (mutation, edit) = dictionary.plan_add(&decision.term, &json!(decision.aliases))?;
+        let staged = StagedMutation::Apply {
+            edit,
+            previous: previous.cloned(),
         };
         let tx = self.connection.unchecked_transaction()?;
-        self.finish_row(&job.id, "applied", decision, Some(&mutation), now)?;
+        self.journal(&job.id, decision, &mutation, origin, now)?;
+        self.stage(&job.id, &staged)?;
+        tx.commit()?;
+        self.replay(&job.id, staged, dictionary, now)?;
+        Ok(())
+    }
+
+    fn finish_apply(
+        &self,
+        job: &Job,
+        decision: &Decision,
+        mutation: &Mutation,
+        ownership: Option<&UndoIdentity>,
+        previous: Option<&Decision>,
+        now: f64,
+    ) -> Result<()> {
+        self.finish_row(
+            &job.id,
+            "applied",
+            decision,
+            ownership.map(|_| mutation),
+            now,
+        )?;
+        if let Some(ownership) = ownership {
+            self.connection.execute(
+                "INSERT OR REPLACE INTO dictionary_learning_ownership VALUES(?1,?2,?3)",
+                params![
+                    job.id,
+                    ownership.entry.to_string(),
+                    serde_json::to_string(ownership)?
+                ],
+            )?;
+        }
         self.retire_matching_reviews(&job.id, decision, "superseded_by_applied", false, now)?;
         if let Some(previous) = previous {
             self.retire_matching_reviews(&job.id, previous, "superseded_by_applied", true, now)?;
         }
-        tx.commit()?;
         Ok(())
+    }
+
+    fn stage(&self, id: &str, mutation: &StagedMutation) -> Result<()> {
+        self.connection.execute(
+            "INSERT INTO dictionary_mutations VALUES(?1,?2)",
+            params![id, serde_json::to_string(mutation)?],
+        )?;
+        Ok(())
+    }
+
+    fn replay(
+        &self,
+        id: &str,
+        staged: StagedMutation,
+        dictionary: &mut Dictionary,
+        now: f64,
+    ) -> Result<usize> {
+        let mut superseded = 0;
+        match staged {
+            StagedMutation::Apply { edit, previous } => {
+                let job = self.get(id)?.context("missing journaled learning job")?;
+                let decision = job
+                    .result
+                    .as_ref()
+                    .context("missing journaled learning decision")?;
+                let mutation = Mutation {
+                    term: decision.term.clone(),
+                    term_created: job.term_created,
+                    aliases_added: job.aliases_added.clone(),
+                };
+                let installed = dictionary.apply_edit(&edit)?;
+                let tx = self.connection.unchecked_transaction()?;
+                if installed {
+                    let ownership = UndoIdentity::capture(&edit.after, &mutation);
+                    self.finish_apply(
+                        &job,
+                        decision,
+                        &mutation,
+                        Some(&ownership),
+                        previous.as_ref(),
+                        now,
+                    )?;
+                } else {
+                    // An external edit superseded the staged entry. Keep the
+                    // user-owned entry and never attach undo to it.
+                    self.finish_row(
+                        id,
+                        "ignored",
+                        &Decision::ignore("dictionary_conflict"),
+                        None,
+                        now,
+                    )?;
+                }
+                self.clear_stage(id)?;
+                tx.commit()?;
+            }
+            StagedMutation::Rename(edit) => {
+                let installed = dictionary.apply_edit(&edit)?;
+                let tx = self.connection.unchecked_transaction()?;
+                if installed && let Some(before) = &edit.before {
+                    superseded = self.release_rename_ownership(
+                        &before.entry.term,
+                        Some(before.identity.id),
+                        now,
+                    )?;
+                }
+                self.clear_stage(id)?;
+                tx.commit()?;
+            }
+        }
+        Ok(superseded)
+    }
+
+    fn clear_stage(&self, id: &str) -> Result<()> {
+        self.connection
+            .execute("DELETE FROM dictionary_mutations WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    pub(crate) fn recover_dictionary(
+        &mut self,
+        dictionary: &mut Dictionary,
+        now: f64,
+    ) -> Result<()> {
+        let staged = self
+            .connection
+            .prepare_cached("SELECT id,staged_json FROM dictionary_mutations ORDER BY rowid")?
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, json) in staged {
+            self.replay(&id, serde_json::from_str(&json)?, dictionary, now)?;
+        }
+        self.recover_undos(dictionary, now)
+    }
+
+    pub(crate) fn update_dictionary(
+        &mut self,
+        dictionary: &mut Dictionary,
+        old_term: &str,
+        term: &str,
+        raw_aliases: &Value,
+        expected: Option<&[String]>,
+        now: f64,
+    ) -> Result<usize> {
+        if term.trim() == old_term {
+            dictionary.update(old_term, term, raw_aliases, expected)?;
+            return Ok(0);
+        }
+        dictionary.ensure_identities()?;
+        let edit = dictionary.plan_update(old_term, term, raw_aliases, expected)?;
+        let id = Uuid::new_v4().to_string();
+        let staged = StagedMutation::Rename(edit);
+        self.stage(&id, &staged)?;
+        self.replay(&id, staged, dictionary, now)
     }
     pub fn approve(&self, id: &str, dictionary: &mut Dictionary, now: f64) -> Result<bool> {
         self.approve_with_override(id, dictionary, None, None, now)
@@ -717,28 +909,52 @@ impl LearningStore {
         Ok(true)
     }
     pub fn supersede_renamed_term(&mut self, old_term: &str, now: f64) -> Result<usize> {
-        let tx = self
+        let tx = self.connection.unchecked_transaction()?;
+        let updated = self.release_rename_ownership(old_term, None, now)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    fn release_rename_ownership(
+        &self,
+        old_term: &str,
+        entry_id: Option<Uuid>,
+        now: f64,
+    ) -> Result<usize> {
+        let jobs = self
             .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let jobs = tx
             .prepare_cached("SELECT * FROM dictionary_learning_jobs WHERE status='applied'")?
             .query_map([], row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut supersede = tx.prepare_cached(
-            "UPDATE dictionary_learning_jobs SET term_created=0,aliases_added_json='[]',updated_at=?1
-             WHERE id=?2",
+        let entry_id = entry_id.map(|id| id.to_string());
+        let mut supersede = self.connection.prepare_cached(
+            "UPDATE dictionary_learning_jobs SET term_created=0,aliases_added_json='[]',updated_at=?1 WHERE id=?2",
         )?;
+        let mut owned = self
+            .connection
+            .prepare_cached("SELECT entry_id FROM dictionary_learning_ownership WHERE job_id=?1")?;
+        let mut clear = self
+            .connection
+            .prepare_cached("DELETE FROM dictionary_learning_ownership WHERE job_id=?1")?;
         let mut updated = 0usize;
         for job in jobs {
-            if job.result.as_ref().is_some_and(|d| d.term == old_term)
-                && (job.term_created || !job.aliases_added.is_empty())
-            {
+            if !job.term_created && job.aliases_added.is_empty() {
+                continue;
+            }
+            let owner: Option<String> = owned.query_row([&job.id], |row| row.get(0)).optional()?;
+            let matching = match (&entry_id, owner) {
+                (Some(id), Some(owner)) => *id == owner,
+                _ => job
+                    .result
+                    .as_ref()
+                    .is_some_and(|decision| decision.term == old_term),
+            };
+            if matching {
                 supersede.execute(params![now, job.id])?;
+                clear.execute([&job.id])?;
                 updated += 1;
             }
         }
-        drop(supersede);
-        tx.commit()?;
         Ok(updated)
     }
     pub fn clear_history(&mut self) -> Result<usize> {
@@ -798,11 +1014,15 @@ impl LearningStore {
         )?
         .execute(params![now, id])?;
         tx.commit()?;
-        dictionary.undo(&Mutation {
-            term: result.term.clone(),
-            term_created: job.term_created,
-            aliases_added: job.aliases_added.clone(),
-        })?;
+        let undo: Option<String> = self
+            .connection
+            .prepare_cached("SELECT undo_json FROM dictionary_learning_ownership WHERE job_id=?1")?
+            .query_row([id], |row| row.get(0))
+            .optional()?;
+        if let Some(undo) = undo {
+            dictionary.undo_identified(&serde_json::from_str(&undo)?)?;
+            crate::persistence::sync_directory(dictionary.path.parent().unwrap_or(Path::new(".")))?;
+        }
         self.connection
             .prepare_cached(
                 "UPDATE dictionary_learning_jobs SET status='reverted',updated_at=?1 WHERE id=?2",
@@ -869,6 +1089,114 @@ impl LearningStore {
     }
 }
 
+pub(crate) fn retryable(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        if let Some(error) = cause.downcast_ref::<rusqlite::Error>()
+            && let Some(code) = error.sqlite_error_code()
+        {
+            use rusqlite::ErrorCode::*;
+            return matches!(
+                code,
+                DatabaseBusy | DatabaseLocked | SystemIoFailure | DiskFull | CannotOpen
+            );
+        }
+        if let Some(error) = cause.downcast_ref::<reqwest::Error>() {
+            return error.is_timeout()
+                || error.is_connect()
+                || error.is_body()
+                || error.status().is_some_and(|status| {
+                    matches!(
+                        status.as_u16(),
+                        408 | 409 | 425 | 429 | 500 | 502 | 503 | 504
+                    )
+                });
+        }
+        if let Some(error) = cause.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind::*;
+            return matches!(
+                error.kind(),
+                Interrupted | WouldBlock | TimedOut | StorageFull
+            );
+        }
+        cause.is::<tokio::time::error::Elapsed>()
+            || cause.is::<crate::persistence::DirectorySyncFailed>()
+    })
+}
+
+/// Keep transport errors typed through classification, with the same proxy,
+/// TLS and bounded JSON contract used by the other provider requests.
+pub(crate) async fn classify(
+    provider: &crate::provider::Provider,
+    evidence: &Value,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Decision> {
+    let user_payload = learning::classification_payload(evidence, &provider.entries);
+    let request = json!({
+        "model": LEARNING_MODEL,
+        "messages": [
+            {"role":"system","content":crate::catalog::CONTRACT["learning_prompt"]},
+            {"role":"user","content":serde_json::to_string(&user_payload)?}
+        ],
+        "temperature":0,"max_tokens":256,"stream":false,
+        "response_format":{"type":"json_object"},"enable_thinking":false
+    });
+    let mut client = reqwest::Client::builder()
+        .use_preconfigured_tls(vocal_more_core::protocol::tls_config()?)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30));
+    if provider.endpoints.fixture {
+        client = client.no_proxy();
+    } else if let Some(proxy) = provider
+        .config
+        .get("network.proxy_url")
+        .as_str()
+        .filter(|p| !p.is_empty())
+    {
+        client = client.proxy(reqwest::Proxy::all(proxy).context("invalid learning proxy")?);
+    }
+    let mut request = client
+        .build()?
+        .post(format!(
+            "{}/compatible-mode/v1/chat/completions",
+            provider.http_base_url()
+        ))
+        .json(&request);
+    if let Some(key) = provider.api_key()? {
+        request = request.bearer_auth(key);
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => anyhow::bail!("dictionary learning cancelled"),
+        response = async {
+            let mut response = request.send().await.context("dictionary learning connection failed")?
+                .error_for_status().context("dictionary learning HTTP request failed")?;
+            ensure!(response.status().is_success(), "unexpected dictionary learning HTTP status");
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.context("dictionary learning response interrupted")? {
+                ensure!(bytes.len().saturating_add(chunk.len()) <= 1024 * 1024, "dictionary learning response exceeds size limit");
+                bytes.extend_from_slice(&chunk);
+            }
+            let response: Value = serde_json::from_slice(&bytes).context("dictionary learning returned invalid JSON")?;
+            ensure!(response.get("error").is_none()
+                && response.get("code").is_none_or(|code| code.is_null() || code == ""),
+                "dictionary learning provider rejected the request");
+            let choice = &response["choices"][0];
+            ensure!(choice["finish_reason"].as_str().is_none_or(|reason| matches!(reason, "stop" | "" | "null")),
+                "dictionary learning response did not complete");
+            let content = &choice["message"]["content"];
+            match content {
+                Value::String(text) => learning::parse_model_response(text),
+                Value::Array(parts) => {
+                    let text: String = parts.iter().filter_map(|part| part.as_str().or_else(|| part["text"].as_str())).collect();
+                    learning::parse_model_response(&text)
+                }
+                _ => anyhow::bail!("dictionary learning response has no text"),
+            }
+        } => response,
+    }
+}
+
 pub(crate) struct DictionarySnapshot {
     pub entries: std::sync::Arc<[crate::dictionary::Entry]>,
     pub compiled: std::sync::Arc<crate::dictionary::CompiledDictionary>,
@@ -903,7 +1231,7 @@ impl LearningWorker {
                     let mut dictionary = Dictionary::open(&dir.join("dictionary.yaml"))?;
                     let mut store =
                         LearningStore::open(&dir.join("dictionary-learning.sqlite3"), now)?;
-                    store.recover_undos(&mut dictionary, now)?;
+                    store.recover_dictionary(&mut dictionary, now)?;
                     Ok((store, dictionary))
                 })();
                 let (mut store, mut dictionary) = match result {
@@ -982,6 +1310,104 @@ mod tests {
         Ok(store
             .enqueue(&[json!({"observation_id":observation})], now)?
             .remove(0))
+    }
+
+    #[test]
+    fn expired_processing_claim_is_reassigned_and_stale_completion_is_ignored() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = LearningStore::open(&dir.path().join("learning.sqlite3"), 0.0)?;
+        enqueue(&mut store, "lease", 0.0)?;
+        let first = store.claim(1.0)?.unwrap();
+        assert_eq!(store.next_due()?, Some(1.0 + PROCESSING_LEASE_SECONDS));
+        assert!(store.claim(PROCESSING_LEASE_SECONDS)?.is_none());
+        let second = store.claim(1.0 + PROCESSING_LEASE_SECONDS)?.unwrap();
+        assert_eq!(first.id, second.id);
+        assert_eq!(second.attempt_count, first.attempt_count + 1);
+        store.failure(&first, "late completion", true, 122.0)?;
+        assert!(store.owns_claim(&second)?);
+        assert!(!store.owns_claim(&first)?);
+        assert!(retryable(
+            &rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None
+            )
+            .into()
+        ));
+        assert!(!retryable(&anyhow::anyhow!(
+            "unrelated data includes 429 and timed out"
+        )));
+        Ok(())
+    }
+
+    #[test]
+    fn staged_apply_and_rename_recover_by_identity_and_undo_ignores_rebuilt_entry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let yaml = dir.path().join("dictionary.yaml");
+        let db = dir.path().join("learning.sqlite3");
+        let mut dictionary = Dictionary::open(&yaml)?;
+        let mut learning = LearningStore::open(&db, 0.0)?;
+        let job = enqueue(&mut learning, "apply", 0.0)?;
+        let choice = decision("GitHub", "github");
+        let (mutation, edit) = dictionary.plan_add(&choice.term, &json!(choice.aliases))?;
+        learning.journal(&job.id, &choice, &mutation, "automatic", 1.0)?;
+        learning.stage(
+            &job.id,
+            &StagedMutation::Apply {
+                edit,
+                previous: None,
+            },
+        )?;
+        drop(learning);
+        drop(dictionary);
+        dictionary = Dictionary::open(&yaml)?;
+        learning = LearningStore::open(&db, 2.0)?;
+        learning.recover_dictionary(&mut dictionary, 2.0)?;
+        learning.recover_dictionary(&mut dictionary, 2.0)?;
+        assert_eq!(learning.get(&job.id)?.unwrap().status, "applied");
+        assert_eq!(dictionary.entries.len(), 1);
+        let edit = dictionary.plan_update("GitHub", "GitHub Desktop", &json!(["github"]), None)?;
+        learning.stage("rename", &StagedMutation::Rename(edit))?;
+        drop(learning);
+        drop(dictionary);
+        let mut dictionary = Dictionary::open(&yaml)?;
+        let mut learning = LearningStore::open(&db, 3.0)?;
+        // Crash after installing the YAML but before SQLite finalization.
+        let staged: String = learning.connection.query_row(
+            "SELECT staged_json FROM dictionary_mutations WHERE id='rename'",
+            [],
+            |row| row.get(0),
+        )?;
+        let StagedMutation::Rename(edit) = serde_json::from_str(&staged)? else {
+            panic!("missing rename")
+        };
+        assert!(dictionary.apply_edit(&edit)?);
+        drop(dictionary);
+        let mut dictionary = Dictionary::open(&yaml)?;
+        learning.recover_dictionary(&mut dictionary, 4.0)?;
+        learning.recover_dictionary(&mut dictionary, 5.0)?;
+        dictionary.add("GitHub", &json!(["github"]))?;
+        assert!(learning.undo(&job.id, &mut dictionary, 6.0)?);
+        assert_eq!(dictionary.entries[0].term, "GitHub Desktop");
+        assert_eq!(dictionary.entries[1].aliases, ["github"]);
+
+        let job = enqueue(&mut learning, "rebuild", 7.0)?;
+        learning.apply(
+            &job,
+            &decision("Rust", "rust"),
+            &mut dictionary,
+            "automatic",
+            7.0,
+        )?;
+        dictionary.remove("Rust")?;
+        dictionary.add("Rust", &json!(["rust"]))?;
+        assert!(learning.undo(&job.id, &mut dictionary, 8.0)?);
+        assert!(
+            dictionary
+                .entries
+                .iter()
+                .any(|entry| entry.term == "Rust" && entry.aliases == ["rust"])
+        );
+        Ok(())
     }
 
     #[test]

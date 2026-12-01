@@ -69,7 +69,7 @@ pub fn normalize_usage(raw: &Value) -> Value {
             .unwrap_or(&raw["output_tokens_details"]),
     );
     let mut value = json!({"prompt_tokens":input,"completion_tokens":output,
-        "total_tokens":if total == 0 {input + output} else {total},
+        "total_tokens":if total == 0 {input.saturating_add(output)} else {total},
         "prompt_tokens_details":input_details,"completion_tokens_details":output_details});
     if raw.get("input_tokens").is_some() || raw.get("output_tokens").is_some() {
         value["input_tokens"] = json!(input);
@@ -183,8 +183,70 @@ pub fn merge(items: &[Value]) -> Value {
         "asr_cost_cny":asr,"polish_cost_cny":polish,"estimated":items.iter().any(|i| i["estimated"] == true)});
     for item in items {
         if let Some(stage) = item["stage"].as_str().filter(|s| !s.is_empty()) {
-            merged[stage] = item.clone();
+            let aggregate = &mut merged[stage];
+            if aggregate.is_null() {
+                *aggregate = item.clone();
+                continue;
+            }
+            aggregate["cost_cny"] = json!(rounded(
+                number(&aggregate["cost_cny"]) + number(&item["cost_cny"]),
+                6
+            ));
+            if item.get("audio_seconds").is_some() {
+                aggregate["audio_seconds"] = json!(rounded(
+                    number(&aggregate["audio_seconds"]) + number(&item["audio_seconds"]),
+                    3
+                ));
+            }
+            aggregate["estimated"] =
+                json!(aggregate["estimated"] == true || item["estimated"] == true);
+            if let Some(costs) = item["cost_breakdown_cny"].as_object() {
+                for (name, amount) in costs {
+                    let total = &mut aggregate["cost_breakdown_cny"][name];
+                    *total = json!(rounded(number(total) + number(amount), 6));
+                }
+            }
+            add_usage(&mut aggregate["usage"], &item["usage"]);
         }
     }
     merged
+}
+
+fn add_usage(total: &mut Value, incoming: &Value) {
+    let Some(fields) = incoming.as_object() else {
+        return;
+    };
+    for (key, value) in fields {
+        let sum = &mut total[key];
+        if value.is_object() {
+            add_usage(sum, value);
+        } else {
+            *sum = json!(integer(sum).saturating_add(integer(value)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_usage_and_breakdown_are_additive() {
+        let item = |seconds, cost, tokens, estimated| {
+            json!({
+                "stage":"asr","audio_seconds":seconds,"cost_cny":cost,"estimated":estimated,
+                "usage":{"input_tokens":tokens,"input_tokens_details":{"audio_tokens":tokens}},
+                "cost_breakdown_cny":{"input_audio":cost}
+            })
+        };
+        let total = merge(&[item(2, 0.01, 10, true), item(3, 0.02, 20, false)]);
+        assert_eq!(total["asr"]["audio_seconds"], 5.0);
+        assert_eq!(
+            total["asr"]["usage"]["input_tokens_details"]["audio_tokens"],
+            30
+        );
+        assert_eq!(total["asr"]["cost_breakdown_cny"]["input_audio"], 0.03);
+        assert_eq!(total["asr"]["cost_cny"], total["total_cost_cny"]);
+        assert_eq!(total["asr"]["estimated"], true);
+    }
 }

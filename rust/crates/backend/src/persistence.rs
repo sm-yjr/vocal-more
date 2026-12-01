@@ -53,12 +53,22 @@ pub(crate) enum Durability {
     DirectorySyncFailed,
 }
 
+#[derive(Debug)]
+pub(crate) struct DirectorySyncFailed;
+
+impl std::fmt::Display for DirectorySyncFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("document published, but parent-directory sync failed twice")
+    }
+}
+
+impl std::error::Error for DirectorySyncFailed {}
+
 impl Durability {
     pub(crate) fn require_sync(self) -> Result<()> {
-        ensure!(
-            matches!(self, Self::Confirmed),
-            "document published, but parent-directory sync failed twice"
-        );
+        if matches!(self, Self::DirectorySyncFailed) {
+            return Err(DirectorySyncFailed.into());
+        }
         Ok(())
     }
 
@@ -92,11 +102,7 @@ impl PreparedWrite {
             if let Some(hook) = before_sync {
                 hook()?;
             }
-            #[cfg(unix)]
-            fs::File::open(parent)?.sync_all()?;
-            #[cfg(not(unix))]
-            let _ = parent;
-            Ok(())
+            sync_directory(parent)
         };
         Ok(if sync_parent().is_ok() || sync_parent().is_ok() {
             Durability::Confirmed
@@ -128,4 +134,33 @@ pub fn prepare_atomic_write_limited(
 
 pub fn atomic_write_limited(path: &Path, bytes: &[u8], limit: u64) -> Result<()> {
     prepare_atomic_write_limited(path, bytes, limit)?.commit()
+}
+
+/// Install a process-crash recovery record before text delivery. The publisher
+/// later uses the full-sync index path for confirmed power-loss durability.
+pub(crate) fn write_commit_journal(path: &Path, value: &impl serde::Serialize) -> Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_DOCUMENT_BYTES,
+        "commit journal exceeds size limit"
+    );
+    let parent = path
+        .parent()
+        .context("commit journal needs a parent directory")?;
+    let mut file = tempfile::Builder::new()
+        .prefix(".commit-prepared-")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    file.write_all(&bytes)?;
+    file.as_file().sync_data()?;
+    fs::rename(file.path(), path)?;
+    Ok(())
+}
+
+pub(crate) fn sync_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    fs::File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }

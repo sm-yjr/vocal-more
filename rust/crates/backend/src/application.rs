@@ -9,13 +9,12 @@ use crate::{
     },
     context::{self, RecentHistory},
     dictionary::Dictionary,
-    history::{History, SaveFailure},
+    history::{CommitJournal, History, PublishFailure, SaveFailure},
     http::Completion,
     learning::{self, Decision},
-    learning_store::{DictionarySnapshot, Job, LearningStore, LearningWorker},
+    learning_store::{self, DictionarySnapshot, Job, LearningStore, LearningWorker},
     observation::{Observation, Progress},
     provider::{Endpoints, Provider},
-    text,
     workflow::{self, Outcome},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -37,7 +36,7 @@ use uuid::Uuid;
 use vocal_more_core::{
     audio::{DeviceOptions, Dsp, NativeAudio, Source},
     diagnostics::{self, Span, Stage},
-    recording::RecordingStore,
+    recording::{Recording, RecordingStore},
     runtime::{
         CommitOutcome, Host, Phase, SPEECH_RMS_THRESHOLD, ScreenImage, StartRequest, Status,
     },
@@ -218,7 +217,7 @@ impl ObservationCompletion {
 
 enum Internal {
     Core(u64, Status),
-    Finished(u64, Result<Outcome>),
+    Finished(u64, Arc<Recording>, Result<Outcome>),
     MicStop(u64),
     TailFinish(u64),
     Stage(u64, String),
@@ -238,6 +237,38 @@ enum Internal {
         progress: ProjectedObservation,
     },
     BackgroundError(anyhow::Error),
+}
+
+fn send_result_durable(
+    events: &broadcast::Sender<Value>,
+    recording_id: &str,
+    generation: u64,
+    error: Option<&str>,
+) {
+    let _ = events.send(json!({"jsonrpc":"2.0","method":"result_durable","params":{
+        "recording_id":recording_id,"generation":generation,"durable":error.is_none(),"error":error
+    }}));
+}
+
+struct ResultDurability {
+    events: broadcast::Sender<Value>,
+    recording_id: String,
+    generation: u64,
+    armed: bool,
+}
+
+impl ResultDurability {
+    fn complete(&mut self, error: Option<&str>) {
+        if std::mem::take(&mut self.armed) {
+            send_result_durable(&self.events, &self.recording_id, self.generation, error);
+        }
+    }
+}
+
+impl Drop for ResultDurability {
+    fn drop(&mut self) {
+        self.complete(Some("history publication did not complete"));
+    }
 }
 
 enum DictationOutcome {
@@ -262,7 +293,6 @@ struct Active {
     last_speech_at: Option<Instant>,
     speech_present: bool,
     last_coach_at: Option<Instant>,
-    streamed: String,
     partial: String,
     screen_context: bool,
 }
@@ -312,6 +342,7 @@ struct State {
     learning_timer: Option<AbortHandle>,
     learning_renamed_terms: Arc<Mutex<HashSet<String>>>,
     pending_pastes: HashMap<String, Value>,
+    paste_seq: u64,
     archive_failed_generation: Option<u64>,
     platform_status: Value,
     claimed_paste: Option<Value>,
@@ -325,6 +356,12 @@ struct State {
     recent_history: RecentHistory,
     started_at: Instant,
 }
+fn ordered_pastes(pastes: &HashMap<String, Value>) -> Vec<&Value> {
+    let mut pending: Vec<_> = pastes.values().collect();
+    pending.sort_unstable_by_key(|paste| paste["paste_seq"].as_u64());
+    pending
+}
+
 fn remaining_tail_ms(configured: u64, speech_present: bool, since_speech: Option<Duration>) -> u64 {
     match since_speech {
         Some(elapsed) if !speech_present => configured
@@ -585,6 +622,7 @@ impl Application {
             learning_timer: None,
             learning_renamed_terms: Arc::default(),
             pending_pastes: HashMap::new(),
+            paste_seq: 0,
             archive_failed_generation: None,
             platform_status: json!({}),
             claimed_paste: None,
@@ -636,6 +674,8 @@ impl Application {
                 }
             }
             drop(receiver);
+            incoming.close();
+            state.drain_terminal_dictations(&mut incoming).await;
             drop(incoming);
 
             let result = state.close().await;
@@ -988,6 +1028,7 @@ impl State {
         Ok(json!(out))
     }
     fn snapshot(&self) -> Result<Value> {
+        let pending_pastes = ordered_pastes(&self.pending_pastes);
         Ok(
             json!({"version":crate::PRODUCT_VERSION,"runtime":"rust","state":self.state,"current_mode":self.mode,"generation":self.generation,
             "latched":self.latched,"microphone_test":self.active.as_ref().is_some_and(|active|active.microphone_test),
@@ -997,7 +1038,7 @@ impl State {
             "dictionary_path":self.dictionary_path,
             "recordings":self.history.list(),"recording_storage":self.history.storage_summary(),
             "audio_input_status":self.input_status(),"environment_checks":self.environment(),"backend_data_dir":self.options.data_dir,
-            "pending_pastes":self.pending_pastes.values().collect::<Vec<_>>(),"last_result":self.last_result,
+            "pending_pastes":pending_pastes,"last_result":self.last_result,
             "devices_revision":self.device_applied}),
         )
     }
@@ -1144,6 +1185,7 @@ impl State {
         self.paste_blocked = false;
         self.preview_path = None;
         self.generation += 1;
+        self.paste_seq = 0;
         let generation = self.generation;
         let external = (!microphone_test && provider.model_info()["transport"] == "realtime_ws")
             .then(|| provider.clone().external())
@@ -1186,7 +1228,6 @@ impl State {
             last_speech_at: None,
             speech_present: true,
             last_coach_at: None,
-            streamed: String::new(),
             partial: String::new(),
             screen_context,
         });
@@ -1369,14 +1410,7 @@ impl State {
         });
     }
 
-    fn paste(
-        &mut self,
-        text: String,
-        raw: String,
-        recording: Option<String>,
-        provider: &Provider,
-        streaming: bool,
-    ) {
+    fn paste(&mut self, text: String, raw: String, recording: Option<String>, provider: &Provider) {
         if text.is_empty()
             || self.paste_blocked
             || self.archive_failed_generation == Some(self.generation)
@@ -1390,9 +1424,13 @@ impl State {
             return;
         }
         let id = Uuid::new_v4().to_string();
-        let data = json!({"token":id,"generation":self.generation,"text":text,"raw_text":raw,"recording_id":recording,
-            "mode":self.mode,"streaming":streaming,"native_fast_paste":provider.config.get("native_fast_paste"),
-            "restore_clipboard":provider.config.get("restore_clipboard"),"observe_correction":!streaming && provider.config.get("dictionary_learning.enabled")==true});
+        let Some(seq) = self.paste_seq.checked_add(1) else {
+            return;
+        };
+        self.paste_seq = seq;
+        let data = json!({"token":id,"generation":self.generation,"paste_seq":seq,"text":text,"raw_text":raw,"recording_id":recording,
+            "mode":self.mode,"streaming":false,"native_fast_paste":provider.config.get("native_fast_paste"),
+            "restore_clipboard":provider.config.get("restore_clipboard"),"observe_correction":provider.config.get("dictionary_learning.enabled")==true});
         self.pending_pastes.insert(id, data.clone());
         self.emit("paste_requested", data);
     }
@@ -1559,31 +1597,34 @@ impl State {
         if let Err(error) = self.queue_learning(
             move |store, dictionary| {
                 let mut change = None;
-                let result = match method.as_str() {
-                    "add_dict_entry"
-                    | "update_dict_entry"
-                    | "batch_add_dict_entries"
-                    | "remove_dict_entry"
-                    | "restore_dict_entries"
-                    | "reload_dict" => Self::edit_dictionary(
-                        &method,
-                        &params,
-                        store,
-                        dictionary,
-                        &renamed_terms,
-                        &mut change,
-                    )
-                    .map(|value| (value, true)),
-                    _ => Self::edit_learning(
-                        &method,
-                        &params,
-                        store,
-                        dictionary,
-                        evidence,
-                        &mut change,
-                    )
-                    .map(|value| (value, false)),
-                };
+                let result =
+                    store.recover_dictionary(dictionary, now()).and_then(|()| {
+                        match method.as_str() {
+                            "add_dict_entry"
+                            | "update_dict_entry"
+                            | "batch_add_dict_entries"
+                            | "remove_dict_entry"
+                            | "restore_dict_entries"
+                            | "reload_dict" => Self::edit_dictionary(
+                                &method,
+                                &params,
+                                store,
+                                dictionary,
+                                &renamed_terms,
+                                &mut change,
+                            )
+                            .map(|value| (value, true)),
+                            _ => Self::edit_learning(
+                                &method,
+                                &params,
+                                store,
+                                dictionary,
+                                evidence,
+                                &mut change,
+                            )
+                            .map(|value| (value, false)),
+                        }
+                    });
                 Ok((DictionarySnapshot::from(&*dictionary), change, result))
             },
             move |state, receipt| {
@@ -1636,12 +1677,19 @@ impl State {
                     .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
                     .transpose()
                     .context("invalid expected_aliases")?;
-                dictionary.update(old_term, term, &params["aliases"], expected.as_deref())?;
+                let superseded = store.update_dictionary(
+                    dictionary,
+                    old_term,
+                    term,
+                    &params["aliases"],
+                    expected.as_deref(),
+                    now(),
+                )?;
                 if old_term != term.trim() {
                     renamed_terms.lock().unwrap().insert(old_term.into());
-                    if store.supersede_renamed_term(old_term, now())? > 0 {
-                        *change = Some(Self::learning_data(store, None, "rename"));
-                    }
+                }
+                if superseded > 0 {
+                    *change = Some(Self::learning_data(store, None, "rename"));
                 }
                 json!({"ok":true})
             }
@@ -2496,17 +2544,17 @@ impl State {
     }
 
     fn start_learning(&mut self) -> Result<()> {
-        if self.learning_busy
-            || self.observation_writes != 0
-            || self.config.config.get("dictionary_learning.enabled") != true
-            || !self.key_present()
-        {
+        if self.learning_busy || self.observation_writes != 0 {
             return Ok(());
         }
+        let enabled =
+            self.config.config.get("dictionary_learning.enabled") == true && self.key_present();
         self.queue_learning(
-            |store, dictionary| {
-                let job = store.claim(now())?;
-                let due = if job.is_none() {
+            move |store, dictionary| {
+                store.recover_dictionary(dictionary, now())?;
+                let snapshot = DictionarySnapshot::from(&*dictionary);
+                let job = if enabled { store.claim(now())? } else { None };
+                let due = if enabled && job.is_none() {
                     store.next_due()?
                 } else {
                     None
@@ -2515,13 +2563,22 @@ impl State {
                     .as_ref()
                     .filter(|job| job.result.is_none() && job.apply_origin != "review")
                     .and_then(|job| learning::prefilter_indexed(&job.evidence, &dictionary.folded));
-                Ok((job, due, prefiltered))
+                Ok((job, due, prefiltered, snapshot))
             },
             |state, result| {
                 state.learning_busy = false;
-                let (job, due, prefiltered) = result?;
                 if state.shutdown.is_cancelled() {
                     return Ok(());
+                }
+                if let Err(error) = &result
+                    && learning_store::retryable(error)
+                {
+                    state.schedule_learning(Duration::from_secs(1));
+                }
+                let (job, due, prefiltered, dictionary) = result?;
+                if !Arc::ptr_eq(&dictionary.entries, &state.dictionary.entries) {
+                    state.dictionary = dictionary;
+                    state.learning_changed(json!({"source":"recovery"}));
                 }
                 if let Some(job) = job {
                     state.learning_snapshot_revision += 1;
@@ -2556,7 +2613,7 @@ impl State {
             } else if excluded && job.apply_origin != "review" {
                 Ok(Decision::ignore("learning_disabled_or_excluded"))
             } else {
-                provider.classify_correction(&job.evidence, &cancel).await
+                learning_store::classify(&provider, &job.evidence, &cancel).await
             };
             let result = match decision {
                 Ok(decision)
@@ -2592,7 +2649,7 @@ impl State {
         &mut self,
         generation: u64,
         outcome: DictationOutcome,
-        local_record: Option<&vocal_more_core::recording::Recording>,
+        record: Option<&Recording>,
     ) {
         let Some(active) = self.active.as_ref().filter(|a| a.generation == generation) else {
             return;
@@ -2608,6 +2665,22 @@ impl State {
         let finish_at = active.finish_at;
         // The actor owns delivery. No persistence callback can re-enter this
         // path, and clearing Active below consumes this generation's outcome.
+        let journal = result
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .map(|result| CommitJournal {
+                recording_id: id.clone(),
+                generation,
+                status: "success".into(),
+                raw_text: result.raw_text.clone(),
+                final_text: result.final_text.clone(),
+                billing: result.billing.clone(),
+                mode: mode.clone(),
+                language: language.into(),
+            });
+        let journal_save = journal
+            .as_ref()
+            .map(|journal| self.history.write_journal(journal));
         if let Some(Ok(result)) = &result {
             for warning in &result.warnings {
                 self.emit(
@@ -2643,31 +2716,45 @@ impl State {
                     result.raw_text.clone(),
                     Some(id.clone()),
                     &provider,
-                    false,
                 );
             }
         }
         let recording = (Some(generation), id.as_str());
         let save = (|| -> Result<()> {
             match result {
-                Some(Ok(result)) => {
-                    if let Some(record) = local_record {
-                        self.history.queue_registration(
-                            record,
-                            &mode,
-                            language,
-                            Some((&result.raw_text, result.billing)),
-                            Some(generation),
-                        )?;
-                    } else {
-                        self.history.queue_update(
-                            recording,
-                            "success",
-                            Some(&result.raw_text),
-                            None,
-                            Some(result.billing),
-                        )?;
+                Some(Ok(_)) => {
+                    let journal = journal.as_ref().unwrap();
+                    let journal_save = journal_save.unwrap();
+                    let journal_written = journal_save.is_ok();
+                    let events = self.events.clone();
+                    let recording_id = id.clone();
+                    if let Err(error) = journal_save {
+                        let message = format!("commit journal save failed: {error:#}");
+                        send_result_durable(&events, &id, generation, Some(&message));
+                        self.history_failure(SaveFailure {
+                            generation: Some(generation),
+                            recording_id: Some(id.clone()),
+                            message,
+                        });
                     }
+                    let mut receipt = ResultDurability {
+                        events,
+                        recording_id,
+                        generation,
+                        armed: journal_written,
+                    };
+                    self.history.queue_result(
+                        record,
+                        journal,
+                        journal_written,
+                        Box::new(move |result| {
+                            let error = match result {
+                                Ok(()) | Err(PublishFailure::CleanupPending(_)) => None,
+                                Err(error) => Some(error.to_string()),
+                            };
+                            receipt.complete(error.as_deref());
+                        }),
+                    )?;
                 }
                 result => {
                     let message = match result {
@@ -2678,7 +2765,7 @@ impl State {
                         }
                         _ => "Recording cancelled".into(),
                     };
-                    if let Some(record) = local_record {
+                    if let Some(record) = record {
                         self.history.queue_registration(
                             record,
                             &mode,
@@ -2746,9 +2833,11 @@ impl State {
                     return Err(error);
                 }
             }
-            Internal::Finished(generation, result) => {
-                self.finish_result(generation, DictationOutcome::Workflow(result), None)
-            }
+            Internal::Finished(generation, record, result) => self.finish_result(
+                generation,
+                DictationOutcome::Workflow(result),
+                Some(&record),
+            ),
             Internal::Stage(generation, stage) => {
                 if self
                     .active
@@ -2928,7 +3017,10 @@ impl State {
                 if self.learning_deadline == Some(deadline) {
                     self.learning_deadline = None;
                     self.learning_timer = None;
-                    self.start_learning()?;
+                    if let Err(error) = self.start_learning() {
+                        self.schedule_learning(Duration::from_secs(1));
+                        return Err(error);
+                    }
                 }
             }
             Internal::ObservationPoll(id, seq) => {
@@ -2974,6 +3066,21 @@ impl State {
                 self.queue_learning(
                     move |store, dictionary| {
                         (|| -> Result<()> {
+                            if !store.owns_claim(&job)? {
+                                return Ok(());
+                            }
+                            if let Some(decision) = &job.result {
+                                // Legacy journal rows must replay the recorded
+                                // choice before evaluating current policy.
+                                store.apply(
+                                    &job,
+                                    decision,
+                                    dictionary,
+                                    &job.apply_origin,
+                                    now(),
+                                )?;
+                                return Ok(());
+                            }
                             if !allowed && job.apply_origin != "review" {
                                 store.finish(
                                     &job.id,
@@ -3012,7 +3119,17 @@ impl State {
                                             &job.apply_origin,
                                             now(),
                                         ) {
-                                            store.failure(&job, &error.to_string(), true, now())?;
+                                            if store.owns_claim(&job)? {
+                                                store.failure(
+                                                    &job,
+                                                    &error.to_string(),
+                                                    learning_store::retryable(&error),
+                                                    now(),
+                                                )?;
+                                            } else {
+                                                // The apply was staged. Keep it intact for replay.
+                                                return Err(error);
+                                            }
                                         }
                                     } else {
                                         store.finish(
@@ -3030,11 +3147,12 @@ impl State {
                                 }
                                 Err(error) => {
                                     let message = error.to_string();
-                                    let retryable = message.contains("timed out")
-                                        || ["408", "409", "425", "429", "500", "502", "503", "504"]
-                                            .iter()
-                                            .any(|s| message.contains(s));
-                                    store.failure(&job, &message, retryable, now())?;
+                                    store.failure(
+                                        &job,
+                                        &message,
+                                        learning_store::retryable(&error),
+                                        now(),
+                                    )?;
                                 }
                             }
                             Ok(())
@@ -3051,7 +3169,11 @@ impl State {
                     |state, result| {
                         state.learning_busy = false;
                         if !state.shutdown.is_cancelled() {
-                            state.schedule_learning(Duration::ZERO);
+                            state.schedule_learning(if result.is_err() {
+                                Duration::from_secs(1)
+                            } else {
+                                Duration::ZERO
+                            });
                         }
                         let (dictionary, change, observation_id, notification) = result?;
                         state.dictionary = dictionary;
@@ -3097,30 +3219,6 @@ impl State {
             if changed {
                 active.partial = status.partial_text.clone();
             }
-            let stream_enabled = !microphone_test
-                && active.mode == "realtime_long"
-                && provider.config.get("streaming_paste") == true
-                && provider.config.get("auto_paste") == true
-                && provider.config.get("llm.polish_mode") != "prompt"
-                && provider.model_info()["handles_inline_polish"] != true;
-            let stream = if !cancelled
-                && status.archive_error.is_none()
-                && stream_enabled
-                && status.pcm_bytes >= 3200
-                && status.raw_transcript.starts_with(&active.streamed)
-                && status.raw_transcript != active.streamed
-            {
-                let tail = status.raw_transcript[active.streamed.len()..].to_owned();
-                let separator = if active.streamed.is_empty() { "" } else { " " };
-                let text = format!(
-                    "{separator}{}",
-                    text::bilingual(&provider.compiled_dict.normalize(&tail)).trim()
-                );
-                active.streamed = status.raw_transcript.clone();
-                Some((text, tail, provider.clone()))
-            } else {
-                None
-            };
             let update_coach = !cancelled
                 && changed
                 && provider.config.get("enable_polish") == true
@@ -3170,15 +3268,6 @@ impl State {
                         json!({"text":status.partial_text,"generation":generation}),
                     );
                 }
-                if let Some((text, raw, provider)) = stream {
-                    self.paste(
-                        text,
-                        raw,
-                        status.recording_id.map(|id| id.to_string()),
-                        &provider,
-                        true,
-                    );
-                }
             }
             return Ok(());
         }
@@ -3186,7 +3275,6 @@ impl State {
         let cancel = active.cancel.clone();
         let provider = active.provider.as_ref().clone();
         let mode = active.mode.clone();
-        let streamed = std::mem::take(&mut active.streamed);
         if microphone_test {
             let id = status
                 .recording_id
@@ -3231,17 +3319,10 @@ impl State {
             return Ok(());
         };
         let path = self.host.store().directory().join(&record.filename);
-        if !cancelled && workflow::finishes_locally(&provider, &status, &streamed) {
-            let result = workflow::finish(
-                provider,
-                status,
-                &path,
-                &streamed,
-                &cancel,
-                Arc::new(|_| {}),
-                None,
-            )
-            .await;
+        if !cancelled && workflow::finishes_locally(&provider, &status, "") {
+            let result =
+                workflow::finish(provider, status, &path, "", &cancel, Arc::new(|_| {}), None)
+                    .await;
             self.finish_result(
                 generation,
                 DictationOutcome::Workflow(result),
@@ -3258,13 +3339,19 @@ impl State {
             );
             return Ok(());
         }
-        self.history.queue_registration(
+        if let Err(error) = self.history.queue_registration(
             &record,
             &mode,
             provider.config.get("asr.language").as_str().unwrap(),
             None,
             Some(generation),
-        )?;
+        ) {
+            self.history_failure(SaveFailure {
+                generation: Some(generation),
+                recording_id: Some(record.id.to_string()),
+                message: error.to_string(),
+            });
+        }
         self.change_state("processing");
         let internal = self.internal.clone();
         let stage = internal.clone();
@@ -3275,7 +3362,7 @@ impl State {
                 provider,
                 status,
                 &path,
-                &streamed,
+                "",
                 &cancel,
                 Arc::new(move |value| {
                     let _ = stage.try_send(Internal::Stage(generation, value.into()));
@@ -3289,10 +3376,26 @@ impl State {
                 })),
             )
             .await;
-            let _ = internal.send(Internal::Finished(generation, result)).await;
+            let _ = internal
+                .send(Internal::Finished(generation, record, result))
+                .await;
         });
         Ok(())
     }
+    async fn drain_terminal_dictations(&mut self, incoming: &mut mpsc::Receiver<Internal>) {
+        // Revoking delivery prevents a fresh Cmd-V while the host is quitting.
+        // Preserve results already produced by local/async workflows.
+        self.paste_blocked = true;
+        while let Ok(message) = incoming.try_recv() {
+            if (matches!(&message, Internal::Finished(..))
+                || matches!(&message, Internal::Core(_, status) if status.phase.terminal()))
+                && let Err(error) = self.handle_internal(message).await
+            {
+                self.emit("error", json!({"message":error.to_string()}));
+            }
+        }
+    }
+
     async fn close(&mut self) -> std::result::Result<(), CloseFailure> {
         self.shutdown.cancel();
         self.device_jobs.take();
@@ -3567,6 +3670,20 @@ mod tests {
         assert!(export_result.unwrap_err().to_string().contains("cancelled"));
         assert_eq!(std::fs::read(path)?, b"existing diagnostics");
         Ok(())
+    }
+
+    #[test]
+    fn snapshot_emits_pastes_in_sequence_order() {
+        let pending = HashMap::from([
+            ("z".into(), json!({"paste_seq":2})),
+            ("a".into(), json!({"paste_seq":9})),
+            ("m".into(), json!({"paste_seq":1})),
+        ]);
+        let ordered: Vec<_> = ordered_pastes(&pending)
+            .into_iter()
+            .map(|item| item["paste_seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ordered, [1, 2, 9]);
     }
 
     #[test]

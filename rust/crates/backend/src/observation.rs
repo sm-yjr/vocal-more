@@ -10,22 +10,39 @@ use std::{
 };
 
 fn normalized(value: &str) -> String {
-    value
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .chars()
-        .filter(|c| !['\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}'].contains(c))
-        .collect()
+    normalize_with_boundaries(value, |_| {})
 }
-fn bounded(value: &Value) -> Option<String> {
-    if value.is_null() || value["is_secure"] == true {
-        return None;
+
+fn normalize_with_boundaries(value: &str, mut boundary: impl FnMut(usize)) -> String {
+    let mut text = String::new();
+    let mut previous_cr = false;
+    let mut scalars = 0usize;
+    boundary(0);
+    for ch in value.chars() {
+        let output = match ch {
+            '\r' => Some('\n'),
+            '\n' if previous_cr => None,
+            '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' => None,
+            ch => Some(ch),
+        };
+        if let Some(ch) = output {
+            text.push(ch);
+            scalars = scalars.saturating_add(1);
+        }
+        previous_cr = ch == '\r';
+        boundary(scalars);
     }
+    text
+}
+
+fn bounded_raw(value: &Value) -> Option<&str> {
     let raw = string(value, "value");
-    if raw.len() > MAX_AX_SCALARS * 4 {
-        return None;
-    }
-    let text = normalized(raw);
+    (!value.is_null() && value["is_secure"] != true && raw.len() <= MAX_AX_SCALARS * 4)
+        .then_some(raw)
+}
+
+fn bounded(value: &Value) -> Option<String> {
+    let text = normalized(bounded_raw(value)?);
     (length(&text) <= MAX_AX_SCALARS).then_some(text)
 }
 fn same(a: &Value, b: &Value) -> bool {
@@ -39,7 +56,11 @@ fn changed_bounds(a: &[char], b: &[char]) -> (usize, usize, usize) {
         .zip(b[prefix..].iter().rev())
         .take_while(|(a, b)| a == b)
         .count();
-    (prefix, a.len() - suffix, b.len() - suffix)
+    (
+        prefix,
+        a.len().saturating_sub(suffix),
+        b.len().saturating_sub(suffix),
+    )
 }
 
 fn bounds(before: &str, after: &str) -> (usize, usize, usize) {
@@ -84,8 +105,8 @@ pub fn project_bounded(
     }
     let (prefix, a_end, b_end) = changed_bounds(&before, &after);
     if !within_diff_budget(
-        a_end - prefix,
-        b_end - prefix,
+        a_end.saturating_sub(prefix),
+        b_end.saturating_sub(prefix),
         max_ops.min(MAX_PROJECTION_OPS),
     ) {
         return ProjectionOutcome::Uncertain;
@@ -93,10 +114,16 @@ pub fn project_bounded(
     // Keep the whole hinted span and exclude verified matching context.
     // Insertions at either edge of the span remain visible to the matcher.
     let start = prefix.min(hint.start);
-    let suffix = (before.len() - a_end).min(before.len() - hint.end);
-    let before = &before[start..before.len() - suffix];
-    let after = &after[start..after.len() - suffix];
-    let (start, end) = (hint.start - start, hint.end - start);
+    let suffix = before
+        .len()
+        .saturating_sub(a_end)
+        .min(before.len().saturating_sub(hint.end));
+    let before = &before[start..before.len().saturating_sub(suffix)];
+    let after = &after[start..after.len().saturating_sub(suffix)];
+    let (start, end) = (
+        hint.start.saturating_sub(start),
+        hint.end.saturating_sub(start),
+    );
     let mut result = String::new();
     for (tag, [a, b, c, d]) in learning::opcodes(before, after) {
         if tag == "insert" {
@@ -111,7 +138,12 @@ pub fn project_bounded(
             continue;
         }
         if tag == "equal" {
-            result.extend(&after[c + overlap_start - a..c + overlap_end - a]);
+            let first = c.saturating_add(overlap_start.saturating_sub(a));
+            let last = c.saturating_add(overlap_end.saturating_sub(a));
+            let Some(matching) = after.get(first..last) else {
+                return ProjectionOutcome::Uncertain;
+            };
+            result.extend(matching);
         } else if tag == "replace" {
             result.extend(&after[c..d]);
         }
@@ -213,8 +245,12 @@ fn looks_like_pending_pinyin_typing(diff: &DiffCache) -> bool {
         let removed = &diff.before_chars[a..b];
         let added: String = diff.after_chars[c..d].iter().collect();
         let trimmed = added.trim();
-        let adjacent_cjk = (c > 0 && is_cjk(after_chars[c - 1]))
-            || (d < after_chars.len() && is_cjk(after_chars[d]));
+        let adjacent_cjk = c
+            .checked_sub(1)
+            .and_then(|i| after_chars.get(i))
+            .copied()
+            .is_some_and(is_cjk)
+            || after_chars.get(d).copied().is_some_and(is_cjk);
         if adjacent_cjk
             && removed.iter().copied().any(is_cjk)
             && !trimmed.is_empty()
@@ -252,13 +288,15 @@ fn plausible_diff(diff: &DiffCache) -> bool {
     let mut unchanged_alnum = 0usize;
     for &(tag, [a, b, c, d]) in &diff.ops {
         if tag == "equal" {
-            unchanged_alnum += diff.before_chars[a..b]
-                .iter()
-                .filter(|ch| ch.is_alphanumeric())
-                .count();
+            unchanged_alnum = unchanged_alnum.saturating_add(
+                diff.before_chars[a..b]
+                    .iter()
+                    .filter(|ch| ch.is_alphanumeric())
+                    .count(),
+            );
         } else {
-            removed += b - a;
-            added += d - c;
+            removed = removed.saturating_add(b.saturating_sub(a));
+            added = added.saturating_add(d.saturating_sub(c));
         }
     }
     let trim_chars = [
@@ -277,11 +315,12 @@ fn plausible_diff(diff: &DiffCache) -> bool {
     let short_sentence_fix = before_len <= 30
         && groups.len() <= 2
         && unchanged_alnum >= 2
-        && removed * 4 <= before_len * 3
-        && after_len <= before_len * 3 + 12;
+        && removed.saturating_mul(4) <= before_len.saturating_mul(3)
+        && after_len <= before_len.saturating_mul(3).saturating_add(12);
     (short
         || short_sentence_fix
-        || (removed as f64 <= before_len as f64 * 0.5 && removed + added <= 4.max(before_len * 2)))
+        || (removed as f64 <= before_len as f64 * 0.5
+            && removed.saturating_add(added) <= 4.max(before_len.saturating_mul(2))))
         && removed.max(added) <= 8000
 }
 pub enum Progress {
@@ -299,6 +338,7 @@ pub struct Observation {
     recording: Value,
     mode: String,
     original_text: String,
+    selection: Option<Range<usize>>,
     baseline: Option<String>,
     baseline_set_at: Option<f64>,
     original_replaced: String,
@@ -317,14 +357,35 @@ pub struct Observation {
 }
 impl Observation {
     pub fn prepare(id: String, original: Value, paste: &Value, now: f64) -> Option<Self> {
-        let original_text = bounded(&original)?;
-        let pasted = normalized(string(paste, "text"));
+        let raw = bounded_raw(&original)?;
+        let pasted_raw = string(paste, "text");
+        if pasted_raw.len() > MAX_AX_SCALARS * 4 {
+            return None;
+        }
+        let mut boundaries = Vec::new();
+        let original_text = normalize_with_boundaries(raw, |offset| boundaries.push(offset));
+        let selection = match (
+            original["selection_start"].as_u64(),
+            original["selection_length"].as_u64(),
+        ) {
+            (Some(start), Some(count)) => {
+                let start = usize::try_from(start).ok()?;
+                let count = usize::try_from(count).ok()?;
+                Some(*boundaries.get(start)?..*boundaries.get(start.checked_add(count)?)?)
+            }
+            _ => None,
+        };
+        let pasted = normalized(pasted_raw);
         if pasted.is_empty() || length(&pasted) > MAX_AX_SCALARS {
             return None;
         }
-        let selection = original["selection_length"].as_u64().unwrap_or(0) as usize;
-        if length(&original_text) + length(&pasted) - length(&original_text).min(selection)
-            > MAX_AX_SCALARS
+        let original_len = length(&original_text);
+        let replaced = selection.as_ref().map_or(0, Range::len);
+        if original_len > MAX_AX_SCALARS
+            || original_len
+                .saturating_sub(replaced)
+                .saturating_add(length(&pasted))
+                > MAX_AX_SCALARS
         {
             return None;
         }
@@ -336,6 +397,7 @@ impl Observation {
             recording: paste["recording_id"].clone(),
             mode: string(paste, "mode").into(),
             original_text,
+            selection,
             baseline: None,
             baseline_set_at: None,
             original_replaced: String::new(),
@@ -375,18 +437,14 @@ impl Observation {
         }
     }
     fn expected(&self) -> Option<String> {
-        let start = self.original["selection_start"].as_u64()? as usize;
-        let count = self.original["selection_length"].as_u64()? as usize;
-        if start > length(&self.original_text) {
-            return None;
-        }
+        let selection = self.selection.as_ref()?;
         Some(format!(
             "{}{}{}",
-            slice(&self.original_text, 0, start),
+            slice(&self.original_text, 0, selection.start),
             self.pasted,
             slice(
                 &self.original_text,
-                start.saturating_add(count).min(length(&self.original_text)),
+                selection.end,
                 length(&self.original_text)
             )
         ))
@@ -411,29 +469,32 @@ impl Observation {
             return false;
         }
         let (change, end, _) = bounds(&self.original_text, &baseline);
-        let (mut previous_byte, mut scalar) = (0, 0);
-        let preferred_start = self.original["selection_start"]
-            .as_u64()
-            .filter(|&start| start <= length(&self.original_text) as u64)
-            .map_or(change, |start| start as usize);
+        let (mut previous_byte, mut scalar) = (0, 0usize);
+        let preferred_start = self.selection.as_ref().map_or(change, |range| range.start);
         let pasted_len = length(&self.pasted);
-        let start =
-            if slice(&baseline, preferred_start, preferred_start + pasted_len) == self.pasted {
-                Some(preferred_start)
-            } else {
-                baseline
-                    .match_indices(&self.pasted)
-                    .map(|(byte, _)| {
-                        scalar += baseline[previous_byte..byte].chars().count();
-                        previous_byte = byte;
-                        scalar
-                    })
-                    .min_by_key(|p| p.abs_diff(preferred_start))
-            };
+        let start = if slice(
+            &baseline,
+            preferred_start,
+            preferred_start.saturating_add(pasted_len),
+        ) == self.pasted
+        {
+            Some(preferred_start)
+        } else {
+            baseline
+                .match_indices(&self.pasted)
+                .map(|(byte, _)| {
+                    scalar = scalar.saturating_add(baseline[previous_byte..byte].chars().count());
+                    previous_byte = byte;
+                    scalar
+                })
+                .min_by_key(|p| p.abs_diff(preferred_start))
+        };
         let Some(start) = start else {
             return false;
         };
-        let finish = start + pasted_len;
+        let Some(finish) = start.checked_add(pasted_len) else {
+            return false;
+        };
         self.span = Some((start, finish));
         self.original_replaced = slice(&self.original_text, change, end);
         self.latest = slice(&baseline, start, finish);
@@ -474,7 +535,11 @@ impl Observation {
         let original = slice(baseline, span.start, span.end);
         let (prefix, a_end, b_end) = bounds(&original, &text);
         // The eligibility/IME diff also uses the recursive matcher.
-        if !within_diff_budget(a_end - prefix, b_end - prefix, MAX_PROJECTION_OPS) {
+        if !within_diff_budget(
+            a_end.saturating_sub(prefix),
+            b_end.saturating_sub(prefix),
+            MAX_PROJECTION_OPS,
+        ) {
             return None;
         }
         self.latest = text;
@@ -515,7 +580,9 @@ impl Observation {
         } else {
             self.post_deadline
         };
-        Duration::from_millis(millis).min(Duration::from_secs_f64((deadline - now).max(0.0)))
+        Duration::from_millis(millis).min(Duration::from_secs_f64(
+            (deadline - now).clamp(0.0, 0.5).max(0.0),
+        ))
     }
 
     fn completed(&self, now: f64, committed: bool) -> Progress {
@@ -668,5 +735,27 @@ impl Observation {
         } else {
             Progress::Pending
         }
+    }
+}
+
+#[cfg(test)]
+mod normalization_tests {
+    use super::*;
+
+    #[test]
+    fn selection_is_remapped_before_building_the_paste_baseline() {
+        let snapshot =
+            json!({"value":"🦀\r\n\u{200b}中甲","selection_start":4,"selection_length":1});
+        let paste = json!({"text":"字"});
+        let observation =
+            Observation::prepare("test".into(), snapshot.clone(), &paste, 0.0).unwrap();
+        assert_eq!(observation.expected().as_deref(), Some("🦀\n字甲"));
+        let mut invalid = snapshot;
+        invalid["selection_length"] = json!(u64::MAX);
+        assert!(Observation::prepare("test".into(), invalid, &paste, 0.0).is_none());
+        assert_eq!(
+            project_bounded("🦀", "中", Some(0..usize::MAX), 20),
+            ProjectionOutcome::Uncertain
+        );
     }
 }

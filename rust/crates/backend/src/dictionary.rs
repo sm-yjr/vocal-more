@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::{config::py_string, persistence};
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
+use uuid::Uuid;
+
+const MAX_TERM_BYTES: usize = 1024;
+const MAX_ENTRY_BYTES: usize = 16 * 1024;
+const MAX_ALIASES: usize = 128;
+const MAX_EXPANSION_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Entry {
@@ -123,7 +130,12 @@ impl CompiledDictionary {
         let mut replacements = entries
             .iter()
             .flat_map(|entry| entry.aliases.iter().map(move |alias| (alias, &entry.term)))
-            .filter(|(alias, canonical)| !alias.is_empty() && alias != canonical)
+            .filter(|(alias, canonical)| {
+                !alias.is_empty()
+                    && alias != canonical
+                    && alias.len() <= MAX_TERM_BYTES
+                    && canonical.len() <= MAX_TERM_BYTES
+            })
             .map(|(alias, canonical)| (alias.chars().count(), alias, canonical))
             .collect::<Vec<_>>();
         replacements.sort_by_key(|(length, _, _)| std::cmp::Reverse(*length));
@@ -147,17 +159,22 @@ impl CompiledDictionary {
     }
 
     pub fn normalize<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let limit = text
+            .len()
+            .saturating_mul(8)
+            .min(MAX_EXPANSION_BYTES)
+            .max(text.len());
         let mut owned: Option<String> = None;
         for rule in &self.0 {
-            let text = owned.as_deref().unwrap_or(text);
+            let input = owned.as_deref().unwrap_or(text);
             let mut cursor = 0;
             let mut replaced = None;
-            for found in rule.pattern.find_iter(text) {
+            for found in rule.pattern.find_iter(input) {
                 if rule.left_boundary
                     && found.start() > 0
-                    && text.as_bytes()[found.start() - 1].is_ascii_alphanumeric()
+                    && input.as_bytes()[found.start() - 1].is_ascii_alphanumeric()
                     || rule.right_boundary
-                        && text
+                        && input
                             .as_bytes()
                             .get(found.end())
                             .is_some_and(u8::is_ascii_alphanumeric)
@@ -167,13 +184,28 @@ impl CompiledDictionary {
                 if found.as_str() == rule.canonical {
                     continue;
                 }
-                let output = replaced.get_or_insert_with(|| String::with_capacity(text.len()));
-                output.push_str(&text[cursor..found.start()]);
+                let output = replaced.get_or_insert_with(|| String::with_capacity(input.len()));
+                if output
+                    .len()
+                    .saturating_add(found.start().saturating_sub(cursor))
+                    .saturating_add(rule.canonical.len())
+                    > limit
+                {
+                    return Cow::Borrowed(text);
+                }
+                output.push_str(&input[cursor..found.start()]);
                 output.push_str(&rule.canonical);
                 cursor = found.end();
             }
             if let Some(mut output) = replaced {
-                output.push_str(&text[cursor..]);
+                if output
+                    .len()
+                    .saturating_add(input.len().saturating_sub(cursor))
+                    > limit
+                {
+                    return Cow::Borrowed(text);
+                }
+                output.push_str(&input[cursor..]);
                 owned = Some(output);
             }
         }
@@ -230,24 +262,178 @@ pub fn corpus(entries: &[Entry], extras: &[Value]) -> String {
         .join("\n\n")
 }
 
+fn validate_entry(entry: &Entry) -> Result<()> {
+    ensure!(
+        !entry.term.is_empty() && entry.term.len() <= MAX_TERM_BYTES,
+        "dictionary term exceeds length limit or is empty"
+    );
+    ensure!(
+        entry.aliases.len() <= MAX_ALIASES
+            && entry
+                .aliases
+                .iter()
+                .all(|alias| alias.len() <= MAX_TERM_BYTES)
+            && entry
+                .aliases
+                .iter()
+                .fold(entry.term.len(), |bytes, alias| bytes
+                    .saturating_add(alias.len()))
+                <= MAX_ENTRY_BYTES,
+        "dictionary aliases exceed entry size limit"
+    );
+    Ok(())
+}
+
+fn checked_aliases(raw: &Value) -> Result<Vec<String>> {
+    // Limit admission before parsing or deduplicating the alias list.
+    fn bytes(value: &Value) -> usize {
+        match value {
+            Value::String(text) => text.len().saturating_add(1),
+            Value::Array(items) => items
+                .iter()
+                .fold(1usize, |size, item| size.saturating_add(bytes(item))),
+            _ => 32,
+        }
+    }
+    ensure!(
+        bytes(raw) <= MAX_ENTRY_BYTES,
+        "dictionary aliases exceed entry size limit"
+    );
+    Ok(aliases(raw))
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct EntryIdentity {
+    pub id: Uuid,
+    aliases: BTreeMap<String, Uuid>,
+}
+
+impl EntryIdentity {
+    fn fresh() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            aliases: BTreeMap::new(),
+        }
+    }
+
+    fn with_aliases(mut self, aliases: &[String]) -> Self {
+        self.aliases.retain(|alias, _| aliases.contains(alias));
+        for alias in aliases {
+            self.aliases
+                .entry(alias.clone())
+                .or_insert_with(Uuid::new_v4);
+        }
+        self
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct IdentifiedEntry {
+    pub entry: Entry,
+    pub identity: EntryIdentity,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct DictionaryEdit {
+    pub before: Option<IdentifiedEntry>,
+    pub after: IdentifiedEntry,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct UndoIdentity {
+    pub entry: Uuid,
+    created: bool,
+    aliases: Vec<Uuid>,
+}
+
+impl UndoIdentity {
+    pub(crate) fn capture(entry: &IdentifiedEntry, mutation: &Mutation) -> Self {
+        Self {
+            entry: entry.identity.id,
+            created: mutation.term_created,
+            aliases: mutation
+                .aliases_added
+                .iter()
+                .filter_map(|alias| entry.identity.aliases.get(alias).copied())
+                .collect(),
+        }
+    }
+}
+
 pub struct Dictionary {
     pub entries: Arc<[Entry]>,
     pub(crate) folded: crate::learning::FoldedIndex,
     pub(crate) compiled: Arc<CompiledDictionary>,
     pub path: PathBuf,
+    identities: Vec<EntryIdentity>,
+    identities_persisted: bool,
 }
 
 impl Dictionary {
     pub fn open(path: &Path) -> Result<Self> {
         let raw = persistence::read_yaml(path)?.unwrap_or_else(|| json!({}));
         let entries = normalize_entries(&raw["entries"]);
+        let (identities, identities_persisted) = Self::read_identities(&raw["entries"], &entries);
         Ok(Self {
             folded: crate::learning::folded_index(&entries),
             compiled: Arc::new(CompiledDictionary::new(&entries)),
             entries: entries.into(),
             path: path.into(),
+            identities,
+            identities_persisted,
         })
     }
+
+    fn read_identities(raw: &Value, entries: &[Entry]) -> (Vec<EntryIdentity>, bool) {
+        let mut seen = std::collections::HashSet::new();
+        let mut persisted = true;
+        let mut raw = raw
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| !normalize_term(&item["term"]).is_empty());
+        let ids = entries
+            .iter()
+            .map(|entry| {
+                let identity: Option<EntryIdentity> = raw
+                    .next()
+                    .and_then(|item| serde_json::from_value(item["_identity"].clone()).ok())
+                    .filter(|id: &EntryIdentity| seen.insert(id.id));
+                let stored = identity.is_some();
+                let identity = identity.unwrap_or_else(EntryIdentity::fresh);
+                let complete = entry
+                    .aliases
+                    .iter()
+                    .all(|alias| identity.aliases.contains_key(alias));
+                persisted &= stored && complete;
+                identity.with_aliases(&entry.aliases)
+            })
+            .collect();
+        (ids, persisted)
+    }
+
+    fn identified(&self, index: usize) -> IdentifiedEntry {
+        IdentifiedEntry {
+            entry: self.entries[index].clone(),
+            identity: self.identities[index].clone(),
+        }
+    }
+
+    pub(crate) fn ensure_identities(&mut self) -> Result<()> {
+        if !self.identities_persisted {
+            self.install(self.entries.to_vec(), self.identities.clone())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn identity_for_legacy(&self, mutation: &Mutation) -> Option<UndoIdentity> {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.term == mutation.term)?;
+        Some(UndoIdentity::capture(&self.identified(index), mutation))
+    }
+
     fn refresh(&mut self, entries: Vec<Entry>) {
         if self.entries.as_ref() != entries {
             self.folded = crate::learning::folded_index(&entries);
@@ -257,56 +443,166 @@ impl Dictionary {
     }
 
     fn replace(&mut self, entries: Vec<Entry>) -> Result<()> {
+        let mut old: std::collections::HashMap<_, std::collections::VecDeque<_>> =
+            std::collections::HashMap::new();
+        for (entry, identity) in self.entries.iter().zip(&self.identities) {
+            old.entry(&entry.term)
+                .or_default()
+                .push_back(identity.clone());
+        }
+        let identities = entries
+            .iter()
+            .map(|entry| {
+                old.get_mut(&entry.term)
+                    .and_then(|ids| ids.pop_front())
+                    .unwrap_or_else(EntryIdentity::fresh)
+                    .with_aliases(&entry.aliases)
+            })
+            .collect();
+        self.install(entries, identities)
+    }
+
+    fn install(&mut self, entries: Vec<Entry>, identities: Vec<EntryIdentity>) -> Result<()> {
+        for entry in &entries {
+            validate_entry(entry)?;
+        }
         let stored = entries
             .iter()
-            .map(|e| {
-                if e.aliases.is_empty() {
-                    json!({"term":e.term})
-                } else {
-                    json!(e)
+            .zip(&identities)
+            .map(|(entry, identity)| {
+                let mut row = json!({"term":entry.term,"_identity":identity});
+                if !entry.aliases.is_empty() {
+                    row["aliases"] = json!(entry.aliases);
                 }
+                row
             })
             .collect::<Vec<_>>();
-        persistence::write_yaml(&self.path, &json!({"entries":stored}))?;
+        let durability =
+            persistence::write_yaml_with_sync_hook(&self.path, &json!({"entries":stored}), None)?;
         self.refresh(entries);
-        Ok(())
+        self.identities = identities;
+        self.identities_persisted = true;
+        durability.require_sync()
     }
+
     pub fn add(&mut self, term: &str, raw_aliases: &Value) -> Result<Mutation> {
         self.add_journaled(term, raw_aliases, |_| Ok(()))
     }
+
     pub fn add_journaled(
         &mut self,
         term: &str,
         raw_aliases: &Value,
         before_apply: impl FnOnce(&Mutation) -> Result<()>,
     ) -> Result<Mutation> {
-        let term = term.trim();
-        anyhow::ensure!(!term.is_empty(), "term is required");
-        let mut entries = self.entries.to_vec();
-        let mut mutation = Mutation {
-            term: term.into(),
-            term_created: false,
-            aliases_added: vec![],
-        };
-        let normalized = aliases(raw_aliases);
-        if let Some(entry) = entries.iter_mut().find(|e| e.term == term) {
-            mutation.aliases_added = normalized
-                .into_iter()
-                .filter(|a| a != term && !entry.aliases.contains(a))
-                .collect();
-            entry.aliases.extend(mutation.aliases_added.iter().cloned());
-        } else {
-            mutation.term_created = true;
-            mutation.aliases_added = normalized.clone();
-            entries.push(Entry {
-                term: term.into(),
-                aliases: normalized,
-            });
-        }
+        let (mutation, edit) = self.plan_add(term, raw_aliases)?;
         before_apply(&mutation)?;
-        self.replace(entries)?;
+        self.apply_edit(&edit)?;
         Ok(mutation)
     }
+
+    pub(crate) fn plan_add(
+        &self,
+        term: &str,
+        raw_aliases: &Value,
+    ) -> Result<(Mutation, DictionaryEdit)> {
+        let term = term.trim();
+        let before = self
+            .entries
+            .iter()
+            .position(|e| e.term == term)
+            .map(|i| self.identified(i));
+        let normalized = checked_aliases(raw_aliases)?;
+        let mut after = before.clone().unwrap_or_else(|| IdentifiedEntry {
+            entry: Entry {
+                term: term.into(),
+                aliases: Vec::new(),
+            },
+            identity: EntryIdentity::fresh(),
+        });
+        let added: Vec<_> = normalized
+            .into_iter()
+            .filter(|a| a != term && !after.entry.aliases.contains(a))
+            .collect();
+        after.entry.aliases.extend(added.iter().cloned());
+        validate_entry(&after.entry)?;
+        after.identity = after.identity.with_aliases(&after.entry.aliases);
+        Ok((
+            Mutation {
+                term: term.into(),
+                term_created: before.is_none(),
+                aliases_added: added,
+            },
+            DictionaryEdit { before, after },
+        ))
+    }
+
+    pub(crate) fn apply_edit(&mut self, edit: &DictionaryEdit) -> Result<bool> {
+        let position = self
+            .entries
+            .iter()
+            .position(|entry| entry.term == edit.after.entry.term);
+        if position.is_some_and(|index| self.identified(index) == edit.after) {
+            // A retry after rename but before directory sync must confirm it
+            // before the SQLite stage is advanced.
+            persistence::sync_directory(self.path.parent().unwrap_or(Path::new(".")))?;
+            return Ok(true);
+        }
+        let mut entries = self.entries.to_vec();
+        let mut identities = self.identities.clone();
+        if let Some(before) = &edit.before {
+            let Some(index) = identities
+                .iter()
+                .position(|identity| identity.id == before.identity.id)
+            else {
+                return Ok(false);
+            };
+            if self.identified(index) != *before || position.is_some_and(|current| current != index)
+            {
+                return Ok(false);
+            }
+            entries[index] = edit.after.entry.clone();
+            identities[index] = edit.after.identity.clone();
+        } else {
+            if position.is_some() {
+                return Ok(false);
+            }
+            entries.push(edit.after.entry.clone());
+            identities.push(edit.after.identity.clone());
+        }
+        self.install(entries, identities)?;
+        Ok(true)
+    }
+
+    pub(crate) fn undo_identified(&mut self, ownership: &UndoIdentity) -> Result<bool> {
+        let Some(index) = self
+            .identities
+            .iter()
+            .position(|identity| identity.id == ownership.entry)
+        else {
+            return Ok(false);
+        };
+        let mut entries = self.entries.to_vec();
+        let mut identities = self.identities.clone();
+        let identity = &mut identities[index];
+        entries[index].aliases.retain(|alias| {
+            !identity
+                .aliases
+                .get(alias)
+                .is_some_and(|id| ownership.aliases.contains(id))
+        });
+        if ownership.created && entries[index].aliases.is_empty() {
+            entries.remove(index);
+            identities.remove(index);
+        } else {
+            identity
+                .aliases
+                .retain(|alias, _| entries[index].aliases.contains(alias));
+        }
+        self.install(entries, identities)?;
+        Ok(true)
+    }
+
     pub fn remove(&mut self, term: &str) -> Result<Vec<RemovedEntry>> {
         let mut removed = Vec::new();
         let mut kept = Vec::with_capacity(self.entries.len());
@@ -336,7 +632,7 @@ impl Dictionary {
             if term.is_empty() {
                 continue;
             }
-            let normalized: Vec<String> = aliases(&json!(item.aliases))
+            let normalized: Vec<String> = checked_aliases(&json!(item.aliases))?
                 .into_iter()
                 .filter(|alias| alias != term)
                 .collect();
@@ -382,36 +678,57 @@ impl Dictionary {
         expected_aliases: Option<&[String]>,
         before_apply: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        let edit = self.plan_update(old_term, new_term, raw_aliases, expected_aliases)?;
+        before_apply()?;
+        self.apply_edit(&edit)?;
+        Ok(())
+    }
+
+    pub(crate) fn plan_update(
+        &self,
+        old_term: &str,
+        new_term: &str,
+        raw_aliases: &Value,
+        expected_aliases: Option<&[String]>,
+    ) -> Result<DictionaryEdit> {
         let new_term = new_term.trim();
-        anyhow::ensure!(!new_term.is_empty(), "term is required");
-        let mut entries = self.entries.to_vec();
-        let Some(index) = entries.iter().position(|entry| entry.term == old_term) else {
-            anyhow::bail!("term not found");
-        };
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.term == old_term)
+            .ok_or_else(|| anyhow::anyhow!("term not found"))?;
+        let before = self.identified(index);
         if let Some(expected) = expected_aliases {
-            anyhow::ensure!(
-                entries[index].aliases == expected,
+            ensure!(
+                before.entry.aliases == expected,
                 "term was modified concurrently; refresh and try again"
             );
         }
-        if new_term != old_term
-            && entries
-                .iter()
-                .enumerate()
-                .any(|(i, entry)| i != index && entry.term == new_term)
-        {
-            anyhow::bail!("term already exists");
-        }
-        let normalized = aliases(raw_aliases)
+        ensure!(
+            old_term == new_term || !self.entries.iter().any(|entry| entry.term == new_term),
+            "term already exists"
+        );
+        let aliases = checked_aliases(raw_aliases)?
             .into_iter()
             .filter(|alias| alias != new_term)
             .collect();
-        entries[index] = Entry {
+        let entry = Entry {
             term: new_term.into(),
-            aliases: normalized,
+            aliases,
         };
-        before_apply()?;
-        self.replace(entries)
+        validate_entry(&entry)?;
+        // A user rename takes ownership of the new entry. Updates to an
+        // unchanged term preserve surviving alias identities.
+        let identity = if old_term == new_term {
+            before.identity.clone()
+        } else {
+            EntryIdentity::fresh()
+        };
+        let identity = identity.with_aliases(&entry.aliases);
+        Ok(DictionaryEdit {
+            before: Some(before),
+            after: IdentifiedEntry { entry, identity },
+        })
     }
     pub fn batch_add(&mut self, items: &[(String, Value)]) -> Result<BatchAddSummary> {
         anyhow::ensure!(
@@ -431,7 +748,7 @@ impl Dictionary {
                 summary.skipped += 1;
                 continue;
             }
-            let normalized: Vec<String> = aliases(raw_aliases)
+            let normalized: Vec<String> = checked_aliases(raw_aliases)?
                 .into_iter()
                 .filter(|alias| alias != term)
                 .collect();
@@ -500,7 +817,7 @@ impl Dictionary {
                 }
                 _ => anyhow::bail!("dictionary entry #{} has invalid aliases", index + 1),
             }
-            let normalized = aliases(raw_aliases)
+            let normalized = checked_aliases(raw_aliases)?
                 .into_iter()
                 .filter(|alias| alias != &term)
                 .collect();
@@ -509,7 +826,13 @@ impl Dictionary {
                 aliases: normalized,
             });
         }
+        for entry in &parsed {
+            validate_entry(entry)?;
+        }
+        let (identities, persisted) = Self::read_identities(&raw["entries"], &parsed);
         self.refresh(parsed);
+        self.identities = identities;
+        self.identities_persisted = persisted;
         Ok(self.entries.len())
     }
     pub fn undo(&mut self, mutation: &Mutation) -> Result<bool> {
@@ -551,6 +874,31 @@ mod tests {
         );
         assert!(matches!(compiled.normalize("trust α"), Cow::Borrowed(_)));
         assert!(matches!(compiled.normalize("K"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn expansion_budget_aborts_the_entire_chain() -> Result<()> {
+        let entries = vec![
+            Entry {
+                term: "乙乙".into(),
+                aliases: vec!["甲甲".into()],
+            },
+            Entry {
+                term: "丙".repeat(80),
+                aliases: vec!["乙".into()],
+            },
+        ];
+        let compiled = CompiledDictionary::new(&entries);
+        assert!(matches!(compiled.normalize("甲甲"), Cow::Borrowed("甲甲")));
+        let dir = tempfile::tempdir()?;
+        let mut dictionary = Dictionary::open(&dir.path().join("dictionary.yaml"))?;
+        assert!(
+            dictionary
+                .add(&"x".repeat(MAX_TERM_BYTES + 1), &Value::Null)
+                .is_err()
+        );
+        assert!(dictionary.entries.is_empty());
+        Ok(())
     }
 
     #[test]

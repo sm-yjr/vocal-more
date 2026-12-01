@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Frontend-compatible history backed by streamed core recordings.
-use crate::persistence::prepare_atomic_write_limited;
+use crate::persistence::{self, prepare_atomic_write_limited};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -24,11 +24,67 @@ mod flac;
 
 const HISTORY_LIMIT: usize = 30;
 const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
+const PUBLISH_ITEMS: usize = 64;
+const PUBLISH_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct CommitJournal {
+    pub recording_id: String,
+    pub generation: u64,
+    pub status: String,
+    pub raw_text: String,
+    pub final_text: String,
+    pub billing: Value,
+    pub mode: String,
+    pub language: String,
+}
+
+impl CommitJournal {
+    fn valid(&self, id: &str) -> bool {
+        self.recording_id == id
+            && id.parse::<uuid::Uuid>().is_ok()
+            && self.status == "success"
+            && (!self.final_text.trim().is_empty() || !self.raw_text.trim().is_empty())
+    }
+
+    fn apply(&self, row: &mut Value) {
+        row["status"] = json!(self.status);
+        row["commit_generation"] = json!(self.generation);
+        row["transcript"] = json!(if self.raw_text.trim().is_empty() {
+            &self.final_text
+        } else {
+            &self.raw_text
+        });
+        row["final_text"] = json!(self.final_text);
+        row["billing"] = self.billing.clone();
+        row["mode"] = json!(self.mode);
+        row["language"] = json!(self.language);
+        row["error"] = Value::Null;
+    }
+}
+
+// Only changed rows are copied. Both views and queued edits share immutable
+// row bodies, including potentially large transcripts and billing payloads.
+mod rows {
+    use super::*;
+    pub(super) fn serialize<S: serde::Serializer>(
+        rows: &[Arc<Value>],
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(rows.iter().map(Arc::as_ref))
+    }
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Vec<Arc<Value>>, D::Error> {
+        Vec::<Value>::deserialize(deserializer).map(|rows| rows.into_iter().map(Arc::new).collect())
+    }
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Index {
     schema_version: u32,
-    recordings: Vec<Value>,
+    #[serde(with = "rows")]
+    recordings: Vec<Arc<Value>>,
     #[serde(default)]
     deleted: HashSet<String>,
     #[serde(skip)]
@@ -39,6 +95,8 @@ struct Index {
     delete_sequence: u64,
     #[serde(skip)]
     registrations: HashMap<String, Arc<PendingRegistration>>,
+    #[serde(skip)]
+    verified_startup_archives: HashSet<String>,
 }
 
 #[derive(Clone, Default)]
@@ -108,8 +166,11 @@ impl Index {
         self.storage = StorageSummary::default();
         for row in &self.recordings {
             let stored = row["stored_bytes"].as_u64().unwrap_or_default();
-            self.storage.stored += stored;
-            self.storage.original += row["original_bytes"].as_u64().unwrap_or(stored).max(stored);
+            self.storage.stored = self.storage.stored.saturating_add(stored);
+            self.storage.original = self
+                .storage
+                .original
+                .saturating_add(row["original_bytes"].as_u64().unwrap_or(stored).max(stored));
             self.storage.compressed += usize::from(row["storage_format"] == "flac");
         }
     }
@@ -150,7 +211,28 @@ pub(crate) struct SaveFailure {
     pub message: String,
 }
 
-type WriteResult = std::result::Result<(), String>;
+type WriteResult = std::result::Result<(), PublishFailure>;
+type FlushResult = std::result::Result<(), String>;
+
+#[derive(Clone, Debug)]
+pub(crate) enum PublishFailure {
+    PreInstall(String),
+    DurabilityUncertain(String),
+    CleanupPending(String),
+}
+
+impl std::fmt::Display for PublishFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (state, reason) = match self {
+            Self::PreInstall(reason) => ("pre_install_failure", reason),
+            Self::DurabilityUncertain(reason) => ("durability_uncertain", reason),
+            Self::CleanupPending(reason) => ("tombstone_persisted_cleanup_pending", reason),
+        };
+        write!(f, "{state}: {reason}")
+    }
+}
+
+impl std::error::Error for PublishFailure {}
 type Receipt = mpsc::Receiver<WriteResult>;
 type PublishReply = Box<dyn FnOnce(WriteResult) + Send>;
 type HistoryHook = Arc<dyn Fn() + Send + Sync>;
@@ -166,33 +248,188 @@ enum RegistrationVerdict {
 }
 
 struct PendingDelete {
-    row: Mutex<Value>,
+    row: Mutex<Arc<Value>>,
     position: usize,
     sequence: u64,
     failed: AtomicBool,
 }
 
-enum Publication {
-    Write {
-        store: RecordingStore,
-        index: Arc<Index>,
-        pending: Option<PendingWrite>,
-        recording: Option<(Option<u64>, String)>,
-        remove_source: Option<PathBuf>,
+enum IndexEdit {
+    Persist,
+    Import(Vec<Arc<Value>>),
+    Row {
+        row: Option<Arc<Value>>,
+        registration: Option<Arc<PendingRegistration>>,
         delete: Option<Arc<PendingDelete>>,
-        reply: PublishReply,
     },
-    Flush(oneshot::Sender<WriteResult>),
+}
+
+struct Write {
+    store: RecordingStore,
+    edit: IndexEdit,
+    recording: Option<(Option<u64>, String)>,
+    remove_source: Option<PathBuf>,
+    journal: bool,
+    replies: Vec<(Option<PendingWrite>, PublishReply)>,
+    bytes: usize,
+}
+
+impl Write {
+    fn item_count(&self) -> usize {
+        match &self.edit {
+            IndexEdit::Import(rows) => rows.len().max(self.replies.len()),
+            _ => self.replies.len(),
+        }
+    }
+
+    fn coalescible(&self) -> bool {
+        matches!(
+            self.edit,
+            IndexEdit::Row {
+                row: Some(_),
+                registration: None,
+                delete: None
+            }
+        ) && self.remove_source.is_none()
+            && !self.journal
+    }
+}
+
+enum Publication {
+    Write(Box<Write>),
+    Flush(oneshot::Sender<FlushResult>),
     Barrier(PublishReply),
 }
 
+#[derive(Default)]
+struct QueueState {
+    items: VecDeque<Publication>,
+    count: usize,
+    bytes: usize,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct PublicationQueue {
+    state: Mutex<QueueState>,
+    ready: Condvar,
+}
+
+impl PublicationQueue {
+    fn send(&self, publication: Publication) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        ensure!(!state.closed, "history publisher is closed");
+        let count = match &publication {
+            Publication::Write(write) => write.item_count(),
+            _ => 1,
+        };
+        ensure!(
+            state.count.saturating_add(count) <= PUBLISH_ITEMS,
+            "history publisher is full"
+        );
+        if let Publication::Write(write) = &publication {
+            let queued_bytes = state.bytes;
+            if let Some(Publication::Write(previous)) = state.items.back_mut()
+                && write.coalescible()
+                && previous.coalescible()
+                && previous.recording == write.recording
+            {
+                let bytes = queued_bytes
+                    .saturating_sub(previous.bytes)
+                    .saturating_add(write.bytes);
+                ensure!(
+                    bytes <= PUBLISH_BYTES,
+                    "history publisher byte budget exceeded"
+                );
+                let Publication::Write(mut write) = publication else {
+                    unreachable!()
+                };
+                let mut replies = std::mem::take(&mut previous.replies);
+                replies.append(&mut write.replies);
+                write.replies = replies;
+                *previous = write;
+                state.count += 1;
+                state.bytes = bytes;
+                return Ok(());
+            }
+            let bytes = state.bytes.saturating_add(write.bytes);
+            ensure!(
+                bytes <= PUBLISH_BYTES,
+                "history publisher byte budget exceeded"
+            );
+            state.bytes = bytes;
+        }
+        state.count += count;
+        state.items.push_back(publication);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    fn receive(&self) -> Option<Publication> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(publication) = state.items.pop_front() {
+                if let Publication::Write(write) = &publication {
+                    state.count -= write.item_count();
+                    state.bytes -= write.bytes;
+                } else {
+                    state.count -= 1;
+                }
+                return Some(publication);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self.ready.wait(state).unwrap();
+        }
+    }
+
+    fn close(&self) {
+        self.state.lock().unwrap().closed = true;
+        self.ready.notify_one();
+    }
+}
+
+#[derive(Default)]
+struct ErrorSummary {
+    count: usize,
+    samples: Vec<String>,
+}
+
+impl ErrorSummary {
+    fn push(&mut self, message: &str) {
+        self.count = self.count.saturating_add(1);
+        if self.samples.len() < 8 {
+            self.samples.push(message.chars().take(256).collect());
+        }
+    }
+
+    fn result(&self) -> FlushResult {
+        if self.count == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} history save failure(s): {}",
+                self.count,
+                self.samples.join("; ")
+            ))
+        }
+    }
+}
+
 struct Publisher {
-    sender: Mutex<Option<mpsc::Sender<Publication>>>,
+    queue: Arc<PublicationQueue>,
     worker: tokio::sync::Mutex<PublisherWorker>,
-    errors: Arc<Mutex<Vec<String>>>,
+    errors: Arc<Mutex<ErrorSummary>>,
     failures: broadcast::Sender<SaveFailure>,
     pending: PendingWrites,
     before_write: Arc<OnceLock<HistoryHook>>,
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        self.queue.close();
+    }
 }
 
 type PendingWrites = Arc<Mutex<HashMap<String, usize>>>;
@@ -216,213 +453,91 @@ impl Drop for PendingWrite {
 
 struct PublisherWorker {
     thread: Option<std::thread::JoinHandle<()>>,
-    join: Option<tokio::task::JoinHandle<WriteResult>>,
+    join: Option<tokio::task::JoinHandle<FlushResult>>,
 }
 
 impl Publisher {
     fn new(state: Arc<Mutex<Arc<Index>>>, pinned: Arc<Mutex<HashSet<String>>>) -> Result<Self> {
-        let (sender, receiver) = mpsc::channel();
-        let errors = Arc::new(Mutex::new(Vec::new()));
+        let queue = Arc::new(PublicationQueue::default());
+        let incoming = queue.clone();
+        let errors = Arc::new(Mutex::new(ErrorSummary::default()));
         let (failures, _) = broadcast::channel(128);
         let worker_errors = errors.clone();
         let worker_failures = failures.clone();
         let before_write = Arc::new(OnceLock::<HistoryHook>::new());
         let worker_hook = before_write.clone();
         let runtime = tokio::runtime::Handle::current();
+        let mut index = state.lock().unwrap().as_ref().clone();
         let worker = std::thread::Builder::new()
             .name("vocal-more-history".into())
             .spawn(move || {
-                let mut cleaned = HashSet::new();
+                // Close admission and release pending callbacks even if a hook
+                // or the publisher panics.
+                let _exit = QueueExit(&incoming);
                 let mut obsolete_sources = HashSet::new();
-                for publication in receiver {
+                while let Some(publication) = incoming.receive() {
                     match publication {
-                        Publication::Write {
-                            store,
-                            mut index,
-                            pending,
-                            recording,
-                            remove_source,
-                            delete,
-                            reply,
-                        } => {
-                            // A later snapshot may have captured an optimistic
-                            // deletion while its own publication was stalled.
-                            if index
-                                .pending_deletes
-                                .values()
-                                .any(|edit| edit.failed.load(Ordering::Relaxed))
-                            {
-                                Arc::make_mut(&mut index).restore_failed_deletes();
-                            }
-                            let registration = recording.as_ref().and_then(|(_, id)| {
-                                index
-                                    .registrations
-                                    .get(id)
-                                    .map(|registration| (id, registration.clone()))
-                            });
-                            // Snapshots queued while validation was in flight carry
-                            // the same verdict, including the exact retention evictions.
-                            if index.registrations.values().any(|registration| {
-                                match registration.verdict.get() {
-                                    None => false,
-                                    Some(RegistrationVerdict::Validated(removed)) => {
-                                        !removed.is_empty()
-                                    }
-                                    Some(RegistrationVerdict::Rejected) => true,
-                                }
-                            }) {
-                                Arc::make_mut(&mut index).resolve_registrations();
-                            }
-                            let mut invalid_registration = false;
-                            if let Some((id, registration)) = registration {
-                                if registration.verdict.get().is_none() {
-                                    let valid = History::recording_path_candidate(
-                                        &store,
-                                        &registration.filename,
-                                    )
-                                    .and_then(|path| fs::symlink_metadata(path).ok())
-                                    .is_some_and(|metadata| metadata.is_file());
-                                    // Keep validation I/O outside the lock. Commit retention
-                                    // against this FIFO snapshot and replay the same IDs into live
-                                    // and later queued snapshots.
-                                    let mut live = state.lock().unwrap();
-                                    let verdict = if valid {
-                                        let evicted = if index.recordings.len() > HISTORY_LIMIT {
-                                            let current = Arc::make_mut(&mut index);
-                                            current.resolve_registrations();
-                                            current.registrations.remove(id);
-                                            current.trim(&pinned.lock().unwrap())
-                                        } else {
-                                            Vec::new()
-                                        };
-                                        RegistrationVerdict::Validated(evicted)
-                                    } else {
-                                        RegistrationVerdict::Rejected
-                                    };
-                                    let apply_to_live = match &verdict {
-                                        RegistrationVerdict::Validated(evicted) => {
-                                            !evicted.is_empty()
-                                        }
-                                        RegistrationVerdict::Rejected => true,
-                                    };
-                                    assert!(registration.verdict.set(verdict).is_ok());
-                                    if apply_to_live {
-                                        Arc::make_mut(&mut live).resolve_registrations();
+                        Publication::Write(write) => {
+                            let Write {
+                                store,
+                                edit,
+                                recording,
+                                remove_source,
+                                journal,
+                                replies,
+                                ..
+                            } = *write;
+                            let mut replies = replies;
+                            let on_durable = || {
+                                if journal {
+                                    for (pending, reply) in std::mem::take(&mut replies) {
+                                        drop(pending);
+                                        reply(Ok(()));
                                     }
                                 }
-                                invalid_registration = matches!(
-                                    registration.verdict.get(),
-                                    Some(RegistrationVerdict::Rejected)
-                                );
-                            }
-                            let mut published = false;
-                            let result = (|| -> Result<()> {
-                                ensure!(
-                                    !invalid_registration,
-                                    "recording file is missing or unsafe"
-                                );
-                                if let Some(hook) = worker_hook.get() {
-                                    hook();
-                                }
-                                let _timing =
-                                    vocal_more_core::diagnostics::Timing::new("history_index");
-                                let durability = prepare_atomic_write_limited(
-                                    &store.directory().join("history.json"),
-                                    &serde_json::to_vec(index.as_ref())?,
-                                    MAX_INDEX_BYTES,
-                                )?
-                                .commit_with_sync_hook(None)?;
-                                published = true;
-                                obsolete_sources.extend(remove_source);
-                                // The old WAV is the recovery copy until the
-                                // replacement index is confirmed durable.
-                                durability.require_sync()?;
-                                if let Some((Some(_), id)) = &recording
-                                    && index
-                                        .recordings
-                                        .iter()
-                                        .any(|row| row["id"] == *id && row["status"] == "success")
-                                {
-                                    vocal_more_core::diagnostics::record(
-                                        vocal_more_core::diagnostics::Stage::ResultDurable,
-                                        Duration::ZERO,
-                                    );
-                                }
-                                cleaned.retain(|id| index.deleted.contains(id));
-                                for id in &index.deleted {
-                                    if !safe_basename(id) || cleaned.contains(id) {
-                                        continue;
-                                    }
-                                    if let Ok(uuid) = id.parse() {
-                                        runtime.block_on(store.wait_for_commit(uuid));
-                                    }
-                                    for suffix in [".wav", ".flac", ".json"] {
-                                        remove_if_present(
-                                            &store.directory().join(format!("{id}{suffix}")),
-                                        )?;
-                                    }
-                                    cleaned.insert(id.clone());
-                                    let mut state = state.lock().unwrap();
-                                    Arc::make_mut(&mut state).deleted.remove(id);
-                                }
-                                let mut cleanup_error = None;
-                                obsolete_sources.retain(|source| {
-                                    if let Err(error) = remove_if_present(source) {
-                                        cleanup_error.get_or_insert(error);
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                });
-                                if let Some(error) = cleanup_error {
-                                    return Err(error);
-                                }
-                                Ok(())
-                            })()
-                            .map_err(|error| format!("{error:#}"));
-                            if let Some(edit) = delete {
-                                let mut live = state.lock().unwrap();
-                                let live = Arc::make_mut(&mut live);
-                                if published {
-                                    if let Some((_, id)) = &recording {
-                                        live.pending_deletes.remove(id);
-                                    }
-                                } else {
-                                    edit.failed.store(true, Ordering::Relaxed);
-                                    live.restore_failed_deletes();
-                                }
-                                live.resolve_registrations();
-                            }
-                            if let Err(message) = &result {
+                            };
+                            let result = publish_edit(
+                                &store,
+                                &mut index,
+                                &state,
+                                &pinned,
+                                &runtime,
+                                &mut obsolete_sources,
+                                worker_hook.get(),
+                                edit,
+                                recording.as_ref(),
+                                remove_source,
+                                journal,
+                                on_durable,
+                            );
+                            if let Err(error) = &result {
+                                let message = error.to_string();
                                 let (generation, recording_id) = recording
                                     .map_or((None, None), |(generation, id)| {
                                         (generation, Some(id))
                                     });
-                                worker_errors.lock().unwrap().push(message.clone());
+                                worker_errors.lock().unwrap().push(&message);
                                 let _ = worker_failures.send(SaveFailure {
                                     generation,
                                     recording_id,
-                                    message: message.clone(),
+                                    message,
                                 });
                             }
-                            drop(pending);
                             drop(store);
-                            reply(result);
+                            for (pending, reply) in replies {
+                                drop(pending);
+                                reply(result.clone());
+                            }
                         }
                         Publication::Flush(reply) => {
-                            let errors = worker_errors.lock().unwrap();
-                            let _ = reply.send(if errors.is_empty() {
-                                Ok(())
-                            } else {
-                                Err(errors.join("; "))
-                            });
+                            let _ = reply.send(worker_errors.lock().unwrap().result());
                         }
                         Publication::Barrier(reply) => reply(Ok(())),
                     }
                 }
             })?;
         Ok(Self {
-            sender: Mutex::new(Some(sender)),
+            queue,
             worker: tokio::sync::Mutex::new(PublisherWorker {
                 thread: Some(worker),
                 join: None,
@@ -435,14 +550,254 @@ impl Publisher {
     }
 
     fn send(&self, publication: Publication) -> Result<()> {
-        self.sender
-            .lock()
-            .unwrap()
-            .as_ref()
-            .context("history publisher is closed")?
-            .send(publication)
-            .map_err(|_| anyhow::anyhow!("history publisher stopped"))
+        self.queue.send(publication)
     }
+}
+
+struct QueueExit<'a>(&'a PublicationQueue);
+impl Drop for QueueExit<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+        let queued = std::mem::take(&mut self.0.state.lock().unwrap().items);
+        drop(queued);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_edit(
+    store: &RecordingStore,
+    index: &mut Index,
+    state: &Mutex<Arc<Index>>,
+    pinned: &Mutex<HashSet<String>>,
+    runtime: &tokio::runtime::Handle,
+    obsolete_sources: &mut HashSet<PathBuf>,
+    hook: Option<&HistoryHook>,
+    edit: IndexEdit,
+    recording: Option<&(Option<u64>, String)>,
+    remove_source: Option<PathBuf>,
+    journal: bool,
+    on_durable: impl FnOnce(),
+) -> WriteResult {
+    let mut deletion = None;
+    match edit {
+        IndexEdit::Persist => {}
+        IndexEdit::Import(rows) => {
+            for row in rows {
+                if let Some(id) = row["id"].as_str()
+                    && !index.deleted.contains(id)
+                    && !index.recordings.iter().any(|row| row["id"] == id)
+                {
+                    index.recordings.push(row);
+                }
+            }
+            let mut live = state.lock().unwrap();
+            let evicted = index.trim(&pinned.lock().unwrap());
+            let live = Arc::make_mut(&mut live);
+            for id in evicted {
+                live.recordings.retain(|row| row["id"] != id);
+                live.pending_deletes.remove(&id);
+                live.deleted.insert(id);
+            }
+            live.refresh_storage();
+        }
+        IndexEdit::Row {
+            row,
+            registration,
+            delete,
+        } => {
+            let id = &recording.expect("row edits have a recording ID").1;
+            if let Some(delete) = delete {
+                if !index.recordings.iter().any(|row| row["id"] == *id) {
+                    // Retention or failed registration may have removed this
+                    // row while the explicit deletion sat in the queue.
+                    let mut live = state.lock().unwrap();
+                    let live = Arc::make_mut(&mut live);
+                    live.pending_deletes.remove(id);
+                    if !index.deleted.contains(id) {
+                        live.deleted.remove(id);
+                    }
+                    live.resolve_registrations();
+                    return Ok(());
+                }
+                index.recordings.retain(|row| row["id"] != *id);
+                index.deleted.insert(id.clone());
+                index.pending_deletes.insert(id.clone(), delete.clone());
+                deletion = Some((id, delete));
+            } else if !index.deleted.contains(id)
+                && let Some(row) = row
+            {
+                if let Some(registration) = registration.filter(|r| r.verdict.get().is_none()) {
+                    let valid = History::recording_path_candidate(store, &registration.filename)
+                        .and_then(|path| fs::symlink_metadata(path).ok())
+                        .is_some_and(|metadata| metadata.is_file());
+                    if !valid {
+                        let _ = registration.verdict.set(RegistrationVerdict::Rejected);
+                        Arc::make_mut(&mut state.lock().unwrap()).resolve_registrations();
+                        return Err(PublishFailure::PreInstall(
+                            "recording file is missing or unsafe".into(),
+                        ));
+                    }
+                    upsert(index, id, row);
+                    let mut live = state.lock().unwrap();
+                    let evicted = index.trim(&pinned.lock().unwrap());
+                    let _ = registration
+                        .verdict
+                        .set(RegistrationVerdict::Validated(evicted));
+                    Arc::make_mut(&mut live).resolve_registrations();
+                } else if index.recordings.iter().any(|old| old["id"] == *id) {
+                    upsert(index, id, row);
+                } else if journal {
+                    return Err(PublishFailure::PreInstall(
+                        "recording was removed before publication".into(),
+                    ));
+                } else {
+                    return Ok(());
+                }
+            } else if journal {
+                return Err(PublishFailure::PreInstall(
+                    "recording was deleted before publication".into(),
+                ));
+            }
+        }
+    }
+    if let Some(hook) = hook {
+        hook();
+    }
+    let _timing = vocal_more_core::diagnostics::Timing::new("history_index");
+    let publish = || -> Result<persistence::Durability> {
+        prepare_atomic_write_limited(
+            &store.directory().join("history.json"),
+            &serde_json::to_vec(index)?,
+            MAX_INDEX_BYTES,
+        )?
+        .commit_with_sync_hook(None)
+    };
+    let durability = match publish() {
+        Ok(durability) => durability,
+        Err(error) => {
+            if let Some((_, delete)) = deletion {
+                delete.failed.store(true, Ordering::Relaxed);
+                index.restore_failed_deletes();
+                let mut live = state.lock().unwrap();
+                let live = Arc::make_mut(&mut live);
+                live.restore_failed_deletes();
+                live.resolve_registrations();
+            }
+            // The WAV remains installed. Retry the current FLAC index on a
+            // later mutation, or let startup reconcile it against the WAV.
+            obsolete_sources.extend(remove_source);
+            return Err(PublishFailure::PreInstall(format!("{error:#}")));
+        }
+    };
+    if let Some((id, _)) = deletion {
+        index.pending_deletes.remove(id);
+        Arc::make_mut(&mut state.lock().unwrap())
+            .pending_deletes
+            .remove(id);
+    }
+    obsolete_sources.extend(remove_source);
+    durability
+        .require_sync()
+        .map_err(|error| PublishFailure::DurabilityUncertain(format!("{error:#}")))?;
+    // A receipt for dictation reports index durability independently of
+    // maintenance. Cleanup failures still go to the shutdown/error summary.
+    if journal && matches!(recording, Some((Some(_), _))) {
+        vocal_more_core::diagnostics::record(
+            vocal_more_core::diagnostics::Stage::ResultDurable,
+            Duration::ZERO,
+        );
+    }
+    on_durable();
+    if journal
+        && let Some((Some(_), id)) = recording
+        && let Err(error) = remove_if_present(&journal_path(store.directory(), id))
+    {
+        eprintln!("Saved recording {id}; commit journal cleanup pending: {error}");
+    }
+    let mut cleanup_error = None;
+    let mut cleaned = Vec::new();
+    for id in &index.deleted {
+        if let Ok(uuid) = id.parse() {
+            runtime.block_on(store.wait_for_commit(uuid));
+        }
+        match clean_recording(store.directory(), id) {
+            Ok(()) => cleaned.push(id.clone()),
+            Err(error) => {
+                cleanup_error.get_or_insert(error);
+            }
+        }
+    }
+    if !cleaned.is_empty() {
+        let mut live = state.lock().unwrap();
+        for id in cleaned {
+            Arc::make_mut(&mut live).deleted.remove(&id);
+        }
+    }
+    obsolete_sources.retain(|source| {
+        if !index.recordings.iter().any(|row| {
+            row["filename"].as_str().is_some_and(|file| {
+                file.ends_with(".flac")
+                    && store.directory().join(file).with_extension("wav") == *source
+            })
+        }) {
+            return false;
+        }
+        if let Err(error) = remove_if_present(source) {
+            cleanup_error.get_or_insert(error);
+            true
+        } else {
+            false
+        }
+    });
+    // A confirmed tombstone in the current index survives any interrupted
+    // cleanup. Only carry outstanding deletes into the next replacement.
+    {
+        let live = state.lock().unwrap();
+        index.deleted.retain(|id| live.deleted.contains(id));
+    }
+    if let Some(error) = cleanup_error {
+        return Err(PublishFailure::CleanupPending(format!("{error:#}")));
+    }
+    Ok(())
+}
+
+fn upsert(index: &mut Index, id: &str, row: Arc<Value>) {
+    if let Some(current) = index.recordings.iter_mut().find(|old| old["id"] == id) {
+        *current = row;
+    } else {
+        index.recordings.push(row);
+    }
+}
+
+fn journal_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}.commit.json"))
+}
+
+fn clean_recording(dir: &Path, id: &str) -> Result<()> {
+    if safe_basename(id) {
+        // Leave recovery metadata until the audio has been removed.
+        for suffix in [".wav", ".flac", ".json", ".commit.json"] {
+            remove_if_present(&dir.join(format!("{id}{suffix}")))?;
+        }
+        persistence::sync_directory(dir)?;
+    }
+    Ok(())
+}
+
+fn row_budget(value: &Value) -> usize {
+    let overhead = std::mem::size_of::<Value>() * 2;
+    overhead.saturating_add(match value {
+        Value::String(text) => text.capacity(),
+        Value::Array(items) => items
+            .iter()
+            .fold(0usize, |bytes, item| bytes.saturating_add(row_budget(item))),
+        Value::Object(fields) => fields.iter().fold(0usize, |bytes, (key, item)| {
+            bytes
+                .saturating_add(key.capacity())
+                .saturating_add(row_budget(item))
+        }),
+        _ => 0,
+    })
 }
 
 fn remove_if_present(path: &Path) -> Result<()> {
@@ -456,7 +811,7 @@ fn wait_for_write(receipt: Receipt) -> Result<()> {
     receipt
         .recv()
         .context("history publisher stopped")?
-        .map_err(anyhow::Error::msg)
+        .map_err(Into::into)
 }
 
 #[derive(Clone)]
@@ -528,17 +883,58 @@ impl History {
         };
         let mut dirty = !index.deleted.is_empty();
         index.recordings.retain_mut(|row| {
-            let file = row["filename"].as_str().unwrap_or("");
+            let row = Arc::make_mut(row);
+            let file = row["filename"].as_str().unwrap_or("").to_owned();
             if row["id"]
                 .as_str()
                 .is_none_or(|id| index.deleted.contains(id))
-                || !safe_basename(file)
-                || !(file.ends_with(".wav") || file.ends_with(".flac"))
+                || (!file.is_empty()
+                    && (!safe_basename(&file)
+                        || !(file.ends_with(".wav") || file.ends_with(".flac"))))
             {
                 dirty = true;
                 return false;
             }
-            let Ok(meta) = fs::symlink_metadata(dir.join(file)) else {
+            if file.is_empty() {
+                return row["status"] == "success"
+                    && row["transcript"]
+                        .as_str()
+                        .is_some_and(|s| !s.trim().is_empty());
+            }
+            let mut file = file;
+            if let Some(id) = file.strip_suffix(".flac") {
+                let wav = dir.join(format!("{id}.wav"));
+                let flac = dir.join(&file);
+                if fs::symlink_metadata(&wav).is_ok_and(|meta| meta.is_file()) {
+                    let usable_archive = fs::symlink_metadata(&flac)
+                        .is_ok_and(|meta| meta.is_file() && meta.len() > 0);
+                    let verification = usable_archive
+                        .then(|| verify_archive(&wav, &flac, &CancellationToken::new()));
+                    match verification {
+                        Some(Ok(())) => {
+                            if fs::File::open(&flac)
+                                .and_then(|file| file.sync_all())
+                                .is_ok()
+                                && persistence::sync_directory(dir).is_ok()
+                            {
+                                index.verified_startup_archives.insert(file.clone());
+                                // Reconfirm the index before removing its fallback,
+                                // including indexes left visible by an interrupted sync.
+                                dirty = true;
+                            }
+                        }
+                        Some(Err(error)) if error.is::<UnusableWavReference>() => {
+                            eprintln!("Retained both audio files for {id}: {error}");
+                        }
+                        _ => {
+                            file = format!("{id}.wav");
+                            row["filename"] = json!(file);
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+            let Ok(meta) = fs::symlink_metadata(dir.join(&file)) else {
                 dirty = true;
                 return false;
             };
@@ -578,29 +974,10 @@ impl History {
         mut dirty: bool,
         recovered: Vec<Recording>,
     ) -> Result<Self> {
-        for id in index.deleted.drain().filter(|id| safe_basename(id)) {
-            for suffix in [".wav", ".flac", ".json"] {
-                remove_if_present(&store.directory().join(format!("{id}{suffix}")))?;
-            }
-        }
-        // Clean up duplicate audio left if a previous run crashed mid-archival
-        // between renaming the FLAC and unlinking the superseded WAV (or vice versa).
-        for row in &index.recordings {
-            let (Some(id), Some(filename)) = (row["id"].as_str(), row["filename"].as_str()) else {
-                continue;
-            };
-            if !safe_basename(id) {
-                continue;
-            }
-            if filename.ends_with(".flac") {
-                let _ = remove_if_present(&store.directory().join(format!("{id}.wav")));
-            } else if filename.ends_with(".wav") {
-                let _ = remove_if_present(&store.directory().join(format!("{id}.flac")));
-            }
-        }
+        let mut journal_ids = Vec::new();
         for record in recovered {
             let id = record.id.to_string();
-            if index.recordings.iter().any(|row| row["id"] == id) {
+            if index.deleted.contains(&id) {
                 continue;
             }
             let Some(size) = Self::recording_path(&store, &record.filename)
@@ -613,24 +990,101 @@ impl History {
             if record.pcm_bytes == 0 {
                 continue;
             }
-            if Self::push_registration(&mut index, &record, "realtime_long", "auto", None) {
-                let row = index
-                    .recordings
-                    .iter_mut()
-                    .find(|row| row["id"] == id)
-                    .unwrap();
-                row["status"] = json!("failed");
-                row["error"] = json!("Previous processing was interrupted");
+            let completed = record.status == "completed" && !record.transcript.trim().is_empty();
+            if !index.recordings.iter().any(|row| row["id"] == id) {
+                Self::push_registration(&mut index, &record, "realtime_long", "auto", None);
+            }
+            if let Some(row) = index.recordings.iter_mut().find(|row| row["id"] == id)
+                && row["status"] != "success"
+            {
+                let row = Arc::make_mut(row);
+                if completed {
+                    row["status"] = json!("success");
+                    row["transcript"] = json!(record.transcript);
+                    row["error"] = Value::Null;
+                } else {
+                    row["status"] = json!("failed");
+                    row["error"] = json!("Previous processing was interrupted");
+                }
                 row["stored_bytes"] = json!(size);
                 row["original_bytes"] = json!(size);
                 dirty = true;
             }
         }
+        for entry in fs::read_dir(store.directory())? {
+            let entry = entry?;
+            let filename = entry.file_name();
+            let Some(id) = filename
+                .to_str()
+                .and_then(|name| name.strip_suffix(".commit.json"))
+            else {
+                continue;
+            };
+            if index.deleted.contains(id) || id.parse::<uuid::Uuid>().is_err() {
+                continue;
+            }
+            let journal = (|| -> Result<CommitJournal> {
+                let meta = fs::symlink_metadata(entry.path())?;
+                ensure!(
+                    meta.is_file() && meta.len() <= persistence::MAX_DOCUMENT_BYTES,
+                    "invalid commit journal file"
+                );
+                let journal: CommitJournal = serde_json::from_slice(&fs::read(entry.path())?)?;
+                ensure!(journal.valid(id), "invalid recording commit");
+                Ok(journal)
+            })();
+            let journal = match journal {
+                Ok(journal) => journal,
+                Err(_) => {
+                    eprintln!("Ignored invalid commit journal for recording {id}");
+                    continue;
+                }
+            };
+            if let Some(row) = index.recordings.iter_mut().find(|row| row["id"] == id) {
+                if row["commit_generation"].as_u64() != Some(journal.generation) {
+                    journal.apply(Arc::make_mut(row));
+                    dirty = true;
+                }
+            } else {
+                let mut row = json!({
+                    "id":id,"filename":null,"timestamp":"","duration_seconds":0,
+                    "storage_format":"wav","stored_bytes":0,"original_bytes":0
+                });
+                journal.apply(&mut row);
+                index.recordings.push(Arc::new(row));
+                dirty = true;
+            }
+            journal_ids.push(id.to_owned());
+        }
         for row in &mut index.recordings {
             if row["status"] == "pending" {
+                let row = Arc::make_mut(row);
                 row["status"] = json!("failed");
                 row["error"] = json!("Previous processing was interrupted");
                 dirty = true;
+            }
+        }
+        // A WAV row keeps the recovery source. Only verified FLAC rows can
+        // retire their WAV, after this startup confirms index durability.
+        let mut redundant = Vec::new();
+        for row in &index.recordings {
+            let (Some(id), Some(filename)) = (row["id"].as_str(), row["filename"].as_str()) else {
+                continue;
+            };
+            if !safe_basename(id) {
+                continue;
+            }
+            let other = if filename.ends_with(".flac") {
+                if !index.verified_startup_archives.remove(filename) {
+                    continue;
+                }
+                "wav"
+            } else {
+                "flac"
+            };
+            let path = store.directory().join(format!("{id}.{other}"));
+            if filename != format!("{id}.{other}") && path.exists() {
+                redundant.push(path);
             }
         }
         if index.recordings.len() > HISTORY_LIMIT {
@@ -650,8 +1104,22 @@ impl History {
             before_archive_rename: None,
         };
         if dirty {
-            let receipt = history.publish(index, None, None)?;
-            tokio::task::spawn_blocking(move || wait_for_write(receipt)).await??;
+            let receipt = history.publish_edit(IndexEdit::Persist, None, None)?;
+            let result = tokio::task::spawn_blocking(move || wait_for_write(receipt)).await?;
+            if let Err(error) = result
+                && !matches!(
+                    error.downcast_ref::<PublishFailure>(),
+                    Some(PublishFailure::CleanupPending(_))
+                )
+            {
+                return Err(error);
+            }
+        }
+        for source in redundant {
+            let _ = remove_if_present(&source);
+        }
+        for id in journal_ids {
+            let _ = remove_if_present(&journal_path(history.store.directory(), &id));
         }
         Ok(history)
     }
@@ -661,7 +1129,11 @@ impl History {
     }
     pub fn list(&self) -> Vec<Value> {
         let index = self.state.lock().unwrap().clone();
-        let mut items = index.recordings.clone();
+        let mut items: Vec<_> = index
+            .recordings
+            .iter()
+            .map(|row| row.as_ref().clone())
+            .collect();
         let pending = self.publisher.pending.lock().unwrap();
         for item in &mut items {
             if item["id"]
@@ -682,7 +1154,7 @@ impl History {
             .recordings
             .iter()
             .find(|row| row["id"] == id)
-            .cloned()
+            .map(|row| row.as_ref().clone())
     }
 
     pub fn pin(&self, id: &str) {
@@ -716,20 +1188,29 @@ impl History {
         self.path_for(item["filename"].as_str()?)
             .filter(|p| p.is_file())
     }
-    // Mutations enqueue their snapshot while holding the index lock, then replace
-    // the in-memory index. The worker owns every on-disk index replacement.
+    // Admit only the changed row while the actor holds the index lock.
     fn publish(
         &self,
-        index: Arc<Index>,
+        index: &Index,
+        recording: (Option<u64>, String),
+        remove_source: Option<PathBuf>,
+    ) -> Result<Receipt> {
+        let edit = Self::row_edit(index, &recording.1);
+        self.publish_edit(edit, Some(recording), remove_source)
+    }
+
+    fn publish_edit(
+        &self,
+        edit: IndexEdit,
         recording: Option<(Option<u64>, String)>,
         remove_source: Option<PathBuf>,
     ) -> Result<Receipt> {
         let (reply, receipt) = mpsc::channel();
         self.publish_with_reply(
-            index,
+            edit,
             recording,
             remove_source,
-            None,
+            false,
             Box::new(move |result| {
                 let _ = reply.send(result);
             }),
@@ -737,14 +1218,40 @@ impl History {
         Ok(receipt)
     }
 
+    fn row_edit(index: &Index, id: &str) -> IndexEdit {
+        IndexEdit::Row {
+            row: index.recordings.iter().find(|row| row["id"] == id).cloned(),
+            registration: index
+                .registrations
+                .get(id)
+                .filter(|r| r.verdict.get().is_none())
+                .cloned(),
+            delete: None,
+        }
+    }
+
     fn publish_with_reply(
         &self,
-        index: Arc<Index>,
+        edit: IndexEdit,
         recording: Option<(Option<u64>, String)>,
         remove_source: Option<PathBuf>,
-        delete: Option<Arc<PendingDelete>>,
+        journal: bool,
         reply: PublishReply,
     ) -> Result<()> {
+        let bytes = match &edit {
+            IndexEdit::Persist => 0,
+            IndexEdit::Import(rows) => rows
+                .iter()
+                .fold(0usize, |bytes, row| bytes.saturating_add(row_budget(row))),
+            IndexEdit::Row { row, delete, .. } => row.as_ref().map_or_else(
+                || {
+                    delete
+                        .as_ref()
+                        .map_or(0, |delete| row_budget(&delete.row.lock().unwrap()))
+                },
+                |row| row_budget(row),
+            ),
+        };
         let pending = recording.as_ref().map(|(_, id)| {
             *self
                 .publisher
@@ -758,15 +1265,86 @@ impl History {
                 pending: self.publisher.pending.clone(),
             }
         });
-        self.publisher.send(Publication::Write {
+        self.publisher.send(Publication::Write(Box::new(Write {
             store: self.store.clone(),
-            index,
-            pending,
+            edit,
             recording,
             remove_source,
-            delete,
-            reply,
-        })
+            journal,
+            replies: vec![(pending, reply)],
+            bytes,
+        })))
+    }
+
+    pub(crate) fn write_journal(&self, journal: &CommitJournal) -> Result<()> {
+        ensure!(
+            journal.valid(&journal.recording_id),
+            "invalid recording commit"
+        );
+        {
+            let index = self.state.lock().unwrap();
+            ensure!(
+                !index.pending_deletes.contains_key(&journal.recording_id)
+                    && !index.deleted.contains(&journal.recording_id),
+                "recording deletion is pending"
+            );
+        }
+        persistence::write_commit_journal(
+            &journal_path(self.store.directory(), &journal.recording_id),
+            journal,
+        )
+    }
+
+    pub(crate) fn queue_result(
+        &self,
+        record: Option<&Recording>,
+        journal: &CommitJournal,
+        journal_written: bool,
+        reply: PublishReply,
+    ) -> Result<()> {
+        let id = &journal.recording_id;
+        let mut index = self.state.lock().unwrap();
+        let mut next = index.as_ref().clone();
+        next.resolve_registrations();
+        if let Some(record) = record {
+            ensure!(
+                Self::push_registration(&mut next, record, &journal.mode, &journal.language, None),
+                "recording was deleted before publication"
+            );
+            Self::mark_registration(&mut next, id);
+        }
+        if let Some(row) = next.recordings.iter_mut().find(|row| row["id"] == *id) {
+            journal.apply(Arc::make_mut(row));
+            self.publish_with_reply(
+                Self::row_edit(&next, id),
+                Some((Some(journal.generation), id.clone())),
+                None,
+                journal_written,
+                reply,
+            )?;
+        } else if let Some(delete) = next.pending_deletes.get(id) {
+            let mut row = delete.row.lock().unwrap();
+            let mut updated = row.as_ref().clone();
+            journal.apply(&mut updated);
+            let updated = Arc::new(updated);
+            self.publish_with_reply(
+                IndexEdit::Row {
+                    row: Some(updated.clone()),
+                    registration: None,
+                    delete: None,
+                },
+                Some((Some(journal.generation), id.clone())),
+                None,
+                journal_written,
+                reply,
+            )?;
+            *row = updated;
+        } else {
+            anyhow::bail!("recording was removed before publication");
+        }
+        next.refresh_storage();
+        *index = Arc::new(next);
+        Ok(())
     }
 
     pub(crate) fn set_write_hook_for_test(&self, hook: Option<HistoryHook>) {
@@ -782,7 +1360,7 @@ impl History {
         self.queue_flush()?.await?.map_err(anyhow::Error::msg)
     }
 
-    pub(crate) fn queue_flush(&self) -> Result<oneshot::Receiver<WriteResult>> {
+    pub(crate) fn queue_flush(&self) -> Result<oneshot::Receiver<FlushResult>> {
         let (reply, receipt) = oneshot::channel();
         self.publisher.send(Publication::Flush(reply))?;
         Ok(receipt)
@@ -791,7 +1369,7 @@ impl History {
     pub async fn close(&self) -> Result<()> {
         let mut worker = self.publisher.worker.lock().await;
         if let Some(thread) = worker.thread.take() {
-            self.publisher.sender.lock().unwrap().take();
+            self.publisher.queue.close();
             worker.join = Some(tokio::task::spawn_blocking(move || {
                 thread
                     .join()
@@ -804,17 +1382,16 @@ impl History {
                 Err(error) => Some(error.to_string()),
             };
             if let Some(failure) = failure {
-                self.publisher.errors.lock().unwrap().push(failure);
+                self.publisher.errors.lock().unwrap().push(&failure);
             }
             worker.join = None;
         }
-        let errors = self.publisher.errors.lock().unwrap();
-        ensure!(
-            errors.is_empty(),
-            "history save failed: {}",
-            errors.join("; ")
-        );
-        Ok(())
+        self.publisher
+            .errors
+            .lock()
+            .unwrap()
+            .result()
+            .map_err(anyhow::Error::msg)
     }
 
     pub fn register(&self, record: &Recording, mode: &str, language: &str) -> Result<()> {
@@ -868,25 +1445,27 @@ impl History {
         }
         next.refresh_storage();
         let id = record.id.to_string();
-        // Re-registering an archived recording updates its metadata while
-        // leaving the current FLAC path in place.
-        if let Some(filename) = next
+        Self::mark_registration(&mut next, &id);
+        let receipt = self.publish(&next, (generation, id), None)?;
+        *index = Arc::new(next);
+        Ok(Some(receipt))
+    }
+
+    fn mark_registration(index: &mut Index, id: &str) {
+        // Re-registering archived audio retains its current FLAC path.
+        if let Some(filename) = index
             .recordings
             .iter()
             .find(|row| row["id"] == id)
             .and_then(|row| row["filename"].as_str())
         {
-            next.registrations.entry(id.clone()).or_insert_with(|| {
+            index.registrations.entry(id.into()).or_insert_with(|| {
                 Arc::new(PendingRegistration {
                     filename: filename.to_owned(),
                     verdict: OnceLock::new(),
                 })
             });
         }
-        let next = Arc::new(next);
-        let receipt = self.publish(next.clone(), Some((generation, id)), None)?;
-        *index = next;
-        Ok(Some(receipt))
     }
 
     fn push_registration(
@@ -905,16 +1484,17 @@ impl History {
         if index.deleted.contains(&id) || index.pending_deletes.contains_key(&id) {
             return false;
         }
-        let record_size = record.pcm_bytes + 44;
+        let record_size = record.pcm_bytes.saturating_add(44);
         if let Some(item) = index.recordings.iter_mut().find(|item| item["id"] == id) {
+            let item = Arc::make_mut(item);
             item["duration_seconds"] = json!((record.pcm_bytes as f64 / 3200.0).round() / 10.0);
             item["original_bytes"] = json!(record_size);
             if item["storage_format"] == "wav" {
                 item["stored_bytes"] = json!(record_size);
             }
         } else {
-            index.recordings.push(json!({"id":id,"filename":format!("{id}.wav"),"timestamp":timestamp,"duration_seconds":(record.pcm_bytes as f64/3200.0).round()/10.0,
-                "mode":mode,"asr_model":record.model,"language":language,"status":"pending","transcript":null,"error":null,"billing":null,"storage_format":"wav","original_bytes":record_size,"stored_bytes":record_size}));
+            index.recordings.push(Arc::new(json!({"id":id,"filename":format!("{id}.wav"),"timestamp":timestamp,"duration_seconds":(record.pcm_bytes as f64/3200.0).round()/10.0,
+                "mode":mode,"asr_model":record.model,"language":language,"status":"pending","transcript":null,"error":null,"billing":null,"storage_format":"wav","original_bytes":record_size,"stored_bytes":record_size})));
         }
         if let Some((transcript, billing)) = result {
             let item = index
@@ -922,6 +1502,7 @@ impl History {
                 .iter_mut()
                 .find(|item| item["id"] == id)
                 .unwrap();
+            let item = Arc::make_mut(item);
             item["status"] = json!("success");
             item["transcript"] = json!(transcript);
             item["billing"] = billing;
@@ -974,10 +1555,9 @@ impl History {
         };
         if let Some(position) = index.recordings.iter().position(|row| row["id"] == id) {
             let mut next = index.as_ref().clone();
-            apply(&mut next.recordings[position]);
-            let next = Arc::new(next);
-            let receipt = self.publish(next.clone(), Some((generation, id.into())), None)?;
-            *index = next;
+            apply(Arc::make_mut(&mut next.recordings[position]));
+            let receipt = self.publish(&next, (generation, id.into()), None)?;
+            *index = Arc::new(next);
             return Ok(Some(receipt));
         }
         let Some(delete) = index.pending_deletes.get(id) else {
@@ -986,8 +1566,24 @@ impl History {
         // Keep the update hidden unless deletion rolls back. The ordered
         // snapshot publishes the updated row if the preceding delete fails.
         let mut row = delete.row.lock().unwrap();
-        let receipt = self.publish(index.clone(), Some((generation, id.into())), None)?;
-        apply(&mut row);
+        let mut updated = row.as_ref().clone();
+        apply(&mut updated);
+        let updated = Arc::new(updated);
+        let (reply, receipt) = mpsc::channel();
+        self.publish_with_reply(
+            IndexEdit::Row {
+                row: Some(updated.clone()),
+                registration: None,
+                delete: None,
+            },
+            Some((generation, id.into())),
+            None,
+            false,
+            Box::new(move |result| {
+                let _ = reply.send(result);
+            }),
+        )?;
+        *row = updated;
         Ok(Some(receipt))
     }
 
@@ -1020,7 +1616,7 @@ impl History {
                 .send(Publication::Barrier(Box::new(move |_| reply(Ok(false)))));
         };
         let mut next = index.as_ref().clone();
-        next.delete_sequence += 1;
+        next.delete_sequence = next.delete_sequence.saturating_add(1);
         let edit = Arc::new(PendingDelete {
             row: Mutex::new(next.recordings.remove(pos)),
             position: pos,
@@ -1032,12 +1628,16 @@ impl History {
         next.refresh_storage();
         let next = Arc::new(next);
         self.publish_with_reply(
-            next.clone(),
+            IndexEdit::Row {
+                row: None,
+                registration: None,
+                delete: Some(edit),
+            },
             Some((None, id.into())),
             None,
-            Some(edit),
+            false,
             Box::new(move |result| {
-                reply(result.map(|()| true).map_err(anyhow::Error::msg));
+                reply(result.map(|()| true).map_err(Into::into));
             }),
         )?;
         *index = next;
@@ -1179,11 +1779,13 @@ impl History {
         }
         let filename = format!("{id}.flac");
         let destination = self.store.directory().join(&filename);
+        fs::File::open(&encoded)?.sync_all()?;
         #[cfg(test)]
         if let Some(hook) = &self.before_archive_rename {
             hook();
         }
         fs::rename(&encoded, &destination)?;
+        persistence::sync_directory(self.store.directory())?;
         // A delete, pin, or update can run during the rename. Publish only
         // against the current index; an unreferenced archive is ours to remove.
         let receipt = (|| {
@@ -1199,13 +1801,14 @@ impl History {
             {
                 return Ok(None);
             }
+            let current = Arc::make_mut(current);
             current["filename"] = json!(filename);
             current["storage_format"] = json!("flac");
             current["original_bytes"] = json!(original_size);
             current["stored_bytes"] = json!(encoded_size);
             next.refresh_storage();
             let next = Arc::new(next);
-            let receipt = self.publish(next.clone(), Some((None, id.into())), Some(source))?;
+            let receipt = self.publish(&next, (None, id.into()), Some(source))?;
             *index = next;
             Ok(Some(receipt))
         })();
@@ -1233,7 +1836,8 @@ impl History {
             .context("invalid legacy history index")?;
         let mut index = self.state.lock().unwrap();
         let mut next = index.as_ref().clone();
-        let mut imported = 0;
+        let mut imported = Vec::new();
+        let mut copied = Vec::new();
         for mut record in records
             .into_iter()
             .rev()
@@ -1292,19 +1896,30 @@ impl History {
                 record["status"] = json!("failed");
                 record["error"] = json!("Imported incomplete processing; retry transcription");
             }
-            next.recordings.push(record);
-            imported += 1;
+            let record = Arc::new(record);
+            next.recordings.push(record.clone());
+            imported.push(record);
+            copied.push(destination);
         }
-        if imported > 0 {
+        let count = imported.len();
+        if count > 0 {
             next.resolve_registrations();
-            next.trim(&self.pinned.lock().unwrap());
-            let next = Arc::new(next);
-            let receipt = self.publish(next.clone(), None, None)?;
-            *index = next;
+            next.refresh_storage();
+            let receipt = match self.publish_edit(IndexEdit::Import(imported), None, None) {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    drop(index);
+                    for path in copied {
+                        let _ = remove_if_present(&path);
+                    }
+                    return Err(error);
+                }
+            };
+            *index = Arc::new(next);
             drop(index);
             wait_for_write(receipt)?;
         }
-        Ok(imported)
+        Ok(count)
     }
 }
 
@@ -1354,6 +1969,17 @@ async fn convert(
     }
 }
 
+#[derive(Debug)]
+struct UnusableWavReference;
+
+impl std::fmt::Display for UnusableWavReference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("could not verify the WAV recovery copy")
+    }
+}
+
+impl std::error::Error for UnusableWavReference {}
+
 #[cfg(not(target_os = "macos"))]
 fn verify_archive(_: &Path, _: &Path, _: &CancellationToken) -> Result<()> {
     anyhow::bail!("lossless archival requires the macOS audio converter")
@@ -1361,6 +1987,12 @@ fn verify_archive(_: &Path, _: &Path, _: &CancellationToken) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn verify_archive(source: &Path, encoded: &Path, cancel: &CancellationToken) -> Result<()> {
+    let (duration, digest) = wav_digest(source, cancel).context(UnusableWavReference)?;
+    flac::verify(encoded, duration, &digest, cancel)
+}
+
+#[cfg(target_os = "macos")]
+fn wav_digest(source: &Path, cancel: &CancellationToken) -> Result<(u32, [u8; 32])> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
 
@@ -1387,12 +2019,217 @@ fn verify_archive(source: &Path, encoded: &Path, cancel: &CancellationToken) -> 
         digest.update(&buffer[..count]);
         remaining -= count as u64;
     }
-    flac::verify(encoded, duration, &digest.finalize(), cancel)
+    Ok((duration, digest.finalize().into()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn commit_journal_restores_final_and_raw_text_across_two_opens() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let history = History::open_directory(dir.path()).await?;
+        let mut writer = history.store().create(42, "fixture").await?;
+        writer.append(&[1, 0, 2, 0]).await?;
+        let record = writer
+            .finish("completed", "provider sidecar".into(), None)
+            .await?;
+        let journal = CommitJournal {
+            recording_id: record.id.to_string(),
+            generation: 42,
+            status: "success".into(),
+            raw_text: "raw transcript".into(),
+            final_text: "Final transcript.".into(),
+            billing: json!({"total_cost_cny":0.25}),
+            mode: "walkie_talkie".into(),
+            language: "en".into(),
+        };
+        history.register(&record, "unknown", "auto")?;
+        history.write_journal(&journal)?;
+        history.close().await?;
+        drop(history);
+        let mut previous = None;
+        for _ in 0..2 {
+            let history = History::open_directory(dir.path()).await?;
+            let rows = history.list();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["transcript"], journal.raw_text);
+            assert_eq!(rows[0]["final_text"], journal.final_text);
+            assert_eq!(rows[0]["billing"], journal.billing);
+            assert_eq!(rows[0]["language"], "en");
+            assert!(!journal_path(dir.path(), &journal.recording_id).exists());
+            if let Some(previous) = previous {
+                assert_eq!(rows, previous);
+            }
+            previous = Some(rows);
+            history.close().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archive_barrier_preserves_wav_until_synced_flac_index_is_installed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut history = History::open_directory(dir.path()).await?;
+        let mut writer = history.store().create(1, "fixture").await?;
+        writer.append(&[1, 0, 2, 0]).await?;
+        let record = writer.finish("completed", "raw".into(), None).await?;
+        history.register_completed(&record, "realtime_long", "auto", "raw", Value::Null)?;
+        let id = record.id.to_string();
+        let source = history.path(&id).unwrap();
+        let destination = source.with_extension("flac");
+        let encoded = dir.path().join("verified.flac");
+        // This unit test enters the barrier after the independent PCM verifier.
+        fs::write(&encoded, b"verified fixture")?;
+        let candidate = history.get(&id).unwrap();
+        let (file_synced, file_ready) = oneshot::channel();
+        let (index_ready, index_waiting) = oneshot::channel();
+        let (rename, wait_rename) = mpsc::channel();
+        let (publish, wait_publish) = mpsc::channel();
+        let gate = |entered: oneshot::Sender<()>, wait: mpsc::Receiver<()>| -> HistoryHook {
+            let channels = Mutex::new(Some((entered, wait)));
+            Arc::new(move || {
+                if let Some((entered, wait)) = channels.lock().unwrap().take() {
+                    let _ = entered.send(());
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            })
+        };
+        history.before_archive_rename = Some(gate(file_synced, wait_rename));
+        history.set_write_hook_for_test(Some(gate(index_ready, wait_publish)));
+        let archive = history.clone();
+        let original = source.clone();
+        let temporary = encoded.clone();
+        let installation = tokio::task::spawn_blocking(move || -> Result<()> {
+            let receipt = archive
+                .publish_archive(
+                    &candidate,
+                    original,
+                    temporary,
+                    (48, 16),
+                    &CancellationToken::new(),
+                )?
+                .context("archive not installed")?;
+            wait_for_write(receipt)
+        });
+        file_ready.await?;
+        assert!(source.exists() && encoded.exists() && !destination.exists());
+        rename.send(())?;
+        index_waiting.await?;
+        assert!(source.exists() && destination.exists() && !encoded.exists());
+        let disk: Value = serde_json::from_slice(&fs::read(dir.path().join("history.json"))?)?;
+        assert_eq!(disk["recordings"][0]["storage_format"], "wav");
+        publish.send(())?;
+        installation.await??;
+        assert!(!source.exists() && destination.exists());
+        let disk: Value = serde_json::from_slice(&fs::read(dir.path().join("history.json"))?)?;
+        assert_eq!(disk["recordings"][0]["storage_format"], "flac");
+        history.close().await
+    }
+
+    #[tokio::test]
+    async fn corrupt_dual_file_archive_falls_back_to_wav_with_indexed_text() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let history = History::open_directory(dir.path()).await?;
+        let mut writer = history.store().create(1, "fixture").await?;
+        writer.append(&[1, 0, 2, 0]).await?;
+        let record = writer.finish("completed", "raw".into(), None).await?;
+        history.register_completed(
+            &record,
+            "realtime_long",
+            "auto",
+            "indexed text",
+            Value::Null,
+        )?;
+        history.close().await?;
+        drop(history);
+        let id = record.id.to_string();
+        let wav = fs::canonicalize(dir.path())?.join(&record.filename);
+        let flac = dir.path().join(format!("{id}.flac"));
+        let mut streaminfo = vec![0; 42];
+        streaminfo[..8].copy_from_slice(b"fLaC\x80\x00\x00\x22");
+        fs::write(&flac, streaminfo)?;
+        let path = dir.path().join("history.json");
+        let mut persisted: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        persisted["recordings"][0]["filename"] = json!(format!("{id}.flac"));
+        fs::write(path, serde_json::to_vec(&persisted)?)?;
+        for _ in 0..2 {
+            let history = History::open_directory(dir.path()).await?;
+            assert_eq!(history.path(&id), Some(wav.clone()));
+            assert_eq!(history.get(&id).unwrap()["transcript"], "indexed text");
+            assert!(!flac.exists());
+            history.close().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn publisher_bounds_queued_bytes_and_count_and_coalesces_receipts() -> Result<()> {
+        let queue = PublicationQueue::default();
+        let dir = tempfile::tempdir()?;
+        let store = RecordingStore::open(dir.path()).await?;
+        let make_edit = |n, bytes| {
+            Publication::Write(Box::new(Write {
+                store: store.clone(),
+                recording: Some((None, "same-record".into())),
+                edit: IndexEdit::Row {
+                    row: Some(Arc::new(json!(n))),
+                    registration: None,
+                    delete: None,
+                },
+                remove_source: None,
+                journal: false,
+                replies: vec![(None, Box::new(|_| {}))],
+                bytes,
+            }))
+        };
+        assert!(queue.send(make_edit(0, PUBLISH_BYTES + 1)).is_err());
+        for n in 0..PUBLISH_ITEMS {
+            queue.send(make_edit(n, PUBLISH_BYTES))?;
+        }
+        assert!(queue.send(make_edit(64, 0)).is_err());
+        assert_eq!(queue.state.lock().unwrap().items.len(), 1);
+        let Some(Publication::Write(write)) = queue.receive() else {
+            panic!("missing edit");
+        };
+        assert_eq!(write.replies.len(), PUBLISH_ITEMS);
+        let IndexEdit::Row { row: Some(row), .. } = write.edit else {
+            panic!("missing row");
+        };
+        assert_eq!(*row, PUBLISH_ITEMS - 1);
+        assert_eq!(queue.state.lock().unwrap().bytes, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn installed_tombstone_cleanup_failure_never_restores_deleted_audio() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let history = History::open_directory(dir.path()).await?;
+        let mut writer = history.store().create(1, "fixture").await?;
+        writer.append(&[1, 0, 2, 0]).await?;
+        let record = writer.finish("completed", "raw".into(), None).await?;
+        history.register_completed(&record, "realtime_long", "auto", "indexed", Value::Null)?;
+        let id = record.id.to_string();
+        let sidecar = dir.path().join(format!("{id}.json"));
+        fs::remove_file(&sidecar)?;
+        fs::create_dir(&sidecar)?;
+        let error = history.delete_async(&id).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<PublishFailure>(),
+            Some(PublishFailure::CleanupPending(_))
+        ));
+        assert!(!dir.path().join(&record.filename).exists());
+        assert!(history.get(&id).is_none());
+        let disk: Value = serde_json::from_slice(&fs::read(dir.path().join("history.json"))?)?;
+        assert_eq!(disk["deleted"], json!([id]));
+        assert!(history.close().await.is_err());
+        drop(history);
+        fs::remove_dir(&sidecar)?;
+        let history = History::open_directory(dir.path()).await?;
+        assert!(history.get(&id).is_none());
+        history.close().await
+    }
 
     #[tokio::test]
     async fn later_publication_cannot_persist_a_rejected_deletion() -> Result<()> {

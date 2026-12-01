@@ -44,8 +44,16 @@ pub struct Recording {
 struct StoreInner {
     dir: PathBuf,
     // An OS lock is released on process death, allowing crash recovery.
-    _lock: std::fs::File,
+    lock: std::fs::File,
     pending: Mutex<HashMap<Uuid, tokio::sync::watch::Receiver<()>>>,
+}
+
+impl Drop for StoreInner {
+    fn drop(&mut self) {
+        // Release ownership before close even if another handle temporarily
+        // shares the open file description (for example, during fork/exec).
+        let _ = FileExt::unlock(&self.lock);
+    }
 }
 
 #[derive(Clone)]
@@ -104,7 +112,7 @@ impl RecordingStore {
         }
         let store = Self(Arc::new(StoreInner {
             dir,
-            _lock: lock,
+            lock,
             pending: Mutex::default(),
         }));
         let (index, accounted) = load_index(store.directory())?;
@@ -194,8 +202,8 @@ impl RecordingStore {
                     .file_stem()
                     .and_then(|x| x.to_str())
                     .is_some_and(|x| !accounted.contains(x) && Uuid::parse_str(x).is_ok())
+                && let Some(record) = self.read_recovery_sidecar(&path).await
             {
-                let record = self.read_metadata(&path).await?;
                 result.push(record);
             }
         }
@@ -204,9 +212,10 @@ impl RecordingStore {
     }
 
     async fn read_metadata(&self, path: &Path) -> Result<Recording> {
+        let metadata = fs::symlink_metadata(path).await?;
         ensure!(
-            fs::metadata(path).await?.len() <= MAX_METADATA_BYTES as u64,
-            "recording metadata exceeds size limit"
+            metadata.is_file() && metadata.len() <= MAX_METADATA_BYTES as u64,
+            "invalid recording metadata file"
         );
         let record: Recording = serde_json::from_slice(&fs::read(path).await?)?;
         ensure!(record.schema_version == 1, "unsupported recording schema");
@@ -218,7 +227,45 @@ impl RecordingStore {
             file_id == record.id.to_string(),
             "recording ID does not match metadata path"
         );
+        ensure!(
+            record.sample_rate == crate::SAMPLE_RATE
+                && record.channels == 1
+                && record.pcm_bytes <= MAX_PCM_BYTES
+                && (record.filename == format!("{file_id}.wav")
+                    || record.filename == format!("{file_id}.wav.part")),
+            "invalid recording metadata"
+        );
         Ok(record)
+    }
+
+    async fn read_recovery_sidecar(&self, path: &Path) -> Option<Recording> {
+        match self.read_metadata(path).await {
+            Ok(record) => Some(record),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                None
+            }
+            Err(_) => {
+                let quarantine = self.directory().join(".recovery-quarantine");
+                let destination = quarantine.join(format!("{}.json", Uuid::new_v4()));
+                if fs::create_dir_all(&quarantine).await.is_ok()
+                    && fs::symlink_metadata(&quarantine)
+                        .await
+                        .is_ok_and(|meta| meta.is_dir())
+                    && fs::rename(path, destination).await.is_ok()
+                {
+                    eprintln!(
+                        "Preserved invalid recording sidecar in .recovery-quarantine: {path:?}"
+                    );
+                } else {
+                    eprintln!("Ignored unreadable recording sidecar: {path:?}");
+                }
+                None
+            }
+        }
     }
 
     async fn save_metadata(&self, record: &Recording) -> Result<()> {
@@ -287,7 +334,9 @@ impl RecordingStore {
                 continue;
             }
             // Legacy history preparation files are never committed state.
-            if name.starts_with(".history-prepared-") && name.ends_with(".tmp") {
+            if (name.starts_with(".history-prepared-") || name.starts_with(".commit-prepared-"))
+                && name.ends_with(".tmp")
+            {
                 if entry.file_type().await?.is_file() {
                     fs::remove_file(entry.path()).await?;
                 }
@@ -300,6 +349,7 @@ impl RecordingStore {
                     && entry.metadata().await?.len() == 0
                 {
                     fs::remove_file(entry.path()).await?;
+                    // A coexisting WAV and its sidecar may still be recoverable.
                     self.remove_orphan_metadata(id).await?;
                 }
                 continue;
@@ -352,19 +402,23 @@ impl RecordingStore {
             file.write_all(&wav_header(pcm_bytes)?).await?;
             file.sync_all().await?;
             drop(file);
+            let finished = self.directory().join(format!("{id}.wav"));
+            if finished.exists() {
+                self.quarantine_partial(&path, id).await?;
+                continue;
+            }
             let mut record = self.recovery_metadata(id, &path).await?;
             record.pcm_bytes = pcm_bytes;
             record.filename = format!("{id}.wav");
-            record.status = "interrupted".into();
-            record.transcript.clear();
-            record.error = Some("previous process exited before recording completed".into());
-            let finished = self.0.dir.join(&record.filename);
-            ensure!(
-                !finished.exists(),
-                "both final and partial WAV exist for {id}"
-            );
+            if record.status != "completed" || record.transcript.trim().is_empty() {
+                record.status = "interrupted".into();
+                record.transcript.clear();
+                record.error = Some("previous process exited before recording completed".into());
+            }
             fs::rename(path, finished).await?;
-            self.save_metadata(&record).await?;
+            if let Err(error) = self.save_metadata(&record).await {
+                eprintln!("Could not repair sidecar for recording {id}: {error}");
+            }
             if !accounted.contains(&id.to_string()) {
                 recovered.push(record);
             }
@@ -382,23 +436,31 @@ impl RecordingStore {
                 self.remove_orphan_metadata(id).await?;
                 continue;
             }
+            let mut file = File::open(&path).await?;
+            let mut header = [0u8; HEADER_BYTES as usize];
+            let Some(pcm_bytes) = meta.len().checked_sub(HEADER_BYTES) else {
+                continue;
+            };
+            if file.read_exact(&mut header).await.is_err()
+                || !wav_header(pcm_bytes).is_ok_and(|expected| header == expected)
+            {
+                continue;
+            }
             let mut record = self.recovery_metadata(id, &path).await?;
-            if record.status == "recording" {
-                let mut file = File::open(&path).await?;
-                let mut header = [0u8; HEADER_BYTES as usize];
-                if meta.len() < HEADER_BYTES || file.read_exact(&mut header).await.is_err() {
-                    continue;
-                }
-                let pcm_bytes = meta.len() - HEADER_BYTES;
-                if !wav_header(pcm_bytes).is_ok_and(|expected| header == expected) {
-                    continue;
-                }
+            let needs_repair = record.pcm_bytes != pcm_bytes
+                || record.status == "recording"
+                || record.filename != format!("{id}.wav");
+            if needs_repair {
                 record.pcm_bytes = pcm_bytes;
                 record.filename = format!("{id}.wav");
-                record.status = "interrupted".into();
-                record.transcript.clear();
-                record.error = Some("audio saved; completion metadata was interrupted".into());
-                self.save_metadata(&record).await?;
+                if record.status == "recording" {
+                    record.status = "interrupted".into();
+                    record.transcript.clear();
+                    record.error = Some("audio saved; completion metadata was interrupted".into());
+                }
+                if let Err(error) = self.save_metadata(&record).await {
+                    eprintln!("Could not repair sidecar for recording {id}: {error}");
+                }
             }
             recovered.push(record);
         }
@@ -421,8 +483,8 @@ impl RecordingStore {
 
     async fn recovery_metadata(&self, id: Uuid, audio: &Path) -> Result<Recording> {
         let metadata = self.directory().join(format!("{id}.json"));
-        if metadata.exists() {
-            return self.read_metadata(&metadata).await;
+        if let Some(record) = self.read_recovery_sidecar(&metadata).await {
+            return Ok(record);
         }
         let created_unix_ms = fs::metadata(audio)
             .await?
@@ -782,6 +844,55 @@ fn wav_header(pcm_bytes: u64) -> Result<[u8; 44]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_the_last_store_releases_the_lock_with_a_duplicated_handle() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = RecordingStore::open(dir.path()).await?;
+        let inherited = store.0.lock.try_clone()?;
+        assert!(RecordingStore::open(dir.path()).await.is_err());
+        drop(store);
+        let reopened = RecordingStore::open(dir.path()).await?;
+        drop(inherited);
+        assert!(RecordingStore::open(dir.path()).await.is_err());
+        drop(reopened);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn corrupt_sidecar_does_not_block_other_recordings() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = RecordingStore::open(dir.path()).await?;
+        let mut broken = store.create(1, "fixture").await?;
+        broken.append(&[1, 0, 2, 0]).await?;
+        let broken = broken
+            .finish("completed", "damaged metadata".into(), None)
+            .await?;
+        let mut intact = store.create(2, "fixture").await?;
+        intact.append(&[3, 0, 4, 0]).await?;
+        let intact = intact
+            .finish("completed", "preserved transcript".into(), None)
+            .await?;
+        let invalid = br#"{"status":"completed""#;
+        fs::write(dir.path().join(format!("{}.json", broken.id)), invalid).await?;
+        drop(store);
+
+        let store = RecordingStore::open(dir.path()).await?;
+        assert_eq!(
+            store.get(intact.id).await?.transcript,
+            "preserved transcript"
+        );
+        let recovered = store.get(broken.id).await?;
+        assert_eq!(recovered.status, "interrupted");
+        assert_eq!(recovered.pcm_bytes, 4);
+        let mut quarantine = fs::read_dir(dir.path().join(".recovery-quarantine")).await?;
+        assert_eq!(
+            fs::read(quarantine.next_entry().await?.unwrap().path()).await?,
+            invalid
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn streamed_file_is_readable_and_cancel_does_not_publish_text() -> Result<()> {
