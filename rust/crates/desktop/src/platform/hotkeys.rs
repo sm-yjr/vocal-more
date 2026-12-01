@@ -18,7 +18,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use vocal_more_core::diagnostics::monotonic_ms;
+use vocal_more_core::diagnostics::{self, Stage, monotonic_ms};
 
 pub const CAPTURE_LEASE_TTL: Duration = Duration::from_secs(15);
 const COMMAND_MASK: u64 = 0x100000;
@@ -332,20 +332,55 @@ struct TapContext {
     state: Arc<Mutex<State>>,
     running: Arc<AtomicBool>,
     lifecycle_epoch: Arc<AtomicU64>,
+    publish_lock: Arc<Mutex<()>>,
     commands: CommandSink,
 }
 impl TapContext {
     fn publish_control(&self, intent: ControlIntent, epoch: u64) {
-        if matches!(
-            intent,
-            ControlIntent::HotkeyPressed { .. } | ControlIntent::ToggleRecording { .. }
-        ) {
-            self.commands
-                .send_control_if_current(intent, &self.lifecycle_epoch, epoch);
-        } else {
-            self.commands.send_control(intent);
+        let _publication = self.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.commands
+            .send_control_if_current(intent, &self.lifecycle_epoch, epoch);
+    }
+}
+
+fn edge_ms_from_timestamp(timestamp_ns: u64) -> u64 {
+    if timestamp_ns == 0 {
+        monotonic_ms()
+    } else {
+        timestamp_ns / 1_000_000
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn replay_quartz_edges_for_test(commands: CommandSink) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    let mut state = State::default();
+    state.configure(&json!({}));
+    let mut context = TapContext {
+        state: Arc::new(Mutex::new(state)),
+        running: Arc::new(AtomicBool::new(true)),
+        lifecycle_epoch: Arc::default(),
+        publish_lock: Arc::default(),
+        commands,
+    };
+    for (down, flags) in [(true, 0x800000), (false, 0)] {
+        // Invoke our callback with an owned synthetic Quartz event. Nothing
+        // is posted to a tap or to the system.
+        unsafe {
+            let event =
+                ffi::Owned::from_create(ffi::CGEventCreateKeyboardEvent(ptr::null(), 63, down))
+                    .context("could not create fixture keyboard event")?;
+            ffi::CGEventSetFlags(event.as_ptr(), flags);
+            callback(
+                ptr::null_mut(),
+                12,
+                event.as_ptr().cast_mut(),
+                (&mut context as *mut TapContext).cast(),
+            );
         }
     }
+    Ok(())
 }
 
 fn event_character(event: ffi::Ref) -> Option<char> {
@@ -372,7 +407,6 @@ unsafe extern "C" fn callback(
             return event;
         }
         let now = Instant::now();
-        let edge_ms = monotonic_ms();
         let disabled = kind >= 0xffff_fffe;
         // Disable notifications need no CGEvent. Ignore our own clipboard keys.
         let key = if disabled {
@@ -402,6 +436,12 @@ unsafe extern "C" fn callback(
                 },
             }
         };
+        let timestamp_ns = if disabled {
+            0
+        } else {
+            unsafe { ffi::CGEventGetTimestamp(event) }
+        };
+        let edge_ms = edge_ms_from_timestamp(timestamp_ns);
         let (outcome, tap, epoch) = {
             let mut state = context.state.lock().unwrap_or_else(|p| p.into_inner());
             if state.stopping {
@@ -417,6 +457,12 @@ unsafe extern "C" fn callback(
             (outcome, tap, epoch)
         };
         if let Some(intent) = outcome.control {
+            if matches!(
+                intent,
+                ControlIntent::HotkeyPressed { .. } | ControlIntent::HotkeyReleased { .. }
+            ) {
+                diagnostics::record(Stage::PhysicalEdge, now.elapsed());
+            }
             context.publish_control(intent, epoch);
         }
         if let Some(lease_id) = outcome.ended {
@@ -469,6 +515,7 @@ pub struct Hotkeys {
     exited: Option<mpsc::Receiver<()>>,
     running: Arc<AtomicBool>,
     lifecycle_epoch: Arc<AtomicU64>,
+    publish_lock: Arc<Mutex<()>>,
     guard: FnGuard,
     disabled: bool,
     asleep: bool,
@@ -493,6 +540,7 @@ impl Hotkeys {
             exited: None,
             running: Arc::new(AtomicBool::new(false)),
             lifecycle_epoch: Arc::new(AtomicU64::new(0)),
+            publish_lock: Arc::new(Mutex::new(())),
             guard: FnGuard::default(),
             disabled,
             asleep: false,
@@ -538,6 +586,7 @@ impl Hotkeys {
         let (exit, exited) = mpsc::channel();
         let running = self.running.clone();
         let lifecycle_epoch = self.lifecycle_epoch.clone();
+        let publish_lock = self.publish_lock.clone();
         self.worker = thread::Builder::new()
             .name("vocal-more-event-tap".into())
             .spawn(move || {
@@ -547,6 +596,7 @@ impl Hotkeys {
                         state: state.clone(),
                         running: running.clone(),
                         lifecycle_epoch,
+                        publish_lock,
                         commands,
                     });
                     let mask = (1u64 << 10) | (1u64 << 11) | (1u64 << 12);
@@ -626,15 +676,11 @@ impl Hotkeys {
         self.sync_guard();
     }
     pub fn configure(&mut self, config: &Value) {
-        let reconcile = {
-            let mut state = self.state.lock().unwrap();
+        self.reconcile_transition(|state| {
             let before = state.pressed();
             state.configure(config);
-            before && !state.pressed()
-        };
-        if reconcile {
-            send_reconcile(&self.commands);
-        }
+            ((), before && !state.pressed())
+        });
         self.sync_guard();
     }
     pub fn begin_capture(&mut self) -> Option<u64> {
@@ -648,19 +694,32 @@ impl Hotkeys {
         if !unsafe { ffi::AXIsProcessTrusted() && ffi::CGEventTapIsEnabled(tap.as_ptr()) } {
             return None;
         }
-        let (lease_id, reconcile) = {
-            let mut state = self.state.lock().unwrap();
+        let lease_id = self.reconcile_transition(|state| {
             if state.tap != tap.as_ptr() as usize {
-                return None;
+                return (None, false);
             }
             let reconcile = state.clear_held();
-            (state.begin_capture(Instant::now()), reconcile)
+            (Some(state.begin_capture(Instant::now())), reconcile)
+        })?;
+        self.sync_guard();
+        Some(lease_id)
+    }
+    fn reconcile_transition<T>(&self, transition: impl FnOnce(&mut State) -> (T, bool)) -> T {
+        // Sequence state invalidation and reconciliation against publication of
+        // a callback that has parsed an edge and released the State lock.
+        let _publication = self.publish_lock.lock().unwrap();
+        let (result, reconcile) = {
+            let mut state = self.state.lock().unwrap();
+            let (result, reconcile) = transition(&mut state);
+            if reconcile {
+                self.lifecycle_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            (result, reconcile)
         };
         if reconcile {
             send_reconcile(&self.commands);
         }
-        self.sync_guard();
-        Some(lease_id)
+        result
     }
     pub fn end_capture(&mut self, lease_id: Option<u64>) {
         self.state.lock().unwrap().end_capture(lease_id);
@@ -710,16 +769,19 @@ impl Hotkeys {
     }
     pub fn handle_sleep_or_lock(&mut self) {
         {
-            let mut state = self.state.lock().unwrap();
-            state.suspended = true;
-            state.clear_held();
-            state.end_capture(None);
-            self.lifecycle_epoch.fetch_add(1, Ordering::AcqRel);
+            let _publication = self.publish_lock.lock().unwrap();
+            {
+                let mut state = self.state.lock().unwrap();
+                state.suspended = true;
+                state.clear_held();
+                state.end_capture(None);
+                self.lifecycle_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            self.commands.send_control(ControlIntent::Cancel {
+                edge_ms: monotonic_ms(),
+                admitted_at: Instant::now(),
+            });
         }
-        self.commands.send_control(ControlIntent::Cancel {
-            edge_ms: monotonic_ms(),
-            admitted_at: Instant::now(),
-        });
         self.commands
             .send_control(ControlIntent::EndHotkeyCapture { lease_id: 0 });
         self.sync_guard();
@@ -1215,12 +1277,129 @@ mod tests {
     }
 
     #[test]
+    fn binding_removal_reconciles_before_a_delayed_callback_can_publish_press() -> anyhow::Result<()>
+    {
+        use std::sync::Barrier;
+
+        let (mut listener, commands, ui, driver, _directory) = listener_fixture(&json!({}));
+        let context = TapContext {
+            state: listener.state.clone(),
+            running: listener.running.clone(),
+            lifecycle_epoch: listener.lifecycle_epoch.clone(),
+            publish_lock: listener.publish_lock.clone(),
+            commands: commands.clone(),
+        };
+        let parsed = Barrier::new(2);
+        let publish = Barrier::new(2);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let (press, epoch) = {
+                    let mut state = context.state.lock().unwrap();
+                    let epoch = context.lifecycle_epoch.load(Ordering::Acquire);
+                    let press = state
+                        .event_at(key_event(12, 63, 0x800000, false), Instant::now(), 42)
+                        .control
+                        .unwrap();
+                    (press, epoch)
+                };
+                parsed.wait();
+                publish.wait();
+                context.publish_control(press, epoch);
+            });
+            parsed.wait();
+            listener.configure(&json!({"hotkey":{"active_hotkeys":[]}}));
+            publish.wait();
+        });
+        let ControlEvent::Intent(ControlIntent::HotkeyReconcileReleased { .. }, reconcile) =
+            ui.controls.try_recv()?
+        else {
+            panic!("binding removal did not reconcile the held shortcut");
+        };
+        assert!(
+            ui.controls.is_empty(),
+            "delayed press escaped reconciliation"
+        );
+        let reconcile_id = reconcile.id;
+        driver.send_control(reconcile);
+        let status = commands.request("status", json!({}));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut reconciled = false;
+        loop {
+            match ui.events.try_recv() {
+                Ok(crate::bridge::UiEvent::Request(request)) => driver.send(request),
+                Ok(crate::bridge::UiEvent::Backend { method, params, .. })
+                    if method == "rpc_response" =>
+                {
+                    reconciled |= params["request_id"] == reconcile_id;
+                    if params["request_id"] == status {
+                        assert!(reconciled);
+                        assert_eq!(params["result"]["generation"], 0);
+                        assert_eq!(params["result"]["state"], "idle");
+                        break;
+                    }
+                }
+                _ => {
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hardware_edge_interval_is_independent_of_asymmetric_callback_delay() {
+        let hardware_start_ns = 10_000_500_000;
+        let start = Instant::now();
+        for (hold_ms, press_delay, release_delay) in [(330, 5, 30), (370, 45, 5)] {
+            let mut state = State::default();
+            state.configure(&json!({}));
+            let press_arrival = start + Duration::from_millis(press_delay);
+            let release_arrival = start + Duration::from_millis(hold_ms + release_delay);
+            let Some(ControlIntent::HotkeyPressed {
+                edge_ms: press,
+                admitted_at,
+            }) = state
+                .event_at(
+                    key_event(12, 63, 0x800000, false),
+                    press_arrival,
+                    edge_ms_from_timestamp(hardware_start_ns),
+                )
+                .control
+            else {
+                panic!("missing press")
+            };
+            assert_eq!(admitted_at, press_arrival);
+            let Some(ControlIntent::HotkeyReleased {
+                edge_ms: release,
+                admitted_at,
+            }) = state
+                .event_at(
+                    key_event(12, 63, 0, false),
+                    release_arrival,
+                    edge_ms_from_timestamp(hardware_start_ns + hold_ms * 1_000_000),
+                )
+                .control
+            else {
+                panic!("missing release")
+            };
+            assert_eq!(admitted_at, release_arrival);
+            assert_eq!(release - press, hold_ms);
+            assert_ne!(
+                release_arrival.duration_since(press_arrival) >= Duration::from_millis(350),
+                release - press >= 350
+            );
+        }
+    }
+
+    #[test]
     fn sleep_epoch_suppresses_a_pre_sleep_press_and_toggle() {
         let (mut listener, commands, ui, _driver, _directory) = listener_fixture(&json!({}));
         let context = TapContext {
             state: listener.state.clone(),
             running: listener.running.clone(),
             lifecycle_epoch: listener.lifecycle_epoch.clone(),
+            publish_lock: listener.publish_lock.clone(),
             commands,
         };
         let now = Instant::now();

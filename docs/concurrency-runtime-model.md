@@ -14,21 +14,31 @@ or error slots and report rejection before the UI creates pending state. The
 backend preserves checked error IDs even if the event channel is full.
 
 `ControlIntent` has separate priority queues of 64 UI events and 32 backend
-requests. The UI drain and driver select control work before bulk work when
-choosing their next item. A driver send awaiting space in the shared UI event
-queue can delay its next selection until the UI drains. UI
-overflow retains the latest press, release or reconciliation, cancel, and lease
-end in separate slots. The admission lock flushes the surviving requests in ID
-order and stops at the first failed send. Draining the fallback waits for the
-preceding control queue to empty. Superseded controls and backend admission
-failures report rejection. Quit uses an independent atomic admission flag.
+requests. UI overflow retains the latest press, release or reconciliation,
+cancel, and lease end in separate slots. At the backend driver, a full control
+queue retains the latest release or reconciliation and the latest cancel in
+two separate slots. Those slots keep the original request ID, epoch, edge and
+forwarding times. A separate notification wakes the driver when it has fallen
+back to waiting for input. It selects queued controls first, then retained
+controls in request ID order, then bulk work. Both admission paths report
+superseded requests by ID. On a full driver control lane, nonterminal requests
+can be rejected. A send awaiting space in the shared UI event queue can delay
+the driver's next selection until the UI drains. Quit has an independent
+atomic admission flag.
 
-Quartz records monotonic physical `edge_ms` for press and release. The backend
-uses their difference to classify the 350 ms tap/hold boundary. Shortcut
+Quartz derives physical `edge_ms` from `CGEventGetTimestamp` in nanoseconds,
+converted to milliseconds. A zero timestamp falls back to the process
+monotonic clock. The backend classifies the 350 ms tap/hold boundary from the
+edge interval. The callback's `Instant` measures queue latency. Shortcut
 capture is a native 15-second lease. Escape, Settings close, app deactivation
 and expiry release the keyboard, and an end for an older lease cannot clear a
-newer one. Sleep and session lock clear held keys and capture, invalidate late
-tap callbacks, and admit a cancel that immediately revokes paste. Wake resumes
+newer one. Beginning capture or changing bindings in a way that clears the
+held gesture advances `lifecycle_epoch` and emits reconciliation under a
+publication lock shared with the callback. Either its press is admitted first
+or the advanced epoch invalidates the delayed press. The lock covering held
+key state is released before publishing controls. Sleep and session lock
+clear held keys and capture, invalidate late tap callbacks, and admit a cancel
+that immediately revokes paste. Wake resumes
 the tap when the machine and session are active. Tap disable reconciles a held
 gesture through a distinct release intent that cancels before first PCM and
 finishes after it, without latching hands-free. Status refresh is independent
@@ -52,11 +62,22 @@ One `vocal-more-backend-driver` thread owns the `Application` handle and its
 Tokio runtime with two worker threads and at most four blocking workers.
 The backend actor owns mode sessions and in-memory configuration. The ordered
 `ConfigWriter` writes YAML off the actor and returns revisioned receipts.
-Failed writes roll back to durable state, with later pending edits reapplied
-in order. Device enumeration and diagnostics export run on bounded background
-owners. The direct `list_devices` RPC returns the device list.
+Write failures before rename roll back to durable state, with later pending
+edits reapplied in order. After rename the writer retries a failed parent
+directory sync once. If it still fails, the published config stays live and
+the successful receipt includes `durability: directory_sync_failed` to report
+that crash durability is uncertain. Settings submits individual prompt edits
+and dirty-prompt quit flushes with `llm.prompt_overrides.<category>` keys,
+so replaying one category cannot restore a rejected edit to another.
+Device enumeration and diagnostics export run on bounded background owners.
+Startup begins with an empty device cache and schedules the first enumeration
+on the tracked native device thread. The direct `list_devices` RPC returns the
+device list.
 `devices_changed` notifications and snapshots carry the device revision.
-The bridge can forward control work while it awaits deferred replies.
+The SQLite learning worker and history publisher admit dictionary and
+recording deletion mutations in order and send deferred receipts. The driver
+can forward control work while waiting for those receipts and accounts for
+admitted durable writes during shutdown.
 Observation projection runs off the
 actor. AX `project_bounded` anchors the edit around the pasted span and
 enforces input and work limits on repetitive text. The separate, one-slot
@@ -69,8 +90,11 @@ rejection or authoritative idle clears the provisional state. App Nap
 activity covers startup, recording, processing and delivery. State transitions
 update menu status independently of hotkey configuration. Settings opens from
 the cached snapshot and refreshes devices asynchronously. Incoming snapshots
-preserve dirty fields, prompt drafts and masked-key edits. Settings compares
-the local `edit_rev` recorded per request ID with the latest local edit before
+preserve dirty fields, prompt drafts and masked-key edits. A snapshot older
+than the current `config_revision` preserves the host and Settings copies of
+`config` and `api_key_set`. Rollbacks publish a new revision, and Settings
+uses the current configuration for focused edits flushed on quit. Settings
+compares the local `edit_rev` recorded per request ID with the latest local edit before
 applying a rollback. Mic stops from timers are scoped by
 `mic_take_id`, calibration epoch and phase, and capture and playback events
 are scoped to the accepted backend generation.
@@ -80,13 +104,19 @@ outside the GPUI App borrow. Duplicate requests coalesce while the panel is
 open, and confirmation admits export to the backend. Native deferred panel and
 termination callbacks contain panics. Quit closes admission and native
 resources, then hands off at most 1,024 accepted durable UI edits after the
-existing backend queue. AppKit waits asynchronously for the driver's actual
-finished state before final termination because GPUI's `on_app_quit` gives
+existing backend queue. The handoff canonicalizes Ignore all as
+`reject_all_dictionary_learning` and translates a queued audio preset to
+`set_config_batch` using the same conversion as normal dispatch. AppKit waits
+asynchronously for the driver's actual finished state before final termination
+because GPUI's `on_app_quit` gives
 cleanup 200 ms. The driver retains a bounded summary of failed writes and
 cleanup, including replies lost after UI close. The host shows any failures
 through the four-second capsule notice before termination. Development
 automation isolates data and disables global hotkeys. Native focus, event-tap
 and cross-application paste acceptance require an active desktop session.
+The timing trace records Quartz press and release as `physical_edge`, and
+`quit_start` and `quit_complete` bracket cleanup up to the AppKit termination
+decision.
 
 The domains below describe the Python reference implementation, retained for
 regression comparison and Windows support.

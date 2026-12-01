@@ -11,7 +11,7 @@ mod shortcut;
 #[cfg(feature = "ui-test")]
 pub mod testing;
 
-use crate::bridge::{CommandSink, ControlIntent};
+use crate::bridge::{CommandSink, ControlIntent, config_revision, preserve_snapshot_config};
 use crate::theme::{self, UiPreferences};
 use gpui_kit::component::{
     IndexPath,
@@ -767,6 +767,10 @@ impl Settings {
                 .map(ConfigDraft::Prompt)
                 .collect();
             self.track_config_drafts(request, prompts);
+        } else if let Some(category) = key.strip_prefix("llm.prompt_overrides.")
+            && let Some((&category, _)) = self.prompts.get_key_value(category)
+        {
+            self.track_config_drafts(request, vec![ConfigDraft::Prompt(category)]);
         } else if let Some((&key, Control::Input(_))) = self.controls.get_key_value(key) {
             self.track_config_drafts(request, vec![ConfigDraft::Input(key)]);
         }
@@ -1386,15 +1390,11 @@ impl Settings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut overrides = self.config()["llm"]["prompt_overrides"].clone();
-        if !overrides.is_object() {
-            overrides = json!({});
-        }
+        let key = format!("llm.prompt_overrides.{category}");
         self.dirty_prompts.remove(category);
         let value = json!({"enabled":enabled,"prompt":prompt});
-        if overrides[category] != value {
-            overrides[category] = value;
-            self.set_config("llm.prompt_overrides", overrides, window, cx);
+        if get(self.config(), &key) != &value {
+            self.set_config(&key, value, window, cx);
         }
         self.sync_controls(window, cx);
     }
@@ -1522,8 +1522,14 @@ impl Settings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let prefs = normalize_snapshot(&mut snapshot);
-        self.committed_config = snapshot["config"].clone();
+        let prefs = if config_revision(&snapshot) < config_revision(&self.snapshot) {
+            preserve_snapshot_config(&self.snapshot, &mut snapshot);
+            UiPreferences::from_config(&snapshot["config"])
+        } else {
+            let prefs = normalize_snapshot(&mut snapshot);
+            self.committed_config = snapshot["config"].clone();
+            prefs
+        };
         if self.snapshot == snapshot {
             return false;
         }
@@ -1707,6 +1713,9 @@ impl Settings {
                 }
             }
             "config_changed" => {
+                if config_revision(params) < config_revision(&self.snapshot) {
+                    return;
+                }
                 let mut config = params["config"].clone();
                 let prefs = normalize_config(
                     &mut config,
@@ -1718,6 +1727,7 @@ impl Settings {
                     config["api_key"] = self.config()["api_key"].clone();
                 }
                 self.snapshot["api_key_set"] = params["api_key_set"].clone();
+                self.snapshot["config_revision"] = params["config_revision"].clone();
                 if self.config() == &config {
                     return;
                 }
@@ -1831,6 +1841,7 @@ impl Settings {
                 }
                 if key.as_deref().is_some_and(|key| {
                     key == "sync_form_state"
+                        || key.starts_with("llm.prompt_overrides.")
                         || schema::FIELDS.iter().any(|field| field.key == key)
                         || [
                             "setAsrModel",
@@ -2245,26 +2256,22 @@ impl Settings {
             }
             self.clear_input_dirty(field.key);
         }
-        if !self.dirty_prompts.is_empty() {
-            let mut overrides = self.config()["llm"]["prompt_overrides"].clone();
-            for &category in self.dirty_prompts.keys() {
-                let draft = self.prompts[category].read(cx).value().to_string();
-                overrides[category] =
-                    json!({"enabled":self.prompt_enabled(category),"prompt":draft});
-            }
-            if self.config()["llm"]["prompt_overrides"] != overrides
-                && let Err(error) = self.commands.request_checked(
-                    "set_config",
-                    json!({"key":"llm.prompt_overrides","value":overrides}),
-                )
+        for category in self.dirty_prompts.keys().copied().collect::<Vec<_>>() {
+            let key = format!("llm.prompt_overrides.{category}");
+            let draft = self.prompts[category].read(cx).value().to_string();
+            let value = json!({"enabled":self.prompt_enabled(category),"prompt":draft});
+            if get(self.config(), &key) != &value
+                && let Err(error) = self
+                    .commands
+                    .request_checked("set_config", json!({"key":key,"value":value}))
             {
                 failed.push(format!(
                     "{}: {error}",
                     self.text("自定义提示词", "Custom prompts")
                 ));
             } else {
-                put(self.config_mut(), "llm.prompt_overrides", overrides);
-                self.dirty_prompts.clear();
+                put(self.config_mut(), &key, value);
+                self.dirty_prompts.remove(category);
             }
         }
         if !failed.is_empty() {
@@ -2373,6 +2380,225 @@ mod tests {
     use gpui_kit::{HeadlessAppContext, NoopTextSystem};
     use serde_json::json;
     use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
+    use vocal_more_backend::{application::Options, config::ConfigRepository};
+
+    fn bridge_event<T>(
+        ui: &crate::bridge::UiReceivers,
+        mut matching: impl FnMut(UiEvent) -> Option<T>,
+    ) -> T {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(event) = ui.events.try_recv()
+                && let Some(result) = matching(event)
+            {
+                return result;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "bridge event timed out"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn stale_snapshots_preserve_rollback_newer_edit_and_focused_quit_flush() -> anyhow::Result<()> {
+        let data = tempfile::tempdir()?;
+        let (driver, sink, ui) = BackendDriver::start(Options::new(data.path().into()))?;
+        let mut app = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+        app.update(gpui_kit::init);
+        app.update(theme::install)?;
+        let config = |revision, proxy, key_set| {
+            json!({
+                "config_revision":revision, "api_key_set":key_set,
+                "config":{"api_key":"","network":{"proxy_url":proxy},"ui":{"onboarding_completed":true}}
+            })
+        };
+        let stale = config(2, "http://localhost:8000", true);
+        let rollback = config(3, "", false);
+        let newer = config(4, "http://localhost:8001", false);
+        let (window, settings) = app.update(|cx| super::open(stale.clone(), sink, cx))?;
+        let proxy = app.update(|cx| {
+            let Control::Input(proxy) = &settings.read(cx).controls["network.proxy_url"] else {
+                panic!("expected proxy editor");
+            };
+            proxy.clone()
+        });
+        app.update_window(window, |_, window, cx| {
+            settings.update(cx, |settings, cx| {
+                for current in [&rollback, &newer] {
+                    settings.on_event("config_changed", current, window, cx);
+                    settings.on_event("snapshot", &stale, window, cx);
+                    assert_eq!(
+                        settings.snapshot["config_revision"],
+                        current["config_revision"]
+                    );
+                    assert_eq!(settings.snapshot["api_key_set"], false);
+                    assert_eq!(settings.committed_config["_api_key_set"], false);
+                    assert_eq!(
+                        get(&settings.committed_config, "network.proxy_url"),
+                        get(&current["config"], "network.proxy_url")
+                    );
+                }
+            });
+            proxy.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.set_value("http://localhost:8000", window, cx);
+                cx.emit(InputEvent::Change);
+            });
+        })?;
+        app.update_window(window, |_, window, cx| {
+            settings.update(cx, |settings, cx| {
+                settings.on_event(
+                    "rpc_response",
+                    &json!({"method":"snapshot","result":stale}),
+                    window,
+                    cx,
+                );
+                assert!(settings.input_is_dirty("network.proxy_url"));
+                assert_eq!(
+                    get(settings.config(), "network.proxy_url"),
+                    "http://localhost:8001"
+                );
+            });
+        })?;
+        app.update(|cx| settings.update(cx, |settings, cx| settings.flush(cx)))?;
+        let save = bridge_event(&ui, |event| match event {
+            UiEvent::Request(request) if request.method == "set_config" => Some(request),
+            _ => None,
+        });
+        assert_eq!(
+            save.params,
+            json!({"key":"network.proxy_url","value":"http://localhost:8000"})
+        );
+        driver.close_with_requests(vec![save])?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !driver.finished() {
+            anyhow::ensure!(std::time::Instant::now() < deadline, "quit flush timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            ConfigRepository::open(&data.path().join("config.yaml"))?
+                .config
+                .get("network.proxy_url"),
+            "http://localhost:8000"
+        );
+        app.update_window(window, |_, window, _| window.remove_window())?;
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_save_and_quit_flush_are_category_scoped_after_a_rejected_write() -> anyhow::Result<()>
+    {
+        use std::sync::{Mutex, mpsc};
+
+        for quit_flush in [false, true] {
+            let data = tempfile::tempdir()?;
+            let path = data.path().join("config.yaml");
+            let mut options = Options::new(data.path().into());
+            options.allow_test_sources = true;
+            let (started, entered) = mpsc::channel();
+            let (release, gate) = mpsc::channel();
+            let gate = Mutex::new(gate);
+            options.set_config_write_hook_for_test(move |revision| {
+                let _ = started.send(revision);
+                let _ = gate.lock().unwrap().recv();
+            });
+            let (driver, sink, ui) = BackendDriver::start(options)?;
+            let initial = bridge_event(&ui, |event| match event {
+                UiEvent::Backend { method, params, .. } if method == "initialized" => Some(params),
+                _ => None,
+            });
+            let mut app = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+            app.update(gpui_kit::init);
+            app.update(theme::install)?;
+            let (window, settings) = app.update(|cx| super::open(initial, sink, cx))?;
+            let prompt_request = |key| {
+                bridge_event(&ui, |event| match event {
+                    UiEvent::Request(request) if request.method == "set_config" => {
+                        assert_eq!(request.params["key"], key);
+                        Some(request)
+                    }
+                    _ => None,
+                })
+            };
+            app.update_window(window, |_, window, cx| {
+                settings.update(cx, |settings, cx| {
+                    settings.set_prompt("tone", true, "Rejected tone".into(), window, cx);
+                });
+            })?;
+            let a = prompt_request("llm.prompt_overrides.tone");
+            let a_id = a.id;
+            driver.send(a);
+            assert_eq!(entered.recv_timeout(Duration::from_secs(5))?, 1);
+
+            app.update_window(window, |_, window, cx| {
+                settings.update(cx, |settings, cx| -> anyhow::Result<()> {
+                    assert_eq!(
+                        settings.config()["llm"]["prompt_overrides"]["tone"]["prompt"],
+                        "Rejected tone"
+                    );
+                    if quit_flush {
+                        settings.prompts["persona"].update(cx, |input, cx| {
+                            input.focus(window, cx);
+                            input.set_value("Accepted persona", window, cx);
+                            cx.emit(InputEvent::Change);
+                        });
+                    } else {
+                        settings.set_prompt("persona", true, "Accepted persona".into(), window, cx);
+                    }
+                    Ok(())
+                })
+            })??;
+            if quit_flush {
+                app.update(|cx| settings.update(cx, |settings, cx| settings.flush(cx)))?;
+            }
+            let b = prompt_request("llm.prompt_overrides.persona");
+            let b_id = b.id;
+            driver.send(b);
+            bridge_event(&ui, |event| match event {
+                UiEvent::Backend { method, params, .. }
+                    if method == "config_changed"
+                        && params["config"]["llm"]["prompt_overrides"]["persona"]["prompt"]
+                            == "Accepted persona" =>
+                {
+                    Some(())
+                }
+                _ => None,
+            });
+            std::fs::remove_file(&path)?;
+            std::fs::create_dir(&path)?;
+            release.send(())?;
+            assert_eq!(entered.recv_timeout(Duration::from_secs(5))?, 2);
+            bridge_event(&ui, |event| match event {
+                UiEvent::Backend { method, params, .. }
+                    if method == "rpc_error" && params["request_id"] == a_id =>
+                {
+                    Some(())
+                }
+                _ => None,
+            });
+            std::fs::remove_dir(&path)?;
+            release.send(())?;
+            bridge_event(&ui, |event| match event {
+                UiEvent::Backend { method, params, .. }
+                    if method == "rpc_response" && params["request_id"] == b_id =>
+                {
+                    Some(())
+                }
+                _ => None,
+            });
+            assert_eq!(
+                ConfigRepository::open(&path)?
+                    .config
+                    .get("llm.prompt_overrides"),
+                &json!({"persona":{"enabled":!quit_flush,"prompt":"Accepted persona"}})
+            );
+            driver.close();
+            app.update_window(window, |_, window, _| window.remove_window())?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn snapshot_resync_preserves_dirty_prompt_draft_and_masked_api_key() -> anyhow::Result<()> {
@@ -2530,7 +2756,7 @@ mod tests {
                 for failed in [
                     "sync_form_state",
                     "dictionary_learning.excluded_bundle_ids",
-                    "llm.prompt_overrides",
+                    "llm.prompt_overrides.output_type",
                     "api_key",
                 ] {
                     let request_id = settings

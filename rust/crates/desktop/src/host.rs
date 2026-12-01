@@ -6,7 +6,10 @@ use crate::bridge::ControlEvent;
 #[cfg(feature = "ui-test")]
 use crate::bridge::UiReceivers;
 use crate::{
-    bridge::{BackendDriver, CommandSink, Request, UiEvent, UiInput, durable_request},
+    bridge::{
+        BackendDriver, CommandSink, Request, UiEvent, UiInput, config_revision, durable_request,
+        preserve_snapshot_config,
+    },
     capsule::Capsule,
     delivery::{Delivery, PasteLane},
     options::DesktopOptions,
@@ -27,6 +30,7 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
+use vocal_more_core::diagnostics::{self, Stage};
 
 gpui_kit::actions!(
     vocal_more,
@@ -35,6 +39,20 @@ gpui_kit::actions!(
 
 struct ReopenHost(WeakEntity<DesktopHost>);
 impl Global for ReopenHost {}
+
+struct QuitTrace(Instant);
+
+impl QuitTrace {
+    fn start() -> Self {
+        let started_at = Instant::now();
+        diagnostics::record(Stage::QuitStart, Duration::ZERO);
+        Self(started_at)
+    }
+
+    fn complete(self) {
+        diagnostics::record(Stage::QuitComplete, self.0.elapsed());
+    }
+}
 
 fn dispatch_ui_pair(
     audio_level: Option<UiEvent>,
@@ -668,27 +686,6 @@ impl DesktopHost {
             if audio_busy {
                 return;
             }
-            let (gain, freq) = match request.params["preset"].as_str() {
-                Some("whisper") => (8.0, 220),
-                Some("noisy") => (6.0, 280),
-                _ => (4.0, 200),
-            };
-            self.send(
-                "sync_form_state",
-                json!({
-                    "state": {
-                        "audio": {
-                            "gain_mode": "manual",
-                            "gain": gain,
-                            "highpass_filter": true,
-                            "highpass_freq": freq,
-                            "soft_limiter": true,
-                        }
-                    }
-                }),
-                None,
-            );
-            return;
         }
         if request.method == "platform_copy_last" {
             if let Some(platform) = &self.platform {
@@ -856,6 +853,7 @@ impl DesktopHost {
         };
         match method {
             "initialized" => {
+                guard_config_snapshot(&self.snapshot, &mut params);
                 guard_learning_snapshot(
                     &mut self.learning_snapshot_revision,
                     &self.snapshot,
@@ -1088,8 +1086,12 @@ impl DesktopHost {
                 }
             }
             "config_changed" => {
+                if config_revision(&params) < config_revision(&self.snapshot) {
+                    return;
+                }
                 self.snapshot["config"] = params["config"].clone();
                 self.snapshot["api_key_set"] = params["api_key_set"].clone();
+                self.snapshot["config_revision"] = params["config_revision"].clone();
                 if let Some(capsule) = &mut self.capsule {
                     capsule.set_language(language(&self.snapshot));
                     capsule.set_placement(&self.snapshot["config"]);
@@ -1376,6 +1378,7 @@ impl DesktopHost {
     }
 
     fn apply_snapshot(&mut self, params: &mut Value, cx: &mut Context<Self>) {
+        let config_current = guard_config_snapshot(&self.snapshot, params);
         guard_learning_snapshot(&mut self.learning_snapshot_revision, &self.snapshot, params);
         if devices_revision(params) < devices_revision(&self.snapshot) {
             for key in DEVICE_FIELDS {
@@ -1410,7 +1413,9 @@ impl DesktopHost {
                 platform.set_has_result(!self.last_text.is_empty());
             }
         }
-        self.backend_event("config_changed", params.clone(), cx);
+        if config_current {
+            self.backend_event("config_changed", params.clone(), cx);
+        }
         for paste in params["pending_pastes"].as_array().into_iter().flatten() {
             self.backend_event("paste_requested", paste.clone(), cx);
         }
@@ -2067,6 +2072,7 @@ impl DesktopHost {
         if self.closing {
             return;
         }
+        let trace = QuitTrace::start();
         self.close(cx);
         cx.spawn(async move |host, cx| {
             loop {
@@ -2137,6 +2143,8 @@ impl DesktopHost {
                 if let Some(mut capsule) = host.capsule.take() {
                     capsule.close();
                 }
+                // All owned cleanup has finished. AppKit takes over on its next turn.
+                trace.complete();
                 if let Err(error) = host.termination.finish() {
                     host.notify(&error.to_string());
                     cx.quit();
@@ -2249,6 +2257,14 @@ fn guard_learning_snapshot(revision: &mut u64, cached: &Value, payload: &mut Val
 }
 
 const DEVICE_FIELDS: [&str; 3] = ["devices", "audio_input_status", "devices_revision"];
+
+fn guard_config_snapshot(cached: &Value, incoming: &mut Value) -> bool {
+    if config_revision(incoming) < config_revision(cached) {
+        preserve_snapshot_config(cached, incoming);
+        return false;
+    }
+    true
+}
 
 fn devices_revision(payload: &Value) -> u64 {
     payload["devices_revision"].as_u64().unwrap_or(0)
@@ -2448,6 +2464,116 @@ mod tests {
     }
 
     #[test]
+    fn delayed_host_snapshot_keeps_rollback_and_newer_hotkey_config() {
+        let stale = json!({"config_revision":2,"api_key_set":true,
+            "config":{"hotkey":{"active_hotkeys":["fn"]}},"devices_revision":2});
+        for (revision, hotkeys) in [(3, json!([])), (4, json!(["double_cmd"]))] {
+            let cached = json!({"config_revision":revision,"api_key_set":false,
+                "config":{"hotkey":{"active_hotkeys":hotkeys}},"devices_revision":1});
+            let mut incoming = stale.clone();
+            assert!(!guard_config_snapshot(&cached, &mut incoming));
+            for field in ["config", "api_key_set", "config_revision"] {
+                assert_eq!(incoming[field], cached[field], "{field}");
+            }
+            assert_eq!(incoming["devices_revision"], 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn quartz_and_quit_boundaries_emit_ordered_content_free_trace() -> Result<()> {
+        use std::{io::Read, process::Stdio};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        const CHILD: &str = "VOCAL_MORE_DESKTOP_TRACE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            diagnostics::init();
+            let data = tempfile::tempdir()?;
+            let (driver, commands, ui) = BackendDriver::start(Options::new(data.path().into()))?;
+            platform::replay_quartz_edges_for_test(commands)?;
+            assert!(matches!(
+                ui.controls.try_recv()?,
+                ControlEvent::Intent(crate::bridge::ControlIntent::HotkeyPressed { .. }, _)
+            ));
+            assert!(matches!(
+                ui.controls.try_recv()?,
+                ControlEvent::Intent(crate::bridge::ControlIntent::HotkeyReleased { .. }, _)
+            ));
+            let trace = QuitTrace::start();
+            driver.close();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !driver.finished() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await?;
+            trace.complete();
+            // Keep the trace worker alive until the parent has read its output.
+            let mut ack = [0];
+            std::io::stdin().read_exact(&mut ack)?;
+            assert_eq!(ack, [1]);
+            return Ok(());
+        }
+
+        let mut child = tokio::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "host::tests::quartz_and_quit_boundaries_emit_ordered_content_free_trace",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("VOCAL_MORE_TRACE_TIMINGS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut ack = child.stdin.take().context("fixture stdin")?;
+        let mut lines = BufReader::new(child.stderr.take().context("fixture stderr")?).lines();
+        let mut expected = [
+            "physical_edge",
+            "physical_edge",
+            "quit_start",
+            "quit_complete",
+        ]
+        .into_iter()
+        .peekable();
+        let mut last = 0;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(line) = lines.next_line().await? {
+                let Some(timing) = line.strip_prefix("vocal_more_timing stage=") else {
+                    continue;
+                };
+                let fields: Vec<_> = timing.split_ascii_whitespace().collect();
+                assert_eq!(fields.len(), 3, "{line}");
+                let elapsed: f64 = fields[1]
+                    .strip_prefix("elapsed_ms=")
+                    .context("elapsed")?
+                    .parse()?;
+                let timestamp: u64 = fields[2]
+                    .strip_prefix("timestamp_ms=")
+                    .context("timestamp")?
+                    .parse()?;
+                assert!(
+                    elapsed.is_finite() && elapsed >= 0.0 && timestamp >= last,
+                    "{line}"
+                );
+                last = timestamp;
+                if matches!(fields[0], "physical_edge" | "quit_start" | "quit_complete") {
+                    assert_eq!(expected.next(), Some(fields[0]), "{line}");
+                    if expected.peek().is_none() {
+                        ack.write_all(&[1]).await?;
+                    }
+                }
+            }
+            assert!(child.wait().await?.success(), "fixture child failed");
+            assert!(expected.next().is_none(), "trace ended early");
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[test]
     fn quit_after_flushing_audio_preserves_the_already_dequeued_durable_edit() -> Result<()> {
         let data = tempfile::tempdir()?;
         let (driver, commands, ui) = BackendDriver::start(Options::new(data.path().into()))?;
@@ -2455,6 +2581,9 @@ mod tests {
             ui.events.recv_blocking()?,
             UiEvent::Backend { method, .. } if method == "initialized"
         ));
+        while !matches!(ui.events.recv_blocking()?, UiEvent::Backend { method, .. } if method == "environment_changed")
+        {
+        }
         assert!(commands.emit("audio_level", json!({"rms":0.1})));
         let edit =
             commands.request_checked("add_dict_entry", json!({"term":"held during quit"}))?;
@@ -2502,6 +2631,9 @@ mod tests {
             ui.events.recv_blocking()?,
             UiEvent::Backend { method, .. } if method == "initialized"
         ));
+        while !matches!(ui.events.recv_blocking()?, UiEvent::Backend { method, .. } if method == "environment_changed")
+        {
+        }
         let start = || -> Result<Request> {
             let id = commands.request("start", json!({}));
             let UiEvent::Request(request) = ui.events.try_recv()? else {

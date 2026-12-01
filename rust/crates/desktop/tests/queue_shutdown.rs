@@ -9,15 +9,17 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use vocal_more_backend::{application::Options, config::ConfigRepository, dictionary::Dictionary};
+use vocal_more_backend::{
+    application::Options, config::ConfigRepository, dictionary::Dictionary, learning::Decision,
+    learning_store::LearningStore,
+};
 use vocal_more_desktop::bridge::{
     BackendDriver, COMMAND_QUEUE_CAPACITY, CONTROL_COMMAND_CAPACITY, CONTROL_EVENT_CAPACITY,
     CommandSink, ControlEvent, ControlIntent, REQUEST_CAPACITY, Request, ShutdownFailures,
-    UI_QUEUE_CAPACITY, UiEvent, UiReceivers,
+    UI_QUEUE_CAPACITY, UiEvent, UiReceivers, durable_request,
 };
 
 const DEADLINE: Duration = Duration::from_secs(20);
-const CHECKPOINT_TERM: &str = "queue checkpoint";
 
 struct Host {
     driver: BackendDriver,
@@ -27,8 +29,10 @@ struct Host {
 }
 impl Host {
     fn start(data: &Path) -> Result<Self> {
-        let (driver, sink, UiReceivers { events, controls }) =
-            BackendDriver::start(Options::new(data.into()))?;
+        Self::start_with(Options::new(data.into()))
+    }
+    fn start_with(options: Options) -> Result<Self> {
+        let (driver, sink, UiReceivers { events, controls }) = BackendDriver::start(options)?;
         let host = Self {
             driver,
             sink,
@@ -36,10 +40,16 @@ impl Host {
             controls,
         };
         let deadline = Instant::now() + DEADLINE;
+        let mut initialized = false;
         loop {
             match host.events.try_recv() {
                 Ok(UiEvent::Backend { method, params, .. }) if method == "initialized" => {
                     ensure!(params["config"]["api_key"] == "");
+                    initialized = true;
+                }
+                Ok(UiEvent::Backend { method, .. }) if method == "environment_changed" => {
+                    // Startup device enumeration publishes this after devices_changed.
+                    ensure!(initialized);
                     return Ok(host);
                 }
                 Ok(UiEvent::Backend { method, params, .. }) if method == "backend_disconnected" => {
@@ -78,7 +88,22 @@ impl Host {
         }
     }
     fn admit_checkpoint(&self) -> Result<Request> {
-        self.admit("add_dict_entry", json!({"term":CHECKPOINT_TERM}), false)
+        self.admit("status", json!({}), false)
+    }
+    fn park_driver(&self, checkpoint: Request) -> Result<()> {
+        self.fill_ui();
+        self.driver.send(checkpoint);
+        // A non-deferred status can leave the bulk queue but its response
+        // cannot enter the full UI queue. Only then fill both driver lanes.
+        let deadline = Instant::now() + DEADLINE;
+        while self.driver.pending_bulk_requests() != 0 {
+            ensure!(
+                Instant::now() < deadline,
+                "driver did not take the status checkpoint"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
     }
     fn fill_ui(&self) {
         for _ in 0..UI_QUEUE_CAPACITY {
@@ -107,20 +132,107 @@ impl Host {
         assert_eq!(self.driver.shutdown_failures(), ShutdownFailures::default());
         Ok(())
     }
+    fn edit_then_quit(&self, method: &str, params: Value) -> Result<()> {
+        let id = self.sink.request_checked(method, params)?;
+        self.sink.request("platform_quit", json!({}));
+        assert!(self.sink.take_quit_request());
+        let handoff = std::iter::from_fn(|| self.events.try_recv().ok())
+            .filter_map(|event| match event {
+                UiEvent::Request(request) if durable_request(&request) => Some(request),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            handoff.iter().map(|request| request.id).collect::<Vec<_>>(),
+            [id]
+        );
+        self.driver.close_with_requests(handoff)?;
+        self.await_clean_finish()
+    }
 }
 
-/// Park the driver at a blocked reply before filling its queues. The
-/// dictionary write uses a synchronous driver reply while config saves allow
-/// the driver to continue receiving requests.
-fn wait_checkpoint(data: &Path) -> Result<()> {
-    let deadline = Instant::now() + DEADLINE;
-    while !Dictionary::open(&data.join("dictionary.yaml"))?
-        .entries
-        .iter()
-        .any(|entry| entry.term == CHECKPOINT_TERM)
-    {
-        ensure!(Instant::now() < deadline, "checkpoint did not persist");
-        thread::sleep(Duration::from_millis(1));
+#[test]
+fn each_terminal_control_ends_an_active_recording_with_the_driver_control_queue_full() -> Result<()>
+{
+    for terminal in ["hotkey_released", "hotkey_reconcile_released", "cancel"] {
+        let data = tempfile::tempdir()?;
+        ConfigRepository::open(&data.path().join("config.yaml"))?
+            .update("asr.model", &json!("qwen3.5-omni-plus"))?;
+        let mut options = Options::new(data.path().into());
+        options.allow_test_sources = true;
+        options.environment_key = Some("fixture-only".into());
+        let host = Host::start_with(options)?;
+        let press = host.sink.request_checked(
+            "hotkey_pressed",
+            json!({"edge_ms":1_000,"source":{"kind":"stream"}}),
+        )?;
+        host.driver.send_control(host.take_control(press)?.1);
+        let deadline = Instant::now() + DEADLINE;
+        let generation = loop {
+            match host.events.try_recv() {
+                Ok(UiEvent::Backend { method, params, .. })
+                    if method == "state_changed" && params["state"] == "recording" =>
+                {
+                    break params["generation"]
+                        .as_u64()
+                        .context("missing recording generation")?;
+                }
+                Ok(UiEvent::Backend { method, params, .. }) if method == "rpc_error" => {
+                    bail!("{params}")
+                }
+                _ => {
+                    ensure!(Instant::now() < deadline, "recording never started");
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        loop {
+            if matches!(host.events.try_recv(), Ok(UiEvent::Backend { method, params, .. })
+                if method == "audio_level" && params["generation"] == generation)
+            {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "initial recording level was not delivered"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        host.park_driver(host.admit_checkpoint()?)?;
+        for _ in 0..CONTROL_COMMAND_CAPACITY {
+            // A press during an unlatched recording is inert. Controls already
+            // queued before a sleep cancel are also in its revoked epoch.
+            let id = host.sink.request_checked("hotkey_pressed", json!({}))?;
+            host.driver.send_control(host.take_control(id)?.1);
+        }
+        let id = host
+            .sink
+            .request_checked(terminal, json!({"edge_ms":1_370}))?;
+        host.driver.send_control(host.take_control(id)?.1);
+        assert!(host.sink.take_overflow().is_none());
+        let deadline = Instant::now() + DEADLINE;
+        let (mut replied, mut idle) = (false, false);
+        while !(replied && idle) {
+            match host.events.try_recv() {
+                Ok(UiEvent::Backend { method, params, .. }) if method == "rpc_response" => {
+                    replied |= params["request_id"] == id && params["result"]["ok"] == true;
+                }
+                Ok(UiEvent::Backend { method, params, .. }) if method == "state_changed" => {
+                    idle |= params["state"] == "idle" && params["generation"] == generation;
+                }
+                Ok(UiEvent::Backend { method, params, .. }) if method == "rpc_error" => {
+                    bail!("{params}")
+                }
+                _ => {}
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "{terminal} failed to end recording"
+            );
+            thread::yield_now();
+        }
+        host.driver.close();
+        host.await_clean_finish()?;
     }
     Ok(())
 }
@@ -137,9 +249,7 @@ fn repro_wave1_saturated_queue_drops_hotkey_release_and_capture_end() -> Result<
     let first_bulk = bulk[0].id;
     let too_many = host.admit("status", json!({}), false)?;
     let too_many_id = too_many.id;
-    host.fill_ui();
-    host.driver.send(checkpoint);
-    wait_checkpoint(data.path())?;
+    host.park_driver(checkpoint)?;
     for request in bulk {
         host.driver.send(request);
     }
@@ -268,9 +378,7 @@ fn saturated_backend_control_queue_reports_rejection() -> Result<()> {
     let data = tempfile::tempdir()?;
     let host = Host::start(data.path())?;
     let checkpoint = host.admit_checkpoint()?;
-    host.fill_ui();
-    host.driver.send(checkpoint);
-    wait_checkpoint(data.path())?;
+    host.park_driver(checkpoint)?;
 
     let mut queued = Vec::new();
     for _ in 0..CONTROL_EVENT_CAPACITY {
@@ -294,6 +402,65 @@ fn saturated_backend_control_queue_reports_rejection() -> Result<()> {
             .contains("Backend control queue")
     );
     assert!(host.sink.take_overflow().is_none());
+    host.driver.close();
+    host.await_clean_finish()
+}
+
+#[test]
+fn saturated_backend_control_queue_retains_terminals_in_id_order() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let host = Host::start(data.path())?;
+    let checkpoint = host.admit_checkpoint()?;
+    let checkpoint_id = checkpoint.id;
+    let bulk = host.admit("status", json!({}), true)?;
+    let bulk_id = bulk.id;
+    host.park_driver(checkpoint)?;
+    let forward = |method, params| -> Result<u64> {
+        let id = host.sink.request_checked(method, params)?;
+        host.driver.send_control(host.take_control(id)?.1);
+        Ok(id)
+    };
+    // These controls are inert while idle and let us exercise both slots.
+    let mut expected = vec![checkpoint_id];
+    for edge_ms in 0..CONTROL_COMMAND_CAPACITY {
+        expected.push(forward("hotkey_released", json!({"edge_ms":edge_ms}))?);
+    }
+    let old_release = forward("hotkey_released", json!({"edge_ms":40}))?;
+    let old_cancel = forward("cancel", json!({"edge_ms":41}))?;
+    let cancel = forward("cancel", json!({"edge_ms":42}))?;
+    let reconcile = forward("hotkey_reconcile_released", json!({"edge_ms":43}))?;
+    assert!(cancel < reconcile);
+    expected.extend([cancel, reconcile, bulk_id]);
+    host.driver.send(bulk);
+    for id in [old_cancel, old_release] {
+        let rejected = host.sink.take_overflow().context("missing superseded ID")?;
+        assert_eq!(rejected["request_id"], id);
+        assert!(rejected["message"].as_str().unwrap().contains("superseded"));
+    }
+    assert!(host.sink.take_overflow().is_none());
+    let deadline = Instant::now() + DEADLINE;
+    let mut replies = Vec::new();
+    while replies.len() < expected.len() {
+        match host.events.try_recv() {
+            Ok(UiEvent::Backend { method, params, .. }) if method == "rpc_response" => {
+                replies.push(params["request_id"].as_u64().unwrap());
+            }
+            Ok(UiEvent::Backend { method, params, .. })
+                if matches!(method.as_str(), "rpc_error" | "backend_disconnected") =>
+            {
+                bail!("{method}: {params}");
+            }
+            Err(async_channel::TryRecvError::Empty) => {
+                ensure!(
+                    Instant::now() < deadline,
+                    "retained terminal replies timed out"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(replies, expected);
     host.driver.close();
     host.await_clean_finish()
 }
@@ -382,9 +549,7 @@ fn full_backend_and_ui_queues_retain_every_checked_rejection_id() -> Result<()> 
         .iter()
         .map(|request| request.id)
         .collect::<Vec<_>>();
-    host.fill_ui();
-    host.driver.send(checkpoint);
-    wait_checkpoint(data.path())?;
+    host.park_driver(checkpoint)?;
     for request in pending {
         host.driver.send(request);
     }
@@ -429,9 +594,7 @@ fn quit_handoff_preserves_ui_edits_after_a_full_backend_queue_in_order() -> Resu
     let handoff = (0..UI_QUEUE_CAPACITY).map(|index| host.admit("ui_action",
         json!({"action":"setConfig","key":"ui.language","value":if index + 1 == UI_QUEUE_CAPACITY { "en" } else { "zh" }}), true)).collect::<Result<Vec<_>>>()?;
     assert_eq!(handoff.len(), UI_QUEUE_CAPACITY);
-    host.fill_ui();
-    host.driver.send(checkpoint);
-    wait_checkpoint(data.path())?;
+    host.park_driver(checkpoint)?;
     for request in backend {
         host.driver.send(request);
     }
@@ -501,6 +664,54 @@ fn close_handoff_is_bounded_and_wakes_an_idle_driver() -> Result<()> {
 }
 
 #[test]
+fn ignore_all_immediately_followed_by_quit_persists() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let path = data.path().join("dictionary-learning.sqlite3");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs_f64();
+    let ids = {
+        let mut store = LearningStore::open(&path, now)?;
+        let mut ids = Vec::new();
+        for index in 0..2 {
+            let job = store
+                .enqueue(&[json!({"observation_id":format!("fixture-{index}")})], now)?
+                .remove(0);
+            store.finish(&job.id, "review", &Decision::ignore("fixture"), None, now)?;
+            ids.push(job.id);
+        }
+        ids
+    };
+    let host = Host::start(data.path())?;
+    host.edit_then_quit(
+        "ui_action",
+        json!({"action":"rejectAllDictionaryLearning","ids":ids}),
+    )?;
+    let store = LearningStore::open(&path, now)?;
+    for id in ids {
+        assert_eq!(
+            store.get(&id)?.context("review row missing")?.status,
+            "ignored"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn platform_audio_preset_immediately_followed_by_quit_persists() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let host = Host::start(data.path())?;
+    host.edit_then_quit("platform_apply_audio_preset", json!({"preset":"noisy"}))?;
+    let config = ConfigRepository::open(&data.path().join("config.yaml"))?.config;
+    assert_eq!(config.get("audio.gain_mode"), "manual");
+    assert_eq!(config.get("audio.gain"), 6.0);
+    assert_eq!(config.get("audio.highpass_filter"), true);
+    assert_eq!(config.get("audio.highpass_freq"), 280);
+    assert_eq!(config.get("audio.soft_limiter"), true);
+    Ok(())
+}
+
+#[test]
 fn shutdown_reports_config_write_failures_and_continues_both_durable_queues() -> Result<()> {
     let data = tempfile::tempdir()?;
     let host = Host::start(data.path())?;
@@ -546,9 +757,7 @@ fn shutdown_reports_config_write_failures_and_continues_both_durable_queues() ->
             true,
         )?,
     ];
-    host.fill_ui();
-    host.driver.send(checkpoint);
-    wait_checkpoint(data.path())?;
+    host.park_driver(checkpoint)?;
     // The backend is already open and a successful RPC is blocked by the UI
     // queue. Replacing only this fixture's destination forces atomic rename
     // to fail; permissions/root behavior cannot accidentally bypass it.
@@ -585,7 +794,6 @@ fn shutdown_reports_config_write_failures_and_continues_both_durable_queues() ->
             .map(|entry| entry.term.as_str())
             .collect::<Vec<_>>(),
         [
-            CHECKPOINT_TERM,
             "backend saved after failure",
             "UI saved after failure",
             "final accepted edit saved"

@@ -7,6 +7,8 @@ mod hotkeys;
 #[cfg(any(test, feature = "perf-test"))]
 #[doc(hidden)]
 pub use hotkeys::HotkeyReplay;
+#[cfg(test)]
+pub(crate) use hotkeys::replay_quartz_edges_for_test;
 mod menu;
 mod paste;
 mod playback;

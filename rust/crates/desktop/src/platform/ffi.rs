@@ -167,6 +167,7 @@ unsafe extern "C" {
     pub fn CGEventTapIsEnabled(tap: Ref) -> bool;
     pub fn CGEventGetIntegerValueField(event: Ref, field: u32) -> i64;
     pub fn CGEventGetFlags(event: Ref) -> u64;
+    pub fn CGEventGetTimestamp(event: Ref) -> u64;
     pub fn CGEventKeyboardGetUnicodeString(
         event: Ref,
         max_length: std::ffi::c_ulong,

@@ -9,7 +9,10 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Instant;
-use tokio::{sync::oneshot, task::JoinSet};
+use tokio::{
+    sync::{Notify, oneshot},
+    task::JoinSet,
+};
 use vocal_more_backend::application::{Application, CloseFailure, Options};
 use vocal_more_core::diagnostics;
 
@@ -60,6 +63,45 @@ pub struct Request {
     permit: Option<RequestPermit>,
     #[cfg(feature = "perf-test")]
     driver_timing: Option<oneshot::Sender<(Instant, Instant)>>,
+}
+
+pub(crate) fn config_revision(payload: &Value) -> u64 {
+    payload["config_revision"].as_u64().unwrap_or(0)
+}
+
+pub(crate) fn preserve_snapshot_config(cached: &Value, incoming: &mut Value) {
+    for key in ["config", "api_key_set", "config_revision"] {
+        incoming[key] = cached[key].clone();
+    }
+}
+
+impl Request {
+    fn prepare_for_backend(&mut self) {
+        if self.method == "platform_apply_audio_preset" {
+            let (gain, freq) = match self.params["preset"].as_str() {
+                Some("whisper") => (8.0, 220),
+                Some("noisy") => (6.0, 280),
+                _ => (4.0, 200),
+            };
+            self.method = "set_config_batch".into();
+            self.params = json!({"updates":{
+                "audio.gain_mode":"manual",
+                "audio.gain":gain,
+                "audio.highpass_filter":true,
+                "audio.highpass_freq":freq,
+                "audio.soft_limiter":true
+            }});
+        } else if self.method == "rejectAllDictionaryLearning" {
+            self.method = "reject_all_dictionary_learning".into();
+        }
+    }
+
+    fn prepare_for_shutdown(&mut self) {
+        self.prepare_for_backend();
+        if self.method == "ui_action" && self.params["action"] == "rejectAllDictionaryLearning" {
+            self.method = "reject_all_dictionary_learning".into();
+        }
+    }
 }
 
 #[cfg(feature = "perf-test")]
@@ -119,6 +161,7 @@ fn durable_method(method: &str, params: &Value) -> bool {
             params["action"].as_str(),
             Some(
                 "setConfig"
+                    | "setConfigBatch"
                     | "syncFormState"
                     | "setAsrModel"
                     | "setDevice"
@@ -130,6 +173,7 @@ fn durable_method(method: &str, params: &Value) -> bool {
                     | "restoreDictEntries"
                     | "approveDictionaryLearning"
                     | "rejectDictionaryLearning"
+                    | "rejectAllDictionaryLearning"
                     | "undoDictionaryLearning"
                     | "clearDictionaryLearningHistory"
                     | "deleteRecording"
@@ -139,6 +183,7 @@ fn durable_method(method: &str, params: &Value) -> bool {
     matches!(
         method,
         "set_config"
+            | "set_config_batch"
             | "sync_form_state"
             | "platform_apply_audio_preset"
             | "set_asr_model"
@@ -155,6 +200,8 @@ fn durable_method(method: &str, params: &Value) -> bool {
             | "restore_dict_entries"
             | "approve_dictionary_learning"
             | "reject_dictionary_learning"
+            | "reject_all_dictionary_learning"
+            | "rejectAllDictionaryLearning"
             | "undo_dictionary_learning"
             | "clear_dictionary_learning_history"
             | "delete_recording"
@@ -374,6 +421,87 @@ struct Shared {
     overflow: Mutex<Overflow>,
     control_fallback: ControlFallback,
     shutdown_requests: Mutex<Option<Vec<Request>>>,
+}
+
+#[derive(Default)]
+struct DriverControlFallback {
+    // The same lock sequences admission into the channel and these two slots.
+    // It never covers response delivery, backend work, or a capacity wait.
+    terminals: Mutex<[Option<Request>; 2]>,
+    ready: Notify,
+}
+
+impl DriverControlFallback {
+    fn send(
+        &self,
+        queue: &async_channel::Sender<Request>,
+        request: Request,
+    ) -> Option<(Request, &'static str)> {
+        const UNAVAILABLE: &str =
+            "Backend control queue is unavailable or full; the requested action was not accepted";
+        const SUPERSEDED: &str = "Backend control was superseded by a newer request";
+        let mut terminals = self.terminals.lock().unwrap_or_else(|e| e.into_inner());
+        let request = if terminals.iter().all(Option::is_none) {
+            match queue.try_send(request) {
+                Ok(()) => return None,
+                Err(async_channel::TrySendError::Full(request)) => request,
+                Err(async_channel::TrySendError::Closed(request)) => {
+                    return Some((request, UNAVAILABLE));
+                }
+            }
+        } else {
+            request
+        };
+        let slot = match request.method.as_str() {
+            "hotkey_released" | "hotkey_reconcile_released" => 0,
+            "cancel" => 1,
+            _ => return Some((request, UNAVAILABLE)),
+        };
+        if queue.is_closed() {
+            return Some((request, UNAVAILABLE));
+        }
+        if terminals[slot]
+            .as_ref()
+            .is_some_and(|held| held.id > request.id)
+        {
+            return Some((request, SUPERSEDED));
+        }
+        let superseded = terminals[slot].replace(request);
+        drop(terminals);
+        self.ready.notify_one();
+        superseded.map(|request| (request, SUPERSEDED))
+    }
+
+    async fn recv(&self, queue: &async_channel::Receiver<Request>) -> Request {
+        loop {
+            self.ready.notified().await;
+            let mut terminals = self.terminals.lock().unwrap_or_else(|e| e.into_inner());
+            // A sender may have filled the channel after select polled it.
+            // Recheck under the admission lock before taking a fallback slot.
+            if let Ok(request) = queue.try_recv() {
+                self.ready.notify_one();
+                return request;
+            }
+            if let Some(slot) = terminals
+                .iter_mut()
+                .filter(|slot| slot.is_some())
+                .min_by_key(|slot| slot.as_ref().unwrap().id)
+            {
+                let request = slot.take().unwrap();
+                if terminals.iter().any(Option::is_some) {
+                    self.ready.notify_one();
+                }
+                return request;
+            }
+        }
+    }
+
+    fn clear(&self) {
+        self.terminals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fill_with(|| None);
+    }
 }
 
 #[derive(Clone)]
@@ -802,6 +930,7 @@ impl PublishedShutdownFailures {
 pub struct BackendDriver {
     commands: async_channel::Sender<Request>,
     control_commands: async_channel::Sender<Request>,
+    control_fallback: Arc<DriverControlFallback>,
     sink: CommandSink,
     finished: Arc<AtomicBool>,
     shutdown_failures: Arc<PublishedShutdownFailures>,
@@ -830,11 +959,13 @@ impl BackendDriver {
         };
         let (commands, incoming) = async_channel::bounded(COMMAND_QUEUE_CAPACITY);
         let (control_commands, control_incoming) = async_channel::bounded(CONTROL_COMMAND_CAPACITY);
+        let control_fallback = Arc::new(DriverControlFallback::default());
         let finished = Arc::new(AtomicBool::new(false));
         let shutdown_failures = Arc::new(PublishedShutdownFailures::default());
         let thread_sink = sink.clone();
         let thread_finished = finished.clone();
         let thread_failures = shutdown_failures.clone();
+        let thread_fallback = control_fallback.clone();
         std::thread::Builder::new()
             .name("vocal-more-backend-driver".into())
             .spawn(move || {
@@ -843,6 +974,7 @@ impl BackendDriver {
                     options,
                     incoming,
                     control_incoming,
+                    &thread_fallback,
                     &thread_sink,
                     &mut failures,
                 );
@@ -864,6 +996,7 @@ impl BackendDriver {
             Self {
                 commands,
                 control_commands,
+                control_fallback,
                 sink: sink.clone(),
                 finished,
                 shutdown_failures,
@@ -876,53 +1009,51 @@ impl BackendDriver {
         ))
     }
 
-    pub fn send(&self, request: Request) {
-        self.forward(
-            &self.commands,
-            request,
-            "Backend command queue is unavailable or full; the requested action was not accepted",
-        );
+    pub fn send(&self, mut request: Request) {
+        request.prepare_for_backend();
+        request.forwarded_at = Instant::now();
+        if let Err(error) = self.commands.try_send(request) {
+            self.reject(error.into_inner(),
+                "Backend command queue is unavailable or full; the requested action was not accepted");
+        }
     }
 
     #[cfg(any(test, feature = "perf-test"))]
     #[doc(hidden)]
     pub fn bulk_queue_is_full(&self) -> bool {
-        self.commands.is_full()
+        self.pending_bulk_requests() == COMMAND_QUEUE_CAPACITY
     }
 
-    pub fn send_control(&self, request: Request) {
-        self.forward(
-            &self.control_commands,
-            request,
-            "Backend control queue is unavailable or full; the requested action was not accepted",
-        );
+    /// Requests still in the bulk lane, excluding any already being dispatched.
+    pub fn pending_bulk_requests(&self) -> usize {
+        self.commands.len()
     }
 
-    fn forward(
-        &self,
-        queue: &async_channel::Sender<Request>,
-        mut request: Request,
-        message: &'static str,
-    ) {
-        request.forwarded_at = std::time::Instant::now();
-        if let Err(error) = queue.try_send(request) {
-            let request = error.into_inner();
-            let error = RequestError {
-                request: Box::new(request),
-                message,
-            };
-            if self
-                .sink
-                .events
-                .try_send(UiEvent::Backend {
-                    queued_at: std::time::Instant::now(),
-                    method: "rpc_error".into(),
-                    params: error.params(),
-                })
-                .is_err()
-            {
-                self.sink.retain_error(error);
-            }
+    pub fn send_control(&self, mut request: Request) {
+        request.forwarded_at = Instant::now();
+        if let Some((rejected, message)) =
+            self.control_fallback.send(&self.control_commands, request)
+        {
+            self.reject(rejected, message);
+        }
+    }
+
+    fn reject(&self, request: Request, message: &'static str) {
+        let error = RequestError {
+            request: Box::new(request),
+            message,
+        };
+        if self
+            .sink
+            .events
+            .try_send(UiEvent::Backend {
+                queued_at: Instant::now(),
+                method: "rpc_error".into(),
+                params: error.params(),
+            })
+            .is_err()
+        {
+            self.sink.retain_error(error);
         }
     }
 
@@ -954,6 +1085,7 @@ impl BackendDriver {
         self.sink.shared.admission.fetch_add(2, Ordering::AcqRel);
         self.commands.close();
         self.control_commands.close();
+        self.control_fallback.clear();
         self.sink.events.close();
         self.sink.control_events.close();
         Ok(())
@@ -1059,6 +1191,7 @@ impl BackgroundReplies {
 
 async fn next_driver_input(
     control_commands: &async_channel::Receiver<Request>,
+    control_fallback: &DriverControlFallback,
     commands: &async_channel::Receiver<Request>,
     events: &mut tokio::sync::broadcast::Receiver<Value>,
     background: &mut BackgroundReplies,
@@ -1068,6 +1201,7 @@ async fn next_driver_input(
     tokio::select! {
         biased;
         request = control_commands.recv() => DriverInput::Request(request),
+        request = control_fallback.recv(control_commands) => DriverInput::Request(Ok(request)),
         bulk = async {
             tokio::select! {
                 request = commands.recv() => DriverInput::Request(request),
@@ -1087,6 +1221,7 @@ fn run_driver(
     options: Options,
     commands: async_channel::Receiver<Request>,
     control_commands: async_channel::Receiver<Request>,
+    control_fallback: &DriverControlFallback,
     sink: &CommandSink,
     failures: &mut ShutdownFailures,
 ) -> Result<()> {
@@ -1110,7 +1245,7 @@ fn run_driver(
                 break;
             }
             let receive_events = !sink.events.is_full() || background.len() == 0;
-            let input = next_driver_input(&control_commands, &commands, &mut events, &mut background, receive_events).await;
+            let input = next_driver_input(&control_commands, control_fallback, &commands, &mut events, &mut background, receive_events).await;
             let (request, completed) = match input {
                 DriverInput::Completed(Ok((request, result))) => (request, Some(result)),
                 DriverInput::Completed(Err(error)) => { fatal = Some(error.into()); break; }
@@ -1242,13 +1377,9 @@ fn run_driver(
                 Err(_) => failures.cleanup_failed = true,
             }
         }
-        while let Ok(request) = commands.try_recv() {
-            if durable_request(&request) && app.call(&request.method, request.params).await.is_err() {
-                failures.record_durable_failure();
-            }
-        }
         let requests = sink.shared.shutdown_requests.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-        for request in requests {
+        for mut request in std::iter::from_fn(|| commands.try_recv().ok()).chain(requests) {
+            request.prepare_for_shutdown();
             if durable_request(&request) && app.call(&request.method, request.params).await.is_err() {
                 failures.record_durable_failure();
             }
@@ -1487,6 +1618,39 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn driver_fallback_wakes_without_a_followup_request() -> Result<()> {
+        let (sender, receiver) = async_channel::bounded(1);
+        let fallback = DriverControlFallback::default();
+        let mut waiting = std::pin::pin!(fallback.recv(&receiver));
+        assert!(
+            futures_lite::future::poll_once(waiting.as_mut())
+                .await
+                .is_none()
+        );
+        let now = Instant::now();
+        let make = |id, method: &str| Request {
+            id,
+            method: method.into(),
+            params: json!({"edge_ms":42}),
+            admitted_at: now,
+            forwarded_at: now,
+            epoch: 7,
+            permit: None,
+            #[cfg(feature = "perf-test")]
+            driver_timing: None,
+        };
+        sender.try_send(make(1, "hotkey_pressed"))?;
+        assert!(fallback.send(&sender, make(2, "hotkey_released")).is_none());
+        assert_eq!(receiver.try_recv()?.id, 1);
+        let release = tokio::time::timeout(std::time::Duration::from_secs(1), waiting).await?;
+        assert_eq!(release.id, 2);
+        assert_eq!(release.epoch, 7);
+        assert_eq!(release.params["edge_ms"], 42);
+        assert_eq!(release.forwarded_at, now);
+        Ok(())
+    }
+
     #[test]
     fn overflow_release_is_delivered_before_a_later_press_under_continuous_refill() -> Result<()> {
         let data = tempfile::tempdir()?;
@@ -1563,12 +1727,21 @@ mod tests {
         events_tx.send(json!({"method":"final_result"}))?;
         control_tx.try_send(make_request(2, "hotkey_released"))?;
         let mut background = BackgroundReplies::default();
+        let fallback = DriverControlFallback::default();
         assert!(matches!(
-            next_driver_input(&controls, &commands, &mut events, &mut background, true).await,
+            next_driver_input(&controls, &fallback, &commands, &mut events, &mut background, true).await,
             DriverInput::Request(Ok(request)) if request.id == 2
         ));
         for id in 3..131 {
-            match next_driver_input(&controls, &commands, &mut events, &mut background, true).await
+            match next_driver_input(
+                &controls,
+                &fallback,
+                &commands,
+                &mut events,
+                &mut background,
+                true,
+            )
+            .await
             {
                 DriverInput::Request(Ok(_)) => bulk_tx.try_send(make_request(id, "status"))?,
                 DriverInput::Event(Ok(event)) => {

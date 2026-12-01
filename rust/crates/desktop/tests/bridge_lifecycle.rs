@@ -8,10 +8,15 @@ use std::{
     collections::{HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
+    sync::{Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
-use vocal_more_backend::{application::Options, config::ConfigRepository, history::History};
+use vocal_more_backend::{
+    application::{Application, Options},
+    config::ConfigRepository,
+    history::History,
+};
 use vocal_more_core::recording::RecordingStore;
 use vocal_more_desktop::bridge::{
     BackendDriver, COMMAND_QUEUE_CAPACITY, CommandSink, ControlEvent, Request, UI_QUEUE_CAPACITY,
@@ -39,6 +44,9 @@ impl Host {
         options.allow_test_sources = true;
         // Options::new does not read the process environment. Keep native=None,
         // endpoints unused and environment_key=None even on a configured Mac.
+        Self::start_with(options)
+    }
+    fn start_with(options: Options) -> Result<Self> {
         let (driver, sink, UiReceivers { events, controls }) = BackendDriver::start(options)?;
         let mut host = Self {
             driver,
@@ -438,6 +446,106 @@ fn synthetic_pcm_cancel_revokes_paste_and_isolates_the_next_generation() -> Resu
     );
     host.close()?;
     host.report("pcm_cancel_generation",json!({"first_generation":generation,"next_generation":next,"cancel_immediately_revokes_paste":true,"stale_pcm_rejected":true,"preview_wav_bytes":wav.len(),"no_history_or_paste_from_preview":true}))?;
+    Ok(())
+}
+
+#[test]
+fn deferred_storage_methods_include_dictionary_actions_and_history_delete() {
+    for method in [
+        "add_dict_entry",
+        "update_dict_entry",
+        "batch_add_dict_entries",
+        "remove_dict_entry",
+        "restore_dict_entries",
+        "reload_dict",
+        "submit_correction",
+        "approve_dictionary_learning",
+        "reject_dictionary_learning",
+        "reject_all_dictionary_learning",
+        "undo_dictionary_learning",
+        "clear_dictionary_learning_history",
+        "delete_recording",
+    ] {
+        assert!(
+            Application::has_background_reply(method, &json!({})),
+            "{method}"
+        );
+    }
+    for action in [
+        "addDictEntry",
+        "rejectAllDictionaryLearning",
+        "deleteRecording",
+    ] {
+        assert!(
+            Application::has_background_reply("ui_action", &json!({"action":action})),
+            "{action}"
+        );
+    }
+}
+
+#[test]
+fn priority_release_and_cancel_complete_while_history_deletion_has_no_receipt() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let (id, wav) = seed_recording(data.path())?;
+    ConfigRepository::open(&data.path().join("config.yaml"))?
+        .update("asr.model", &json!("qwen3.5-omni-plus"))?;
+    let (entered, started) = mpsc::channel();
+    let (unblock, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(Some(gate));
+    let mut options = Options::new(data.path().into());
+    options.allow_test_sources = true;
+    options.environment_key = Some("fixture-only".into());
+    options.set_history_write_hook_for_test(move || {
+        if let Some(gate) = gate.lock().unwrap().take() {
+            let _ = entered.send(());
+            let _ = gate.recv();
+        }
+    });
+    let mut host = Host::start_with(options)?;
+    let start = host.call(
+        "hotkey_pressed",
+        json!({"source":{"kind":"stream"},"edge_ms":1_000}),
+    )?;
+    let generation = &start["generation"];
+    host.event("state_changed", |params| {
+        params["generation"] == *generation && params["state"] == "recording"
+    })?;
+    let deletion = host.admit("ui_action", json!({"action":"deleteRecording","id":id}))?;
+    let deletion_id = deletion.id;
+    host.driver.send(deletion);
+    // On regression, unblock the writer before Host's Drop waits for the driver.
+    let progress = (|| -> Result<()> {
+        started.recv_timeout(DEADLINE)?;
+        assert!(wav.is_file());
+        host.call("hotkey_released", json!({"edge_ms":1_370}))?;
+        host.event("state_changed", |params| {
+            params["generation"] == *generation && params["state"] == "idle"
+        })?;
+        assert!(wav.is_file(), "release waited for deletion to finish");
+        let next = host.action("startMicTest", json!({"source":{"kind":"stream"}}))?;
+        let generation = &next["generation"];
+        host.event("state_changed", |params| {
+            params["generation"] == *generation && params["state"] == "recording"
+        })?;
+        host.call("cancel", json!({}))?;
+        host.event("state_changed", |params| {
+            params["generation"] == *generation && params["state"] == "idle"
+        })?;
+        assert!(wav.is_file(), "cancel waited for deletion to finish");
+        assert!(
+            host.backlog
+                .iter()
+                .all(|event| event.params["request_id"] != deletion_id)
+        );
+        Ok(())
+    })();
+    drop(unblock);
+    progress?;
+    host.event("rpc_response", |params| {
+        params["request_id"] == deletion_id && params["result"]["ok"] == true
+    })?;
+    host.close()?;
+    assert!(!wav.exists());
     Ok(())
 }
 
