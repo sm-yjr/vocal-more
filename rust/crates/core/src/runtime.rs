@@ -13,7 +13,7 @@ use std::{
     borrow::Cow,
     future::pending,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -33,7 +33,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(120);
 const SOURCE_START_TIMEOUT: Duration = Duration::from_secs(3);
-const NATIVE_STOP_TIMEOUT: Duration = Duration::from_millis(500);
+const STOP_DRAIN_BUDGET: Duration = Duration::from_millis(500);
+const EXTERNAL_FINISH_SEND_BUDGET: Duration = Duration::from_millis(500);
+const EXTERNAL_FINISH_BUDGET: Duration = Duration::from_secs(1);
+const ASR_CANCELLATION_GRACE: Duration = Duration::from_millis(500);
 const ARCHIVE_STALL_NOTICE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -88,6 +91,8 @@ pub struct Status {
     pub startup_timing_ms: StartupTiming,
     pub native_busy: bool,
     pub native_quarantined: bool,
+    #[serde(default)]
+    pub audio_discontinuity: bool,
     pub transcript: String,
     pub partial_text: String,
     pub raw_transcript: String,
@@ -111,9 +116,18 @@ pub struct StartRequest {
 
 pub(crate) enum Input {
     Ready,
-    Pcm(Bytes, Option<f64>),
-    Finish,
-    Fault(String),
+    Pcm {
+        bytes: Bytes,
+        rms: Option<f64>,
+        produced_at: Instant,
+    },
+    Finish {
+        discontinuity: bool,
+    },
+    Fault {
+        error: String,
+        discontinuity: bool,
+    },
 }
 pub const MAX_SCREEN_JPEG_BYTES: usize = 190 * 1024;
 
@@ -223,9 +237,16 @@ pub struct NetworkReporter {
     active_epoch: Arc<AtomicUsize>,
     epoch: usize,
     state: watch::Sender<Status>,
+    finish_budget: Arc<Mutex<Duration>>,
 }
 
 impl NetworkReporter {
+    /// Transports with their own response deadlines can allow longer normal
+    /// completion. Cancellation and archive sealing have independent budgets.
+    pub fn set_finish_budget(&self, budget: Duration) {
+        *self.finish_budget.lock().unwrap() = budget.min(COMPLETION_TIMEOUT);
+    }
+
     pub fn ready(&self) {
         if self.ready.swap(true, Ordering::AcqRel) {
             return;
@@ -251,6 +272,7 @@ impl NetworkReporter {
             active_epoch: self.active_epoch.clone(),
             epoch,
             state: self.state.clone(),
+            finish_budget: self.finish_budget.clone(),
         }
     }
     fn publishes_text(&self) -> bool {
@@ -303,6 +325,7 @@ struct Active {
     context: mpsc::Sender<serde_json::Value>,
     cancel: CancellationToken,
     stop: CancellationToken,
+    stop_admitted_at: Arc<OnceLock<Instant>>,
     wake: SessionWake,
     // The acceptance barrier makes "cancel accepted" mutually exclusive with
     // publishing a successful terminal commit.
@@ -530,6 +553,7 @@ impl Host {
         let (context_tx, context_rx) = mpsc::channel(2);
         let cancel = CancellationToken::new();
         let stop = CancellationToken::new();
+        let stop_admitted_at = Arc::new(OnceLock::new());
         let wake = SessionWake::default();
         let committing = Arc::new(Mutex::new(false));
         let asr_ready = Arc::new(AtomicBool::new(false));
@@ -549,6 +573,7 @@ impl Host {
             context_rx,
             cancel: cancel.clone(),
             stop: stop.clone(),
+            stop_admitted_at: stop_admitted_at.clone(),
             wake: wake.clone(),
             committing: committing.clone(),
             asr_ready: asr_ready.clone(),
@@ -569,6 +594,7 @@ impl Host {
             context: context_tx,
             cancel,
             stop,
+            stop_admitted_at,
             wake,
             committing,
             input_high_watermark,
@@ -595,6 +621,7 @@ impl Host {
     }
 
     pub fn append(&mut self, generation: u64, pcm: Bytes) -> Result<()> {
+        let produced_at = Instant::now();
         ensure!(
             !pcm.is_empty() && pcm.len() <= crate::BLOCK_BYTES && pcm.len().is_multiple_of(2),
             "PCM block must contain 1–640 complete mono PCM16 frames"
@@ -607,7 +634,11 @@ impl Host {
         ensure!(!active.finishing, "session input is already finished");
         active
             .input
-            .try_send(Input::Pcm(pcm, None))
+            .try_send(Input::Pcm {
+                bytes: pcm,
+                rms: None,
+                produced_at,
+            })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => anyhow::anyhow!(
                     "input queue full; block was not accepted; retry with backpressure"
@@ -650,21 +681,26 @@ impl Host {
     }
 
     pub fn finish(&mut self, generation: u64) -> Result<()> {
+        let stop_admitted_at = Instant::now();
         let active = self.active_for(generation)?;
         if active.finishing || active.state.borrow().phase == Phase::Finishing {
             return Ok(());
         }
-        if matches!(active.source, Source::Stream) {
-            let slot = active
-                .input
-                .try_reserve()
-                .context("input queue full or closed; finish was not accepted")?;
-            crate::diagnostics::record(crate::diagnostics::Stage::StopAdmitted, Duration::ZERO);
-            slot.send(Input::Finish);
-        } else {
-            crate::diagnostics::record(crate::diagnostics::Stage::StopAdmitted, Duration::ZERO);
-            active.stop.cancel();
-            active.wake.signal();
+        let stream_finish = matches!(active.source, Source::Stream)
+            .then(|| active.input.try_reserve())
+            .transpose()
+            .context("input queue full or closed; finish was not accepted")?;
+        active
+            .stop_admitted_at
+            .set(stop_admitted_at)
+            .expect("first accepted stop");
+        crate::diagnostics::record(crate::diagnostics::Stage::StopAdmitted, Duration::ZERO);
+        active.stop.cancel();
+        active.wake.signal();
+        if let Some(slot) = stream_finish {
+            slot.send(Input::Finish {
+                discontinuity: false,
+            });
         }
         active.finishing = true;
         Ok(())
@@ -752,6 +788,7 @@ struct Session {
     context_rx: mpsc::Receiver<serde_json::Value>,
     cancel: CancellationToken,
     stop: CancellationToken,
+    stop_admitted_at: Arc<OnceLock<Instant>>,
     wake: SessionWake,
     committing: Arc<Mutex<bool>>,
     asr_ready: Arc<AtomicBool>,
@@ -769,6 +806,11 @@ impl Session {
         let network_cancel = self.cancel.child_token();
         let (network_tx, network_rx) = mpsc::channel(crate::AUDIO_QUEUE_BLOCKS);
         let recover_network_failure = self.external.is_some();
+        let finish_budget = Arc::new(Mutex::new(if recover_network_failure {
+            EXTERNAL_FINISH_BUDGET
+        } else {
+            COMPLETION_TIMEOUT
+        }));
         let cloud_audio_limit = self
             .external
             .as_ref()
@@ -784,13 +826,13 @@ impl Session {
             active_epoch: Arc::new(AtomicUsize::new(0)),
             epoch: 0,
             state: self.state.clone(),
+            finish_budget: finish_budget.clone(),
         };
         let mut network = if let Some(external) = self.external.take() {
-            Some(tokio::spawn((external.run)(
-                network_rx,
-                network_cancel.clone(),
-                reporter,
-            )))
+            let cancel = network_cancel.clone();
+            Some(tokio::spawn(async move {
+                (external.run)(network_rx, cancel, reporter).await
+            }))
         } else {
             self.asr.clone().map(|config| {
                 tokio::spawn(run_network(
@@ -813,16 +855,19 @@ impl Session {
                 source_cancel.clone(),
                 self.native.clone(),
                 self.wake.clone(),
+                self.started_at + SOURCE_START_TIMEOUT,
             )?;
             self.drive(
                 &network_tx,
                 &mut network,
+                &network_cancel,
                 cloud_audio_limit,
                 recover_network_failure,
             )
             .await
         }
         .await;
+        let finish_at = Instant::now();
         // Stop admissions and wake any producer waiting on the bounded queue.
         source_cancel.cancel();
         self.stop.cancel();
@@ -830,27 +875,33 @@ impl Session {
         self.input_rx.close();
         self.visual_rx.close();
         self.context_rx.close();
-        network_cancel.cancel();
-        if let Some(network) = &network {
-            network.abort();
+        if outcome.is_err() {
+            network_cancel.cancel();
         }
 
         // Retain queued input after transport failure or cancellation, up to
         // the archive budget. Once the archive fails, preserve its FIFO prefix.
         let mut archive_error = self.archive.failure();
         while let Ok(input) = self.input_rx.try_recv() {
-            if let Input::Pcm(pcm, rms) = input
-                && Self::valid_pcm(&pcm)
-            {
-                self.observe_pcm(&pcm, rms);
-                if archive_error.is_none()
-                    && let Err(error) = self.archive.try_append(pcm)
-                {
-                    archive_error = Some(error.to_string());
+            match input {
+                Input::Pcm {
+                    bytes,
+                    rms,
+                    produced_at,
+                } if Self::valid_pcm(&bytes) => {
+                    self.observe_pcm(&bytes, rms, produced_at);
+                    if archive_error.is_none()
+                        && let Err(error) = self.archive.try_append(bytes)
+                    {
+                        archive_error = Some(error.to_string());
+                    }
                 }
+                Input::Finish { discontinuity } | Input::Fault { discontinuity, .. } => {
+                    self.mark_discontinuity(discontinuity);
+                }
+                _ => {}
             }
         }
-        self.close_archive();
         self.state.send_modify(|s| {
             s.phase = Phase::Finishing;
             if let Some(error) = &archive_error {
@@ -858,6 +909,7 @@ impl Session {
                 s.archive_error = Some(error.clone());
             }
         });
+        self.close_archive();
         let mut archive_failure = self.archive.subscribe_failure();
         let finish_notice_at = Instant::now() + ARCHIVE_STALL_NOTICE;
         let seal = {
@@ -886,10 +938,28 @@ impl Session {
                 }
             }
         };
-        if let Some(network) = network {
-            let _ = network.await;
-        }
         let archive_error = archive_error.or_else(|| self.archive.failure());
+        let outcome = match (outcome, network) {
+            (Ok(()), Some(task)) if seal.is_ok() && archive_error.is_none() => {
+                let budget = *finish_budget.lock().unwrap();
+                self.complete_network(
+                    &network_tx,
+                    task,
+                    &network_cancel,
+                    finish_at,
+                    budget,
+                    recover_network_failure,
+                )
+                .await
+            }
+            (outcome, task) => {
+                network_cancel.cancel();
+                if let Some(task) = task {
+                    Self::join_cancelled_network(task, recover_network_failure).await;
+                }
+                outcome.map(|()| String::new())
+            }
+        };
         let cancelled = {
             let mut committing = self.committing.lock().expect("commit barrier");
             *committing = true;
@@ -970,17 +1040,15 @@ impl Session {
         &mut self,
         network_tx: &mpsc::Sender<NetworkInput>,
         network: &mut Option<JoinHandle<Result<String>>>,
+        network_cancel: &CancellationToken,
         cloud_audio_limit: Option<u64>,
         recover_network_failure: bool,
-    ) -> Result<String> {
+    ) -> Result<()> {
         let native = self.source.is_native();
         let mut network_error = None;
         let mut ready = matches!(self.source, Source::Stream);
-        let mut finished = false;
-        let mut finish_at: Option<Instant> = None;
-        let start_deadline = Instant::now() + SOURCE_START_TIMEOUT;
+        let start_deadline = self.started_at + SOURCE_START_TIMEOUT;
         let mut audio_deadline = start_deadline;
-        let mut stop_deadline = None;
         let mut archive_failure = self.archive.subscribe_failure();
         loop {
             enum Event {
@@ -989,10 +1057,10 @@ impl Session {
                 Context(Option<serde_json::Value>),
                 Network(Result<String>),
                 ArchiveFailed(String),
-                Stop,
-                Timeout,
+                DrainTimeout,
+                StartupTimeout,
                 Cancel,
-                Stalled,
+                CheckProducer,
             }
             let event = tokio::select! {
                 biased;
@@ -1000,100 +1068,96 @@ impl Session {
                 Ok(error) = archive_failure.wait_for(|error| error.is_some()) => {
                     Event::ArchiveFailed(error.as_ref().unwrap().clone())
                 },
-                _ = tokio::time::sleep_until(audio_deadline), if native && ready && !finished && stop_deadline.is_none() => Event::Stalled,
-                value = self.context_rx.recv(), if !finished => Event::Context(value),
-                value = self.visual_rx.recv(), if !finished => Event::Image(value),
-                value = self.input_rx.recv(), if !finished => Event::Input(value),
+                _ = stop_deadline(&self.stop, &self.stop_admitted_at) => Event::DrainTimeout,
+                _ = deadline_elapsed(start_deadline), if !native && !ready => Event::StartupTimeout,
+                _ = deadline_elapsed(audio_deadline), if native && self.stop_admitted_at.get().is_none() => Event::CheckProducer,
                 value = async {
-                    match network.as_mut() { Some(task) => task.await.context("realtime worker failed")?, None => pending().await }
-                } => Event::Network(value),
-                _ = self.stop.cancelled(), if native && stop_deadline.is_none() && !finished => Event::Stop,
-                _ = tokio::time::sleep_until(start_deadline), if !ready => Event::Timeout,
-                _ = async { match stop_deadline { Some(deadline) => tokio::time::sleep_until(deadline).await, None => pending().await } } => Event::Timeout,
+                    network.as_mut().expect("active network").await.context("realtime worker failed")?
+                }, if network.is_some() && network_error.is_none() => Event::Network(value),
+                value = self.context_rx.recv() => Event::Context(value),
+                value = self.visual_rx.recv() => Event::Image(value),
+                value = self.input_rx.recv() => Event::Input(value),
             };
             match event {
                 Event::Cancel => bail!("session cancelled"),
                 Event::ArchiveFailed(error) => bail!(error),
-                Event::Stalled => {
-                    self.wake.mark_deadline_exceeded();
-                    bail!(
-                        "native audio produced no PCM for 3 seconds; capture cleanup remains isolated"
-                    );
+                Event::CheckProducer => {
+                    // Sample ingress, including PCM still queued for this consumer.
+                    if self.stop_admitted_at.get().is_some() {
+                        continue;
+                    }
+                    let last_pcm = self.wake.last_producer_pcm_at();
+                    audio_deadline = last_pcm.unwrap_or(self.started_at) + SOURCE_START_TIMEOUT;
+                    if Instant::now() >= audio_deadline {
+                        self.wake.mark_deadline_exceeded();
+                        ensure!(
+                            ready || last_pcm.is_some(),
+                            "audio source startup deadline exceeded"
+                        );
+                        bail!(
+                            "native audio produced no PCM for 3 seconds; capture cleanup remains isolated"
+                        );
+                    }
                 }
-                Event::Timeout => {
+                Event::StartupTimeout | Event::DrainTimeout => {
                     if native {
                         self.wake.mark_deadline_exceeded();
                     }
-                    bail!(if ready {
-                        "native drain deadline exceeded; capture cleanup remains isolated"
-                    } else {
-                        "audio source startup deadline exceeded"
+                    bail!(match event {
+                        Event::StartupTimeout => "audio source startup deadline exceeded",
+                        _ => "audio drain deadline exceeded; capture cleanup remains isolated",
                     });
-                }
-                Event::Stop => {
-                    stop_deadline = Some(Instant::now() + NATIVE_STOP_TIMEOUT);
                 }
                 Event::Network(result) => {
-                    if let Some(start) = finish_at {
-                        crate::diagnostics::record(
-                            crate::diagnostics::Stage::FinishToAsrDone,
-                            start.elapsed(),
-                        );
-                    }
                     *network = None;
-                    if !finished && recover_network_failure {
-                        let error = result.err().unwrap_or_else(|| {
-                            anyhow::anyhow!("provider completed before audio input finished")
-                        });
-                        self.state
-                            .send_modify(|s| s.error = Some(format!("realtime degraded: {error}")));
-                        network_error = Some(error);
-                        continue;
+                    let error = result.err().unwrap_or_else(|| {
+                        anyhow::anyhow!("provider completed before audio input finished")
+                    });
+                    if !recover_network_failure {
+                        return Err(error);
                     }
-                    ensure!(
-                        finished || result.is_err(),
-                        "provider completed before audio input finished"
-                    );
-                    if result.is_ok() {
-                        crate::diagnostics::record(
-                            crate::diagnostics::Stage::ProviderFinal,
-                            self.started_at.elapsed(),
-                        );
-                    }
-                    return result;
+                    network_cancel.cancel();
+                    self.state
+                        .send_modify(|s| s.error = Some(format!("realtime degraded: {error}")));
+                    network_error = Some(error);
                 }
                 Event::Input(Some(Input::Ready)) => {
-                    crate::diagnostics::record(
-                        crate::diagnostics::Stage::AudioSourceReady,
-                        self.started_at.elapsed(),
-                    );
-                    audio_deadline = Instant::now() + SOURCE_START_TIMEOUT;
-                    ready = true;
-                    self.state.send_modify(|s| {
-                        s.startup_timing_ms.source_ready_ms =
-                            Some(self.started_at.elapsed().as_secs_f64() * 1000.0);
-                    });
+                    if !ready {
+                        crate::diagnostics::record(
+                            crate::diagnostics::Stage::AudioSourceReady,
+                            self.started_at.elapsed(),
+                        );
+                        ready = true;
+                        self.state.send_modify(|s| {
+                            s.startup_timing_ms.source_ready_ms =
+                                Some(self.started_at.elapsed().as_secs_f64() * 1000.0);
+                        });
+                    }
                 }
-                Event::Input(Some(Input::Pcm(pcm, measured_rms))) => {
-                    audio_deadline = Instant::now() + SOURCE_START_TIMEOUT;
+                Event::Input(Some(Input::Pcm {
+                    bytes: pcm,
+                    rms,
+                    produced_at,
+                })) => {
                     ensure!(Self::valid_pcm(&pcm), "source produced invalid PCM block");
                     self.input_high_watermark
                         .fetch_max(self.input_rx.len(), Ordering::Relaxed);
-                    self.observe_pcm(&pcm, measured_rms);
+                    self.observe_pcm(&pcm, rms, produced_at);
                     self.archive.try_append(pcm.clone())?;
-                    let network_result = if network.is_none() {
-                        Ok(())
-                    } else if cloud_audio_limit.is_some_and(|limit| self.observed_pcm_bytes > limit)
+                    if network.is_none() || network_error.is_some() {
+                        continue;
+                    }
+                    let network_result = if cloud_audio_limit
+                        .is_some_and(|limit| self.observed_pcm_bytes > limit)
                     {
                         Err(anyhow::anyhow!(
                             "cloud model audio context limit reached; audio saved; split into shorter sessions"
                         ))
                     } else if matches!(self.source, Source::Wav { .. }) {
-                        self.send_network(network_tx, NetworkInput::Pcm(pcm.clone()))
-                            .await
+                        self.send_replay_pcm(network_tx, pcm).await
                     } else {
                         network_tx
-                            .try_send(NetworkInput::Pcm(pcm.clone()))
+                            .try_send(NetworkInput::Pcm(pcm))
                             .map_err(|error| {
                                 if matches!(error, mpsc::error::TrySendError::Closed(_)) {
                                     anyhow::anyhow!("ASR channel closed")
@@ -1112,23 +1176,11 @@ impl Session {
                         s.asr_queue_high_watermark = queue_depth;
                         true
                     });
-                    if let Err(mut error) = network_result {
-                        if network_tx.is_closed()
-                            && let Some(task) = network.take()
-                        {
-                            error = match task.await.context("ASR worker failed")? {
-                                Err(failure) => failure,
-                                Ok(_) => anyhow::anyhow!(
-                                    "provider completed before audio input finished"
-                                ),
-                            };
-                        }
+                    if let Err(error) = network_result {
                         if !recover_network_failure || self.cancel.is_cancelled() {
                             return Err(error);
                         }
-                        if let Some(task) = network.take() {
-                            task.abort();
-                        }
+                        network_cancel.cancel();
                         self.state.send_modify(|s| {
                             s.error = Some(format!("realtime degraded: {error}"));
                         });
@@ -1136,42 +1188,92 @@ impl Session {
                     }
                 }
                 Event::Image(Some(jpeg)) => {
-                    if network.is_some() {
-                        // Screen updates are best effort at both queue boundaries.
-                        // Waiting for network capacity here would stop PCM archive
-                        // reads and let a visual update truncate capture. The PCM
-                        // and network-result branches still own transport failures.
+                    if network.is_some() && network_error.is_none() {
                         let _ = network_tx.try_send(NetworkInput::Image(jpeg));
                     }
                 }
-                Event::Image(None) => {}
                 Event::Context(Some(context)) => {
-                    if network.is_some() {
+                    if network.is_some() && network_error.is_none() {
                         let _ = network_tx.try_send(NetworkInput::Context(context));
                     }
                 }
-                Event::Context(None) => {}
-                Event::Input(Some(Input::Finish)) => {
-                    finished = true;
-                    finish_at = Some(Instant::now());
-                    stop_deadline = None;
-                    self.input_rx.close();
-                    self.state.send_modify(|s| s.phase = Phase::Finishing);
-                    // No producer can append after this FIFO boundary. Start
-                    // the durable WAV seal while the provider finalizes.
-                    self.close_archive();
-                    if network.is_none() {
-                        return network_error.map_or_else(|| Ok(String::new()), Err);
+                Event::Input(Some(Input::Finish { discontinuity })) => {
+                    self.mark_discontinuity(discontinuity);
+                    if network.is_some() && network_error.is_none() {
+                        ensure!(
+                            self.observed_pcm_bytes >= 3_200,
+                            "realtime recording must contain at least 100 ms of audio"
+                        );
                     }
-                    ensure!(
-                        self.observed_pcm_bytes >= 3_200,
-                        "realtime recording must contain at least 100 ms of audio"
-                    );
-                    self.send_network(network_tx, NetworkInput::Finish).await?;
+                    return network_error.map_or(Ok(()), Err);
                 }
-                Event::Input(Some(Input::Fault(error))) => bail!(error),
+                Event::Input(Some(Input::Fault {
+                    error,
+                    discontinuity,
+                })) => {
+                    self.mark_discontinuity(discontinuity);
+                    bail!(error);
+                }
                 Event::Input(None) => bail!("audio source closed without finish"),
+                Event::Image(None) | Event::Context(None) => {}
             }
+        }
+    }
+
+    fn mark_discontinuity(&self, discontinuity: bool) {
+        if discontinuity {
+            self.state.send_modify(|s| s.audio_discontinuity = true);
+        }
+    }
+
+    async fn complete_network(
+        &mut self,
+        tx: &mpsc::Sender<NetworkInput>,
+        mut task: JoinHandle<Result<String>>,
+        cancel: &CancellationToken,
+        finish_at: Instant,
+        budget: Duration,
+        external: bool,
+    ) -> Result<String> {
+        let send_budget = if external {
+            EXTERNAL_FINISH_SEND_BUDGET
+        } else {
+            SEND_TIMEOUT
+        };
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(anyhow::anyhow!("session cancelled")),
+            result = async {
+                timeout(send_budget, tx.send(NetworkInput::Finish))
+                    .await
+                    .context("ASR finish deadline exceeded while sending to the network queue")?
+                    .context("ASR channel closed before finish")?;
+                timeout(budget, &mut task).await.context("ASR finish deadline exceeded")?
+                    .context("ASR worker failed")?
+            } => result,
+        };
+        crate::diagnostics::record(
+            crate::diagnostics::Stage::FinishToAsrDone,
+            finish_at.elapsed(),
+        );
+        if result.is_ok() {
+            crate::diagnostics::record(
+                crate::diagnostics::Stage::ProviderFinal,
+                self.started_at.elapsed(),
+            );
+        }
+        cancel.cancel();
+        // A completed JoinHandle cannot be polled again. On a closed queue
+        // or a deadline, the task can still be alive even though send ended.
+        if !task.is_finished() {
+            Self::join_cancelled_network(task, external).await;
+        }
+        result
+    }
+
+    async fn join_cancelled_network(mut task: JoinHandle<Result<String>>, external: bool) {
+        if !external || timeout(ASR_CANCELLATION_GRACE, &mut task).await.is_err() {
+            task.abort();
         }
     }
 
@@ -1179,9 +1281,8 @@ impl Session {
         !pcm.is_empty() && pcm.len() <= crate::BLOCK_BYTES && pcm.len().is_multiple_of(2)
     }
 
-    fn observe_pcm(&mut self, pcm: &[u8], measured_rms: Option<f64>) {
-        let observed_at = Instant::now();
-        let elapsed = observed_at.duration_since(self.started_at);
+    fn observe_pcm(&mut self, pcm: &[u8], measured_rms: Option<f64>, produced_at: Instant) {
+        let elapsed = produced_at.duration_since(self.started_at);
         let first = self.observed_pcm_bytes == 0;
         self.last_pcm = Some(elapsed);
         if first {
@@ -1201,7 +1302,7 @@ impl Session {
             s.observed_pcm_bytes = self.observed_pcm_bytes;
             s.audio_rms = rms;
             if rms >= SPEECH_RMS_THRESHOLD {
-                s.last_speech_at = Some(observed_at.into_std());
+                s.last_speech_at = Some(produced_at.into_std());
             }
             if first {
                 s.startup_timing_ms.first_pcm_ms = Some(elapsed.as_secs_f64() * 1000.0);
@@ -1217,11 +1318,7 @@ impl Session {
         self.archive.close();
     }
 
-    async fn send_network(
-        &mut self,
-        tx: &mpsc::Sender<NetworkInput>,
-        input: NetworkInput,
-    ) -> Result<()> {
+    async fn send_replay_pcm(&mut self, tx: &mpsc::Sender<NetworkInput>, pcm: Bytes) -> Result<()> {
         let mut archive_failure = self.archive.subscribe_failure();
         tokio::select! {
             biased;
@@ -1229,8 +1326,24 @@ impl Session {
             Ok(error) = archive_failure.wait_for(|error| error.is_some()) => {
                 bail!("{}", error.as_ref().unwrap())
             },
-            result = tx.send(input) => result.context("ASR closed; recording stopped with recoverable audio"),
+            _ = stop_deadline(&self.stop, &self.stop_admitted_at) => bail!("audio drain deadline exceeded"),
+            result = tx.send(NetworkInput::Pcm(pcm)) => result.context("ASR closed; recording stopped with recoverable audio"),
         }
+    }
+}
+
+async fn stop_deadline(stop: &CancellationToken, admitted_at: &OnceLock<Instant>) {
+    stop.cancelled().await;
+    match admitted_at.get() {
+        Some(admitted_at) => deadline_elapsed(*admitted_at + STOP_DRAIN_BUDGET).await,
+        None => pending().await,
+    }
+}
+
+async fn deadline_elapsed(deadline: Instant) {
+    // Overdue timers win even if a busy consumer has yet to service Tokio's timer wheel.
+    if Instant::now() < deadline {
+        tokio::time::sleep_until(deadline).await;
     }
 }
 

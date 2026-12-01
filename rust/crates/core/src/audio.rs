@@ -17,7 +17,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Default, Debug, Deserialize, Serialize)]
@@ -179,6 +179,7 @@ type FrameStats = unsafe extern "C" fn(*const c_void, *mut NativeFrameStats) -> 
 const VM_AUDIO_CLEANUP_ALL: u32 = 0x0f;
 // ABI 2 reserves codes 3 through 5 for tap, engine, and voice-processing cleanup.
 const VM_AUDIO_CLEANUP_FAULT_CODES: std::ops::RangeInclusive<i32> = 3..=5;
+const VM_AUDIO_ROUTE_FAULT_CODES: std::ops::RangeInclusive<i32> = 6..=7;
 
 #[derive(Clone, Copy, Default, Serialize)]
 #[repr(C)]
@@ -218,6 +219,7 @@ pub(crate) struct SessionWake(Arc<SourceState>);
 struct SourceState {
     wake: Mutex<Option<WakeToken>>,
     deadline_exceeded: AtomicBool,
+    last_producer_pcm_at: Mutex<Option<Instant>>,
 }
 
 impl SessionWake {
@@ -233,6 +235,14 @@ impl SessionWake {
 
     fn deadline_exceeded(&self) -> bool {
         self.0.deadline_exceeded.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn last_producer_pcm_at(&self) -> Option<Instant> {
+        *self.0.last_producer_pcm_at.lock().unwrap()
+    }
+
+    pub(crate) fn record_pcm_at(&self, produced_at: Instant) {
+        *self.0.last_producer_pcm_at.lock().unwrap() = Some(produced_at);
     }
 
     fn attach(&self, handle: &Handle<'_>) {
@@ -371,6 +381,7 @@ struct NativeSymbols {
     dropped: Counter,
     faults: Counter,
     fault_code: Option<FaultCode>,
+    take_discontinuity: Option<unsafe extern "C" fn(*mut c_void) -> u32>,
     busy: AtomicBool,
     quarantined: AtomicBool,
     path: PathBuf,
@@ -464,6 +475,10 @@ impl NativeAudio {
                 faults: *library.get(b"vm_audio_runtime_fault_count\0")?,
                 fault_code: library
                     .get(b"vm_audio_runtime_fault_code\0")
+                    .ok()
+                    .map(|v| *v),
+                take_discontinuity: library
+                    .get(b"vm_audio_take_discontinuity\0")
                     .ok()
                     .map(|v| *v),
                 _library: Box::leak(Box::new(library)),
@@ -677,6 +692,12 @@ struct Handle<'a> {
     terminal_cleanup: TerminalCleanup,
 }
 impl Handle<'_> {
+    fn take_discontinuity(&self) -> bool {
+        self.symbols
+            .take_discontinuity
+            .is_some_and(|take| unsafe { take(self.raw) != 0 })
+    }
+
     fn stop_legacy(&self) -> Result<()> {
         // Legacy stop can return zero after recording a cleanup fault.
         // SAFETY: the stream and its counters are owned by this thread.
@@ -765,6 +786,7 @@ pub(crate) fn spawn(
     cancel: CancellationToken,
     native: Option<NativeAudio>,
     wake: SessionWake,
+    startup_deadline: Instant,
 ) -> Result<()> {
     match source {
         Source::Stream => {}
@@ -775,7 +797,10 @@ pub(crate) fn spawn(
                 .spawn(move || {
                     let result = replay(&path, paced, &tx, &stop, &cancel, &runtime);
                     if let Err(error) = result {
-                        let _ = tx.blocking_send(Input::Fault(error.to_string()));
+                        let _ = tx.blocking_send(Input::Fault {
+                            error: error.to_string(),
+                            discontinuity: false,
+                        });
                     }
                 })?;
         }
@@ -799,6 +824,7 @@ pub(crate) fn spawn(
                 tx,
                 stop,
                 cancel,
+                startup_deadline,
             })?;
         }
     }
@@ -842,8 +868,12 @@ fn replay(
             break;
         }
         let duration = Duration::from_secs_f64(pcm.len() as f64 / (crate::SAMPLE_RATE * 2) as f64);
-        tx.blocking_send(Input::Pcm(Bytes::from(pcm), None))
-            .context("session closed")?;
+        tx.blocking_send(Input::Pcm {
+            bytes: Bytes::from(pcm),
+            rms: None,
+            produced_at: Instant::now(),
+        })
+        .context("session closed")?;
         if paced {
             runtime.block_on(async {
                 tokio::select! {
@@ -855,7 +885,10 @@ fn replay(
             });
         }
     }
-    tx.blocking_send(Input::Finish).context("session closed")?;
+    tx.blocking_send(Input::Finish {
+        discontinuity: false,
+    })
+    .context("session closed")?;
     Ok(())
 }
 
@@ -928,7 +961,11 @@ pub(crate) fn pcm_rms(samples: impl ExactSizeIterator<Item = i16>) -> f64 {
     (energy / frames as f64).sqrt()
 }
 
-fn native_pcm_chunks(samples: &[i16], read_rms: Option<f32>) -> impl Iterator<Item = Input> + '_ {
+fn native_pcm_chunks(
+    samples: &[i16],
+    read_rms: Option<f32>,
+    produced_at: Instant,
+) -> impl Iterator<Item = Input> + '_ {
     let complete_read_rms = read_rms
         .filter(|rms| samples.len() <= crate::BLOCK_FRAMES && (0.0..=1.0).contains(rms))
         .map(f64::from);
@@ -950,11 +987,26 @@ fn native_pcm_chunks(samples: &[i16], read_rms: Option<f32>) -> impl Iterator<It
                 .flat_map(|sample| sample.to_le_bytes())
                 .collect::<Vec<_>>(),
         );
-        Input::Pcm(bytes, Some(rms))
+        Input::Pcm {
+            bytes,
+            rms: Some(rms),
+            produced_at,
+        }
     })
 }
 
-fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> Result<bool> {
+enum CaptureEnd {
+    Closed,
+    Warm,
+    RetryRoute,
+}
+
+fn capture(
+    handle: &mut Handle<'_>,
+    request: &worker::Capture,
+    resume: bool,
+    discontinuity: &mut bool,
+) -> Result<CaptureEnd> {
     let worker::Capture {
         dsp,
         device,
@@ -968,8 +1020,12 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
     let symbols = handle.symbols;
     let mut error = [0 as c_char; 512];
     if cancel.is_cancelled() {
-        return Ok(false);
+        return Ok(CaptureEnd::Closed);
     }
+    ensure!(
+        Instant::now() < request.startup_deadline,
+        "audio source startup deadline exceeded"
+    );
     let start = if resume {
         symbols.resume.unwrap()
     } else {
@@ -977,13 +1033,25 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
     };
     let started = std::time::Instant::now();
     let code = unsafe { start(handle.raw, error.as_mut_ptr(), error.len()) };
+    if code != 0
+        && (handle.take_discontinuity()
+            || symbols.fault_code.is_some_and(|read| unsafe {
+                VM_AUDIO_ROUTE_FAULT_CODES.contains(&read(handle.raw))
+            }))
+    {
+        return Ok(CaptureEnd::RetryRoute);
+    }
     ensure!(
         code == 0,
         "native audio start failed; check microphone permission and default input"
     );
     if cancel.is_cancelled() {
-        return Ok(false);
+        return Ok(CaptureEnd::Closed);
     }
+    ensure!(
+        Instant::now() < request.startup_deadline,
+        "audio source startup deadline exceeded"
+    );
     wake.attach(handle);
     let active = ActiveDiagnostics {
         voice_processing: device.is_none_or(|d| d.voice_processing),
@@ -999,19 +1067,22 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
     });
     if tx.blocking_send(Input::Ready).is_err() {
         ensure!(cancel.is_cancelled(), "session closed");
-        return Ok(false);
+        return Ok(CaptureEnd::Closed);
     }
     let mut stopping = false;
     let two_phase = symbols.begin_drain.zip(symbols.finish_drain);
     let mut drain = None;
     let mut dsp_changed = false;
     let mut first_pcm = true;
+    let mut route_changed = false;
     let capacity = device.map_or(crate::BLOCK_FRAMES, |d| d.block_frames as usize);
     let mut read_buf = vec![0i16; capacity];
     loop {
         if cancel.is_cancelled() {
-            return Ok(false);
+            return Ok(CaptureEnd::Closed);
         }
+        route_changed |= handle.take_discontinuity();
+        *discontinuity = route_changed && !first_pcm;
         if let Some(dsp) = symbols.controls.lock().unwrap().dsp.take()
             && let Some(update) = symbols.set_dsp
         {
@@ -1027,9 +1098,9 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
                 )
             };
         }
-        if stop.is_cancelled() && !stopping {
+        if (stop.is_cancelled() || route_changed) && !stopping {
             if let Some((begin, finish)) = two_phase {
-                let keep_warm = symbols.supports_reuse() && !dsp_changed;
+                let keep_warm = symbols.supports_reuse() && !dsp_changed && !route_changed;
                 ensure!(
                     unsafe { begin(handle.raw, i32::from(keep_warm)) } == 0,
                     "native audio begin drain failed"
@@ -1054,6 +1125,9 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
                 error.len(),
             )
         };
+        let produced_at = Instant::now();
+        route_changed |= handle.take_discontinuity();
+        *discontinuity = route_changed && !first_pcm;
         match code {
             0 => continue,
             1 => {
@@ -1063,8 +1137,9 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
                     "native audio returned invalid frame count"
                 );
                 if cancel.is_cancelled() {
-                    return Ok(false);
+                    return Ok(CaptureEnd::Closed);
                 }
+                wake.record_pcm_at(produced_at);
                 if first_pcm {
                     crate::diagnostics::record(
                         crate::diagnostics::Stage::NativeSample,
@@ -1075,12 +1150,13 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
                         current.observation = Some(observation);
                     }
                     first_pcm = false;
+                    *discontinuity = route_changed;
                 }
                 let read_rms = symbols.enable_pcm_rms.is_some().then_some(rms);
-                for chunk in native_pcm_chunks(&read_buf[..frames], read_rms) {
+                for chunk in native_pcm_chunks(&read_buf[..frames], read_rms, produced_at) {
                     if tx.blocking_send(chunk).is_err() {
                         ensure!(cancel.is_cancelled(), "session closed");
-                        return Ok(false);
+                        return Ok(CaptureEnd::Closed);
                     }
                 }
             }
@@ -1088,23 +1164,34 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
             _ => bail!("native audio read failed"),
         }
     }
+    // The wake can overtake PCM already in the native ring. Only retry if
+    // draining the invalidated graph proves there was no PCM to preserve.
+    if route_changed && first_pcm && !stop.is_cancelled() {
+        return Ok(CaptureEnd::RetryRoute);
+    }
     let warm_finished = if let Some((finish, keep_warm)) = drain {
-        if keep_warm {
+        if keep_warm && !route_changed {
             handle.finish_drain(finish, true)?;
         } else {
             handle.close_cold(Some(finish))?;
         }
-        keep_warm
+        keep_warm && !route_changed
     } else {
         false
     };
+    route_changed |= handle.take_discontinuity();
+    *discontinuity = route_changed && !first_pcm;
     let drops = unsafe { (symbols.dropped)(handle.raw) };
     let faults = unsafe { (symbols.faults)(handle.raw) };
     ensure!(
         drops == 0 && faults == 0,
         "native audio reported {drops} dropped blocks and {faults} runtime faults"
     );
-    Ok(warm_finished && !dsp_changed)
+    Ok(if warm_finished && !dsp_changed && !route_changed {
+        CaptureEnd::Warm
+    } else {
+        CaptureEnd::Closed
+    })
 }
 
 #[cfg(test)]
@@ -1115,20 +1202,29 @@ mod tests {
     fn native_pcm_chunks_attach_rms_and_copy_only_the_read_samples() {
         let mut read_buf = [8192; crate::BLOCK_FRAMES * 2 + 1];
         read_buf[crate::BLOCK_FRAMES..].fill(-4096);
-        let complete = native_pcm_chunks(&read_buf[..17], Some(0.5))
+        let produced_at = Instant::now();
+        let complete = native_pcm_chunks(&read_buf[..17], Some(0.5), produced_at)
             .next()
             .unwrap();
-        let chunks: Vec<_> = native_pcm_chunks(&read_buf, Some(0.5)).collect();
-        let legacy = native_pcm_chunks(&read_buf[..17], None).next().unwrap();
-        let invalid = native_pcm_chunks(&read_buf[..17], Some(f32::NAN))
+        let chunks: Vec<_> = native_pcm_chunks(&read_buf, Some(0.5), produced_at).collect();
+        let legacy = native_pcm_chunks(&read_buf[..17], None, produced_at)
+            .next()
+            .unwrap();
+        let invalid = native_pcm_chunks(&read_buf[..17], Some(f32::NAN), produced_at)
             .next()
             .unwrap();
         read_buf.fill(0);
 
         let check = |chunk, frames, sample: i16, rms| {
-            let Input::Pcm(bytes, measured_rms) = chunk else {
+            let Input::Pcm {
+                bytes,
+                rms: measured_rms,
+                produced_at: at,
+            } = chunk
+            else {
                 panic!("expected PCM");
             };
+            assert_eq!(at, produced_at);
             assert_eq!(measured_rms, Some(rms));
             assert_eq!(bytes.len(), frames * 2);
             assert!(

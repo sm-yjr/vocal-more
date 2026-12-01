@@ -276,6 +276,11 @@ struct WakeState {
     }
 };
 
+struct ConfigurationChange {
+    std::atomic<bool> changed{false};
+    std::atomic<uint32_t> discontinuities{0};
+};
+
 template <typename Slot, typename Sample>
 class SPSCQueueBase {
 public:
@@ -693,6 +698,15 @@ public:
         return mode_.load(std::memory_order_acquire) == Mode::Aborted;
     }
 
+    void begin_legacy_shutdown() {
+        // Legacy callers can stop reading before joining the converter.
+        {
+            std::lock_guard lock(space_mutex_);
+            mode_.store(Mode::LegacyStopping, std::memory_order_release);
+        }
+        space_available_.notify_one();
+    }
+
     // Only the owner can abandon unread PCM, after the producer has joined.
     void discard_unread() noexcept {
         uint64_t position = 0;
@@ -706,7 +720,8 @@ public:
     bool push(
         const int16_t *source,
         uint32_t frames,
-        float rms
+        float rms,
+        const std::atomic<bool> *config_changed = nullptr
     ) noexcept {
         if (source == nullptr || frames == 0 || frames > frames_per_slot_) {
             return false;
@@ -718,11 +733,16 @@ public:
             if (before_full_wait_for_test) before_full_wait_for_test();
 #endif
             std::unique_lock lock(space_mutex_);
-            if (draining()) {
+            const auto preserve = [&] {
+                return draining() || (mode_.load(std::memory_order_relaxed) == Mode::Legacy &&
+                    config_changed != nullptr && config_changed->load(std::memory_order_acquire));
+            };
+            if (preserve()) {
                 space_available_.wait(lock, [&] {
-                    return aborted() || reserve_write(position, slot);
+                    return !preserve() || reserve_write(position, slot);
                 });
-            } else if (!aborted()) {
+            }
+            if (!aborted() && slot == nullptr) {
                 record_drop();
             }
             if (aborted() || slot == nullptr) {
@@ -789,7 +809,7 @@ public:
     }
 
 private:
-    enum class Mode { Legacy, Draining, Aborted };
+    enum class Mode { Legacy, LegacyStopping, Draining, Aborted };
     std::atomic<Mode> mode_{Mode::Legacy};
     std::mutex space_mutex_;
     std::condition_variable space_available_;
@@ -1095,6 +1115,9 @@ struct vm_audio_stream {
 
     AVAudioEngine *__strong engine = nil;
     AVAudioInputNode *__strong input_node = nil;
+    AVAudioFormat *__strong prepared_tap_format = nil;
+    id __strong configuration_observer = nil;
+    const std::shared_ptr<ConfigurationChange> configuration = std::make_shared<ConfigurationChange>();
     AVAudioConverter *__strong converter = nil;
     AVAudioPCMBuffer *__strong converter_input = nil;
     AVAudioPCMBuffer *__strong converter_output = nil;
@@ -1133,6 +1156,26 @@ struct vm_audio_stream {
 };
 
 namespace {
+
+void observe_configuration_changes(vm_audio_stream *stream) {
+    const auto configuration = stream->configuration;
+    const auto wake = stream->pcm_queue->wake;
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    id previous = stream->configuration_observer;
+    stream->configuration_observer = [center
+        addObserverForName:AVAudioEngineConfigurationChangeNotification
+        object:stream->engine
+        queue:nil
+        usingBlock:^(NSNotification *) {
+            configuration->discontinuities.fetch_or(
+                VM_AUDIO_DISCONTINUITY_CONFIG_CHANGE, std::memory_order_release);
+            configuration->changed.store(true, std::memory_order_release);
+            wake->signal();
+        }];
+    // A resume replaces the read semaphore. Overlap registrations so a
+    // concurrent notification still invalidates the graph during the swap.
+    if (previous != nil) [center removeObserver:previous];
+}
 
 void record_runtime_fault(vm_audio_stream *stream, int32_t code) noexcept {
     stream->runtime_fault_code.store(code, std::memory_order_release);
@@ -1182,7 +1225,7 @@ void publish_pending(vm_audio_stream *stream, uint32_t frames) noexcept {
         const uint64_t latency = now > started ? now - started : 1;
         stream->first_pcm_latency_ns.store(latency, std::memory_order_release);
     }
-    stream->pcm_queue->push(stream->pcm_work.data(), frames, rms);
+    stream->pcm_queue->push(stream->pcm_work.data(), frames, rms, &stream->configuration->changed);
 }
 
 void consume_converted(
@@ -1291,6 +1334,11 @@ void worker_main(vm_audio_stream *stream, uint32_t raw_capacity) noexcept {
                 const auto startup_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
                 auto backoff = fast_poll;
                 while (!conversion_failed && !stream->pcm_queue->aborted()) {
+                    if (stream->configuration->changed.load(std::memory_order_acquire)) {
+                        auto *tap = stream->tap_context.get();
+                        if (tap != nullptr) tap->accepting.store(false, std::memory_order_seq_cst);
+                        close_raw_if_quiet(stream->raw_queue.get(), tap);
+                    }
                     uint32_t frames = 0;
                     const auto state = stream->raw_queue->pop_channels(planes, raw_capacity, frames);
                     if (state == RawQueue::ReadState::End) break;
@@ -1404,12 +1452,20 @@ bool install_session_locked(
     stream->dynamics.reset();
     [stream->converter reset];
     stream->pcm_queue->reset();
+    observe_configuration_changes(stream);
+    if (stream->configuration->changed.load(std::memory_order_acquire)) {
+        record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_CONFIG_CHANGE);
+        write_error(error_buffer, error_capacity, "Native audio engine configuration changed");
+        return false;
+    }
     stream->raw_queue->reset();
     stream->drain_end_read = false;
     AVAudioFormat *tap_format = [input_node outputFormatForBus:0];
     const uint32_t capture_channels = std::min(stream->capture_channels, tap_format.channelCount);
-    if (capture_channels != stream->tap_channels ||
-        std::abs(tap_format.sampleRate - stream->source_sample_rate.load(std::memory_order_relaxed)) >= 1e-3) {
+    if (capture_channels != stream->tap_channels || ![tap_format isEqual:stream->prepared_tap_format]) {
+        stream->configuration->discontinuities.fetch_or(
+            VM_AUDIO_DISCONTINUITY_FORMAT_MISMATCH, std::memory_order_release);
+        record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_FORMAT_MISMATCH);
         write_error(error_buffer, error_capacity, "Native audio tap format changed");
         return false;
     }
@@ -1420,6 +1476,7 @@ bool install_session_locked(
     stream->tap_context->accepting.store(true, std::memory_order_seq_cst);
     const std::shared_ptr<RealtimeTapContext> captured_context =
         stream->tap_context;
+    const auto configuration = stream->configuration;
     // Allow the pause path to clean up any partially installed tap or worker.
     stream->started.store(true, std::memory_order_release);
     stream->tap_needs_removal = true;
@@ -1432,7 +1489,7 @@ bool install_session_locked(
             RealtimeTapCallbackScope callback_scope(captured_context.get());
             // Closing admission intentionally ignores late callbacks, which
             // must never dereference the possibly retired raw queue.
-            if (callback_scope.accepting()) {
+            if (callback_scope.accepting() && !configuration->changed.load(std::memory_order_acquire)) {
                 enqueue_tap_input(*captured_context, [&] { return access.read(buffer); });
             }
         }];
@@ -1473,6 +1530,7 @@ bool pause_session_locked(vm_audio_stream *stream) noexcept {
     if (tap_context != nullptr) {
         tap_context->accepting.store(false, std::memory_order_seq_cst);
     }
+    stream->pcm_queue->begin_legacy_shutdown();
     @try {
         [stream->input_node removeTapOnBus:0];
         stream->tap_needs_removal = false;
@@ -1534,6 +1592,11 @@ void release_stopped_graph(vm_audio_stream *stream, uint32_t flags, bool cleanup
     stream->converter_output = nil;
     stream->converter = nil;
     stream->input_node = nil;
+    stream->prepared_tap_format = nil;
+    if (stream->configuration_observer != nil) {
+        [[NSNotificationCenter defaultCenter] removeObserver:stream->configuration_observer];
+        stream->configuration_observer = nil;
+    }
     stream->engine = nil;
     stream->paused = false;
     stream->terminal_cleanup_flags = flags;
@@ -1627,6 +1690,7 @@ bool stop_stream_locked(vm_audio_stream *stream) {
     if (tap_context != nullptr) {
         tap_context->accepting.store(false, std::memory_order_seq_cst);
     }
+    stream->pcm_queue->begin_legacy_shutdown();
     AVAudioInputNode *input_node = stream->input_node;
     AVAudioEngine *engine = stream->engine;
     if (input_node != nil && stream->started.load(std::memory_order_acquire)) {
@@ -1925,8 +1989,10 @@ int32_t vm_audio_prepare(
                                 stream->route_channels = input_channel_count(route_device);
                             }
 
+                            observe_configuration_changes(stream);
                             AVAudioFormat *hardware_format =
                                 [input_node outputFormatForBus:0];
+                            stream->prepared_tap_format = hardware_format;
                             const double source_rate = hardware_format.sampleRate;
                             if (!std::isfinite(source_rate) || source_rate <= 0.0 ||
                                 hardware_format.channelCount == 0) {
@@ -2310,6 +2376,11 @@ int32_t vm_audio_runtime_fault_code(vm_audio_stream *stream) {
     return stream == nullptr
         ? VM_AUDIO_RUNTIME_FAULT_NONE
         : stream->runtime_fault_code.load(std::memory_order_acquire);
+}
+
+uint32_t vm_audio_take_discontinuity(vm_audio_stream_t *stream) {
+    return stream == nullptr ? 0 :
+        stream->configuration->discontinuities.exchange(0, std::memory_order_acq_rel);
 }
 
 uint64_t vm_audio_first_tap_latency_ns(vm_audio_stream *stream) {

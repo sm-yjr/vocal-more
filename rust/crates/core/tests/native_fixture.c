@@ -16,6 +16,10 @@ struct vm_audio_stream {
     uint64_t runtime_faults;
     int32_t runtime_fault_code;
     vm_audio_wake *wake;
+#ifdef VM_TEST_ROUTE_CHANGE
+    int create_index, cold_start;
+    uint32_t discontinuities;
+#endif
 #ifdef VM_TEST_WARM
     int draining, keep_warm, tail_read, end_read;
     uint64_t drained_frames;
@@ -25,6 +29,10 @@ static _Atomic int released = 0;
 static _Atomic int entered = 0;
 static _Atomic int creates = 0, destroys = 0, starts = 0, prepares = 0, reads = 0, route = 0;
 static _Atomic int enumerations = 0, channel_changes = 0, legacy_stops = 0;
+#ifdef VM_TEST_ROUTE_CHANGE
+static _Atomic int burst_triggered = 0;
+void vm_test_trigger_burst(void) { atomic_store(&burst_triggered, 1); }
+#endif
 int vm_test_legacy_stops(void) { return atomic_load(&legacy_stops); }
 #if defined(VM_TEST_WARM) && !defined(VM_TEST_LEGACY_WARM)
 static _Atomic int checked_aborts = 0, drain_timeouts = 0, warm_finishes = 0;
@@ -52,7 +60,12 @@ vm_audio_stream *vm_audio_create(int32_t rate, uint32_t frames, uint32_t queue,
     bool automatic, float gain, bool hp, float hz, bool limiter, char *error, size_t size) {
     if (rate != 16000 || frames != 640 || queue != 32) abort();
     vm_audio_stream *s = calloc(1, sizeof(*s));
-    atomic_fetch_add(&creates, 1);
+    int create_index = 1 + atomic_fetch_add(&creates, 1);
+#ifdef VM_TEST_ROUTE_CHANGE
+    s->create_index = create_index;
+#else
+    (void)create_index;
+#endif
     s->owner = pthread_self(); s->mode = (int)gain; s->frames = frames;
     return s;
 }
@@ -145,7 +158,14 @@ int32_t vm_audio_start(vm_audio_stream *s, char *error, size_t size) {
     check(s); if (s->mode == 2) block_until_released();
 #ifdef VM_TEST_WARM
     if (vm_audio_prepare(s, error, size) != 0) return -1;
+#ifdef VM_TEST_ROUTE_CHANGE
+    s->cold_start = 1;
+    const int32_t result = vm_audio_resume(s, error, size);
+    s->cold_start = 0;
+    return result;
+#else
     return vm_audio_resume(s, error, size);
+#endif
 #else
     atomic_fetch_add(&starts, 1); return 0;
 #endif
@@ -162,6 +182,13 @@ int32_t vm_audio_prepare(vm_audio_stream *s, char *error, size_t size) {
 }
 int32_t vm_audio_resume(vm_audio_stream *s, char *error, size_t size) {
     check(s); if (!s->prepared) abort();
+#ifdef VM_TEST_ROUTE_CHANGE
+    if (s->mode == 19 && !s->cold_start) {
+        s->runtime_fault_code = VM_AUDIO_RUNTIME_FAULT_FORMAT_MISMATCH;
+        s->runtime_faults++;
+        return -1;
+    }
+#endif
 #ifdef VM_TEST_MILESTONE3
     vm_audio_wake_destroy(s->wake);
     s->wake = new_wake();
@@ -251,6 +278,15 @@ int32_t vm_audio_read(vm_audio_stream *s, int16_t *dst, uint32_t capacity,
         return VM_AUDIO_READ_TIMEOUT;
     }
 #endif
+#ifdef VM_TEST_ROUTE_CHANGE
+    if ((s->mode == 20 || s->mode == 24) && s->draining && s->tail_read < 2) {
+        *frames = s->tail_read++ == 0 ? capacity : 321;
+        *rms = 0.01f;
+        for (uint32_t i = 0; i < *frames; ++i) dst[i] = 1000 * s->tail_read + i;
+        s->drained_frames += *frames;
+        return VM_AUDIO_READ_DATA;
+    }
+#endif
     if (s->draining && (s->mode != 1 || s->tail_read)) {
         s->end_read = 1;
         return VM_AUDIO_READ_END;
@@ -264,6 +300,26 @@ int32_t vm_audio_read(vm_audio_stream *s, int16_t *dst, uint32_t capacity,
         return VM_AUDIO_READ_DATA;
     }
     if (s->mode == 10 && s->blocks > 0) return VM_AUDIO_READ_ERROR;
+#endif
+#ifdef VM_TEST_ROUTE_CHANGE
+    if (s->mode == 20 && s->blocks == 1) {
+        block_until_released();
+        s->discontinuities |= VM_AUDIO_DISCONTINUITY_CONFIG_CHANGE;
+        return VM_AUDIO_READ_TIMEOUT;
+    }
+    if (s->mode == 22 || s->mode == 24 || (s->mode == 21 && s->create_index == 1)) {
+        s->discontinuities |= VM_AUDIO_DISCONTINUITY_CONFIG_CHANGE;
+        return VM_AUDIO_READ_TIMEOUT;
+    }
+    if (s->mode == 23) {
+        if (s->blocks == 1) {
+            while (!atomic_load(&burst_triggered)) usleep(1000);
+        }
+        if (s->blocks == 24) {
+            block_until_released();
+            return VM_AUDIO_READ_TIMEOUT;
+        }
+    }
 #endif
 #ifdef VM_TEST_MILESTONE3
     if (s->mode == 9 && s->blocks > 0) {
@@ -301,6 +357,14 @@ uint64_t vm_audio_runtime_fault_count(vm_audio_stream *s) {
     check(s);
     return s->runtime_faults;
 }
+#ifdef VM_TEST_ROUTE_CHANGE
+uint32_t vm_audio_take_discontinuity(vm_audio_stream *s) {
+    check(s);
+    uint32_t result = s->discontinuities;
+    s->discontinuities = 0;
+    return result;
+}
+#endif
 #ifndef VM_TEST_NO_FAULT_CODE
 int32_t vm_audio_runtime_fault_code(vm_audio_stream *s) {
     check(s);

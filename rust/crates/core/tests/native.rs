@@ -66,6 +66,10 @@ fn milestone_fixture(dir: &Path) -> Result<(NativeAudio, Gate)> {
     fixture_with_flags(dir, &["-DVM_TEST_WARM", "-DVM_TEST_MILESTONE3"])
 }
 
+fn route_change_fixture(dir: &Path) -> Result<(NativeAudio, Gate)> {
+    fixture_with_flags(dir, &["-DVM_TEST_WARM", "-DVM_TEST_ROUTE_CHANGE"])
+}
+
 fn fixture_with_flags(dir: &Path, flags: &[&str]) -> Result<(NativeAudio, Gate)> {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let path = dir.join("fixture.dylib");
@@ -509,6 +513,178 @@ async fn repeated_drain_read_timeouts_leave_failed_native_diagnostics_after_clea
     assert_eq!(native.diagnostics()["phase"], "failed");
     assert_eq!(native.diagnostics()["last_session"]["phase"], "failed");
     assert_eq!(native.diagnostics()["warm_prepared"], false);
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn warm_format_mismatch_rebuilds_once_and_delivers_pcm() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (native, gate) = route_change_fixture(temp.path())?;
+    let source = request(19.0);
+    assert!(native.prepare_idle(&source.source)?);
+    let store = RecordingStore::open(temp.path().join("store")).await?;
+    let mut host = Host::new(store.clone(), Some(native.clone()), None);
+    until(&host, |_| native.diagnostics()["warm_prepared"] == true).await?;
+    let generation = host.start(source).await?.generation;
+    until(&host, |h| h.status().archived_pcm_bytes > 0).await?;
+    host.finish(generation)?;
+    let done = wait_terminal(&host, Duration::from_secs(2)).await?;
+    assert_eq!(done.phase, Phase::Completed, "{done:?}");
+    assert!(!done.audio_discontinuity);
+    assert_eq!(gate.count("vm_test_creates"), 2);
+    assert_eq!(gate.count("vm_test_destroys"), 1);
+    let record = done.recording.context("sealed WAV")?;
+    let samples = hound::WavReader::open(store.directory().join(&record.filename))?
+        .into_samples::<i16>()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert!(!samples.is_empty() && samples.iter().all(|&sample| sample == 42));
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn configuration_change_before_pcm_has_only_one_cold_retry() -> Result<()> {
+    for gain in [21.0, 22.0] {
+        let temp = tempfile::tempdir()?;
+        let (native, gate) = route_change_fixture(temp.path())?;
+        let mut host = Host::new(
+            RecordingStore::open(temp.path().join("store")).await?,
+            Some(native),
+            None,
+        );
+        let generation = host.start(request(gain)).await?.generation;
+        if gain == 21.0 {
+            until(&host, |h| h.status().pcm_bytes > 0).await?;
+            host.finish(generation)?;
+        }
+        let done = wait_terminal(&host, Duration::from_secs(2)).await?;
+        assert_eq!(gate.count("vm_test_creates"), 2);
+        assert!(!done.audio_discontinuity);
+        if gain == 21.0 {
+            assert_eq!(done.phase, Phase::Completed, "{done:?}");
+        } else {
+            assert_eq!(done.phase, Phase::Failed);
+            assert!(
+                done.error
+                    .unwrap()
+                    .contains("route changed during cold rebuild")
+            );
+        }
+        host.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn mid_session_configuration_change_preserves_tail_and_discards_graph() -> Result<()> {
+    use vocal_more_core::BLOCK_FRAMES;
+
+    let temp = tempfile::tempdir()?;
+    let (native, gate) = route_change_fixture(temp.path())?;
+    let store = RecordingStore::open(temp.path().join("store")).await?;
+    let mut host = Host::new(store.clone(), Some(native.clone()), None);
+    host.start(request(20.0)).await?;
+    until(&host, |h| gate.entered() && h.status().pcm_bytes > 0).await?;
+    gate.release();
+    let done = wait_terminal(&host, Duration::from_secs(2)).await?;
+    assert_eq!(done.phase, Phase::Completed, "{done:?}");
+    assert!(done.audio_discontinuity);
+    assert_eq!(done.sealed_pcm_bytes, ((2 * BLOCK_FRAMES + 321) * 2) as u64);
+    assert_eq!(gate.count("vm_test_warm_finishes"), 0);
+    assert_eq!(gate.count("vm_test_destroys"), 1);
+    let record = done.recording.context("sealed WAV")?;
+    let samples = hound::WavReader::open(store.directory().join(&record.filename))?
+        .into_samples::<i16>()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let expected = std::iter::repeat_n(42, BLOCK_FRAMES)
+        .chain(1000..1640)
+        .chain(2000..2321);
+    assert!(samples.into_iter().eq(expected));
+    host.start(request(20.0)).await?;
+    assert_eq!(
+        wait_terminal(&host, Duration::from_secs(2)).await?.phase,
+        Phase::Completed
+    );
+    assert_eq!(gate.count("vm_test_creates"), 2);
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn route_wake_overtaking_the_first_read_preserves_queued_native_pcm() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (native, gate) = route_change_fixture(temp.path())?;
+    let mut host = Host::new(
+        RecordingStore::open(temp.path().join("store")).await?,
+        Some(native),
+        None,
+    );
+    host.start(request(24.0)).await?;
+    let done = wait_terminal(&host, Duration::from_secs(2)).await?;
+    assert_eq!(done.phase, Phase::Completed, "{done:?}");
+    assert!(done.audio_discontinuity);
+    assert_eq!(
+        done.sealed_pcm_bytes,
+        (2 * (vocal_more_core::BLOCK_FRAMES + 321)) as u64
+    );
+    assert_eq!(gate.count("vm_test_creates"), 1);
+    assert_eq!(gate.count("vm_test_destroys"), 1);
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_consumer_cannot_extend_an_admitted_stop() -> Result<()> {
+    stalled_consumer(false).await
+}
+
+#[tokio::test]
+async fn stale_queued_pcm_cannot_hide_a_stalled_producer() -> Result<()> {
+    stalled_consumer(true).await
+}
+
+async fn stalled_consumer(test_liveness: bool) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (native, gate) = route_change_fixture(temp.path())?;
+    let mut host = Host::new(
+        RecordingStore::open(temp.path().join("store")).await?,
+        Some(native),
+        None,
+    );
+    let generation = host.start(request(23.0)).await?.generation;
+    until(&host, |h| h.status().archived_pcm_bytes > 0).await?;
+    // Block this current-thread consumer while the native owner fills its FIFO
+    // and stalls in the next read. The burst can only start after the first PCM.
+    gate.notify("vm_test_trigger_burst");
+    let burst_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !gate.entered() && std::time::Instant::now() < burst_deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(gate.entered());
+    if !test_liveness {
+        host.finish(generation)?;
+    }
+    std::thread::sleep(Duration::from_millis(if test_liveness {
+        3100
+    } else {
+        600
+    }));
+    let result = wait_terminal(&host, Duration::from_millis(350)).await;
+    gate.release();
+    let done = result?;
+    assert_eq!(done.phase, Phase::Failed);
+    let reason = if test_liveness {
+        "no PCM"
+    } else {
+        "drain deadline"
+    };
+    assert!(done.error.unwrap().contains(reason));
+    assert_eq!(
+        done.sealed_pcm_bytes,
+        (24 * vocal_more_core::BLOCK_BYTES) as u64
+    );
+    until(&host, |h| !h.status().native_busy).await?;
     host.shutdown().await?;
     Ok(())
 }

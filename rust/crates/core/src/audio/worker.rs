@@ -15,6 +15,7 @@ pub(super) struct Capture {
     pub tx: mpsc::Sender<Input>,
     pub stop: CancellationToken,
     pub cancel: CancellationToken,
+    pub startup_deadline: tokio::time::Instant,
 }
 enum Command {
     Prepare(Dsp, Option<DeviceOptions>),
@@ -208,6 +209,7 @@ fn run(
             Command::Capture(request) => {
                 // The lease remains owned until capture AND teardown finish.
                 // A caller timing out only cancels; it never destroys our handle.
+                let mut discontinuity = false;
                 let result = (|| -> Result<()> {
                     if request.cancel.is_cancelled() {
                         return Ok(());
@@ -235,7 +237,7 @@ fn run(
                     if request.cancel.is_cancelled() || request.stop.is_cancelled() {
                         return Ok(());
                     }
-                    let reused = warm.is_some();
+                    let mut reused = warm.is_some();
                     let mut handle = match warm.take() {
                         Some(warm) => warm.handle,
                         None => create_handle(symbols, &request.dsp, request.device.as_ref())?,
@@ -247,10 +249,64 @@ fn run(
                     {
                         return handle.close_cold(symbols.finish_drain);
                     }
-                    let captured = capture(&mut handle, &request, reused);
-                    let success = captured.is_ok() && !request.wake.deadline_exceeded();
-                    handle.session_success = Some(success);
-                    let reusable = captured?;
+                    let reusable = {
+                        let mut retried = false;
+                        loop {
+                            let captured =
+                                capture(&mut handle, &request, reused, &mut discontinuity);
+                            handle.session_success =
+                                Some(captured.is_ok() && !request.wake.deadline_exceeded());
+                            match captured? {
+                                CaptureEnd::Closed => break false,
+                                CaptureEnd::Warm => break true,
+                                CaptureEnd::RetryRoute => {
+                                    handle.session_success = Some(false);
+                                    ensure!(
+                                        !retried,
+                                        "native audio route changed during cold rebuild"
+                                    );
+                                    handle.close_cold(symbols.finish_drain)?;
+                                    drop(handle);
+                                    if request.cancel.is_cancelled()
+                                        || request.stop.is_cancelled()
+                                        || closed.is_cancelled()
+                                    {
+                                        return Ok(());
+                                    }
+                                    ensure!(
+                                        tokio::time::Instant::now() < request.startup_deadline,
+                                        "native audio route changed after the startup budget"
+                                    );
+                                    route = if symbols.supports_reuse() {
+                                        Route::read(symbols)
+                                    } else {
+                                        Route::Unknown
+                                    };
+                                    ensure!(
+                                        tokio::time::Instant::now() < request.startup_deadline,
+                                        "native audio route changed after the startup budget"
+                                    );
+                                    symbols.begin_session();
+                                    handle = create_handle(
+                                        symbols,
+                                        &request.dsp,
+                                        request.device.as_ref(),
+                                    )?;
+                                    handle.session_success = Some(false);
+                                    if tokio::time::Instant::now() >= request.startup_deadline
+                                        || request.cancel.is_cancelled()
+                                        || request.stop.is_cancelled()
+                                        || closed.is_cancelled()
+                                    {
+                                        return handle.close_cold(symbols.finish_drain);
+                                    }
+                                    reused = false;
+                                    retried = true;
+                                }
+                            }
+                        }
+                    };
+                    let success = !request.wake.deadline_exceeded();
                     if reusable
                         && success
                         && request.stop.is_cancelled()
@@ -279,10 +335,13 @@ fn run(
                 drop(request.lease);
                 match result {
                     Ok(()) => {
-                        let _ = request.tx.blocking_send(Input::Finish);
+                        let _ = request.tx.blocking_send(Input::Finish { discontinuity });
                     }
                     Err(error) => {
-                        let _ = request.tx.blocking_send(Input::Fault(error.to_string()));
+                        let _ = request.tx.blocking_send(Input::Fault {
+                            error: error.to_string(),
+                            discontinuity,
+                        });
                     }
                 }
             }

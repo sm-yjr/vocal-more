@@ -389,6 +389,7 @@ impl Provider {
             model,
             audio_limit_bytes,
             run: Box::new(move |input, cancel, reporter| {
+                reporter.set_finish_budget(Duration::from_secs(120));
                 Box::pin(self.realtime(input, cancel, reporter))
             }),
         })

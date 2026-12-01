@@ -35,6 +35,13 @@ enum {
     VM_AUDIO_RUNTIME_FAULT_REMOVE_TAP_FAILED = 3,
     VM_AUDIO_RUNTIME_FAULT_ENGINE_STOP_FAILED = 4,
     VM_AUDIO_RUNTIME_FAULT_DISABLE_VOICE_PROCESSING_FAILED = 5,
+    VM_AUDIO_RUNTIME_FAULT_FORMAT_MISMATCH = 6,
+    VM_AUDIO_RUNTIME_FAULT_CONFIG_CHANGE = 7,
+};
+
+enum {
+    VM_AUDIO_DISCONTINUITY_CONFIG_CHANGE = 1u << 0,
+    VM_AUDIO_DISCONTINUITY_FORMAT_MISMATCH = 1u << 1,
 };
 
 enum {
@@ -189,6 +196,9 @@ VM_AUDIO_EXPORT bool vm_audio_agc_enabled(vm_audio_stream *stream);
 VM_AUDIO_EXPORT uint64_t vm_audio_dropped_blocks(vm_audio_stream *stream);
 VM_AUDIO_EXPORT uint64_t vm_audio_runtime_fault_count(vm_audio_stream *stream);
 VM_AUDIO_EXPORT int32_t vm_audio_runtime_fault_code(vm_audio_stream *stream);
+// Optional ABI 2 extension. Take and clear pending route discontinuities.
+// Clearing the notification does not make a changed graph resumable.
+VM_AUDIO_EXPORT uint32_t vm_audio_take_discontinuity(vm_audio_stream_t *stream);
 // Monotonic durations relative to the current vm_audio_start() call. A zero
 // value means the corresponding first-frame stage has not occurred yet.
 VM_AUDIO_EXPORT uint64_t vm_audio_first_tap_latency_ns(vm_audio_stream *stream);

@@ -8,7 +8,9 @@
 
 @interface ProbeInputNode : NSObject
 @property(nonatomic) BOOL failRemoval;
+@property(nonatomic, strong) AVAudioFormat *format;
 - (void)removeTapOnBus:(AVAudioNodeBus)bus;
+- (AVAudioFormat *)outputFormatForBus:(AVAudioNodeBus)bus;
 @end
 
 @implementation ProbeInputNode
@@ -17,6 +19,10 @@
     if (self.failRemoval) {
         @throw [NSException exceptionWithName:@"ProbeTapRemoval" reason:nil userInfo:nil];
     }
+}
+- (AVAudioFormat *)outputFormatForBus:(AVAudioNodeBus)bus {
+    assert(bus == 0);
+    return self.format;
 }
 @end
 
@@ -795,6 +801,79 @@ void verify_destroy_during_full_drain() {
     vm_audio_destroy(stream); // No reader is available to free a PCM slot.
 }
 
+void verify_configuration_change_drains_and_clears() {
+    vm_audio_stream stream(16000, 8, 4, false, 1, false, 0, false);
+    auto *engine = [ProbeEngine new];
+    stream.engine = (AVAudioEngine *)engine;
+    stream.raw_queue = std::make_unique<RawQueue>(4, 8);
+    AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:16000 channels:1];
+    stream.converter_input = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:8];
+    stream.source_sample_rate.store(16000);
+    stream.started.store(true);
+    observe_configuration_changes(&stream);
+    auto *center = [NSNotificationCenter defaultCenter];
+    [center postNotificationName:AVAudioEngineConfigurationChangeNotification object:[ProbeEngine new]];
+    assert(!stream.pcm_queue->wake->pending.load());
+    assert(vm_audio_take_discontinuity(&stream) == 0);
+    [center postNotificationName:AVAudioEngineConfigurationChangeNotification object:engine];
+    assert(stream.pcm_queue->wake->pending.load());
+    assert(vm_audio_take_discontinuity(&stream) == VM_AUDIO_DISCONTINUITY_CONFIG_CHANGE);
+    assert(vm_audio_take_discontinuity(&stream) == 0);
+
+    int16_t pcm[8] = {};
+    uint32_t frames = 0;
+    float rms = 0.0F;
+    assert(vm_audio_read(&stream, pcm, 8, &frames, &rms, 0, nullptr, 0) == VM_AUDIO_READ_TIMEOUT);
+    assert(!stream.pcm_queue->wake->pending.load());
+    assert(stream.configuration->changed.load());
+
+    const float block[8] = {};
+    for (int i = 0; i < 4; ++i) consume_converted(&stream, block, 8);
+    assert(stream.raw_queue->push(block, 8));
+    assert(stream.raw_queue->push(block, 3));
+    stream.worker = std::thread(worker_main, &stream, 8);
+    uint32_t total = 0;
+    for (;;) {
+        const auto state = vm_audio_read(&stream, pcm, 8, &frames, &rms, 1000, nullptr, 0);
+        if (state == VM_AUDIO_READ_END) break;
+        assert(state == VM_AUDIO_READ_DATA);
+        total += frames;
+    }
+    assert(total == 43 && vm_audio_dropped_blocks(&stream) == 0);
+    uint32_t flags = 0;
+    assert(vm_audio_finish_drain(&stream, 0, &flags) == 0 && flags == VM_AUDIO_CLEANUP_ALL);
+    [center postNotificationName:AVAudioEngineConfigurationChangeNotification object:engine];
+    assert(vm_audio_take_discontinuity(&stream) == 0);
+    assert(vm_audio_take_discontinuity(nullptr) == 0);
+}
+
+void verify_warm_resume_fault_codes() {
+    vm_audio_stream stream(16000, 8, 4, false, 1, false, 0, false);
+    auto *engine = [ProbeEngine new];
+    auto *input = [ProbeInputNode new];
+    stream.engine = (AVAudioEngine *)engine;
+    stream.input_node = (AVAudioInputNode *)input;
+    stream.voice_processing = false;
+    stream.paused = true;
+    stream.tap_channels = 1;
+    stream.raw_capacity = stream.native_buffer_frames = 8;
+    stream.raw_queue = std::make_unique<RawQueue>(4, 8);
+    stream.prepared_tap_format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:16000 channels:1];
+    stream.converter_input = [[AVAudioPCMBuffer alloc] initWithPCMFormat:stream.prepared_tap_format frameCapacity:8];
+    input.format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:48000 channels:1];
+    assert(vm_audio_resume(&stream, nullptr, 0) == -1);
+    assert(vm_audio_runtime_fault_code(&stream) == VM_AUDIO_RUNTIME_FAULT_FORMAT_MISMATCH);
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:AVAudioEngineConfigurationChangeNotification object:engine];
+    assert(vm_audio_take_discontinuity(&stream) ==
+        (VM_AUDIO_DISCONTINUITY_CONFIG_CHANGE | VM_AUDIO_DISCONTINUITY_FORMAT_MISMATCH));
+    assert(vm_audio_take_discontinuity(&stream) == 0);
+    input.format = stream.prepared_tap_format;
+    assert(vm_audio_resume(&stream, nullptr, 0) == -1);
+    assert(vm_audio_runtime_fault_code(&stream) == VM_AUDIO_RUNTIME_FAULT_CONFIG_CHANGE);
+    assert(vm_audio_stop(&stream, nullptr, 0) == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -814,5 +893,7 @@ int main() {
         verify_running_converter_drain_transition();
         verify_checked_abort_and_legacy_stop();
         verify_destroy_during_full_drain();
+        verify_configuration_change_drains_and_clears();
+        verify_warm_resume_fault_codes();
     }
 }

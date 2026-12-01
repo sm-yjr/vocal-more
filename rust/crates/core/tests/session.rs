@@ -431,6 +431,146 @@ async fn screen_frame_backpressure_keeps_archiving_until_the_user_finishes() -> 
 }
 
 #[tokio::test]
+async fn closed_external_receiver_seals_exact_pcm_before_aborting_the_runner() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut host = Host::new(RecordingStore::open(temp.path()).await?, None, None);
+    let (closed, wait_closed) = tokio::sync::oneshot::channel();
+    let (runner_lifetime, mut runner_dropped) = tokio::sync::oneshot::channel::<()>();
+    let asr = ExternalAsr {
+        model: "closed-receiver-fixture".into(),
+        audio_limit_bytes: None,
+        run: Box::new(move |input, cancel, _| {
+            Box::pin(async move {
+                let _runner_lifetime = runner_lifetime;
+                drop(input);
+                let _ = closed.send(cancel);
+                std::future::pending::<Result<String>>().await
+            })
+        }),
+    };
+    let started = host.start_external(Source::Stream, asr).await?;
+    let cancel = timeout(Duration::from_secs(1), wait_closed).await??;
+    let expected: Vec<_> = (0..2349i16)
+        .flat_map(|sample| sample.wrapping_mul(197).to_le_bytes())
+        .collect();
+    for block in expected.chunks(BLOCK_BYTES) {
+        host.append(started.generation, Bytes::copy_from_slice(block))?;
+    }
+    timeout(Duration::from_secs(1), cancel.cancelled()).await?;
+    wait_archived_pcm(&host, expected.len() as u64).await?;
+    let mut status = host.subscribe().context("session status")?;
+    host.finish(started.generation)?;
+    let sealed = timeout(
+        PERSISTENCE_TIMEOUT,
+        status.wait_for(|s| s.sealed_pcm_bytes == expected.len() as u64),
+    )
+    .await??
+    .clone();
+    assert_eq!(sealed.phase, Phase::Finishing);
+    assert!(matches!(
+        runner_dropped.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    let path = temp
+        .path()
+        .join(format!("{}.wav", started.recording_id.unwrap()));
+    let actual = hound::WavReader::open(path)?
+        .into_samples::<i16>()
+        .map(|sample| sample.map(i16::to_le_bytes))
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    let fnv1a = |bytes: &[u8]| {
+        bytes.iter().fold(0xcbf29ce484222325u64, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        })
+    };
+    assert_eq!(fnv1a(&actual), fnv1a(&expected));
+    assert_eq!(actual, expected);
+
+    let done = wait_terminal(&host, Duration::from_secs(1)).await?;
+    assert_eq!(done.phase, Phase::Failed);
+    assert!(done.error.unwrap().contains("ASR channel closed"));
+    assert_eq!(done.sealed_pcm_bytes, expected.len() as u64);
+    assert!(
+        timeout(Duration::from_secs(1), runner_dropped)
+            .await?
+            .is_err()
+    );
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn external_finish_with_a_full_queue_seals_before_the_provider_deadline() -> Result<()> {
+    stalled_external_finish(false).await
+}
+
+#[tokio::test]
+async fn external_runner_that_accepts_finish_but_hangs_is_aborted() -> Result<()> {
+    stalled_external_finish(true).await
+}
+
+async fn stalled_external_finish(consume_finish: bool) -> Result<()> {
+    use vocal_more_core::runtime::NetworkInput;
+    let temp = tempfile::tempdir()?;
+    let mut host = Host::new(RecordingStore::open(temp.path()).await?, None, None);
+    let (runner_lifetime, mut runner_dropped) = tokio::sync::oneshot::channel::<()>();
+    let (received_finish, wait_finish) = tokio::sync::oneshot::channel();
+    let asr = ExternalAsr {
+        model: "blocked-finish-fixture".into(),
+        audio_limit_bytes: None,
+        run: Box::new(move |mut input, _, _| {
+            Box::pin(async move {
+                if consume_finish {
+                    while let Some(event) = input.recv().await {
+                        if matches!(event, NetworkInput::Finish) {
+                            let _ = received_finish.send(());
+                            break;
+                        }
+                    }
+                }
+                let _keep_alive = (input, runner_lifetime);
+                std::future::pending::<Result<String>>().await
+            })
+        }),
+    };
+    let generation = host.start_external(Source::Stream, asr).await?.generation;
+    for _ in 0..AUDIO_QUEUE_BLOCKS {
+        host.append(generation, Bytes::from(vec![3; BLOCK_BYTES]))?;
+    }
+    let expected = (AUDIO_QUEUE_BLOCKS * BLOCK_BYTES) as u64;
+    wait_archived_pcm(&host, expected).await?;
+    let mut status = host.subscribe().context("session status")?;
+    host.finish(generation)?;
+    let sealed = timeout(
+        PERSISTENCE_TIMEOUT,
+        status.wait_for(|s| s.sealed_pcm_bytes == expected),
+    )
+    .await??
+    .clone();
+    assert_eq!(sealed.phase, Phase::Finishing);
+    assert!(matches!(
+        runner_dropped.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    if consume_finish {
+        timeout(Duration::from_millis(500), wait_finish).await??;
+    }
+    let done = wait_terminal(&host, Duration::from_secs(2)).await?;
+    assert_eq!(done.phase, Phase::Failed);
+    assert!(done.error.unwrap().contains("ASR finish deadline"));
+    assert!(
+        timeout(Duration::from_secs(1), runner_dropped)
+            .await?
+            .is_err()
+    );
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn provider_minimum_and_audio_limit_use_exact_observed_pcm() -> Result<()> {
     use vocal_more_core::runtime::NetworkInput;
 
