@@ -3,7 +3,10 @@
 use crate::{
     billing,
     catalog::CONTRACT,
-    config::{Config, ConfigRepository, ConfigWriteHook, ConfigWriteProgress, ConfigWriter},
+    config::{
+        Config, ConfigMutation, ConfigRepository, ConfigWriteHook, ConfigWriteProgress,
+        ConfigWriter,
+    },
     context::{self, RecentHistory},
     history::{History, SaveFailure},
     http::Completion,
@@ -19,7 +22,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -212,11 +215,9 @@ struct State {
     cached_devices: Value,
     options: Options,
     config: ConfigRepository,
-    initial_persisted_config: Config,
     config_writer: ConfigWriter,
     config_revision: u64,
-    // A failed write can roll back live settings while a newer snapshot is queued.
-    pending_config: Option<Config>,
+    pending_config: VecDeque<(u64, ConfigMutation)>,
     device_jobs: mpsc::Sender<BlockingJob>,
     device_requested: u64,
     device_applied: u64,
@@ -390,7 +391,6 @@ impl Application {
         if !config.path.exists() {
             crate::persistence::write_yaml(&config.path, &config.config.0)?;
         }
-        let initial_persisted_config = config.config.clone();
         // Match Python startup: environment credentials initialize the live
         // config; later explicit UI edits own that value until the next launch.
         if let Some(key) = options
@@ -410,8 +410,11 @@ impl Application {
         let native = options.native.clone();
         let cached_devices =
             tokio::task::spawn_blocking(move || enumerate_devices(native)).await??;
-        let config_writer =
-            ConfigWriter::with_hook(config.path.clone(), options.config_write_hook.take());
+        let config_writer = ConfigWriter::new(
+            config.path.clone(),
+            config.config.clone(),
+            options.config_write_hook.take(),
+        );
         let mut config_writes = config_writer.subscribe();
         let mut tasks = JoinSet::new();
         let blocking_jobs = TaskTracker::new();
@@ -425,10 +428,9 @@ impl Application {
             preview: Host::new(preview_store, options.native.clone(), None),
             mode: config.config.get("default_mode").as_str().unwrap().into(),
             config,
-            initial_persisted_config,
             config_writer,
             config_revision: 0,
-            pending_config: None,
+            pending_config: VecDeque::new(),
             device_jobs,
             device_requested: 0,
             device_applied: 0,
@@ -1359,12 +1361,13 @@ impl State {
         }
     }
 
-    fn config_edit(&self, method: &str, params: &Value) -> Result<Config> {
-        let mut next = self
-            .pending_config
-            .as_ref()
-            .unwrap_or(&self.config.config)
-            .clone();
+    fn config_edit(
+        base: &Config,
+        method: &str,
+        params: &Value,
+        new_scene_id: Option<Uuid>,
+    ) -> Result<Config> {
+        let mut next = base.clone();
         match method {
             "set_config" => next.apply_update(required(params, "key")?, &params["value"])?,
             "sync_form_state" => {
@@ -1388,6 +1391,7 @@ impl State {
                 match method {
                     "save_dictation_scene" => scenes.save(
                         id,
+                        new_scene_id.expect("scene save needs a stable creation ID"),
                         required(params, "name")?,
                         required(params, "description")?,
                     )?,
@@ -1415,19 +1419,24 @@ impl State {
 
     fn save_config(&mut self, method: &str, params: &Value, reply: Reply) {
         let admitted = (|| {
-            let next = self.config_edit(method, params)?;
+            let edit_method = method.to_owned();
+            let edit_params = params.clone();
+            let new_scene_id = (method == "save_dictation_scene").then(Uuid::new_v4);
+            let mutation: ConfigMutation = Arc::new(move |base| {
+                Self::config_edit(base, &edit_method, &edit_params, new_scene_id)
+            });
+            let next = mutation(&self.config.config)?;
             let yaml =
                 serde_saphyr::to_string(&next.0).context("cannot serialize settings document")?;
+            ensure!(
+                yaml.len() as u64 <= crate::persistence::MAX_DOCUMENT_BYTES,
+                "document exceeds size limit"
+            );
             let revision = self.config_revision + 1;
-            let receipt = self
-                .config_writer
-                .enqueue_snapshot(revision, yaml, next.clone())?;
+            let receipt = self.config_writer.enqueue(revision, mutation.clone())?;
             self.config_revision = revision;
-            if let Some(pending) = &mut self.pending_config {
-                *pending = next;
-            } else {
-                self.config.config = next;
-            }
+            self.pending_config.push_back((revision, mutation));
+            self.config.config = next;
             Ok(receipt)
         })();
         let receipt = match admitted {
@@ -1452,9 +1461,7 @@ impl State {
             "set_mode" => Ok(json!({"ok":true,"mode":params["mode"]})),
             _ => Ok(json!({"ok":true})),
         };
-        if self.pending_config.is_none() {
-            self.config_changed();
-        }
+        self.config_changed();
         self.tasks.spawn(async move {
             let saved = receipt
                 .await
@@ -1465,22 +1472,21 @@ impl State {
     }
 
     fn reconcile_config_write(&mut self, completed: &ConfigWriteProgress) {
-        if completed.result.is_err() {
-            // Keep newer accepted edits available to the writer and subsequent
-            // edits while publishing the last durable snapshot to readers.
-            if completed.revision == self.config_revision {
-                self.pending_config = None;
-            } else if self.pending_config.is_none() {
-                self.pending_config = Some(self.config.config.clone());
+        while self
+            .pending_config
+            .front()
+            .is_some_and(|(revision, _)| *revision <= completed.revision)
+        {
+            self.pending_config.pop_front();
+        }
+        let mut live = completed.last_persisted_config.as_ref().clone();
+        for (_, edit) in &self.pending_config {
+            if let Ok(next) = edit(&live) {
+                live = next;
             }
-            let persisted = completed
-                .last_persisted_config
-                .as_deref()
-                .unwrap_or(&self.initial_persisted_config);
-            self.config.config.clone_from(persisted);
-            self.config_changed();
-        } else if let Some(pending) = self.pending_config.take() {
-            self.config.config = pending;
+        }
+        if self.config.config.0 != live.0 || completed.result.is_err() {
+            self.config.config = live;
             self.config_changed();
         }
     }

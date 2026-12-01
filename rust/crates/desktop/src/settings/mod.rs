@@ -52,6 +52,7 @@ pub(super) enum Control {
     Toggle,
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum ConfigDraft {
     Input(&'static str),
     Prompt(&'static str),
@@ -90,9 +91,10 @@ pub struct Settings {
     shortcut_filter: Entity<InputState>,
     pub(super) controls: HashMap<&'static str, Control>,
     pub(super) prompts: HashMap<&'static str, Entity<TextareaState>>,
-    dirty_fields: HashSet<&'static str>,
-    dirty_prompts: HashSet<&'static str>,
-    dirty_api_key: bool,
+    edit_rev: u64,
+    dirty_fields: HashMap<&'static str, u64>,
+    dirty_prompts: HashMap<&'static str, u64>,
+    dirty_api_key: Option<u64>,
     scene_editor: Option<scenes::Editor>,
     pub(super) prompt_category: &'static str,
     pub(super) term: Entity<InputState>,
@@ -138,7 +140,8 @@ pub struct Settings {
     history_limit: usize,
     pub(super) expanded_meetings: HashSet<String>,
     pending: HashMap<u64, String>,
-    pending_config_drafts: HashMap<u64, Vec<ConfigDraft>>,
+    config_draft_submissions: HashMap<ConfigDraft, u64>,
+    pending_config_drafts: HashMap<u64, (u64, Vec<ConfigDraft>)>,
     rejected_action: Option<String>,
     closed: bool,
 }
@@ -209,9 +212,10 @@ impl Settings {
             commands,
             controls: HashMap::new(),
             prompts: HashMap::new(),
-            dirty_fields: HashSet::new(),
-            dirty_prompts: HashSet::new(),
-            dirty_api_key: false,
+            edit_rev: 0,
+            dirty_fields: HashMap::new(),
+            dirty_prompts: HashMap::new(),
+            dirty_api_key: None,
             scene_editor: None,
             prompt_category: "output_type",
             term: cx.new(|cx| InputState::new(window, cx)),
@@ -253,6 +257,7 @@ impl Settings {
             history_limit: components::PAGE_SIZE,
             expanded_meetings: HashSet::new(),
             pending: HashMap::new(),
+            config_draft_submissions: HashMap::new(),
             pending_config_drafts: HashMap::new(),
             rejected_action: None,
             closed: false,
@@ -284,10 +289,7 @@ impl Settings {
                         &input,
                         window,
                         move |this, input, event: &InputEvent, window, cx| match event {
-                            InputEvent::Change if key == "api_key" => this.dirty_api_key = true,
-                            InputEvent::Change => {
-                                this.dirty_fields.insert(key);
-                            }
+                            InputEvent::Change => this.mark_draft_dirty(ConfigDraft::Input(key)),
                             InputEvent::Blur | InputEvent::PressEnter { .. }
                                 if this.input_is_dirty(key) =>
                             {
@@ -400,10 +402,8 @@ impl Settings {
                 &input,
                 window,
                 move |this, input, event: &InputEvent, window, cx| match event {
-                    InputEvent::Change => {
-                        this.dirty_prompts.insert(category);
-                    }
-                    InputEvent::Blur if this.dirty_prompts.contains(category) => {
+                    InputEvent::Change => this.mark_draft_dirty(ConfigDraft::Prompt(category)),
+                    InputEvent::Blur if this.dirty_prompts.contains_key(category) => {
                         this.set_prompt(
                             category,
                             this.prompt_enabled(category),
@@ -662,16 +662,48 @@ impl Settings {
         }
         options
     }
-    fn input_is_dirty(&self, key: &str) -> bool {
+    fn mark_draft_dirty(&mut self, draft: ConfigDraft) {
+        self.edit_rev += 1;
+        match draft {
+            ConfigDraft::Input("api_key") => self.dirty_api_key = Some(self.edit_rev),
+            ConfigDraft::Input(key) => {
+                self.dirty_fields.insert(key, self.edit_rev);
+            }
+            ConfigDraft::Prompt(category) => {
+                self.dirty_prompts.insert(category, self.edit_rev);
+            }
+        }
+    }
+    fn input_draft_revision(&self, key: &str) -> Option<u64> {
         if key == "api_key" {
             self.dirty_api_key
         } else {
-            self.dirty_fields.contains(key)
+            self.dirty_fields.get(key).copied()
         }
+    }
+    fn input_is_dirty(&self, key: &str) -> bool {
+        self.input_draft_revision(key).is_some()
+    }
+    fn track_config_drafts(&mut self, request: u64, drafts: Vec<ConfigDraft>) {
+        if !drafts.is_empty() {
+            self.edit_rev += 1;
+            for &draft in &drafts {
+                self.config_draft_submissions.insert(draft, self.edit_rev);
+            }
+            self.pending_config_drafts
+                .insert(request, (self.edit_rev, drafts));
+        }
+    }
+    fn config_draft_revision(&self, draft: ConfigDraft) -> Option<u64> {
+        let dirty_revision = match draft {
+            ConfigDraft::Input(key) => self.input_draft_revision(key),
+            ConfigDraft::Prompt(category) => self.dirty_prompts.get(category).copied(),
+        };
+        dirty_revision.max(self.config_draft_submissions.get(&draft).copied())
     }
     fn clear_input_dirty(&mut self, key: &str) {
         if key == "api_key" {
-            self.dirty_api_key = false;
+            self.dirty_api_key = None;
         } else {
             self.dirty_fields.remove(key);
         }
@@ -683,7 +715,7 @@ impl Settings {
             && get(self.config(), "_api_key_set") == true
     }
     fn clear_key_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dirty_api_key = false;
+        self.dirty_api_key = None;
         if let Some(Control::Input(input)) = self.controls.get("api_key") {
             input.update(cx, |input, cx| input.set_value("", window, cx));
         }
@@ -734,10 +766,9 @@ impl Settings {
                 .filter(|&category| previous[category] != value[category])
                 .map(ConfigDraft::Prompt)
                 .collect();
-            self.pending_config_drafts.insert(request, prompts);
+            self.track_config_drafts(request, prompts);
         } else if let Some((&key, Control::Input(_))) = self.controls.get_key_value(key) {
-            self.pending_config_drafts
-                .insert(request, vec![ConfigDraft::Input(key)]);
+            self.track_config_drafts(request, vec![ConfigDraft::Input(key)]);
         }
         put(self.config_mut(), key, value);
         if clear_key {
@@ -848,9 +879,7 @@ impl Settings {
                     .then_some(ConfigDraft::Prompt(category))
             }))
             .collect();
-        if !drafts.is_empty() {
-            self.pending_config_drafts.insert(request, drafts);
-        }
+        self.track_config_drafts(request, drafts);
         merge_config_patch(self.config_mut(), &patch);
         if patch.pointer("/asr/scenes").is_some() {
             self.scenes = parse_scenes(self.config());
@@ -1309,7 +1338,7 @@ impl Settings {
         }
         for &(category, _, _) in schema::PROMPT_CATEGORIES {
             let input = &self.prompts[category];
-            if !self.dirty_prompts.contains(category) {
+            if !self.dirty_prompts.contains_key(category) {
                 let text = self.prompt_text(category);
                 if input.read(cx).value().as_ref() != text {
                     input.update(cx, |input, cx| input.set_value(text, window, cx));
@@ -1772,8 +1801,13 @@ impl Settings {
                     return;
                 }
                 self.error = Some(message.to_owned());
-                if let Some(drafts) = self.pending_config_drafts.remove(&id) {
+                if let Some((edit_rev, drafts)) = self.pending_config_drafts.remove(&id) {
+                    let mut restored = false;
                     for draft in drafts {
+                        if self.config_draft_revision(draft) != Some(edit_rev) {
+                            continue;
+                        }
+                        restored = true;
                         match draft {
                             ConfigDraft::Input("api_key") => {
                                 self.show_key = false;
@@ -1791,7 +1825,9 @@ impl Settings {
                     }
                     // A rollback event may already have updated the snapshot
                     // while these editors were still protected as dirty.
-                    self.sync_controls(window, cx);
+                    if restored {
+                        self.sync_controls(window, cx);
+                    }
                 }
                 if key.as_deref().is_some_and(|key| {
                     key == "sync_form_state"
@@ -2211,7 +2247,7 @@ impl Settings {
         }
         if !self.dirty_prompts.is_empty() {
             let mut overrides = self.config()["llm"]["prompt_overrides"].clone();
-            for &category in &self.dirty_prompts {
+            for &category in self.dirty_prompts.keys() {
                 let draft = self.prompts[category].read(cx).value().to_string();
                 overrides[category] =
                     json!({"enabled":self.prompt_enabled(category),"prompt":draft});
@@ -2409,7 +2445,7 @@ mod tests {
         });
         app.update(|cx| {
             assert!(key.read(cx).value().is_empty());
-            assert!(!settings.read(cx).dirty_api_key);
+            assert!(settings.read(cx).dirty_api_key.is_none());
             settings.update(cx, |settings, cx| settings.flush(cx))
         })?;
         app.update(|cx| {
@@ -2436,7 +2472,7 @@ mod tests {
             "llm":{"prompt_overrides":{"output_type":{"enabled":true,"prompt":"Saved prompt"}}}
         },"api_key_set":false});
         let (window, settings) = app.update(|cx| super::open(snapshot.clone(), sink, cx))?;
-        let (key, proxy, prompt, other_prompt) = app.update(|cx| {
+        let (key, proxy, exclusions, prompt, other_prompt) = app.update(|cx| {
             let settings = settings.read(cx);
             let input = |key| {
                 let Control::Input(input) = &settings.controls[key] else {
@@ -2447,13 +2483,26 @@ mod tests {
             (
                 input("api_key"),
                 input("network.proxy_url"),
+                input("dictionary_learning.excluded_bundle_ids"),
                 settings.prompts["output_type"].clone(),
                 settings.prompts["level"].clone(),
             )
         });
         app.update_window(window, |_, window, cx| {
+            proxy.update(cx, |input, cx| {
+                input.set_value("http://localhost:8000", window, cx);
+                cx.emit(InputEvent::Change);
+            });
+        })?;
+        app.update_window(window, |_, window, cx| {
             settings.update(cx, |settings, cx| {
                 settings.set_config("api_key", json!("submitted-key"), window, cx);
+                settings.set_config(
+                    "dictionary_learning.excluded_bundle_ids",
+                    json!(["com.example.submitted"]),
+                    window,
+                    cx,
+                );
                 settings.apply_form_patch(
                     json!({"api_key":"","network":{"proxy_url":"http://localhost:8000"}}),
                     window,
@@ -2461,7 +2510,7 @@ mod tests {
                 );
                 settings.set_prompt("output_type", true, "Submitted prompt".into(), window, cx);
             });
-            for (input, draft) in [(&key, "key draft"), (&proxy, "proxy draft")] {
+            for (input, draft) in [(&key, "key draft"), (&exclusions, "com.example.draft")] {
                 input.update(cx, |input, cx| {
                     input.set_value(draft, window, cx);
                     cx.emit(InputEvent::Change);
@@ -2477,8 +2526,13 @@ mod tests {
         app.update_window(window, |_, window, cx| {
             settings.update(cx, |settings, cx| {
                 settings.on_event("config_changed", &snapshot, window, cx);
-                assert_eq!(proxy.read(cx).value().as_ref(), "proxy draft");
-                for failed in ["sync_form_state", "llm.prompt_overrides", "api_key"] {
+                assert_eq!(proxy.read(cx).value().as_ref(), "http://localhost:8000");
+                for failed in [
+                    "sync_form_state",
+                    "dictionary_learning.excluded_bundle_ids",
+                    "llm.prompt_overrides",
+                    "api_key",
+                ] {
                     let request_id = settings
                         .pending
                         .iter()
@@ -2491,14 +2545,13 @@ mod tests {
                         cx,
                     );
                     assert_eq!(other_prompt.read(cx).value().as_ref(), "other draft");
-                    if failed != "api_key" {
-                        assert_eq!(key.read(cx).value().as_ref(), "key draft");
-                    }
+                    assert_eq!(key.read(cx).value().as_ref(), "key draft");
+                    assert!(key.read(cx).presentation().is_masked());
+                    assert_eq!(exclusions.read(cx).value().as_ref(), "com.example.draft");
+                    assert_eq!(prompt.read(cx).value().as_ref(), "prompt draft");
                 }
-                assert!(key.read(cx).value().is_empty());
                 assert!(proxy.read(cx).value().is_empty());
-                assert_eq!(prompt.read(cx).value().as_ref(), "Saved prompt");
-                assert!(settings.dirty_prompts.contains("level"));
+                assert!(settings.dirty_prompts.contains_key("level"));
             });
         })?;
         app.update_window(window, |_, window, _| window.remove_window())?;
@@ -2521,8 +2574,7 @@ mod tests {
                 cx,
             )
         })?;
-        let start = |app: &mut HeadlessAppContext, generation| -> anyhow::Result<()> {
-            app.update(|cx| settings.update(cx, |settings, cx| settings.start_mic(cx)));
+        let acknowledge_start = |app: &mut HeadlessAppContext, generation| -> anyhow::Result<()> {
             let request = std::iter::from_fn(|| ui.events.try_recv().ok())
                 .find_map(|event| match event {
                     UiEvent::Request(request) if request.params["action"] == "startMicTest" => {
@@ -2546,7 +2598,8 @@ mod tests {
             app.run_until_parked();
             Ok(())
         };
-        start(&mut app, 1)?;
+        app.update(|cx| settings.update(cx, |settings, cx| settings.start_mic(cx)));
+        acknowledge_start(&mut app, 1)?;
         app.advance_clock(Duration::from_millis(1000));
         app.update(|cx| settings.update(cx, |settings, _| settings.stop_mic()));
         app.update_window(window, |_, window, cx| {
@@ -2554,7 +2607,8 @@ mod tests {
                 settings.on_event("mic_test_complete", &json!({"generation":1}), window, cx);
             });
         })?;
-        start(&mut app, 2)?;
+        app.update(|cx| settings.update(cx, |settings, cx| settings.start_mic(cx)));
+        acknowledge_start(&mut app, 2)?;
         app.advance_clock(Duration::from_millis(4500));
         app.run_until_parked();
         let stale_stop = std::iter::from_fn(|| ui.events.try_recv().ok()).any(|event| {
@@ -2575,6 +2629,44 @@ mod tests {
         assert!(std::iter::from_fn(|| ui.events.try_recv().ok()).any(|event| {
             matches!(event, UiEvent::Request(request) if request.params["action"] == "stopMicTest")
         }));
+        app.update(|cx| settings.update(cx, |settings, cx| settings.start_calibration(cx)));
+        acknowledge_start(&mut app, 3)?;
+        app.update_window(window, |_, window, cx| {
+            settings.update(cx, |settings, cx| {
+                settings.on_event(
+                    "mic_test_level",
+                    &json!({"generation":3,"rms":0.01}),
+                    window,
+                    cx,
+                );
+                settings.on_event("mic_test_complete", &json!({"generation":3}), window, cx);
+            });
+        })?;
+        acknowledge_start(&mut app, 4)?;
+        app.update_window(window, |_, window, cx| {
+            settings.update(cx, |settings, cx| {
+                settings.on_event(
+                    "mic_test_level",
+                    &json!({"generation":4,"rms":0.02}),
+                    window,
+                    cx,
+                );
+                settings.on_event(
+                    "mic_test_level",
+                    &json!({"generation":3,"rms":0.8}),
+                    window,
+                    cx,
+                );
+                settings.on_event("mic_test_complete", &json!({"generation":3}), window, cx);
+                assert_eq!(
+                    settings.calibration.phase,
+                    Some(calibration::Phase::Whisper)
+                );
+                assert_eq!(settings.calibration.quiet, [0.01]);
+                assert_eq!(settings.calibration.whisper, [0.02]);
+                assert!(settings.mic == MicState::Recording);
+            });
+        })?;
         app.update_window(window, |_, window, _| window.remove_window())?;
         Ok(())
     }

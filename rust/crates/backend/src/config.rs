@@ -583,80 +583,94 @@ impl ConfigRepository {
 
 pub(crate) type ConfigWriteResult = std::result::Result<(), std::sync::Arc<str>>;
 pub(crate) type ConfigWriteHook = std::sync::Arc<dyn Fn(u64) + Send + Sync>;
+pub(crate) type ConfigMutation = Arc<dyn Fn(&Config) -> Result<Config> + Send + Sync>;
 
 #[derive(Clone)]
 pub(crate) struct ConfigWriteProgress {
     pub revision: u64,
     pub result: ConfigWriteResult,
-    pub last_persisted_config: Option<std::sync::Arc<Config>>,
+    pub last_persisted_config: Arc<Config>,
 }
 
 struct PendingConfig {
     revision: u64,
-    yaml: String,
-    snapshot: Option<std::sync::Arc<Config>>,
-    replies: Vec<tokio::sync::oneshot::Sender<ConfigWriteResult>>,
+    mutation: ConfigMutation,
+    reply: tokio::sync::oneshot::Sender<ConfigWriteResult>,
 }
 
-/// Only this worker can publish an application settings snapshot. A newer
-/// pending snapshot includes every edit in the snapshots it supersedes.
-pub struct ConfigWriter {
+/// Serializes batches of configuration mutations against the last successful
+/// write. A failed batch never contributes to the next batch's document.
+pub(crate) struct ConfigWriter {
     revision: u64,
-    pending: std::sync::Arc<std::sync::Mutex<Option<PendingConfig>>>,
+    pending: Arc<Mutex<Vec<PendingConfig>>>,
     wake: tokio::sync::mpsc::Sender<()>,
     completed: tokio::sync::watch::Receiver<ConfigWriteProgress>,
 }
 
 impl ConfigWriter {
-    pub fn new(path: PathBuf) -> Self {
-        Self::with_hook(path, None)
-    }
-
-    pub(crate) fn with_hook(path: PathBuf, before_write: Option<ConfigWriteHook>) -> Self {
-        use std::sync::{Arc, Mutex};
+    pub(crate) fn new(
+        path: PathBuf,
+        initial: Config,
+        before_write: Option<ConfigWriteHook>,
+    ) -> Self {
         use tokio::sync::{mpsc, watch};
 
-        let pending = Arc::new(Mutex::new(None::<PendingConfig>));
+        let pending = Arc::new(Mutex::new(Vec::<PendingConfig>::new()));
         let work = pending.clone();
         let (wake, mut ready) = mpsc::channel(1);
+        // The initial effective config includes the launch credential overlay.
+        let mut last_persisted_config = Arc::new(initial);
         let (completed_tx, completed) = watch::channel(ConfigWriteProgress {
             revision: 0,
             result: Ok(()),
-            last_persisted_config: None,
+            last_persisted_config: last_persisted_config.clone(),
         });
         tokio::spawn(async move {
             while ready.recv().await.is_some() {
-                let Some(batch) = work.lock().unwrap().take() else {
+                let batch = std::mem::take(&mut *work.lock().unwrap());
+                let Some(revision) = batch.last().map(|edit| edit.revision) else {
                     continue;
                 };
-                let PendingConfig {
-                    revision,
-                    yaml,
-                    snapshot,
-                    replies,
-                } = batch;
-                let path = path.clone();
-                let before_write = before_write.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    if let Some(hook) = before_write {
-                        hook(revision);
+                let mut next = last_persisted_config.as_ref().clone();
+                let mut replies = Vec::with_capacity(batch.len());
+                for edit in batch {
+                    let applied = (edit.mutation)(&next)
+                        .map(|config| next = config)
+                        .map_err(|error| Arc::from(error.to_string()));
+                    replies.push((edit.reply, applied));
+                }
+                if replies.iter().any(|(_, applied)| applied.is_ok()) {
+                    let path = path.clone();
+                    let before_write = before_write.clone();
+                    let candidate = Arc::new(next);
+                    let snapshot = candidate.clone();
+                    let written = tokio::task::spawn_blocking(move || {
+                        if let Some(hook) = before_write {
+                            hook(revision);
+                        }
+                        persistence::write_yaml(&path, &snapshot.0)
+                    })
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|result| result)
+                    .map_err(|error| Arc::from(format!("cannot save configuration: {error}")));
+                    if written.is_ok() {
+                        last_persisted_config = candidate;
                     }
-                    persistence::atomic_write(&path, yaml.as_bytes())
-                })
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|result| result)
-                .map_err(|error| Arc::from(format!("cannot save configuration: {error}")));
+                    for (_, result) in &mut replies {
+                        if result.is_ok() {
+                            *result = written.clone();
+                        }
+                    }
+                }
                 // Publish the durable state before any caller can observe its receipt.
-                completed_tx.send_modify(|completed| {
-                    completed.revision = revision;
-                    completed.result = result.clone();
-                    if result.is_ok() {
-                        completed.last_persisted_config = snapshot;
-                    }
+                completed_tx.send_replace(ConfigWriteProgress {
+                    revision,
+                    result: replies.last().unwrap().1.clone(),
+                    last_persisted_config: last_persisted_config.clone(),
                 });
-                for reply in replies {
-                    let _ = reply.send(result.clone());
+                for (reply, result) in replies {
+                    let _ = reply.send(result);
                 }
             }
         });
@@ -668,32 +682,10 @@ impl ConfigWriter {
         }
     }
 
-    pub fn enqueue(
+    pub(crate) fn enqueue(
         &mut self,
         revision: u64,
-        serialized_yaml: String,
-    ) -> Result<tokio::sync::oneshot::Receiver<ConfigWriteResult>> {
-        self.enqueue_inner(revision, serialized_yaml, None)
-    }
-
-    pub(crate) fn enqueue_snapshot(
-        &mut self,
-        revision: u64,
-        serialized_yaml: String,
-        snapshot: Config,
-    ) -> Result<tokio::sync::oneshot::Receiver<ConfigWriteResult>> {
-        self.enqueue_inner(
-            revision,
-            serialized_yaml,
-            Some(std::sync::Arc::new(snapshot)),
-        )
-    }
-
-    fn enqueue_inner(
-        &mut self,
-        revision: u64,
-        serialized_yaml: String,
-        snapshot: Option<std::sync::Arc<Config>>,
+        mutation: ConfigMutation,
     ) -> Result<tokio::sync::oneshot::Receiver<ConfigWriteResult>> {
         use tokio::sync::mpsc::error::TrySendError;
 
@@ -701,34 +693,18 @@ impl ConfigWriter {
             revision > self.revision,
             "configuration revision must increase"
         );
-        ensure!(
-            serialized_yaml.len() as u64 <= persistence::MAX_DOCUMENT_BYTES,
-            "document exceeds size limit"
-        );
         let mut pending = self.pending.lock().unwrap();
-        if let Some(batch) = pending.as_mut() {
-            batch.replies.retain(|reply| !reply.is_closed());
-            ensure!(
-                batch.replies.len() < 128,
-                "configuration writer queue is full"
-            );
-        }
+        ensure!(pending.len() < 128, "configuration writer queue is full");
         // Hold the slot lock until the batch has been published. A full wake
         // queue already has the notification needed for the same slot.
         if let Err(TrySendError::Closed(())) = self.wake.try_send(()) {
             bail!("configuration writer stopped");
         }
         let (reply, receipt) = tokio::sync::oneshot::channel();
-        let mut replies = pending
-            .take()
-            .map(|batch| batch.replies)
-            .unwrap_or_default();
-        replies.push(reply);
-        *pending = Some(PendingConfig {
+        pending.push(PendingConfig {
             revision,
-            yaml: serialized_yaml,
-            snapshot,
-            replies,
+            mutation,
+            reply,
         });
         self.revision = revision;
         Ok(receipt)
@@ -738,7 +714,7 @@ impl ConfigWriter {
         self.completed.clone()
     }
 
-    pub async fn flush(&self) -> Result<()> {
+    pub(crate) async fn flush(&self) -> Result<()> {
         let mut completed = self.completed.clone();
         let result = completed
             .wait_for(|completed| completed.revision >= self.revision)

@@ -39,7 +39,13 @@ impl Scenes {
         Ok(())
     }
 
-    pub(crate) fn save(&mut self, id: Option<Uuid>, name: &str, description: &str) -> Result<()> {
+    pub(crate) fn save(
+        &mut self,
+        id: Option<Uuid>,
+        new_id: Uuid,
+        name: &str,
+        description: &str,
+    ) -> Result<()> {
         let name = name.trim();
         let description = description.trim();
         validate_fields(name, description)?;
@@ -53,7 +59,7 @@ impl Scenes {
             scene.description = description.into();
         } else {
             self.entries.push(Scene {
-                id: Uuid::new_v4(),
+                id: new_id,
                 name: name.into(),
                 description: description.into(),
             });

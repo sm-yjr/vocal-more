@@ -1146,11 +1146,53 @@ async fn failed_config_write_rolls_back_while_a_newer_revision_is_pending() -> R
     release.send(())?;
     timeout(Duration::from_secs(3), later).await???;
     let saved = app.call("snapshot", json!({})).await?;
-    // The newer full snapshot includes the edits queued before the failure.
-    assert_eq!(saved["api_key_set"], true);
+    assert_eq!(saved["api_key_set"], false);
     assert_eq!(saved["config"]["api_key"], "");
     assert_eq!(saved["config"]["ui"]["language"], "zh");
+    let persisted = vocal_more_backend::config::ConfigRepository::open(&path)?.config;
+    assert_eq!(persisted.get("api_key"), "");
+    assert_eq!(persisted.get("ui.language"), "zh");
     app.close().await
+}
+
+#[tokio::test]
+async fn first_failed_config_write_preserves_startup_environment_key() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut options = Options::new(temp.path().into());
+    options.environment_key = Some("synthetic-startup-key".into());
+    let app = Application::open(options).await?;
+    let path = temp.path().join("config.yaml");
+    let initial = app.call("snapshot", json!({})).await?;
+    assert_eq!(initial["api_key_set"], true);
+    assert_eq!(
+        vocal_more_backend::config::ConfigRepository::open(&path)?
+            .config
+            .get("api_key"),
+        ""
+    );
+
+    std::fs::remove_file(&path)?;
+    std::fs::create_dir(&path)?;
+    let error = app
+        .call("set_config", json!({"key":"ui.language","value":"zh"}))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("cannot save configuration"));
+    let reverted = app.call("snapshot", json!({})).await?;
+    assert_eq!(reverted["api_key_set"], true);
+    assert_eq!(reverted["config"]["api_key"], "");
+    assert_eq!(
+        reverted["config"]["ui"]["language"],
+        initial["config"]["ui"]["language"]
+    );
+    let mut events = app.subscribe();
+    app.call("reveal_api_key", json!({})).await?;
+    assert_eq!(
+        event(&mut events, "api_key_revealed").await?["value"],
+        "synthetic-startup-key"
+    );
+    assert!(app.close().await.is_err());
+    Ok(())
 }
 
 async fn prepare_observation(
