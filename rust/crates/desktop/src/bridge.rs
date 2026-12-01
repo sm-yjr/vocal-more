@@ -240,11 +240,21 @@ pub struct UiReceivers {
     pub controls: async_channel::Receiver<ControlEvent>,
 }
 
-#[doc(hidden)]
-pub enum UiInput {
-    Control(Request),
-    Bulk(UiEvent),
+mod ui_input {
+    use super::{Request, UiEvent};
+
+    #[doc(hidden)]
+    pub enum UiInput {
+        Control(Request),
+        Bulk(UiEvent),
+    }
 }
+
+#[cfg(feature = "perf-test")]
+#[doc(hidden)]
+pub use ui_input::UiInput;
+#[cfg(not(feature = "perf-test"))]
+pub(crate) use ui_input::UiInput;
 
 impl UiReceivers {
     pub(crate) async fn next(&self) -> Result<UiInput, async_channel::RecvError> {

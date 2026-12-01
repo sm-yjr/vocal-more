@@ -6,9 +6,11 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
+    future::{Future as _, poll_fn},
     path::{Path, PathBuf},
+    pin::pin,
     process::Command,
-    sync::mpsc,
+    sync::{Arc, Mutex, RwLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -16,7 +18,8 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     runtime::Runtime,
-    sync::oneshot,
+    sync::{Notify, oneshot},
+    task::JoinHandle,
 };
 use vocal_more_backend::{application::Options, provider::Endpoints};
 use vocal_more_core::audio::NativeAudio;
@@ -44,217 +47,336 @@ struct Event {
     queued_at: Instant,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlAction {
+    Press,
+    Release,
+    Cancel,
+}
+
 struct ControlTicket {
     id: u64,
     admitted: Instant,
     epoch: u64,
+    action: ControlAction,
     driver_timing: oneshot::Receiver<(Instant, Instant)>,
 }
 
+#[derive(Clone, Copy)]
 struct ControlSample {
+    action: ControlAction,
     admitted: Instant,
-    wait: Duration,
+    ui_wait: Duration,
+    driver_wait: Duration,
+    total_wait: Duration,
     replied: Instant,
+}
+
+enum Relay {
+    Event(Event),
+    BulkRequest(Request),
+    CaptureEnd(Request),
+    Forwarded(ControlTicket),
+    Failed(anyhow::Error),
+}
+
+fn dispatch_control(
+    mut request: Request,
+    driver: &BackendDriver,
+    relay: &async_channel::Sender<Relay>,
+) -> Result<()> {
+    let action = match request.method.as_str() {
+        "hotkey_pressed" => {
+            request.params["source"] = json!({"kind":"stream"});
+            ControlAction::Press
+        }
+        "hotkey_released" => ControlAction::Release,
+        "cancel" => ControlAction::Cancel,
+        "end_hotkey_capture" => return Ok(relay.try_send(Relay::CaptureEnd(request))?),
+        method => bail!("unexpected control method {method}"),
+    };
+    let ticket = ControlTicket {
+        id: request.id,
+        admitted: request.admitted_at,
+        epoch: request.epoch,
+        action,
+        driver_timing: request.observe_driver_dequeue(),
+    };
+    driver.send_control(request);
+    relay.try_send(Relay::Forwarded(ticket))?;
+    Ok(())
+}
+
+async fn drain_ui(
+    ui: UiReceivers,
+    driver: Arc<BackendDriver>,
+    sink: CommandSink,
+    turn: Arc<Mutex<()>>,
+    progress: Arc<Notify>,
+    relay: &async_channel::Sender<Relay>,
+) -> Result<()> {
+    loop {
+        for _ in 0..128 {
+            for (_, request) in sink.take_control_fallback() {
+                dispatch_control(request, &driver, relay)?;
+            }
+            let mut next = pin!(ui.next_for_test());
+            let input = poll_fn(|cx| {
+                // Serialize a dequeue with the producer's short fill/admit
+                // turn, without holding the lock while waiting for work.
+                let _turn = turn.lock().unwrap();
+                next.as_mut().poll(cx)
+            })
+            .await;
+            match input {
+                Ok(UiInput::Control(request)) => dispatch_control(request, &driver, relay)?,
+                Ok(UiInput::Bulk(UiEvent::Request(request))) => {
+                    relay.try_send(Relay::BulkRequest(request))?;
+                    progress.notify_one();
+                }
+                Ok(UiInput::Bulk(UiEvent::Backend {
+                    method,
+                    params,
+                    queued_at,
+                })) => {
+                    progress.notify_one();
+                    match method.as_str() {
+                        // Empty fixture streams still exercise real finish and idle.
+                        "error" if params["message"] == "No audio captured" => continue,
+                        "error" | "rpc_error" | "backend_disconnected" | "resync" => {
+                            bail!("{method}: {params}");
+                        }
+                        "initialized" | "gesture_changed" | "paste_requested" => {}
+                        "rpc_response" if params["method"] != BULK_METHOD => {}
+                        "state_changed"
+                            if matches!(params["state"].as_str(), Some("idle" | "processing")) => {}
+                        _ => continue,
+                    }
+                    relay.try_send(Relay::Event(Event {
+                        method,
+                        params,
+                        queued_at,
+                    }))?;
+                }
+                Err(_) => return Ok(()),
+            }
+            if let Some(error) = sink.take_overflow() {
+                bail!("unexpected admission rejection: {error}");
+            }
+        }
+        tokio::task::yield_now().await;
+    }
 }
 
 struct Gate {
     runtime: Runtime,
-    driver: BackendDriver,
+    driver: Arc<BackendDriver>,
     sink: CommandSink,
-    ui: UiReceivers,
+    ui_events: async_channel::Receiver<UiEvent>,
+    ui_turn: Arc<Mutex<()>>,
+    ui_progress: Arc<Notify>,
+    ui_task: JoinHandle<()>,
+    relay: async_channel::Receiver<Relay>,
     bulk: VecDeque<Request>,
-    inbox: VecDeque<Event>,
+    inbox: VecDeque<Relay>,
 }
 
 impl Gate {
     fn start(options: Options, runtime: Runtime) -> Result<Self> {
         let (driver, sink, ui) = BackendDriver::start(options)?;
+        let driver = Arc::new(driver);
+        let ui_events = ui.events.clone();
+        let ui_turn = Arc::new(Mutex::new(()));
+        let ui_progress = Arc::new(Notify::new());
+        let (send, relay) = async_channel::unbounded();
+        let ui_task = runtime.spawn({
+            let (driver, sink) = (driver.clone(), sink.clone());
+            let (turn, progress) = (ui_turn.clone(), ui_progress.clone());
+            async move {
+                if let Err(error) = drain_ui(ui, driver, sink, turn, progress, &send).await {
+                    let _ = send.try_send(Relay::Failed(error));
+                }
+            }
+        });
         let mut gate = Self {
+            runtime,
             driver,
             sink,
-            ui,
+            ui_events,
+            ui_turn,
+            ui_progress,
+            ui_task,
+            relay,
             bulk: VecDeque::new(),
             inbox: VecDeque::new(),
-            runtime,
         };
         gate.wait("initialization", |event| event.method == "initialized")?;
         Ok(gate)
     }
 
-    fn receive(&self, deadline: Instant) -> Result<UiEvent> {
-        if let Ok(event) = self.ui.events.try_recv() {
-            return Ok(event);
+    fn wait_relay(
+        &mut self,
+        label: &str,
+        timeout: Duration,
+        matches: impl Fn(&Relay) -> bool,
+    ) -> Result<Relay> {
+        if let Some(index) = self.inbox.iter().position(&matches) {
+            return Ok(self.inbox.remove(index).expect("indexed message"));
         }
-        self.runtime.block_on(async {
-            Ok(tokio::time::timeout_at(deadline.into(), self.ui.events.recv()).await??)
-        })
-    }
-
-    fn retain(&mut self, event: UiEvent) -> Result<()> {
-        let UiEvent::Backend {
-            method,
-            params,
-            queued_at,
-        } = event
-        else {
-            bail!("unexpected bulk UI request");
-        };
-        match method.as_str() {
-            // The stream carries no PCM. A hold still has to reach processing
-            // and idle through the real finish path, without a provider call.
-            "error" if params["message"] == "No audio captured" => return Ok(()),
-            "error" | "rpc_error" | "backend_disconnected" | "resync" => {
-                bail!("{method}: {params}")
+        let deadline = Instant::now() + timeout;
+        loop {
+            let message = self
+                .runtime
+                .block_on(async {
+                    Ok::<_, anyhow::Error>(
+                        tokio::time::timeout_at(deadline.into(), self.relay.recv()).await??,
+                    )
+                })
+                .with_context(|| format!("waiting for {label}"))?;
+            if let Relay::Failed(error) = message {
+                return Err(error);
             }
-            "initialized" | "gesture_changed" | "paste_requested" => {}
-            "rpc_response" if params["method"] != BULK_METHOD => {}
-            "state_changed" if matches!(params["state"].as_str(), Some("idle" | "processing")) => {}
-            _ => return Ok(()),
+            if matches(&message) {
+                return Ok(message);
+            }
+            self.inbox.push_back(message);
         }
-        self.inbox.push_back(Event {
-            method,
-            params,
-            queued_at,
-        });
-        Ok(())
     }
 
     fn wait(&mut self, label: &str, matches: impl Fn(&Event) -> bool) -> Result<Event> {
-        let deadline = Instant::now() + DEADLINE;
-        loop {
-            if let Some(index) = self.inbox.iter().position(&matches) {
-                return Ok(self.inbox.remove(index).expect("indexed event"));
-            }
-            ensure!(Instant::now() < deadline, "timed out waiting for {label}");
-            let event = self
-                .receive(deadline)
-                .with_context(|| format!("waiting for {label}"))?;
-            self.retain(event)?;
-        }
+        self.wait_for(label, DEADLINE, matches)
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Result<Request> {
-        let id = self.sink.request_checked(method, params)?;
-        let deadline = Instant::now() + DEADLINE;
-        loop {
-            let event = self.receive(deadline)?;
-            if let UiEvent::Request(request) = event {
-                ensure!(request.id == id, "unexpected bulk UI request ID");
-                return Ok(request);
-            }
-            self.retain(event)?;
-        }
+    fn wait_for(
+        &mut self,
+        label: &str,
+        timeout: Duration,
+        matches: impl Fn(&Event) -> bool,
+    ) -> Result<Event> {
+        let Relay::Event(event) = self.wait_relay(
+            label,
+            timeout,
+            |message| matches!(message, Relay::Event(event) if matches(event)),
+        )?
+        else {
+            unreachable!("matched an event");
+        };
+        Ok(event)
+    }
+
+    fn wait_for_ui_progress(&self, label: &str, ready: impl Fn() -> bool) -> Result<()> {
+        self.runtime
+            .block_on(async {
+                tokio::time::timeout(DEADLINE, async {
+                    while !ready() {
+                        self.ui_progress.notified().await;
+                    }
+                })
+                .await
+            })
+            .with_context(|| format!("waiting for {label}"))
+    }
+
+    fn bulk_request(&mut self, id: u64) -> Result<Request> {
+        let Relay::BulkRequest(request) =
+            self.wait_relay("bulk UI request", DEADLINE, |message| {
+                matches!(message, Relay::BulkRequest(_))
+            })?
+        else {
+            unreachable!("matched a bulk request");
+        };
+        ensure!(request.id == id, "bulk UI admission changed FIFO");
+        Ok(request)
     }
 
     fn response(&mut self, id: u64) -> Result<Event> {
-        self.wait(&format!("request {id}"), |event| {
+        self.response_for(id, DEADLINE)
+    }
+
+    fn response_for(&mut self, id: u64, timeout: Duration) -> Result<Event> {
+        self.wait_for(&format!("request {id}"), timeout, |event| {
             event.method == "rpc_response" && event.params["request_id"] == id
         })
     }
 
     fn send_bulk(&mut self, method: &str, params: Value) -> Result<u64> {
-        let request = self.request(method, params)?;
-        let id = request.id;
-        let deadline = Instant::now() + DEADLINE;
-        while self.driver.bulk_queue_is_full() {
-            let event = self.receive(deadline)?;
-            self.retain(event)?;
-        }
+        self.wait_for_ui_progress("room for bulk UI request", || {
+            self.ui_events.len() <= UI_QUEUE_CAPACITY / 2
+        })?;
+        let id = self.sink.request_checked(method, params)?;
+        let request = self.bulk_request(id)?;
+        self.wait_for_ui_progress("room for backend bulk request", || {
+            !self.driver.bulk_queue_is_full()
+        })?;
         self.driver.send(request);
         Ok(id)
     }
 
-    fn saturate(&mut self) -> Result<()> {
+    fn submit_under_load<T>(
+        &mut self,
+        submit: impl FnOnce(&CommandSink) -> Result<T>,
+    ) -> Result<T> {
         if self.bulk.len() <= COMMAND_QUEUE_CAPACITY {
-            while let Ok(event) = self.ui.events.try_recv() {
-                self.retain(event)?;
-            }
+            self.wait_for_ui_progress("room for bulk refill", || {
+                self.ui_events.len() <= UI_QUEUE_CAPACITY / 2
+            })?;
             let batch = 4 * COMMAND_QUEUE_CAPACITY;
             let ids = (0..batch)
                 .map(|_| self.sink.request_checked(BULK_METHOD, json!({})))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            let deadline = Instant::now() + DEADLINE;
             for id in ids {
-                loop {
-                    match self.receive(deadline)? {
-                        UiEvent::Request(request) => {
-                            ensure!(request.id == id, "batch admission changed FIFO");
-                            self.bulk.push_back(request);
-                            break;
-                        }
-                        event => self.retain(event)?,
-                    }
-                }
+                let request = self.bulk_request(id)?;
+                self.bulk.push_back(request);
             }
         }
-        // A full UI queue backpressures bulk replies. The bulk queue is
-        // therefore filled with genuine pending RPCs, with no dropped filler.
+        // Start timing only after filling the bulk queues. Share a short
+        // admission turn with the UI worker so it cannot drain the witnessed
+        // capacity before the producer submits the control batch.
+        let _turn = self.ui_turn.lock().unwrap();
         while self.sink.emit("gate_filler", Value::Null) {}
-        // Observe both capacities without rereading a queue whose consumer
-        // may already be selecting the next bulk request.
-        ensure!(self.ui.events.len() == UI_QUEUE_CAPACITY);
+        ensure!(self.ui_events.len() == UI_QUEUE_CAPACITY);
         while !self.driver.bulk_queue_is_full() {
             self.driver
                 .send(self.bulk.pop_front().context("bulk reserve exhausted")?);
         }
-        Ok(())
+        submit(&self.sink)
     }
 
-    fn next_control(&self, id: u64) -> Result<Request> {
-        let request = if let Some((_, request)) = self.sink.take_control_fallback().next() {
-            request
-        } else {
-            let input = self.runtime.block_on(async {
-                tokio::time::timeout(DEADLINE, self.ui.next_for_test()).await
-            })??;
-            let UiInput::Control(request) = input else {
-                bail!("bulk UI input overtook control {id}");
-            };
-            request
+    fn end_capture(&mut self, replay: &mut HotkeyReplay, lease_id: u64) -> Result<()> {
+        let id = self.submit_under_load(|sink| {
+            Ok(sink.send_control(ControlIntent::EndHotkeyCapture { lease_id }))
+        })?;
+        let Relay::CaptureEnd(request) = self.wait_relay("capture end", DEADLINE, |message| {
+            matches!(message, Relay::CaptureEnd(_))
+        })?
+        else {
+            unreachable!("matched a capture end");
         };
-        ensure!(request.id == id, "control FIFO changed");
-        ensure!(
-            self.sink.take_overflow().is_none(),
-            "unexpected queue rejection"
-        );
-        Ok(request)
-    }
-
-    fn end_capture(&self, replay: &mut HotkeyReplay, lease_id: u64) -> Result<()> {
-        let id = self
-            .sink
-            .send_control(ControlIntent::EndHotkeyCapture { lease_id });
-        let request = self.next_control(id)?;
-        ensure!(request.method == "end_hotkey_capture" && request.params["lease_id"] == lease_id);
+        ensure!(request.id == id && request.params["lease_id"] == lease_id);
         replay.end_capture_request(&request);
         Ok(())
     }
 
-    fn forward_control(&self, id: u64) -> Result<ControlTicket> {
-        let mut request = self.next_control(id)?;
-        if request.method == "hotkey_pressed" {
-            request.params["source"] = json!({"kind":"stream"});
-        }
-        let ticket = ControlTicket {
-            id,
-            admitted: request.admitted_at,
-            epoch: request.epoch,
-            driver_timing: request.observe_driver_dequeue(),
+    fn control_response(&mut self, id: u64) -> Result<(Value, ControlSample)> {
+        let Relay::Forwarded(mut ticket) =
+            self.wait_relay("UI control forwarding", DEADLINE, |message| {
+                matches!(message, Relay::Forwarded(_))
+            })?
+        else {
+            unreachable!("matched a forwarded control");
         };
-        self.driver.send_control(request);
-        ensure!(
-            self.sink.take_overflow().is_none(),
-            "backend control queue rejection"
-        );
-        Ok(ticket)
-    }
-
-    fn control_response(&mut self, mut ticket: ControlTicket) -> Result<(Value, ControlSample)> {
-        let event = self.response(ticket.id)?;
+        ensure!(ticket.id == id, "control FIFO changed");
+        let event = self.response(id)?;
         ensure!(
             event.params["_ui_epoch"] == ticket.epoch,
             "reply lost control epoch"
         );
+        if ticket.action == ControlAction::Press {
+            ensure!(
+                event.params["result"]["_ui_epoch"] == ticket.epoch,
+                "accepted generation lost its admission epoch"
+            );
+        }
         let (forwarded, dequeued) = ticket.driver_timing.try_recv()?;
         ensure!(
             ticket.admitted <= forwarded && forwarded <= dequeued && dequeued <= event.queued_at
@@ -262,8 +384,11 @@ impl Gate {
         Ok((
             event.params["result"].clone(),
             ControlSample {
+                action: ticket.action,
                 admitted: ticket.admitted,
-                wait: dequeued.duration_since(forwarded),
+                ui_wait: forwarded.duration_since(ticket.admitted),
+                driver_wait: dequeued.duration_since(forwarded),
+                total_wait: dequeued.duration_since(ticket.admitted),
                 replied: event.queued_at,
             },
         ))
@@ -287,6 +412,12 @@ impl Gate {
             thread::sleep(Duration::from_millis(1));
         }
         ensure!(self.driver.shutdown_failures() == ShutdownFailures::default());
+        self.runtime.block_on(self.ui_task)?;
+        while let Ok(message) = self.relay.try_recv() {
+            if let Relay::Failed(error) = message {
+                return Err(error);
+            }
+        }
         Ok(())
     }
 }
@@ -394,6 +525,18 @@ fn seed_observation(gate: &mut Gate) -> Result<(Value, Value)> {
         event.params["generation"] == generation && event.params["state"] == "processing"
     })?;
     gate.idle(generation)?;
+    // Finish earlier archive work before timing the next pulse. This keeps
+    // the three injected stalls concurrent with a fresh production seal.
+    let flush = gate.send_bulk("flush_recording_saves", json!({}))?;
+    gate.response_for(flush, SHUTDOWN_DEADLINE)?;
+    let deadline = Instant::now() + SHUTDOWN_DEADLINE;
+    while gate.call("status", json!({}))?["history_compacting"] == true {
+        ensure!(
+            Instant::now() < deadline,
+            "earlier history compaction did not finish"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 
     let surround = "界".repeat(3997);
     let edited = format!("{surround}GitHub{surround}");
@@ -428,7 +571,7 @@ struct Outcomes {
 }
 
 fn check_capture(
-    gate: &Gate,
+    gate: &mut Gate,
     replay: &mut HotkeyReplay,
     index: u64,
     edge: u64,
@@ -491,29 +634,30 @@ fn gesture(
     tap: bool,
     outcomes: &mut Outcomes,
 ) -> Result<(Vec<ControlSample>, Instant)> {
-    gate.saturate()?;
     let edge = index * 1_000;
     check_capture(gate, replay, index, edge, outcomes)?;
 
     let generation = gate.sink.generation() + 1;
-    let press = replay
-        .fn_edge(true, edge + 10)
-        .context("missing native press")?;
-    let press = gate.sink.send_control(press);
     let release_edge = edge + 10 + if tap { 330 } else { 370 };
-    let release = replay
-        .fn_edge(false, release_edge)
-        .context("missing native release")?;
-    let release = gate.sink.send_control(release);
-    let press = gate.forward_control(press)?;
-    let epoch = press.epoch;
-    let release = gate.forward_control(release)?;
+    let (press, release) = gate.submit_under_load(|sink| {
+        let press = replay
+            .fn_edge(true, edge + 10)
+            .context("missing native press")?;
+        let press = sink.send_control(press);
+        let release = replay
+            .fn_edge(false, release_edge)
+            .context("missing native release")?;
+        Ok((press, sink.send_control(release)))
+    })?;
     let (accepted, press) = gate.control_response(press)?;
+    let epoch = accepted["_ui_epoch"]
+        .as_u64()
+        .context("missing accepted epoch")?;
     ensure!(
         accepted["generation"] == generation,
         "expected fresh generation {generation}: {accepted}"
     );
-    ensure!(accepted["_ui_epoch"] == epoch && gate.sink.can_paste(epoch, generation));
+    ensure!(gate.sink.can_paste(epoch, generation));
     let (_, release) = gate.control_response(release)?;
     let classified = gate.wait("tap latch or hold finish", |event| {
         event.params["generation"] == generation
@@ -523,11 +667,12 @@ fn gesture(
     outcomes.misclassified += u64::from(latched != tap);
     let mut samples = vec![press, release];
     if latched {
-        let cancel = gate.sink.send_control(ControlIntent::Cancel {
-            admitted_at: Instant::now(),
-            edge_ms: release_edge + 1,
-        });
-        let cancel = gate.forward_control(cancel)?;
+        let cancel = gate.submit_under_load(|sink| {
+            Ok(sink.send_control(ControlIntent::Cancel {
+                admitted_at: Instant::now(),
+                edge_ms: release_edge + 1,
+            }))
+        })?;
         samples.push(gate.control_response(cancel)?.1);
         ensure!(
             !gate.sink.can_paste(epoch, generation),
@@ -544,7 +689,8 @@ fn stall(entered: &mpsc::Sender<Instant>) {
     thread::sleep(STALL);
 }
 
-fn verify_waits(cohort: &str, waits: &mut [Duration], sample_count: u64) {
+fn verify_waits(cohort: &str, samples: impl Iterator<Item = Duration>, sample_count: u64) {
+    let mut waits = samples.collect::<Vec<_>>();
     assert_eq!(waits.len() as u64, sample_count, "{cohort} sample count");
     waits.sort_unstable();
     let percentile = |p: usize| waits[(waits.len() * p).div_ceil(100) - 1];
@@ -565,14 +711,15 @@ fn verify_waits(cohort: &str, waits: &mut [Duration], sample_count: u64) {
 
 struct ShardResults {
     outcomes: Outcomes,
-    overall: Vec<Duration>,
-    overlapping: Vec<Duration>,
+    overall: Vec<ControlSample>,
+    overlapping: Vec<ControlSample>,
 }
 
-fn run_shard(first_pulse: u64) -> Result<ShardResults> {
+fn run_shard(first_pulse: u64, pulse_turn: &RwLock<()>) -> Result<ShardResults> {
     let temp = tempfile::tempdir()?;
     let (devices, device_entered) = install_slow_devices(temp.path())?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
         .enable_all()
         .build()?;
     let (endpoints, provider) = runtime.block_on(async {
@@ -620,6 +767,10 @@ fn run_shard(first_pulse: u64) -> Result<ShardResults> {
     let mut overlapping = Vec::new();
     for offset in 0..PULSES_PER_SHARD {
         let pulse = first_pulse + offset;
+        // Keep unrelated recording seals from other shards outside the
+        // verified window. Both queues and all three stalls stay loaded on
+        // this driver, and the ordinary replay blocks still run in parallel.
+        let pulse_guard = pulse_turn.write().unwrap();
         let (observation_id, focused) =
             seed_observation(&mut gate).with_context(|| format!("seeding pulse {pulse}"))?;
         let device_requested = Instant::now();
@@ -657,15 +808,21 @@ fn run_shard(first_pulse: u64) -> Result<ShardResults> {
         .with_context(|| format!("overlapping gesture for pulse {pulse}"))?;
         ensure!(
             idle_at < overlap_end,
-            "pulse {pulse}: generation did not reach idle during all three stalls"
+            "pulse {pulse}: generation reached idle after {:?}, last control replied after {:?}, with {:?} of common stall window",
+            idle_at.duration_since(overlap_start),
+            samples
+                .last()
+                .expect("press and release")
+                .replied
+                .duration_since(overlap_start),
+            overlap_end.saturating_duration_since(overlap_start),
         );
         for sample in samples {
             ensure!(
                 sample.admitted >= overlap_start && sample.replied < overlap_end,
                 "pulse {pulse}: control did not execute entirely during all three stalls"
             );
-            overall.push(sample.wait);
-            overlapping.push(sample.wait);
+            overlapping.push(sample);
         }
 
         let ax = gate.response(ax)?;
@@ -676,8 +833,10 @@ fn run_shard(first_pulse: u64) -> Result<ShardResults> {
         ensure!(gate.response(config)?.queued_at > idle_at);
         ensure!(gate.response(device)?.queued_at > idle_at);
         gate.call("cancel_observation", json!({}))?;
+        drop(pulse_guard);
 
         for index in first + 1..first + GESTURES_PER_PULSE {
+            let _turn = pulse_turn.read().unwrap();
             // Offset parity by pulse so each block has 250 taps and 250 holds.
             let (samples, _) = gesture(
                 &mut gate,
@@ -687,12 +846,13 @@ fn run_shard(first_pulse: u64) -> Result<ShardResults> {
                 &mut outcomes,
             )
             .with_context(|| format!("gesture {index}"))?;
-            overall.extend(samples.into_iter().map(|sample| sample.wait));
+            overall.extend(samples);
         }
     }
     ensure!(gate.sink.generation() == (GESTURES_PER_PULSE + 1) * PULSES_PER_SHARD);
     gate.runtime.block_on(provider)??;
     gate.finish()?;
+    overall.extend(overlapping.iter().copied());
     Ok(ShardResults {
         outcomes,
         overall,
@@ -705,9 +865,13 @@ fn wave1_gate_10000_gestures_under_queue_saturation_and_250ms_stalls() -> Result
     assert!(PULSES.is_multiple_of(SHARDS));
     // Each shard uses its own real driver and recording store. This keeps
     // the serial archive I/O per generation without serializing all 10,000.
+    let pulse_turn = RwLock::new(());
     let results = thread::scope(|scope| {
         (0..SHARDS)
-            .map(|shard| scope.spawn(move || run_shard(shard * PULSES_PER_SHARD)))
+            .map(|shard| {
+                let turn = &pulse_turn;
+                scope.spawn(move || run_shard(shard * PULSES_PER_SHARD, turn))
+            })
             .collect::<Vec<_>>()
             .into_iter()
             .enumerate()
@@ -736,15 +900,57 @@ fn wave1_gate_10000_gestures_under_queue_saturation_and_250ms_stalls() -> Result
     assert_eq!(outcomes.stranded, 0);
     assert_eq!(outcomes.misclassified, 0);
     assert_eq!(outcomes.stuck, 0);
-    verify_waits(
-        "backend_control_overall",
-        &mut overall,
-        GESTURES * 2 + GESTURES / 2,
-    );
-    verify_waits(
-        "backend_control_verified_stall_overlap",
-        &mut overlapping,
+    verify_cohort("overall", &overall, GESTURES * 2 + GESTURES / 2);
+    verify_cohort(
+        "verified_stall_overlap",
+        &overlapping,
         PULSES * 2 + PULSES / 2,
     );
+
+    let overlap_release_cancel = overlapping
+        .iter()
+        .filter(|sample| sample.action != ControlAction::Press);
+    assert_eq!(
+        overlap_release_cancel
+            .clone()
+            .filter(|sample| sample.action == ControlAction::Release)
+            .count() as u64,
+        PULSES
+    );
+    assert_eq!(
+        overlap_release_cancel
+            .clone()
+            .filter(|sample| sample.action == ControlAction::Cancel)
+            .count() as u64,
+        PULSES / 2
+    );
+    verify_waits(
+        "overlap_release_and_cancel_ui",
+        overlap_release_cancel.clone().map(|sample| sample.ui_wait),
+        PULSES + PULSES / 2,
+    );
+    verify_waits(
+        "overlap_release_and_cancel_total",
+        overlap_release_cancel.map(|sample| sample.total_wait),
+        PULSES + PULSES / 2,
+    );
     Ok(())
+}
+
+fn verify_cohort(label: &str, samples: &[ControlSample], count: u64) {
+    verify_waits(
+        &format!("ui_control_{label}"),
+        samples.iter().map(|sample| sample.ui_wait),
+        count,
+    );
+    verify_waits(
+        &format!("backend_control_{label}"),
+        samples.iter().map(|sample| sample.driver_wait),
+        count,
+    );
+    verify_waits(
+        &format!("total_control_{label}"),
+        samples.iter().map(|sample| sample.total_wait),
+        count,
+    );
 }
