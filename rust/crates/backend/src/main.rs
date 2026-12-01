@@ -68,6 +68,7 @@ fn error(id: Value, code: i32, message: &str) -> Value {
 }
 
 fn main() -> Result<()> {
+    vocal_more_core::diagnostics::init();
     let options = options()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

@@ -14,8 +14,18 @@ use std::{
 static ENABLED: LazyLock<bool> = LazyLock::new(|| {
     std::env::var_os("VOCAL_MORE_TRACE_TIMINGS").is_some_and(|value| value == "1")
 });
-static TRACE_SINK: LazyLock<TraceSink> =
-    LazyLock::new(|| TraceSink::with_writer(256, io::stderr()));
+static TRACE_SINK: OnceLock<TraceSink> = OnceLock::new();
+
+fn trace_sink() -> &'static TraceSink {
+    TRACE_SINK.get_or_init(|| TraceSink::with_writer(256, io::stderr()))
+}
+
+/// Starts the trace worker at startup when timing diagnostics are enabled.
+pub fn init() {
+    if *ENABLED {
+        trace_sink();
+    }
+}
 
 /// Milliseconds since the first call in this process, independent of wall time.
 pub fn monotonic_ms() -> u64 {
@@ -144,7 +154,7 @@ impl TraceSink {
 
 pub fn record(stage: Stage, elapsed: Duration) {
     if *ENABLED {
-        TRACE_SINK.try_record(TraceEvent::Stage(stage, elapsed));
+        trace_sink().try_record(TraceEvent::Stage(stage, elapsed));
     }
 }
 pub struct Span {
@@ -181,7 +191,7 @@ impl Timing {
 impl Drop for Timing {
     fn drop(&mut self) {
         if let Some(started) = self.1 {
-            TRACE_SINK.try_record(TraceEvent::Timing(self.0, started.elapsed()));
+            trace_sink().try_record(TraceEvent::Timing(self.0, started.elapsed()));
         }
     }
 }
@@ -190,6 +200,30 @@ impl Drop for Timing {
 mod tests {
     use super::*;
     use std::{io, sync::mpsc, thread};
+
+    #[test]
+    fn init_is_safe_and_idempotent() {
+        init();
+        let sink = TRACE_SINK.get().map(std::ptr::from_ref);
+        assert_eq!(sink.is_some(), *ENABLED);
+        init();
+        assert_eq!(sink, TRACE_SINK.get().map(std::ptr::from_ref));
+    }
+
+    #[test]
+    fn timing_arms_only_for_approved_labels_when_enabled() {
+        assert!(Timing::new("unapproved_label").1.is_none());
+        for label in [
+            "core_metadata",
+            "core_seal",
+            "history_index",
+            "provider_close",
+            "workflow",
+        ] {
+            let mut timing = Timing::new(label);
+            assert_eq!(timing.1.take().is_some(), *ENABLED, "{label}");
+        }
+    }
 
     #[test]
     fn all_stage_names_are_lowercase_ascii_and_content_free() {

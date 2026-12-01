@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 fn main() {
+    vocal_more_core::diagnostics::init();
     if let Err(error) = run() {
         eprintln!("Vocal More: {error:#}");
         std::process::exit(1);
