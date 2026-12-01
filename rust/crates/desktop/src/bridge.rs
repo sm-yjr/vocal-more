@@ -8,10 +8,14 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
+use std::time::Instant;
 use vocal_more_backend::application::{Application, Options};
+use vocal_more_core::diagnostics;
 
 pub const UI_QUEUE_CAPACITY: usize = 1024;
 pub const COMMAND_QUEUE_CAPACITY: usize = 64;
+pub const CONTROL_EVENT_CAPACITY: usize = 64;
+pub const CONTROL_COMMAND_CAPACITY: usize = 32;
 /// Checked requests reserve their error slot before UI admission. Rejections
 /// can therefore always retain pending IDs without an unbounded error queue.
 pub const REQUEST_CAPACITY: usize = UI_QUEUE_CAPACITY + COMMAND_QUEUE_CAPACITY;
@@ -153,23 +157,132 @@ pub enum UiEvent {
     },
 }
 
+#[derive(Debug, Clone)]
+pub enum ControlIntent {
+    HotkeyPressed { edge_ms: u64, admitted_at: Instant },
+    HotkeyReleased { edge_ms: u64, admitted_at: Instant },
+    HotkeyReconcileReleased { edge_ms: u64, admitted_at: Instant },
+    ToggleRecording { edge_ms: u64, admitted_at: Instant },
+    Cancel { edge_ms: u64, admitted_at: Instant },
+    EndHotkeyCapture { lease_id: u64 },
+}
+
+impl ControlIntent {
+    fn from_request(request: &Request) -> Option<Self> {
+        let admitted_at = request.admitted_at;
+        let edge_ms = || {
+            request.params["edge_ms"]
+                .as_u64()
+                .unwrap_or_else(diagnostics::monotonic_ms)
+        };
+        Some(match request.method.as_str() {
+            "hotkey_pressed" => Self::HotkeyPressed {
+                edge_ms: edge_ms(),
+                admitted_at,
+            },
+            "hotkey_released" => Self::HotkeyReleased {
+                edge_ms: edge_ms(),
+                admitted_at,
+            },
+            "hotkey_reconcile_released" => Self::HotkeyReconcileReleased {
+                edge_ms: edge_ms(),
+                admitted_at,
+            },
+            "toggle_recording" => Self::ToggleRecording {
+                edge_ms: edge_ms(),
+                admitted_at,
+            },
+            "cancel" => Self::Cancel {
+                edge_ms: edge_ms(),
+                admitted_at,
+            },
+            "end_hotkey_capture" => Self::EndHotkeyCapture {
+                lease_id: request.params["lease_id"].as_u64().unwrap_or_default(),
+            },
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub enum ControlEvent {
+    // Keep the correlated request, including its admission epoch, legacy RPC
+    // params and any reserved error slot, across the main-thread hop.
+    Intent(ControlIntent, Request),
+    CheckFallback,
+}
+
+pub struct UiReceivers {
+    pub events: async_channel::Receiver<UiEvent>,
+    pub controls: async_channel::Receiver<ControlEvent>,
+}
+
+#[derive(Default)]
+struct ControlFallback {
+    control_cancel_pending: AtomicBool,
+    control_reconcile_pending: AtomicBool,
+    control_capture_end_pending: AtomicBool,
+    // Keep the latest request for each latch, including the capture lease.
+    // The lock covers only the exceptional overflow path.
+    requests: Mutex<[Option<Request>; 3]>,
+}
+
+impl ControlFallback {
+    fn pending(&self) -> bool {
+        self.control_cancel_pending.load(Ordering::Acquire)
+            || self.control_reconcile_pending.load(Ordering::Acquire)
+            || self.control_capture_end_pending.load(Ordering::Acquire)
+    }
+
+    fn retain(&self, intent: &ControlIntent, request: Request) -> Option<Request> {
+        let (slot, pending) = match intent {
+            ControlIntent::Cancel { .. } => (0, &self.control_cancel_pending),
+            ControlIntent::HotkeyReleased { .. }
+            | ControlIntent::HotkeyReconcileReleased { .. } => (1, &self.control_reconcile_pending),
+            ControlIntent::EndHotkeyCapture { .. } => (2, &self.control_capture_end_pending),
+            _ => return Some(request),
+        };
+        let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+        if requests[slot]
+            .as_ref()
+            .is_some_and(|held| held.id > request.id)
+        {
+            return Some(request);
+        }
+        pending.store(true, Ordering::Release);
+        requests[slot].replace(request)
+    }
+
+    fn take(&self) -> ((bool, bool, bool), [Option<Request>; 3]) {
+        let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = (
+            self.control_cancel_pending.swap(false, Ordering::AcqRel),
+            self.control_reconcile_pending.swap(false, Ordering::AcqRel),
+            self.control_capture_end_pending
+                .swap(false, Ordering::AcqRel),
+        );
+        (pending, std::mem::take(&mut *requests))
+    }
+}
+
 struct Shared {
     sequence: AtomicU64,
     // Low bit is cancellation; upper bits are the epoch. One atomic admission
     // prevents concurrent start/cancel callbacks from mixing the two states.
     admission: AtomicU64,
     generation: AtomicU64,
-    idle: AtomicBool,
     closing: AtomicBool,
     quit_requested: AtomicBool,
     budget: Arc<AtomicUsize>,
     overflow: Mutex<Overflow>,
+    control_fallback: ControlFallback,
     shutdown_requests: Mutex<Option<Vec<Request>>>,
 }
 
 #[derive(Clone)]
 pub struct CommandSink {
     events: async_channel::Sender<UiEvent>,
+    control_events: async_channel::Sender<ControlEvent>,
     shared: Arc<Shared>,
 }
 
@@ -178,7 +291,52 @@ impl CommandSink {
     /// Epoch revocation happens before the main-thread hop, so a queued paste
     /// cannot outrun a cancel received on the keyboard listener thread.
     pub fn request(&self, method: &str, params: Value) -> u64 {
-        match self.enqueue(method, params, false) {
+        self.unchecked(self.enqueue(method, params, Instant::now(), false, None))
+    }
+
+    pub fn send_control(&self, intent: ControlIntent) -> u64 {
+        let (method, edge_ms, admitted_at) = match intent {
+            ControlIntent::HotkeyPressed {
+                edge_ms,
+                admitted_at,
+            } => ("hotkey_pressed", edge_ms, admitted_at),
+            ControlIntent::HotkeyReleased {
+                edge_ms,
+                admitted_at,
+            } => ("hotkey_released", edge_ms, admitted_at),
+            ControlIntent::HotkeyReconcileReleased {
+                edge_ms,
+                admitted_at,
+            } => ("hotkey_reconcile_released", edge_ms, admitted_at),
+            ControlIntent::ToggleRecording {
+                edge_ms,
+                admitted_at,
+            } => ("toggle_recording", edge_ms, admitted_at),
+            ControlIntent::Cancel {
+                edge_ms,
+                admitted_at,
+            } => ("cancel", edge_ms, admitted_at),
+            ControlIntent::EndHotkeyCapture { lease_id } => {
+                return self.unchecked(self.enqueue(
+                    "end_hotkey_capture",
+                    json!({"lease_id":lease_id}),
+                    Instant::now(),
+                    false,
+                    Some(intent),
+                ));
+            }
+        };
+        self.unchecked(self.enqueue(
+            method,
+            json!({"edge_ms":edge_ms}),
+            admitted_at,
+            false,
+            Some(intent),
+        ))
+    }
+
+    fn unchecked(&self, result: std::result::Result<u64, RequestError>) -> u64 {
+        match result {
             Ok(id) => id,
             Err(error) => {
                 let id = error.request.id;
@@ -201,14 +359,16 @@ impl CommandSink {
         method: &str,
         params: Value,
     ) -> std::result::Result<u64, RequestError> {
-        self.enqueue(method, params, true)
+        self.enqueue(method, params, Instant::now(), true, None)
     }
 
     fn enqueue(
         &self,
         method: &str,
         params: Value,
+        admitted_at: Instant,
         checked: bool,
+        intent: Option<ControlIntent>,
     ) -> std::result::Result<u64, RequestError> {
         let id = self.shared.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         let closing = self.shared.closing.load(Ordering::Acquire);
@@ -222,8 +382,8 @@ impl CommandSink {
         };
         let mut request = Request {
             id,
-            admitted_at: std::time::Instant::now(),
-            forwarded_at: std::time::Instant::now(),
+            admitted_at,
+            forwarded_at: admitted_at,
             epoch,
             method: method.into(),
             params,
@@ -244,6 +404,9 @@ impl CommandSink {
                 });
             }
         }
+        if let Some(intent) = intent.or_else(|| ControlIntent::from_request(&request)) {
+            return self.enqueue_control(intent, request);
+        }
         match self.events.try_send(UiEvent::Request(request)) {
             Ok(()) => Ok(id),
             Err(error) => {
@@ -263,6 +426,69 @@ impl CommandSink {
         }
     }
 
+    fn enqueue_control(
+        &self,
+        intent: ControlIntent,
+        request: Request,
+    ) -> std::result::Result<u64, RequestError> {
+        let id = request.id;
+        let error = match self
+            .control_events
+            .try_send(ControlEvent::Intent(intent, request))
+        {
+            Ok(()) => return Ok(id),
+            Err(error) => error,
+        };
+        let full = error.is_full();
+        let ControlEvent::Intent(intent, request) = error.into_inner() else {
+            unreachable!()
+        };
+        let rejected = if full {
+            let rejected = self.shared.control_fallback.retain(&intent, request);
+            // A consumer may have emptied the channel since try_send failed.
+            // Either this marker wakes it or the full channel already will.
+            let _ = self.control_events.try_send(ControlEvent::CheckFallback);
+            match rejected {
+                Some(older) if older.id != id => {
+                    self.retain_error(RequestError {
+                        request: Box::new(older),
+                    message: "UI control queue is full; a newer control superseded the requested action",
+                    });
+                    None
+                }
+                rejected => rejected,
+            }
+        } else {
+            Some(request)
+        };
+        match rejected {
+            Some(request) => Err(RequestError {
+                request: Box::new(request),
+                message: if full {
+                    "UI control queue is full; the requested action was not accepted"
+                } else {
+                    "UI control queue is closed; the requested action was not accepted"
+                },
+            }),
+            None => Ok(id),
+        }
+    }
+
+    pub fn take_control_fallback(&self) -> (bool, bool, bool) {
+        self.shared.control_fallback.take().0
+    }
+
+    pub(crate) fn control_fallback_pending(&self) -> bool {
+        self.shared.control_fallback.pending()
+    }
+
+    pub(crate) fn take_control_fallback_requests(&self) -> impl Iterator<Item = Request> {
+        let (_, mut requests) = self.shared.control_fallback.take();
+        // Preserve the relative order of the surviving overflow intents.
+        requests.sort_unstable_by_key(|request| request.as_ref().map(|request| request.id));
+        requests.into_iter().flatten()
+    }
+
     pub fn paste_epoch(&self) -> u64 {
         self.shared.admission.load(Ordering::Acquire) >> 1
     }
@@ -280,13 +506,13 @@ impl CommandSink {
     fn admit_epoch(&self, method: &str, params: &Value) -> u64 {
         let mut admission = self.shared.admission.load(Ordering::Acquire);
         loop {
-            let revokes = method == "cancel"
-                || (session_start(method, params)
-                    && (self.shared.idle.load(Ordering::Acquire) || admission & 1 != 0));
-            if !revokes {
+            let cancel = method == "cancel";
+            // Only reopen a revoked epoch. UI state can still say "idle"
+            // when multiple starts have already been admitted.
+            if !cancel && !(admission & 1 != 0 && session_start(method, params)) {
                 return admission >> 1;
             }
-            let next = ((admission & !1).wrapping_add(2)) | u64::from(method == "cancel");
+            let next = ((admission & !1).wrapping_add(2)) | u64::from(cancel);
             match self.shared.admission.compare_exchange_weak(
                 admission,
                 next,
@@ -298,9 +524,15 @@ impl CommandSink {
             }
         }
     }
-    pub fn update_session(&self, state: &str, generation: u64) {
-        self.shared.generation.store(generation, Ordering::Release);
-        self.shared.idle.store(state == "idle", Ordering::Release);
+    pub fn update_session(&self, _state: &str, generation: u64) {
+        self.publish_generation(generation);
+    }
+    fn publish_generation(&self, generation: u64) {
+        // An older state event can still be queued when the driver accepts a
+        // newer generation. UI delivery cannot roll the paste guard back.
+        self.shared
+            .generation
+            .fetch_max(generation, Ordering::AcqRel);
     }
     /// Quit survives a saturated event queue and immediately revokes paste.
     pub fn take_quit_request(&self) -> bool {
@@ -394,31 +626,33 @@ impl PublishedShutdownFailures {
 
 pub struct BackendDriver {
     commands: async_channel::Sender<Request>,
+    control_commands: async_channel::Sender<Request>,
     sink: CommandSink,
     finished: Arc<AtomicBool>,
     shutdown_failures: Arc<PublishedShutdownFailures>,
 }
 
 impl BackendDriver {
-    pub fn start(
-        options: Options,
-    ) -> Result<(Self, CommandSink, async_channel::Receiver<UiEvent>)> {
-        let (events, receiver) = async_channel::bounded(UI_QUEUE_CAPACITY);
+    pub fn start(options: Options) -> Result<(Self, CommandSink, UiReceivers)> {
+        let (events, event_rx) = async_channel::bounded(UI_QUEUE_CAPACITY);
+        let (control_events, controls) = async_channel::bounded(CONTROL_EVENT_CAPACITY);
         let sink = CommandSink {
             events,
+            control_events,
             shared: Arc::new(Shared {
                 sequence: AtomicU64::new(0),
                 admission: AtomicU64::new(0),
                 generation: AtomicU64::new(0),
-                idle: AtomicBool::new(true),
                 closing: AtomicBool::new(false),
                 quit_requested: AtomicBool::new(false),
                 budget: Arc::new(AtomicUsize::new(0)),
                 overflow: Mutex::new(Overflow::default()),
+                control_fallback: ControlFallback::default(),
                 shutdown_requests: Mutex::new(None),
             }),
         };
         let (commands, incoming) = async_channel::bounded(COMMAND_QUEUE_CAPACITY);
+        let (control_commands, control_incoming) = async_channel::bounded(CONTROL_COMMAND_CAPACITY);
         let finished = Arc::new(AtomicBool::new(false));
         let shutdown_failures = Arc::new(PublishedShutdownFailures::default());
         let thread_sink = sink.clone();
@@ -428,7 +662,13 @@ impl BackendDriver {
             .name("vocal-more-backend-driver".into())
             .spawn(move || {
                 let mut failures = ShutdownFailures::default();
-                let result = run_driver(options, incoming, &thread_sink, &mut failures);
+                let result = run_driver(
+                    options,
+                    incoming,
+                    control_incoming,
+                    &thread_sink,
+                    &mut failures,
+                );
                 if let Err(error) = result {
                     failures.cleanup_failed = true;
                     let _ = thread_sink.events.send_blocking(UiEvent::Backend {
@@ -446,22 +686,47 @@ impl BackendDriver {
         Ok((
             Self {
                 commands,
+                control_commands,
                 sink: sink.clone(),
                 finished,
                 shutdown_failures,
             },
             sink,
-            receiver,
+            UiReceivers {
+                events: event_rx,
+                controls,
+            },
         ))
     }
 
-    pub fn send(&self, mut request: Request) {
+    pub fn send(&self, request: Request) {
+        self.forward(
+            &self.commands,
+            request,
+            "Backend command queue is unavailable or full; the requested action was not accepted",
+        );
+    }
+
+    pub fn send_control(&self, request: Request) {
+        self.forward(
+            &self.control_commands,
+            request,
+            "Backend control queue is unavailable or full; the requested action was not accepted",
+        );
+    }
+
+    fn forward(
+        &self,
+        queue: &async_channel::Sender<Request>,
+        mut request: Request,
+        message: &'static str,
+    ) {
         request.forwarded_at = std::time::Instant::now();
-        if let Err(error) = self.commands.try_send(request) {
+        if let Err(error) = queue.try_send(request) {
             let request = error.into_inner();
             let error = RequestError {
                 request: Box::new(request),
-                message: "Backend command queue is unavailable or full; the requested action was not accepted",
+                message,
             };
             if self
                 .sink
@@ -505,7 +770,9 @@ impl BackendDriver {
         self.sink.shared.closing.store(true, Ordering::Release);
         self.sink.shared.admission.fetch_add(2, Ordering::AcqRel);
         self.commands.close();
+        self.control_commands.close();
         self.sink.events.close();
+        self.sink.control_events.close();
         Ok(())
     }
     pub fn finished(&self) -> bool {
@@ -544,7 +811,7 @@ struct SessionEpochs {
 }
 const SESSION_EPOCH_CAPACITY: usize = 128;
 impl SessionEpochs {
-    fn remember_start(&mut self, starts_session: bool, epoch: u64, result: &Value) {
+    fn remember_start(&mut self, starts_session: bool, epoch: u64, result: &Value) -> Option<u64> {
         if starts_session
             && let Some(generation) = result["generation"].as_u64()
             && result["recording_id"].is_string()
@@ -554,7 +821,9 @@ impl SessionEpochs {
                 self.entries.pop_front();
             }
             self.entries.push_back((generation, epoch));
+            return Some(generation);
         }
+        None
     }
     fn annotate(&self, data: &mut Value) {
         let Some(object) = data.as_object_mut() else {
@@ -585,6 +854,7 @@ impl SessionEpochs {
 fn run_driver(
     options: Options,
     commands: async_channel::Receiver<Request>,
+    control_commands: async_channel::Receiver<Request>,
     sink: &CommandSink,
     failures: &mut ShutdownFailures,
 ) -> Result<()> {
@@ -606,47 +876,17 @@ fn run_driver(
             if sink.shared.closing.load(Ordering::Acquire) {
                 break;
             }
-            tokio::select! {
-                request = commands.recv() => {
-                    let Ok(request) = request else { break };
-                    vocal_more_core::diagnostics::record(vocal_more_core::diagnostics::Stage::MainToBackend, request.forwarded_at.elapsed());
-                    let durable = durable_request(&request);
-                    let starts_session = session_start(&request.method, &request.params);
-                    let result = {
-                        let _span = vocal_more_core::diagnostics::Span::new(vocal_more_core::diagnostics::Stage::BackendRequest);
-                        app.call(&request.method, request.params).await
-                    };
-                    let durable_failed = durable && result.is_err();
-                    let (method, params) = match result {
-                        Ok(mut result) => {
-                            epochs.remember_start(starts_session, request.epoch, &result);
-                            epochs.annotate(&mut result);
-                            if request.method == "claim_paste"
-                                && result.get("generation").is_none()
-                                && let Some(object) = result.as_object_mut()
-                            { object.insert("_ui_epoch".into(), json!(request.epoch)); }
-                            ("rpc_response", json!({"request_id":request.id,"_ui_epoch":request.epoch,
-                                "method":request.method,"durable":durable,"result":result}))
-                        },
-                        Err(error) => ("rpc_error", json!({"request_id":request.id,
-                            "_ui_epoch":request.epoch,"method":request.method,"durable":durable,"message":error.to_string()})),
-                    };
-                    let response_lost = sink.events.send(UiEvent::Backend { queued_at: std::time::Instant::now(), method:method.into(), params }).await.is_err();
-                    if response_lost && durable_failed {
-                        // Closing also releases a response already blocked by
-                        // a full UI queue. Preserve that in-flight write's
-                        // failure even though its rpc_error cannot be sent.
-                        failures.record_durable_failure();
-                    }
-                    if response_lost && !sink.shared.closing.load(Ordering::Acquire) { break; }
-                }
+            let request = tokio::select! {
+                biased;
+                request = control_commands.recv() => request,
+                request = commands.recv() => request,
                 event = events.recv() => {
                     let event = match event {
                         Ok(event) => {
                             let mut params = event["params"].clone();
                             epochs.annotate(&mut params);
                             UiEvent::Backend {
-            queued_at: std::time::Instant::now(),
+                                queued_at: Instant::now(),
                                 method:event["method"].as_str().unwrap_or("error").into(), params,
                             }
                         },
@@ -657,13 +897,54 @@ fn run_driver(
                                 Err(error) => { fatal = Some(error); break; }
                             };
                             epochs.annotate(&mut params);
-                            UiEvent::Backend { queued_at: std::time::Instant::now(), method:"resync".into(), params }
+                            UiEvent::Backend { queued_at: Instant::now(), method:"resync".into(), params }
                         }
                         Err(_) => break,
                     };
                     if sink.events.send(event).await.is_err() && !sink.shared.closing.load(Ordering::Acquire) { break; }
+                    continue;
                 }
+            };
+            let Ok(request) = request else { break };
+            vocal_more_core::diagnostics::record(vocal_more_core::diagnostics::Stage::MainToBackend, request.forwarded_at.elapsed());
+            let durable = durable_request(&request);
+            let starts_session = session_start(&request.method, &request.params);
+            // A priority cancel can overtake an older bulk start. Reject
+            // that start before it can open a microphone after cancellation.
+            let result = if starts_session && request.epoch != sink.paste_epoch() {
+                Ok(json!({"ok":true,"ignored":true}))
+            } else {
+                let _span = vocal_more_core::diagnostics::Span::new(vocal_more_core::diagnostics::Stage::BackendRequest);
+                app.call(&request.method, request.params).await
+            };
+            let durable_failed = durable && result.is_err();
+            let (method, params) = match result {
+                Ok(mut result) => {
+                    // The accepted generation inherits the request's epoch.
+                    // A concurrent cancel may already have revoked it, so
+                    // publishing provenance must never reopen admission here.
+                    if let Some(generation) = epochs.remember_start(starts_session, request.epoch, &result) {
+                        sink.publish_generation(generation);
+                    }
+                    epochs.annotate(&mut result);
+                    if request.method == "claim_paste"
+                        && result.get("generation").is_none()
+                        && let Some(object) = result.as_object_mut()
+                    { object.insert("_ui_epoch".into(), json!(request.epoch)); }
+                    ("rpc_response", json!({"request_id":request.id,"_ui_epoch":request.epoch,
+                        "method":request.method,"durable":durable,"result":result}))
+                },
+                Err(error) => ("rpc_error", json!({"request_id":request.id,
+                    "_ui_epoch":request.epoch,"method":request.method,"durable":durable,"message":error.to_string()})),
+            };
+            let response_lost = sink.events.send(UiEvent::Backend { queued_at: std::time::Instant::now(), method:method.into(), params }).await.is_err();
+            if response_lost && durable_failed {
+                // Closing also releases a response already blocked by
+                // a full UI queue. Preserve that in-flight write's
+                // failure even though its rpc_error cannot be sent.
+                failures.record_durable_failure();
             }
+            if response_lost && !sink.shared.closing.load(Ordering::Acquire) { break; }
         }
         // Also reached when close wakes a pending commands.recv(). Draining
         // only at the top of the loop would lose the handoff on that path.
@@ -711,7 +992,8 @@ mod tests {
         let data = tempfile::tempdir()?;
         let config_path = data.path().join("config.yaml");
         ConfigRepository::open(&config_path)?.update("ui.language", &json!("en"))?;
-        let (driver, sink, events) = BackendDriver::start(Options::new(data.path().into()))?;
+        let (driver, sink, ui) = BackendDriver::start(Options::new(data.path().into()))?;
+        let events = ui.events;
         wait_until(
             || matches!(events.try_recv(), Ok(UiEvent::Backend { method, .. }) if method == "initialized"),
         );
@@ -788,15 +1070,16 @@ mod tests {
     fn sink() -> CommandSink {
         CommandSink {
             events: async_channel::bounded(8).0,
+            control_events: async_channel::bounded(8).0,
             shared: Arc::new(Shared {
                 sequence: AtomicU64::new(0),
                 admission: AtomicU64::new(0),
                 generation: AtomicU64::new(7),
-                idle: AtomicBool::new(false),
                 closing: AtomicBool::new(false),
                 quit_requested: AtomicBool::new(false),
                 budget: Arc::new(AtomicUsize::new(0)),
                 overflow: Mutex::new(Overflow::default()),
+                control_fallback: ControlFallback::default(),
                 shutdown_requests: Mutex::new(None),
             }),
         }
@@ -811,10 +1094,7 @@ mod tests {
     #[test]
     fn quit_revokes_paste_and_survives_a_full_ui_queue() {
         let (events, _receiver) = async_channel::bounded(1);
-        let sink = CommandSink {
-            events,
-            shared: sink().shared,
-        };
+        let sink = CommandSink { events, ..sink() };
         sink.request_checked("snapshot", json!({})).unwrap();
         assert!(sink.request_checked("platform_quit", json!({})).is_err());
         assert!(!sink.can_paste(0, 7));
@@ -822,36 +1102,45 @@ mod tests {
         assert!(!sink.take_quit_request());
     }
     #[test]
-    fn stale_generation_and_previous_idle_session_cannot_paste() {
+    fn an_idle_start_attempt_does_not_revoke_the_current_epoch() {
         let sink = sink();
         assert!(!sink.can_paste(0, 6));
         sink.update_session("idle", 7);
         sink.request("hotkey_pressed", json!({}));
+        assert!(sink.can_paste(0, 7));
+        sink.update_session("starting", 8);
+        sink.update_session("idle", 7);
         assert!(!sink.can_paste(0, 7));
-        assert!(sink.can_paste(1, 7));
+        assert!(sink.can_paste(0, 8));
     }
     #[test]
     fn queued_requests_keep_their_admitted_epoch_after_cancel_and_restart() {
         let sink = sink();
         // Retain a receiver: a disconnected queue deliberately rejects work.
         let (events, requests) = async_channel::bounded(8);
+        let (control_events, controls) = async_channel::bounded(8);
         let sink = CommandSink {
             events,
-            shared: sink.shared,
+            control_events,
+            ..sink
         };
         sink.update_session("idle", 7);
         sink.request("start", json!({}));
         sink.request("cancel", json!({}));
         sink.request("start", json!({}));
-        let admitted: Vec<_> = (0..3)
+        let admitted: Vec<_> = (0..2)
             .map(|_| match requests.try_recv().unwrap() {
                 UiEvent::Request(request) => request.epoch,
                 _ => unreachable!(),
             })
             .collect();
-        assert_eq!(admitted, [1, 2, 3]);
-        assert_eq!(sink.paste_epoch(), 3);
-        assert!(!sink.can_paste(1, 7));
+        let ControlEvent::Intent(_, cancel) = controls.try_recv().unwrap() else {
+            panic!("missing priority cancel");
+        };
+        assert_eq!(admitted, [0, 2]);
+        assert_eq!(cancel.epoch, 1);
+        assert_eq!(sink.paste_epoch(), 2);
+        assert!(!sink.can_paste(0, 7));
     }
     #[test]
     fn provenance_is_bounded_and_snapshot_recovery_does_not_relabel_old_pastes() {

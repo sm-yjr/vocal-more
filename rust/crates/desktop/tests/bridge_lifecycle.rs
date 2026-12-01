@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Product bridge acceptance: every intent goes through CommandSink -> UiEvent
-//! -> BackendDriver::send. No Cocoa, microphone, provider or real credential.
+//! Product bridge acceptance through CommandSink and BackendDriver.
+//! No Cocoa, microphone, provider or real credential.
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -14,7 +14,8 @@ use std::{
 use vocal_more_backend::{application::Options, config::ConfigRepository, history::History};
 use vocal_more_core::recording::RecordingStore;
 use vocal_more_desktop::bridge::{
-    BackendDriver, COMMAND_QUEUE_CAPACITY, CommandSink, Request, UI_QUEUE_CAPACITY, UiEvent,
+    BackendDriver, COMMAND_QUEUE_CAPACITY, CommandSink, ControlEvent, Request, UI_QUEUE_CAPACITY,
+    UiEvent, UiReceivers,
 };
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -28,6 +29,7 @@ struct Host {
     driver: BackendDriver,
     sink: CommandSink,
     events: async_channel::Receiver<UiEvent>,
+    controls: async_channel::Receiver<ControlEvent>,
     backlog: VecDeque<Event>,
     seen: Vec<String>,
 }
@@ -37,11 +39,12 @@ impl Host {
         options.allow_test_sources = true;
         // Options::new does not read the process environment. Keep native=None,
         // endpoints unused and environment_key=None even on a configured Mac.
-        let (driver, sink, events) = BackendDriver::start(options)?;
+        let (driver, sink, UiReceivers { events, controls }) = BackendDriver::start(options)?;
         let mut host = Self {
             driver,
             sink,
             events,
+            controls,
             backlog: VecDeque::new(),
             seen: vec![],
         };
@@ -56,6 +59,10 @@ impl Host {
     }
     fn receive(&mut self, deadline: Instant) -> Result<Event> {
         loop {
+            if let Ok(ControlEvent::Intent(_, request)) = self.controls.try_recv() {
+                self.driver.send_control(request);
+                continue;
+            }
             match self.events.try_recv() {
                 Ok(UiEvent::Request(request)) => self.driver.send(request),
                 Ok(UiEvent::Backend { method, params, .. }) => {
@@ -442,14 +449,16 @@ fn ui_queue_is_bounded_and_overflow_remains_explicit() -> Result<()> {
         host.sink.request("status", json!({}));
     }
     assert_eq!(host.events.len(), UI_QUEUE_CAPACITY);
-    let rejected = host.sink.request("cancel", json!({}));
+    host.sink.request("cancel", json!({}));
+    assert_eq!(host.controls.len(), 1);
+    let rejected = host.sink.request("status", json!({}));
     assert_eq!(host.events.len(), UI_QUEUE_CAPACITY);
     let overflow = host
         .sink
         .take_overflow()
         .context("overflow was not surfaced")?;
     assert_eq!(overflow["request_id"], rejected);
-    assert_eq!(overflow["method"], "cancel");
+    assert_eq!(overflow["method"], "status");
     assert!(
         overflow["message"]
             .as_str()

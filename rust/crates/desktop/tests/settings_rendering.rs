@@ -37,7 +37,9 @@ mod macos {
     use vocal_more_core::recording::RecordingStore;
     use vocal_more_desktop::{
         assets::Assets,
-        bridge::{BackendDriver, CommandSink, UI_QUEUE_CAPACITY, UiEvent},
+        bridge::{
+            BackendDriver, CommandSink, ControlEvent, UI_QUEUE_CAPACITY, UiEvent, UiReceivers,
+        },
         settings::{
             self, Settings,
             schema::{self, Field, Kind, Tab},
@@ -50,6 +52,7 @@ mod macos {
         driver: BackendDriver,
         sink: CommandSink,
         events: async_channel::Receiver<UiEvent>,
+        controls: async_channel::Receiver<ControlEvent>,
         terminal: HashMap<u64, (String, Value)>,
         intents: Vec<(String, Value)>,
         intent_ids: Vec<u64>,
@@ -72,7 +75,7 @@ mod macos {
             seed_learning_records(data.path())?;
             let mut options = Options::new(data.path().into());
             options.allow_test_sources = true;
-            let (driver, sink, events) = BackendDriver::start(options)?;
+            let (driver, sink, UiReceivers { events, controls }) = BackendDriver::start(options)?;
             let deadline = Instant::now() + Duration::from_secs(5);
             let snapshot = loop {
                 if let Ok(UiEvent::Backend { method, params, .. }) = events.try_recv()
@@ -102,6 +105,7 @@ mod macos {
                 driver,
                 sink,
                 events,
+                controls,
                 terminal: HashMap::new(),
                 intents: vec![],
                 intent_ids: vec![],
@@ -129,6 +133,14 @@ mod macos {
         fn pump_backend(&mut self) -> Result<()> {
             self.cx.run_until_parked();
             let view = self.view.clone();
+            while let Ok(ControlEvent::Intent(_, request)) = self.controls.try_recv() {
+                self.intent_ids.push(request.id);
+                self.intents
+                    .push((request.method.clone(), request.params.clone()));
+                if request.method != "end_hotkey_capture" {
+                    self.driver.send_control(request);
+                }
+            }
             while let Ok(event) = self.events.try_recv() {
                 match event {
                     UiEvent::Request(mut request) => {
@@ -145,10 +157,7 @@ mod macos {
                         // These belong to Host's platform executor, never the
                         // Application RPC dispatcher. Coverage injects a
                         // synthetic key event through the real UI event route.
-                        if matches!(
-                            request.method.as_str(),
-                            "begin_hotkey_capture" | "end_hotkey_capture"
-                        ) {
+                        if request.method == "begin_hotkey_capture" {
                             continue;
                         }
                         // The acceptance harness has no Sparkle / NSSavePanel controller.

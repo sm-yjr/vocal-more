@@ -292,7 +292,8 @@ fn launch(cx: &mut gpui_kit::App, host_quit: bool, slow_cocoa: bool) -> Result<(
         std::process::id()
     ));
     std::fs::create_dir(&path)?;
-    let (driver, commands, events) = BackendDriver::start(Options::new(path.clone()))?;
+    let (driver, commands, ui) = BackendDriver::start(Options::new(path.clone()))?;
+    let events = ui.events;
     let gate = install(mtm, commands.clone())?;
     commands.request_checked("set_config", json!({"key":"ui.language","value":"en"}))?;
     let test = Rc::new(RefCell::new(Acceptance {

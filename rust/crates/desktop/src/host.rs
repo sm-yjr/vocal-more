@@ -2,7 +2,10 @@
 //! Main-thread presentation and platform policy. Business state stays in the
 //! backend; stale screen frames and paste work never cross session boundaries.
 use crate::{
-    bridge::{BackendDriver, CommandSink, Request, UiEvent, durable_request},
+    bridge::{
+        BackendDriver, CONTROL_EVENT_CAPACITY, CommandSink, ControlEvent, Request, UiEvent,
+        UiReceivers, durable_request,
+    },
     capsule::Capsule,
     delivery::{Delivery, PasteLane},
     options::DesktopOptions,
@@ -212,6 +215,7 @@ pub struct DesktopHost {
     no_hotkeys: bool,
     show_settings_on_start: bool,
     pending: HashMap<u64, Pending>,
+    capture_end_request: u64,
     pastes: HashMap<String, PasteWork>,
     deliveries: PasteLane,
     native_delivery: Option<Delivery>,
@@ -239,7 +243,7 @@ impl DesktopHost {
             quit_after_ms,
             capsule_fixtures: _,
         } = options;
-        let (driver, commands, events) = BackendDriver::start(backend)?;
+        let (driver, commands, UiReceivers { events, controls }) = BackendDriver::start(backend)?;
         let (wake, wake_rx) = async_channel::bounded(1);
         let termination = platform::TerminationGate::install(
             MainThreadMarker::new().context("desktop must run on the macOS main thread")?,
@@ -259,6 +263,7 @@ impl DesktopHost {
                 no_hotkeys,
                 show_settings_on_start: show_settings,
                 pending: HashMap::new(),
+                capture_end_request: 0,
                 pastes: HashMap::new(),
                 deliveries: PasteLane::default(),
                 native_delivery: None,
@@ -275,40 +280,63 @@ impl DesktopHost {
                 closing: false,
                 shutdown_failed_requests: 0,
             };
+            let drain_commands = this.commands.clone();
             cx.spawn(async move |host, cx| {
-                'drain: while let Ok(first) = events.recv().await {
-                    let mut audio_level = None;
-                    let mut drained = 0;
-                    let ready = std::iter::once(first)
-                        .chain(std::iter::from_fn(|| events.try_recv().ok()))
-                        .take(128);
-                    for event in ready {
-                        drained += 1;
-                        if matches!(&event, UiEvent::Backend { method, .. } if method == "audio_level") {
-                            audio_level = Some(event);
-                            continue;
-                        }
-                        if host.update(cx, |host, cx| {
-                            // Only merge adjacent waveform samples. Flush
-                            // before state changes and every calibration sample.
-                            if let Some(UiEvent::Backend { params, .. }) = audio_level.take()
-                                && !host.closing
+                let mut audio_level = None;
+                let mut controls_drained = 0;
+                'drain: loop {
+                    for _ in 0..128 {
+                        if controls.is_empty() || controls_drained == CONTROL_EVENT_CAPACITY {
+                            controls_drained = 0;
+                            if drain_commands.control_fallback_pending()
+                                && host.update(cx, |host, cx| host.control_fallback(cx)).is_err()
                             {
-                                host.backend_event("audio_level", params, cx);
+                                break 'drain;
                             }
-                            host.event(event, cx);
-                        }).is_err() {
+                        }
+                        if events.is_empty()
+                            && let Some(event) = audio_level.take()
+                            && host.update(cx, |host, cx| host.event(event, cx)).is_err()
+                        {
                             break 'drain;
                         }
+
+                        tokio::select! {
+                            biased;
+                            control = controls.recv() => {
+                                let Ok(control) = control else { break 'drain };
+                                controls_drained += 1;
+                                if host.update(cx, |host, cx| {
+                                    match control {
+                                        ControlEvent::Intent(_, request) => host.control(request, cx),
+                                        ControlEvent::CheckFallback => host.control_fallback(cx),
+                                    }
+                                }).is_err() {
+                                    break 'drain;
+                                }
+                            }
+                            event = events.recv() => {
+                                let Ok(event) = event else { break 'drain };
+                                if matches!(&event, UiEvent::Backend { method, .. } if method == "audio_level") {
+                                    audio_level = Some(event);
+                                } else if host.update(cx, |host, cx| {
+                                    // Flush waveform samples before the next bulk event.
+                                    if let Some(event) = audio_level.take() {
+                                        host.event(event, cx);
+                                    }
+                                    host.event(event, cx);
+                                }).is_err() {
+                                    break 'drain;
+                                }
+                            }
+                        }
                     }
-                    if let Some(event) = audio_level
+                    if let Some(event) = audio_level.take()
                         && host.update(cx, |host, cx| host.event(event, cx)).is_err()
                     {
                         break;
                     }
-                    if drained == 128 {
-                        futures_lite::future::yield_now().await;
-                    }
+                    futures_lite::future::yield_now().await;
                 }
             })
             .detach();
@@ -400,7 +428,7 @@ impl DesktopHost {
             return;
         }
         match event {
-            UiEvent::Request(request) => self.request(request, cx),
+            UiEvent::Request(request) => self.request(request, false, cx),
             UiEvent::Backend {
                 method,
                 params,
@@ -418,7 +446,33 @@ impl DesktopHost {
                 self.backend_event(&method, params, cx)
             }
         }
+        self.poll_admission(cx);
+    }
+    fn control_fallback(&mut self, cx: &mut Context<Self>) {
+        let sink = self.commands.clone();
+        for request in sink.take_control_fallback_requests() {
+            self.control(request, cx);
+        }
+    }
+    fn control(&mut self, request: Request, cx: &mut Context<Self>) {
         if !self.closing && self.commands.take_quit_request() {
+            self.begin_quit(cx);
+        }
+        if self.closing {
+            return;
+        }
+        vocal_more_core::diagnostics::record(
+            vocal_more_core::diagnostics::Stage::ControlQueueWait,
+            request.admitted_at.elapsed(),
+        );
+        self.request(request, true, cx);
+        self.poll_admission(cx);
+    }
+    fn poll_admission(&mut self, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        if self.commands.take_quit_request() {
             self.begin_quit(cx);
             return;
         }
@@ -444,19 +498,25 @@ impl DesktopHost {
             }
         }
     }
-    fn request(&mut self, mut request: Request, cx: &mut Context<Self>) {
+    fn request(&mut self, mut request: Request, priority: bool, cx: &mut Context<Self>) {
         if request.method == "cancel" {
             let _ = self.wake.try_send(());
         }
         if matches!(
             request.method.as_str(),
-            "hotkey_pressed" | "hotkey_released" | "toggle_recording"
+            "hotkey_pressed" | "hotkey_released" | "hotkey_reconcile_released" | "toggle_recording"
         ) {
             vocal_more_core::diagnostics::record(
                 vocal_more_core::diagnostics::Stage::HotkeyToMain,
                 request.admitted_at.elapsed(),
             );
-            if self.snapshot["state"] == "idle" && request.method != "hotkey_released" {
+            if self.snapshot["state"] == "idle"
+                && matches!(
+                    request.method.as_str(),
+                    "hotkey_pressed" | "toggle_recording"
+                )
+                && self.hotkey_start.is_none()
+            {
                 self.hotkey_start = Some((request.id, request.epoch, request.admitted_at));
                 // The nonactivating accessory app is often entirely occluded.
                 // Acquire activity as soon as this user intent reaches AppKit,
@@ -529,10 +589,21 @@ impl DesktopHost {
             return;
         }
         let durable = durable_request(&request);
-        let action = self
-            .platform
-            .as_mut()
-            .map(|platform| platform.action(&request.method, &request.params));
+        let action = match request.method.as_str() {
+            "end_hotkey_capture" => {
+                self.capture_end_request = self.capture_end_request.max(request.id);
+                Some(self.platform.as_mut().map_or(Ok(true), |platform| {
+                    platform.action("end_hotkey_capture", &request.params)
+                }))
+            }
+            // A priority end can overtake the earlier bulk begin. Do not
+            // reopen capture when that older request finally reaches AppKit.
+            "begin_hotkey_capture" if request.id < self.capture_end_request => Some(Ok(true)),
+            _ => self
+                .platform
+                .as_mut()
+                .map(|platform| platform.action(&request.method, &request.params)),
+        };
         match action {
             Some(Ok(true)) => {
                 let _ = self.wake.try_send(());
@@ -600,7 +671,11 @@ impl DesktopHost {
                 capsule.hide();
             }
         }
-        self.driver.send(request);
+        if priority {
+            self.driver.send_control(request);
+        } else {
+            self.driver.send(request);
+        }
     }
     fn prompt_enabled(&self) -> bool {
         self.snapshot["config"]["enable_polish"] == true

@@ -13,7 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 use vocal_more_backend::{application::Options, provider::Endpoints};
-use vocal_more_desktop::bridge::{BackendDriver, CommandSink, Request, UiEvent};
+use vocal_more_desktop::bridge::{
+    BackendDriver, CommandSink, ControlEvent, Request, UiEvent, UiReceivers,
+};
 
 const DEADLINE: Duration = Duration::from_secs(5);
 
@@ -21,15 +23,17 @@ struct Host {
     driver: BackendDriver,
     sink: CommandSink,
     events: async_channel::Receiver<UiEvent>,
+    controls: async_channel::Receiver<ControlEvent>,
     backlog: VecDeque<(String, Value)>,
 }
 impl Host {
     fn start(options: Options) -> Result<Self> {
-        let (driver, sink, events) = BackendDriver::start(options)?;
+        let (driver, sink, UiReceivers { events, controls }) = BackendDriver::start(options)?;
         let mut host = Self {
             driver,
             sink,
             events,
+            controls,
             backlog: VecDeque::new(),
         };
         let initialized = host.event("initialized", |_| true)?;
@@ -44,6 +48,14 @@ impl Host {
         deadline: Instant,
     ) -> Result<(String, Value)> {
         loop {
+            if let Ok(ControlEvent::Intent(_, request)) = self.controls.try_recv() {
+                if dispatch {
+                    self.driver.send_control(request);
+                } else {
+                    held.push(request);
+                }
+                continue;
+            }
             match self.events.try_recv() {
                 Ok(UiEvent::Request(request)) => {
                     if dispatch {
@@ -287,9 +299,9 @@ fn real_final_and_pending_paste_keep_original_epoch_when_cancel_and_restart_are_
         "claim must not relabel the result with its later request epoch"
     );
 
-    for request in held {
-        host.driver.send(request);
-    }
+    let mut held = held.into_iter();
+    host.driver.send_control(held.next().unwrap());
+    host.driver.send(held.next().unwrap());
     host.response(cancel)?;
     let restarted = host.response(next)?;
     assert_eq!(restarted["_ui_epoch"], new_epoch);
@@ -298,6 +310,70 @@ fn real_final_and_pending_paste_keep_original_epoch_when_cancel_and_restart_are_
     provider
         .take()
         .unwrap()
+        .join()
+        .map_err(|_| anyhow::anyhow!("provider fixture panicked"))??;
+    Ok(())
+}
+
+#[test]
+fn rapid_double_start_does_not_hide_first_accepted_session() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let (endpoints, ready, release, provider) = provider_fixture()?;
+    let mut options = Options::new(data.path().into());
+    options.allow_test_sources = true;
+    options.environment_key = Some("synthetic-local-fixture-key".into());
+    options.endpoints = endpoints;
+    let mut host = Host::start(options)?;
+    host.call(
+        "set_config",
+        json!({"key":"asr.model","value":"qwen3.5-omni-plus"}),
+    )?;
+    host.call("set_config", json!({"key":"enable_polish","value":false}))?;
+
+    let source = json!({"source":{"kind":"stream"}});
+    let first = host.sink.request("hotkey_pressed", source.clone());
+    let second = host.sink.request("hotkey_pressed", source);
+    let accepted = host.response(first)?;
+    let generation = accepted["generation"].as_u64().unwrap();
+    let epoch = host.sink.paste_epoch();
+    assert!(
+        host.sink.can_paste(epoch, generation),
+        "accepted generation must be current before starting reaches the UI"
+    );
+    assert_eq!(host.response(second)?["ignored"], true);
+    let starting = host.event("state_changed", |params| {
+        params["state"] == "starting" && params["generation"] == generation
+    })?;
+    assert_eq!(
+        starting["_ui_epoch"], epoch,
+        "second start hid the first session"
+    );
+    assert_eq!(accepted["_ui_epoch"], epoch);
+
+    for _ in 0..5 {
+        host.call(
+            "append",
+            json!({"generation":generation,"pcm_base64":STANDARD.encode(vec![1;1280])}),
+        )?;
+    }
+    host.call("finish", json!({}))?;
+    ready.recv_timeout(DEADLINE)?;
+    release.send(())?;
+    let result = host.event("final_result", |_| true)?;
+    assert_eq!(result["generation"], generation);
+    assert_eq!(result["_ui_epoch"], epoch);
+    host.event("paste_requested", |_| true)?;
+    let snapshot = host.call("snapshot", json!({}))?;
+    let paste = &snapshot["pending_pastes"][0];
+    assert_eq!(paste["generation"], generation);
+    assert_eq!(paste["_ui_epoch"], epoch);
+    assert!(host.sink.can_paste(epoch, generation));
+
+    let cancel = host.sink.request("cancel", json!({}));
+    assert!(!host.sink.can_paste(epoch, generation));
+    host.response(cancel)?;
+    host.close()?;
+    provider
         .join()
         .map_err(|_| anyhow::anyhow!("provider fixture panicked"))??;
     Ok(())

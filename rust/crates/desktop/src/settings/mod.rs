@@ -2105,9 +2105,10 @@ mod tests {
     #[test]
     fn mic_samples_and_input_commits_use_separate_notification_paths() -> anyhow::Result<()> {
         let data = tempfile::tempdir()?;
-        let (_driver, sink, events) = BackendDriver::start(
+        let (_driver, sink, ui) = BackendDriver::start(
             vocal_more_backend::application::Options::new(data.path().into()),
         )?;
+        let events = ui.events;
         let mut app = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
         app.update(gpui_kit::init);
         app.update(theme::install)?;

@@ -11,8 +11,9 @@ use std::{
 };
 use vocal_more_backend::{application::Options, config::ConfigRepository, dictionary::Dictionary};
 use vocal_more_desktop::bridge::{
-    BackendDriver, COMMAND_QUEUE_CAPACITY, CommandSink, REQUEST_CAPACITY, Request,
-    ShutdownFailures, UI_QUEUE_CAPACITY, UiEvent,
+    BackendDriver, COMMAND_QUEUE_CAPACITY, CONTROL_COMMAND_CAPACITY, CONTROL_EVENT_CAPACITY,
+    CommandSink, ControlEvent, ControlIntent, REQUEST_CAPACITY, Request, ShutdownFailures,
+    UI_QUEUE_CAPACITY, UiEvent, UiReceivers,
 };
 
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -21,14 +22,17 @@ struct Host {
     driver: BackendDriver,
     sink: CommandSink,
     events: async_channel::Receiver<UiEvent>,
+    controls: async_channel::Receiver<ControlEvent>,
 }
 impl Host {
     fn start(data: &Path) -> Result<Self> {
-        let (driver, sink, events) = BackendDriver::start(Options::new(data.into()))?;
+        let (driver, sink, UiReceivers { events, controls }) =
+            BackendDriver::start(Options::new(data.into()))?;
         let host = Self {
             driver,
             sink,
             events,
+            controls,
         };
         let deadline = Instant::now() + DEADLINE;
         loop {
@@ -78,6 +82,13 @@ impl Host {
         }
         assert_eq!(self.events.len(), UI_QUEUE_CAPACITY);
     }
+    fn take_control(&self, id: u64) -> Result<(ControlIntent, Request)> {
+        let ControlEvent::Intent(intent, request) = self.controls.try_recv()? else {
+            bail!("expected the queued control");
+        };
+        ensure!(request.id == id, "unexpected queued control request");
+        Ok((intent, request))
+    }
     fn await_finished(&self) -> Result<()> {
         let deadline = Instant::now() + DEADLINE;
         while !self.driver.finished() {
@@ -114,33 +125,131 @@ fn wait_checkpoint(data: &Path) -> Result<()> {
 }
 
 #[test]
-#[ignore = "Wave 1 target: enabled in Task 4/5"]
 fn repro_wave1_saturated_queue_drops_hotkey_release_and_capture_end() -> Result<()> {
     let data = tempfile::tempdir()?;
     let host = Host::start(data.path())?;
+    let checkpoint = host.admit(
+        "set_config",
+        json!({"key":"ui.language","value":"en"}),
+        false,
+    )?;
+    let checkpoint_id = checkpoint.id;
+    let bulk = (0..COMMAND_QUEUE_CAPACITY)
+        .map(|_| host.admit("status", json!({}), false))
+        .collect::<Result<Vec<_>>>()?;
+    let first_bulk = bulk[0].id;
+    let too_many = host.admit("status", json!({}), false)?;
+    let too_many_id = too_many.id;
     host.fill_ui();
+    host.driver.send(checkpoint);
+    wait_checkpoint(data.path())?;
+    for request in bulk {
+        host.driver.send(request);
+    }
+    assert!(host.sink.take_overflow().is_none());
+    host.driver.send(too_many);
+    assert_eq!(
+        host.sink.take_overflow().unwrap()["request_id"],
+        too_many_id
+    );
 
-    let controls = ["hotkey_released", "cancel", "end_hotkey_capture"]
-        .map(|method| (method, host.sink.request(method, json!({}))));
-    let delivered: HashSet<_> = std::iter::from_fn(|| host.events.try_recv().ok())
-        .filter_map(|event| match event {
-            UiEvent::Request(request) => Some(request.id),
-            UiEvent::Backend { .. } => None,
-        })
-        .collect();
-    let missing: Vec<_> = controls
-        .into_iter()
-        .filter(|&(_, id)| !delivered.contains(&id))
-        .collect();
-    let overflow = host.sink.take_overflow();
+    let admitted_at = Instant::now();
+    let release = host.sink.send_control(ControlIntent::HotkeyReleased {
+        admitted_at,
+        edge_ms: 123,
+    });
+    let cancel = host.sink.send_control(ControlIntent::Cancel {
+        admitted_at,
+        edge_ms: 124,
+    });
+    let capture_end = host
+        .sink
+        .send_control(ControlIntent::EndHotkeyCapture { lease_id: 42 });
+    let (_, release_request) = host.take_control(release)?;
+    assert_eq!(release_request.admitted_at, admitted_at);
+    assert_eq!(release_request.params["edge_ms"], 123);
+    host.driver.send_control(release_request);
+    host.driver.send_control(host.take_control(cancel)?.1);
+    let (intent, request) = host.take_control(capture_end)?;
+    assert!(matches!(
+        intent,
+        ControlIntent::EndHotkeyCapture { lease_id: 42 }
+    ));
+    assert_eq!(request.method, "end_hotkey_capture");
+    assert_eq!(request.params["lease_id"], 42);
+    assert_eq!(host.events.len(), UI_QUEUE_CAPACITY);
+    assert!(host.sink.take_overflow().is_none());
+
+    // Free response capacity only after proving control was admitted while
+    // both bulk lanes were full. The first bulk response must follow control.
+    let deadline = Instant::now() + DEADLINE;
+    let mut completed = Vec::new();
+    while completed.len() < 4 {
+        match host.events.try_recv() {
+            Ok(UiEvent::Backend { method, params, .. }) if method == "rpc_response" => {
+                completed.push(params["request_id"].as_u64().unwrap());
+            }
+            Ok(UiEvent::Backend { method, params, .. })
+                if matches!(method.as_str(), "rpc_error" | "backend_disconnected") =>
+            {
+                bail!("{method}: {params}");
+            }
+            Err(async_channel::TryRecvError::Empty) => {
+                ensure!(Instant::now() < deadline, "control responses timed out");
+                thread::sleep(Duration::from_millis(1));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(completed, [checkpoint_id, release, cancel, first_bulk]);
     host.driver.close();
     host.await_clean_finish()?;
-
-    assert!(
-        missing.is_empty() && overflow.is_none(),
-        "saturated UI queue lost control requests {missing:?}; overflow={overflow:?}"
-    );
     Ok(())
+}
+
+#[test]
+fn saturated_control_queues_latch_critical_ui_intents_and_report_backend_rejection() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let host = Host::start(data.path())?;
+    let checkpoint = host.admit(
+        "set_config",
+        json!({"key":"ui.language","value":"en"}),
+        false,
+    )?;
+    host.fill_ui();
+    host.driver.send(checkpoint);
+    wait_checkpoint(data.path())?;
+
+    let mut queued = Vec::new();
+    for _ in 0..CONTROL_EVENT_CAPACITY {
+        queued.push(host.sink.request("hotkey_pressed", json!({})));
+    }
+    assert_eq!(host.controls.len(), CONTROL_EVENT_CAPACITY);
+    host.sink.request("cancel", json!({}));
+    host.sink.request("hotkey_released", json!({}));
+    host.sink
+        .send_control(ControlIntent::EndHotkeyCapture { lease_id: 42 });
+    assert_eq!(host.sink.take_control_fallback(), (true, true, true));
+    assert_eq!(host.sink.take_control_fallback(), (false, false, false));
+    assert!(host.sink.take_overflow().is_none());
+
+    for id in queued.into_iter().take(CONTROL_COMMAND_CAPACITY + 1) {
+        host.driver.send_control(host.take_control(id)?.1);
+    }
+    let rejection = host
+        .sink
+        .take_overflow()
+        .context("missing control queue rejection")?;
+    assert_eq!(rejection["method"], "hotkey_pressed");
+    assert!(
+        rejection["message"]
+            .as_str()
+            .unwrap()
+            .contains("Backend control queue")
+    );
+    assert!(host.sink.take_overflow().is_none());
+    host.driver.close();
+    host.await_clean_finish()
 }
 
 #[test]
@@ -167,7 +276,7 @@ fn checked_ui_rejections_are_direct_and_untracked_callbacks_coalesce() -> Result
     );
     let mut last = 0;
     for _ in 0..1000 {
-        last = host.sink.request("cancel", json!({}));
+        last = host.sink.request("status", json!({}));
     }
     let summary = host
         .sink

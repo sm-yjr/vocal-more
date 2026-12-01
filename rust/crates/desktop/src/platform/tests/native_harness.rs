@@ -301,7 +301,8 @@ fn run_playback_only() -> Result<()> {
     ));
     std::fs::create_dir(&directory)?;
     let scratch = Scratch(directory.clone());
-    let (driver, sink, events) = BackendDriver::start(Options::new(directory.join("backend")))?;
+    let (driver, sink, ui) = BackendDriver::start(Options::new(directory.join("backend")))?;
+    let events = ui.events;
     let config = json!({"ui":{"language":"en"},"hotkey":{"active_hotkeys":["fn"]}});
     let mut platform = Platform::new(mtm, sink, &config, true)?;
     verify_playback(&mut platform, &events, &directory)?;
@@ -349,7 +350,8 @@ fn run() -> Result<()> {
     ));
     std::fs::create_dir(&directory)?;
     let scratch = Scratch(directory.clone());
-    let (driver, sink, events) = BackendDriver::start(Options::new(directory.join("backend")))?;
+    let (driver, sink, ui) = BackendDriver::start(Options::new(directory.join("backend")))?;
+    let events = ui.events;
     sink.update_session("idle", 0);
     let config = json!({"ui":{"language":"en"},"hotkey":{"active_hotkeys":["fn"],"custom_keys":[]},"update_channel":null});
     let mut platform = Platform::new(mtm, sink.clone(), &config, true)?;
