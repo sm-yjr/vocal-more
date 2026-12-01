@@ -228,30 +228,42 @@ pub struct UiReceivers {
 }
 
 type QueuedControl = (ControlIntent, Request);
+const CONTROL_FALLBACK_CAPACITY: usize = 4;
 
 #[derive(Default)]
 struct ControlFallback {
     control_cancel_pending: AtomicBool,
     control_reconcile_pending: AtomicBool,
     control_capture_end_pending: AtomicBool,
+    control_press_pending: AtomicBool,
     // Keep the latest request for each latch, including the capture lease.
     // The lock covers only the exceptional overflow path.
-    requests: Mutex<[Option<QueuedControl>; 3]>,
+    requests: Mutex<[Option<QueuedControl>; CONTROL_FALLBACK_CAPACITY]>,
 }
 
 impl ControlFallback {
+    fn pending_flags(&self) -> [&AtomicBool; CONTROL_FALLBACK_CAPACITY] {
+        [
+            &self.control_cancel_pending,
+            &self.control_reconcile_pending,
+            &self.control_capture_end_pending,
+            &self.control_press_pending,
+        ]
+    }
+
     fn pending(&self) -> bool {
-        self.control_cancel_pending.load(Ordering::Acquire)
-            || self.control_reconcile_pending.load(Ordering::Acquire)
-            || self.control_capture_end_pending.load(Ordering::Acquire)
+        self.pending_flags()
+            .into_iter()
+            .any(|pending| pending.load(Ordering::Acquire))
     }
 
     fn retain(&self, intent: ControlIntent, request: Request) -> Option<Request> {
-        let (slot, pending) = match &intent {
-            ControlIntent::Cancel { .. } => (0, &self.control_cancel_pending),
+        let slot = match &intent {
+            ControlIntent::Cancel { .. } => 0,
             ControlIntent::HotkeyReleased { .. }
-            | ControlIntent::HotkeyReconcileReleased { .. } => (1, &self.control_reconcile_pending),
-            ControlIntent::EndHotkeyCapture { .. } => (2, &self.control_capture_end_pending),
+            | ControlIntent::HotkeyReconcileReleased { .. } => 1,
+            ControlIntent::EndHotkeyCapture { .. } => 2,
+            ControlIntent::HotkeyPressed { .. } => 3,
             _ => return Some(request),
         };
         let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
@@ -261,19 +273,43 @@ impl ControlFallback {
         {
             return Some(request);
         }
-        pending.store(true, Ordering::Release);
+        self.pending_flags()[slot].store(true, Ordering::Release);
         requests[slot]
             .replace((intent, request))
             .map(|(_, request)| request)
     }
 
-    fn take(&self) -> [Option<QueuedControl>; 3] {
+    // The caller holds the control admission lock. Return whether the backlog
+    // is empty, stopping at the first failed send to preserve FIFO order.
+    fn flush(&self, events: &async_channel::Sender<ControlEvent>) -> bool {
         let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
-        self.control_cancel_pending.store(false, Ordering::Release);
-        self.control_reconcile_pending
-            .store(false, Ordering::Release);
-        self.control_capture_end_pending
-            .store(false, Ordering::Release);
+        let flags = self.pending_flags();
+        while let Some((_, slot)) = requests
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, entry)| entry.as_ref().map(|(_, request)| (request.id, slot)))
+            .min()
+        {
+            let (intent, request) = requests[slot].take().unwrap();
+            match events.try_send(ControlEvent::Intent(intent, request)) {
+                Ok(()) => flags[slot].store(false, Ordering::Release),
+                Err(error) => {
+                    let ControlEvent::Intent(intent, request) = error.into_inner() else {
+                        unreachable!();
+                    };
+                    requests[slot] = Some((intent, request));
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn take(&self) -> [Option<QueuedControl>; CONTROL_FALLBACK_CAPACITY] {
+        let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+        for pending in self.pending_flags() {
+            pending.store(false, Ordering::Release);
+        }
         std::mem::take(&mut *requests)
     }
 }
@@ -462,10 +498,18 @@ impl CommandSink {
         request: Request,
     ) -> std::result::Result<u64, RequestError> {
         let id = request.id;
-        let error = match self
-            .control_events
-            .try_send(ControlEvent::Intent(intent, request))
-        {
+        let fallback = &self.shared.control_fallback;
+        let backlog_remains = fallback.pending() && !fallback.flush(&self.control_events);
+        let event = ControlEvent::Intent(intent, request);
+        let send = if !backlog_remains {
+            self.control_events.try_send(event)
+        } else if self.control_events.is_closed() {
+            Err(async_channel::TrySendError::Closed(event))
+        } else {
+            // A slot that opens after flushing still belongs to the backlog.
+            Err(async_channel::TrySendError::Full(event))
+        };
+        let error = match send {
             Ok(()) => return Ok(id),
             Err(error) => error,
         };
@@ -474,7 +518,7 @@ impl CommandSink {
             unreachable!()
         };
         let rejected = if full {
-            let rejected = self.shared.control_fallback.retain(intent, request);
+            let rejected = fallback.retain(intent, request);
             // A consumer may have emptied the channel since try_send failed.
             // Either this marker wakes it or the full channel already will.
             let _ = self.control_events.try_send(ControlEvent::CheckFallback);
@@ -518,10 +562,10 @@ impl CommandSink {
                 if self.control_events.is_empty() {
                     self.shared.control_fallback.take()
                 } else {
-                    [None, None, None]
+                    Default::default()
                 }
             } else {
-                [None, None, None]
+                Default::default()
             };
         // Preserve the relative order of the surviving overflow intents.
         requests.sort_unstable_by_key(|entry| entry.as_ref().map(|(_, request)| request.id));
@@ -1144,6 +1188,39 @@ mod tests {
             panic!("missing hotkey release");
         };
         assert_eq!(request.params["edge_ms"], edge_ms);
+        Ok(())
+    }
+
+    #[test]
+    fn overflow_release_is_delivered_before_a_later_press_under_continuous_refill() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let (_driver, sink, ui) = BackendDriver::start(Options::new(data.path().into()))?;
+        for _ in 0..CONTROL_EVENT_CAPACITY {
+            sink.request("toggle_recording", json!({}));
+        }
+        let release = sink.request_checked("hotkey_released", json!({}))?;
+        ui.controls.try_recv()?;
+        let press = sink.send_control(ControlIntent::HotkeyPressed {
+            edge_ms: 42,
+            admitted_at: Instant::now(),
+        });
+        // This later intent has a lower-numbered fallback slot than the press.
+        let capture_end = sink.send_control(ControlIntent::EndHotkeyCapture { lease_id: 7 });
+
+        let mut delivered = Vec::new();
+        for _ in 0..CONTROL_EVENT_CAPACITY + 2 {
+            let ControlEvent::Intent(_, request) = ui.controls.try_recv()? else {
+                panic!("expected an intent in the full control queue");
+            };
+            delivered.push(request.id);
+            let _ = sink.request_checked("toggle_recording", json!({}));
+            assert_eq!(ui.controls.len(), CONTROL_EVENT_CAPACITY);
+        }
+        assert!(delivered.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(
+            delivered[CONTROL_EVENT_CAPACITY - 1..],
+            [release, press, capture_end]
+        );
         Ok(())
     }
 
