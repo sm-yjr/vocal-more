@@ -36,6 +36,32 @@
 }
 @end
 
+@interface ProbePCMBuffer : AVAudioPCMBuffer
+@end
+
+@implementation ProbePCMBuffer
+- (AVAudioFrameCount)frameLength {
+    const AVAudioFrameCount frames = [super frameLength];
+    return frames == 0 ? 0 : frames - 1;
+}
+@end
+
+@interface ProbeAudioFormat : AVAudioFormat
+@property(nonatomic) BOOL reportInterleaved;
+@end
+
+@implementation ProbeAudioFormat {
+    AudioStreamBasicDescription _description;
+}
+- (const AudioStreamBasicDescription *)streamDescription {
+    const auto *description = [super streamDescription];
+    if (!self.reportInterleaved) return description;
+    _description = *description;
+    _description.mFormatFlags &= ~kAudioFormatFlagIsNonInterleaved;
+    return &_description;
+}
+@end
+
 namespace {
 
 float reference_dynamics(float sample, float &envelope, float rate) {
@@ -122,7 +148,7 @@ void verify_tap_validation() {
     };
     [[clang::objc_precise_lifetime]] AVAudioPCMBuffer *valid_buffer = make_buffer(AVAudioPCMFormatFloat32, 2, NO);
     const TapInput valid = access.read(valid_buffer);
-    assert(valid.frames == frames && valid.format != nullptr && valid.buffers != nullptr);
+    assert(valid.frames == frames && valid.format.mFormatID == kAudioFormatLinearPCM && valid.buffers != nullptr);
     struct {
         uint32_t count;
         AudioBuffer planes[2];
@@ -172,6 +198,32 @@ void verify_tap_validation() {
     assert(vm_audio_dropped_blocks(&stream) == dropped);
 }
 
+void verify_tap_subclass_dispatch() {
+    constexpr uint32_t frames = 8;
+    RawQueue ring(4, frames);
+    RealtimeTapContext tap(&ring, monotonic_now_ns());
+    const TapBufferAccess access;
+    ProbeAudioFormat *format = [[ProbeAudioFormat alloc] initStandardFormatWithSampleRate:16000 channels:1];
+    ProbePCMBuffer *buffer = [[ProbePCMBuffer alloc] initWithPCMFormat:format frameCapacity:frames];
+    assert(buffer != nil && buffer.format == format);
+    buffer.frameLength = frames;
+    assert(buffer.audioBufferList->mBuffers[0].mDataByteSize == frames * sizeof(float));
+    std::fill_n(buffer.floatChannelData[0], frames, 0.25F);
+
+    assert(enqueue_tap_input(tap, [&] { return access.read(buffer); }));
+    uint32_t read_frames = 0;
+    float destination[frames] = {};
+    assert(ring.pop(destination, frames, read_frames) == RawQueue::ReadState::Data);
+    assert(read_frames == frames - 1 && ring.accepted.load() == frames - 1);
+    assert(destination[frames - 2] == 0.25F && destination[frames - 1] == 0.0F);
+    assert(ring.dropped() == 0 && ring.rejected.load() == 0);
+
+    format.reportInterleaved = YES;
+    assert(!enqueue_tap_input(tap, [&] { return access.read(buffer); }));
+    assert(ring.dropped() == 1 && ring.rejected.load() == frames - 1);
+    assert(ring.pop(destination, frames, read_frames) == RawQueue::ReadState::Timeout);
+}
+
 void verify_raw_ring_budget() {
     for (const uint32_t rate : {48000U, 96000U}) {
         for (const uint32_t configured_frames : {640U, 8192U}) {
@@ -197,6 +249,40 @@ void verify_raw_ring_budget() {
             }
         }
     }
+}
+
+void verify_raw_descriptor_exhaustion() {
+    constexpr uint32_t rate = 96000;
+    constexpr uint32_t quantum = 8192 * rate / 16000;
+    constexpr uint32_t short_frames = 128;
+    const auto budget = raw_queue_budget(rate, quantum, 1);
+    RawQueue ring(budget, 1);
+    assert(ring.storage_bytes() <= kRawRingByteBudget);
+    assert(budget.blocks >= 1024);
+    const uint32_t buffered_frames = budget.blocks * short_frames;
+    assert(buffered_frames > 1.3 * rate && buffered_frames + short_frames <= budget.frames);
+
+    float source[short_frames] = {0.25F};
+    for (uint32_t i = 0; i < budget.blocks; ++i) {
+        assert(ring.push(source, short_frames));
+    }
+    source[0] = -0.5F;
+    assert(!ring.push(source, short_frames));
+    assert(ring.accepted.load() == buffered_frames);
+    assert(ring.dropped() == 1 && ring.rejected.load() == short_frames);
+
+    uint32_t read_frames = 0;
+    float destination[short_frames];
+    assert(ring.pop(destination, short_frames, read_frames) == RawQueue::ReadState::Data);
+    assert(read_frames == short_frames && destination[0] == 0.25F);
+    assert(ring.push(source, short_frames));
+    for (uint32_t i = 1; i < budget.blocks; ++i) {
+        assert(ring.pop(destination, short_frames, read_frames) == RawQueue::ReadState::Data);
+        assert(read_frames == short_frames && destination[0] == 0.25F);
+    }
+    assert(ring.pop(destination, short_frames, read_frames) == RawQueue::ReadState::Data);
+    assert(read_frames == short_frames && destination[0] == -0.5F);
+    assert(ring.pop(destination, short_frames, read_frames) == RawQueue::ReadState::Timeout);
 }
 
 void verify_worker_downmix() {
@@ -471,7 +557,9 @@ int main() {
     @autoreleasepool {
         verify_dsp();
         verify_tap_validation();
+        verify_tap_subclass_dispatch();
         verify_raw_ring_budget();
+        verify_raw_descriptor_exhaustion();
         verify_worker_downmix();
         verify_same_rate_and_wake();
         verify_partial_cleanup_preserves_status();

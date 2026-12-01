@@ -485,7 +485,7 @@ RawQueueBudget raw_queue_budget(double rate, uint32_t quantum, uint32_t channels
     // Keep callback boundaries for coherent downmix. Reserve lengths for bursts
     // of short callbacks as well as two seconds of nominal device audio.
     const uint32_t blocks = static_cast<uint32_t>(
-        std::clamp(8.0 * rate / quantum, 256.0, 4096.0));
+        std::clamp(8.0 * rate / quantum, 1024.0, 4096.0));
     const uint32_t frame_limit =
         (kRawRingByteBudget - sizeof(RawQueue) - blocks * sizeof(uint32_t)) / (channels * sizeof(float));
     const uint32_t frames = static_cast<uint32_t>(
@@ -536,14 +536,13 @@ private:
 
 struct TapInput {
     uint32_t frames;
-    const AudioStreamBasicDescription *format;
+    AudioStreamBasicDescription format;
     const AudioBufferList *buffers;
 };
 
-// Resolve AVFoundation's read-only buffer accessors on the owner thread. The
-// tap calls the cached implementations using borrowed pointers, with no ObjC
-// dispatch or ARC traffic. The class checks keep the calls tied to the
-// concrete classes whose accessors were resolved.
+// Resolve AVFoundation's read-only buffer accessors on the owner thread.
+// Use cached accessors for known implementations and preserve subclass
+// dispatch for any other buffer or format.
 struct TapBufferAccess {
     const Class buffer_class = [AVAudioPCMBuffer class];
     const Class format_class = [AVAudioFormat class];
@@ -559,14 +558,41 @@ struct TapBufferAccess {
         reinterpret_cast<decltype(list)>(class_getMethodImplementation(buffer_class, list_selector));
     const AudioStreamBasicDescription *(* const description)(id, SEL) =
         reinterpret_cast<decltype(description)>(class_getMethodImplementation(format_class, description_selector));
+    const Class shared_buffer_class = shared_class_with_base_accessors();
 
     TapInput read(AVAudioPCMBuffer *__unsafe_unretained buffer) const noexcept {
-        if (object_getClass(buffer) != buffer_class) return {};
-        const uint32_t frames = length(buffer, length_selector);
-        const void *buffer_format = format(buffer, format_selector);
-        if (object_getClass((__bridge id)buffer_format) != format_class) return {frames, nullptr, nullptr};
-        return {frames, description((__bridge id)buffer_format, description_selector),
-            list(buffer, list_selector)};
+        if (buffer == nil) return {};
+        const Class cls = object_getClass(buffer);
+        if (cls == buffer_class || cls == shared_buffer_class) {
+            return {length(buffer, length_selector),
+                describe_format((__bridge AVAudioFormat *)format(buffer, format_selector)),
+                list(buffer, list_selector)};
+        }
+        const uint32_t frames = buffer.frameLength;
+        // Keep an overridden format getter's result alive while copying its
+        // stream description, even if the buffer doesn't own the result.
+        [[clang::objc_precise_lifetime]] AVAudioFormat *buffer_format = buffer.format;
+        return {frames, describe_format(buffer_format), buffer.audioBufferList};
+    }
+
+private:
+    AudioStreamBasicDescription describe_format(AVAudioFormat *__unsafe_unretained buffer_format) const noexcept {
+        const auto *stream_description = object_getClass(buffer_format) == format_class
+            ? description(buffer_format, description_selector) : buffer_format.streamDescription;
+        return stream_description == nullptr ? AudioStreamBasicDescription{} : *stream_description;
+    }
+
+    Class shared_class_with_base_accessors() const noexcept {
+        // Some AVFoundation versions use this internal class for tap buffers.
+        // Its absence or any accessor override leaves it on the dispatch path.
+        const Class cls = objc_lookUpClass("AVAudioSharedPCMBuffer");
+        if (cls != Nil &&
+            class_getMethodImplementation(cls, length_selector) == reinterpret_cast<IMP>(length) &&
+            class_getMethodImplementation(cls, format_selector) == reinterpret_cast<IMP>(format) &&
+            class_getMethodImplementation(cls, list_selector) == reinterpret_cast<IMP>(list)) {
+            return cls;
+        }
+        return Nil;
     }
 };
 
@@ -576,16 +602,16 @@ bool enqueue_tap_input(RealtimeTapContext &tap, ReadInput read) noexcept {
     const TapInput input = read();
     RawQueue &queue = *tap.queue;
     if (reentered) return queue.reject(input.frames);
-    const auto *format = input.format;
+    const auto &format = input.format;
     const auto *buffers = input.buffers;
     const uint32_t channels = queue.channels();
-    bool valid = input.frames > 0 && format != nullptr && buffers != nullptr &&
-        format->mFormatID == kAudioFormatLinearPCM &&
-        (format->mFormatFlags & kAudioFormatFlagIsFloat) != 0 &&
-        (format->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0 &&
-        (format->mFormatFlags & kAudioFormatFlagIsBigEndian) == kAudioFormatFlagsNativeEndian &&
-        format->mBitsPerChannel == 32 && format->mBytesPerFrame == sizeof(float) &&
-        format->mChannelsPerFrame >= channels && buffers->mNumberBuffers >= channels;
+    bool valid = input.frames > 0 && buffers != nullptr &&
+        format.mFormatID == kAudioFormatLinearPCM &&
+        (format.mFormatFlags & kAudioFormatFlagIsFloat) != 0 &&
+        (format.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0 &&
+        (format.mFormatFlags & kAudioFormatFlagIsBigEndian) == kAudioFormatFlagsNativeEndian &&
+        format.mBitsPerChannel == 32 && format.mBytesPerFrame == sizeof(float) &&
+        format.mChannelsPerFrame >= channels && buffers->mNumberBuffers >= channels;
     const float *planes[kMaximumDownmixChannels];
     for (uint32_t c = 0; valid && c < channels; ++c) {
         const auto &plane = buffers->mBuffers[c];
