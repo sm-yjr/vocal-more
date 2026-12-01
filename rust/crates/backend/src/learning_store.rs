@@ -929,26 +929,27 @@ impl LearningWorker {
         Ok((worker, opened.await??))
     }
 
-    pub fn submit<T: Send + 'static>(
+    #[cfg(test)]
+    fn submit<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut LearningStore, &mut Dictionary) -> T + Send + 'static,
     ) -> Result<tokio::sync::oneshot::Receiver<T>> {
         let (reply, receipt) = tokio::sync::oneshot::channel();
-        self.sender
-            .as_ref()
-            .context("learning worker is closed")?
-            .send(Box::new(move |store, dictionary| {
-                let _ = reply.send(operation(store, dictionary));
-            }))
-            .map_err(|_| anyhow::anyhow!("learning worker stopped"))?;
+        self.enqueue(move |store, dictionary| {
+            let _ = reply.send(operation(store, dictionary));
+        })?;
         Ok(receipt)
     }
 
-    pub async fn call<T: Send + 'static>(
+    pub fn enqueue(
         &self,
-        operation: impl FnOnce(&mut LearningStore, &mut Dictionary) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        self.submit(operation)?.await?
+        operation: impl FnOnce(&mut LearningStore, &mut Dictionary) + Send + 'static,
+    ) -> Result<()> {
+        self.sender
+            .as_ref()
+            .context("learning worker is closed")?
+            .send(Box::new(operation))
+            .map_err(|_| anyhow::anyhow!("learning worker stopped"))
     }
 
     pub async fn close(&mut self) -> Result<()> {

@@ -10,6 +10,20 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex},
 };
+use vocal_more_core::diagnostics::{Span, Stage};
+
+const PROMPT_OVERRIDE_CATEGORIES: [&str; 5] =
+    ["output_type", "level", "structured", "tone", "persona"];
+
+fn prompt_override(value: &Value) -> Option<Value> {
+    let (enabled, prompt) = if let Some(prompt) = value.as_str() {
+        (!prompt.is_empty(), prompt)
+    } else {
+        (boolean(&value["enabled"], false), value["prompt"].as_str()?)
+    };
+    let prompt: String = prompt.chars().take(20_000).collect();
+    (enabled || !prompt.is_empty()).then(|| json!({"enabled":enabled,"prompt":prompt}))
+}
 
 #[derive(Clone)]
 pub struct Config(pub Value);
@@ -205,6 +219,27 @@ impl Config {
     }
 
     pub fn apply_update(&mut self, key: &str, value: &Value) -> Result<()> {
+        if let Some(category) = key.strip_prefix("llm.prompt_overrides.") {
+            ensure!(
+                PROMPT_OVERRIDE_CATEGORIES.contains(&category),
+                "Unknown config key: {key}"
+            );
+            ensure!(
+                value.is_null() || value.is_string() || value["prompt"].is_string(),
+                "prompt override must be a string, null, or an object with a prompt string"
+            );
+            let overrides = &mut self.0["llm"]["prompt_overrides"];
+            if !overrides.is_object() {
+                *overrides = json!({});
+            }
+            let overrides = overrides.as_object_mut().unwrap();
+            if let Some(entry) = prompt_override(value) {
+                overrides.insert(category.into(), entry);
+            } else {
+                overrides.remove(category);
+            }
+            return Ok(());
+        }
         let current = self.get(key).clone();
         let v = match key {
             "api_key" => json!(if truthy(value) {
@@ -361,14 +396,11 @@ impl Config {
             "llm.output_language" => choice(value, &["auto", "zh", "en"], "auto"),
             "llm.prompt_overrides" => {
                 let mut result = json!({});
-                for category in ["output_type", "level", "structured", "tone", "persona"] {
-                    let Some(prompt) = value[category]["prompt"].as_str() else {
-                        continue;
-                    };
-                    let prompt: String = prompt.chars().take(20_000).collect();
-                    let enabled = boolean(&value[category]["enabled"], false);
-                    if !prompt.is_empty() || enabled {
-                        result[category] = json!({"enabled":enabled,"prompt":prompt});
+                for category in PROMPT_OVERRIDE_CATEGORIES {
+                    if value[category].is_object()
+                        && let Some(entry) = prompt_override(&value[category])
+                    {
+                        result[category] = entry;
                     }
                 }
                 result
@@ -568,20 +600,20 @@ impl ConfigRepository {
     pub fn update(&mut self, key: &str, value: &Value) -> Result<()> {
         let mut next = self.config.clone();
         next.apply_update(key, value)?;
-        persistence::write_yaml(&self.path, &next.0)?;
+        persistence::write_yaml_with_sync_hook(&self.path, &next.0, None)?.warn_if_uncertain();
         self.config = next;
         Ok(())
     }
     pub fn update_form(&mut self, value: &Value) -> Result<()> {
         let mut next = self.config.clone();
         next.apply_form_inner(value, false)?;
-        persistence::write_yaml(&self.path, &next.0)?;
+        persistence::write_yaml_with_sync_hook(&self.path, &next.0, None)?.warn_if_uncertain();
         self.config = next;
         Ok(())
     }
 }
 
-pub(crate) type ConfigWriteResult = std::result::Result<(), std::sync::Arc<str>>;
+pub(crate) type ConfigWriteResult = std::result::Result<persistence::Durability, Arc<str>>;
 pub(crate) type ConfigWriteHook = std::sync::Arc<dyn Fn(u64) + Send + Sync>;
 pub(crate) type ConfigMutation = Arc<dyn Fn(&Config) -> Result<Config> + Send + Sync>;
 
@@ -612,6 +644,7 @@ impl ConfigWriter {
         path: PathBuf,
         initial: Config,
         before_write: Option<ConfigWriteHook>,
+        before_sync: Option<persistence::DirectorySyncHook>,
     ) -> Self {
         use tokio::sync::{mpsc, watch};
 
@@ -622,7 +655,7 @@ impl ConfigWriter {
         let mut last_persisted_config = Arc::new(initial);
         let (completed_tx, completed) = watch::channel(ConfigWriteProgress {
             revision: 0,
-            result: Ok(()),
+            result: Ok(persistence::Durability::Confirmed),
             last_persisted_config: last_persisted_config.clone(),
         });
         tokio::spawn(async move {
@@ -635,20 +668,29 @@ impl ConfigWriter {
                 let mut replies = Vec::with_capacity(batch.len());
                 for edit in batch {
                     let applied = (edit.mutation)(&next)
-                        .map(|config| next = config)
+                        .map(|config| {
+                            next = config;
+                            persistence::Durability::Confirmed
+                        })
                         .map_err(|error| Arc::from(error.to_string()));
                     replies.push((edit.reply, applied));
                 }
                 if replies.iter().any(|(_, applied)| applied.is_ok()) {
                     let path = path.clone();
                     let before_write = before_write.clone();
+                    let before_sync = before_sync.clone();
                     let candidate = Arc::new(next);
                     let snapshot = candidate.clone();
                     let written = tokio::task::spawn_blocking(move || {
+                        let _timing = Span::new(Stage::ConfigWrite);
                         if let Some(hook) = before_write {
                             hook(revision);
                         }
-                        persistence::write_yaml(&path, &snapshot.0)
+                        persistence::write_yaml_with_sync_hook(
+                            &path,
+                            &snapshot.0,
+                            before_sync.as_ref(),
+                        )
                     })
                     .await
                     .map_err(anyhow::Error::from)
@@ -684,15 +726,11 @@ impl ConfigWriter {
 
     pub(crate) fn enqueue(
         &mut self,
-        revision: u64,
         mutation: ConfigMutation,
-    ) -> Result<tokio::sync::oneshot::Receiver<ConfigWriteResult>> {
+    ) -> Result<(u64, tokio::sync::oneshot::Receiver<ConfigWriteResult>)> {
         use tokio::sync::mpsc::error::TrySendError;
 
-        ensure!(
-            revision > self.revision,
-            "configuration revision must increase"
-        );
+        let revision = self.revision + 1;
         let mut pending = self.pending.lock().unwrap();
         ensure!(pending.len() < 128, "configuration writer queue is full");
         // Hold the slot lock until the batch has been published. A full wake
@@ -707,7 +745,7 @@ impl ConfigWriter {
             reply,
         });
         self.revision = revision;
-        Ok(receipt)
+        Ok((revision, receipt))
     }
 
     pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<ConfigWriteProgress> {
@@ -722,6 +760,7 @@ impl ConfigWriter {
         result
             .result
             .clone()
+            .map(|_| ())
             .map_err(|error| anyhow::anyhow!("{error}"))
     }
 }

@@ -8,6 +8,7 @@ use crate::{
         ConfigWriter,
     },
     context::{self, RecentHistory},
+    dictionary::Dictionary,
     history::{History, SaveFailure},
     http::Completion,
     learning::{self, Decision},
@@ -35,6 +36,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 use vocal_more_core::{
     audio::{DeviceOptions, Dsp, NativeAudio, Source},
+    diagnostics::{self, Span, Stage},
     recording::RecordingStore,
     runtime::{
         CommitOutcome, Host, Phase, SPEECH_RMS_THRESHOLD, ScreenImage, StartRequest, Status,
@@ -50,7 +52,9 @@ pub struct Options {
     pub allow_test_sources: bool,
     pub import_from: Option<PathBuf>,
     config_write_hook: Option<ConfigWriteHook>,
+    config_sync_hook: Option<crate::persistence::DirectorySyncHook>,
     observation_write_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    history_write_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(feature = "perf-test")]
     observation_projection_hook: Option<crate::observation::ProjectionHook>,
     #[cfg(test)]
@@ -66,7 +70,9 @@ impl Options {
             allow_test_sources: false,
             import_from: None,
             config_write_hook: None,
+            config_sync_hook: None,
             observation_write_hook: None,
+            history_write_hook: None,
             #[cfg(feature = "perf-test")]
             observation_projection_hook: None,
             #[cfg(test)]
@@ -81,9 +87,24 @@ impl Options {
     }
 
     #[doc(hidden)]
+    pub fn set_config_directory_sync_hook_for_test(
+        &mut self,
+        hook: impl Fn() -> std::io::Result<()> + Send + Sync + 'static,
+    ) {
+        assert!(self.allow_test_sources);
+        self.config_sync_hook = Some(Arc::new(hook));
+    }
+
+    #[doc(hidden)]
     pub fn set_observation_write_hook_for_test(&mut self, hook: impl Fn() + Send + Sync + 'static) {
         assert!(self.allow_test_sources);
         self.observation_write_hook = Some(Arc::new(hook));
+    }
+
+    #[doc(hidden)]
+    pub fn set_history_write_hook_for_test(&mut self, hook: impl Fn() + Send + Sync + 'static) {
+        assert!(self.allow_test_sources);
+        self.history_write_hook = Some(Arc::new(hook));
     }
 
     #[cfg(feature = "perf-test")]
@@ -130,6 +151,7 @@ struct Command {
     params: Value,
     reply: Reply,
 }
+type StorageCompletion = Box<dyn FnOnce(&mut State) -> Result<()> + Send>;
 type BlockingJob = Box<dyn FnOnce() -> Option<Internal> + Send>;
 struct ObservationTarget {
     id: String,
@@ -195,14 +217,13 @@ enum Internal {
     Learning(Box<Job>, Result<(Decision, HashSet<String>)>),
     WakeLearning(Instant),
     ObservationPoll(String, u64),
-    Devices(u64, Result<Value>, Reply),
+    Devices(u64, Result<Value>, Option<Reply>),
     ObservationProjected {
         id: String,
         seq: u64,
         completion: ObservationCompletion,
         progress: ProjectedObservation,
     },
-    ObservationStored(u64, Result<Value>),
     BackgroundError(anyhow::Error),
 }
 struct Active {
@@ -232,7 +253,7 @@ struct State {
     config_writer: ConfigWriter,
     config_revision: u64,
     pending_config: VecDeque<(u64, ConfigMutation)>,
-    device_jobs: mpsc::Sender<BlockingJob>,
+    device_jobs: Option<mpsc::Sender<BlockingJob>>,
     device_requested: u64,
     device_applied: u64,
     diagnostics_jobs: mpsc::Sender<BlockingJob>,
@@ -241,6 +262,8 @@ struct State {
     dictionary_path: PathBuf,
     learning: LearningWorker,
     learning_reads: Arc<Semaphore>,
+    storage_edits: Arc<Semaphore>,
+    storage_completions: mpsc::UnboundedSender<StorageCompletion>,
     learning_snapshot_revision: u64,
     host: Host,
     preview: Host,
@@ -267,7 +290,7 @@ struct State {
     learning_busy: bool,
     learning_deadline: Option<Instant>,
     learning_timer: Option<AbortHandle>,
-    learning_renamed_terms: HashSet<String>,
+    learning_renamed_terms: Arc<Mutex<HashSet<String>>>,
     pending_pastes: HashMap<String, Value>,
     platform_status: Value,
     claimed_paste: Option<Value>,
@@ -315,6 +338,8 @@ fn is_config_edit(method: &str) -> bool {
     matches!(
         method,
         "set_config"
+            | "set_config_batch"
+            | "set_api_key"
             | "sync_form_state"
             | "set_asr_model"
             | "set_device"
@@ -326,12 +351,58 @@ fn is_config_edit(method: &str) -> bool {
     )
 }
 
+fn is_dictionary_edit(method: &str) -> bool {
+    matches!(
+        method,
+        "add_dict_entry"
+            | "update_dict_entry"
+            | "batch_add_dict_entries"
+            | "remove_dict_entry"
+            | "restore_dict_entries"
+            | "reload_dict"
+            | "submit_correction"
+            | "approve_dictionary_learning"
+            | "reject_dictionary_learning"
+            | "undo_dictionary_learning"
+            | "reject_all_dictionary_learning"
+            | "clear_dictionary_learning_history"
+    )
+}
+
 fn enumerate_devices(native: Option<NativeAudio>) -> Result<Value> {
+    let _timing = Span::new(Stage::DeviceEnum);
     Ok(native
         .as_ref()
         .map(NativeAudio::list_devices)
         .transpose()?
         .unwrap_or(json!([])))
+}
+
+fn device_owner(
+    blocking: &TaskTracker,
+    internal: mpsc::Sender<Internal>,
+    shutdown: CancellationToken,
+) -> Result<mpsc::Sender<BlockingJob>> {
+    let (sender, mut jobs) = mpsc::channel::<BlockingJob>(16);
+    let tracked = blocking.token();
+    // A stuck native call must outlive the Tokio runtime without delaying
+    // its shutdown. The actor still accounts for the owner up to its deadline.
+    std::thread::Builder::new()
+        .name("vocal-more-device-enumeration".into())
+        .spawn(move || {
+            let _tracked = tracked;
+            while let Some(job) = jobs.blocking_recv() {
+                if shutdown.is_cancelled() {
+                    break;
+                }
+                if let Some(completion) = job()
+                    && internal.blocking_send(completion).is_err()
+                {
+                    break;
+                }
+            }
+        })?;
+    Ok(sender)
 }
 
 fn blocking_owner(
@@ -395,15 +466,18 @@ fn dsp(config: &Config) -> Dsp {
 
 impl Application {
     pub async fn open(mut options: Options) -> Result<Self> {
+        diagnostics::init();
         if let Some(source) = &options.import_from {
             crate::migration::import_python(source, &options.data_dir).await?;
         }
         std::fs::create_dir_all(&options.data_dir)?;
         let history = History::open_directory(options.data_dir.join("recordings")).await?;
+        history.set_write_hook_for_test(options.history_write_hook.take());
         let store = history.store().clone();
         let mut config = ConfigRepository::open(&options.data_dir.join("config.yaml"))?;
         if !config.path.exists() {
-            crate::persistence::write_yaml(&config.path, &config.config.0)?;
+            crate::persistence::write_yaml_with_sync_hook(&config.path, &config.config.0, None)?
+                .warn_if_uncertain();
         }
         // Match Python startup: environment credentials initialize the live
         // config; later explicit UI edits own that value until the next launch.
@@ -421,31 +495,31 @@ impl Application {
         let (commands, mut receiver) = mpsc::channel::<Command>(64);
         let (events, _) = broadcast::channel(256);
         let (internal, mut incoming) = mpsc::channel(128);
-        let native = options.native.clone();
-        let cached_devices =
-            tokio::task::spawn_blocking(move || enumerate_devices(native)).await??;
+        let (storage_completions, mut storage_results) =
+            mpsc::unbounded_channel::<StorageCompletion>();
         let config_writer = ConfigWriter::new(
             config.path.clone(),
             config.config.clone(),
             options.config_write_hook.take(),
+            options.config_sync_hook.take(),
         );
         let mut config_writes = config_writer.subscribe();
         let mut tasks = JoinSet::new();
         let blocking_jobs = TaskTracker::new();
         let shutdown = CancellationToken::new();
-        let device_jobs = blocking_owner(&mut tasks, &blocking_jobs, &internal, &shutdown, 16);
+        let device_jobs = device_owner(&blocking_jobs, internal.clone(), shutdown.clone())?;
         let diagnostics_jobs = blocking_owner(&mut tasks, &blocking_jobs, &internal, &shutdown, 8);
         let observation_jobs = blocking_owner(&mut tasks, &blocking_jobs, &internal, &shutdown, 8);
         let mut state = State {
-            cached_devices,
+            cached_devices: json!([]),
             host: Host::new(store, options.native.clone(), None),
             preview: Host::new(preview_store, options.native.clone(), None),
             mode: config.config.get("default_mode").as_str().unwrap().into(),
             config,
             config_writer,
-            config_revision: 0,
+            config_revision: 1,
             pending_config: VecDeque::new(),
-            device_jobs,
+            device_jobs: Some(device_jobs),
             device_requested: 0,
             device_applied: 0,
             diagnostics_jobs,
@@ -454,6 +528,8 @@ impl Application {
             dictionary_path,
             learning,
             learning_reads: Arc::new(Semaphore::new(16)),
+            storage_edits: Arc::new(Semaphore::new(128)),
+            storage_completions,
             learning_snapshot_revision: 0,
             options,
             _preview_dir: preview_dir,
@@ -478,7 +554,7 @@ impl Application {
             learning_busy: false,
             learning_deadline: None,
             learning_timer: None,
-            learning_renamed_terms: HashSet::new(),
+            learning_renamed_terms: Arc::default(),
             pending_pastes: HashMap::new(),
             platform_status: json!({}),
             claimed_paste: None,
@@ -492,7 +568,6 @@ impl Application {
             recent_history: RecentHistory::default(),
             started_at: Instant::now(),
         };
-        state.prepare_audio();
         state.schedule_compaction();
         state.schedule_learning(Duration::ZERO);
         let mut core_commits = state.host.subscribe_commits();
@@ -500,6 +575,7 @@ impl Application {
         let mut history_failures = state.history.subscribe_failures();
         let (closed_tx, closed) = watch::channel(None);
         tokio::spawn(async move {
+            state.queue_device_enumeration(None);
             loop {
                 tokio::select! {
                     command=receiver.recv()=>{
@@ -517,6 +593,11 @@ impl Application {
                         let completed = config_writes.borrow_and_update().clone();
                         state.reconcile_config_write(&completed);
                     },
+                    Some(completed)=storage_results.recv()=>{
+                        if let Err(error) = completed(&mut state) {
+                            state.emit("error", json!({"message":error.to_string()}));
+                        }
+                    },
                     message=incoming.recv()=>{if let Some(message)=message && let Err(error)=state.handle_internal(message).await {state.emit("error",json!({"message":error.to_string()}));}},
                     Ok(commit)=core_commits.recv()=>state.commit_outcome(false, commit),
                     Ok(commit)=preview_commits.recv()=>state.commit_outcome(true, commit),
@@ -528,6 +609,11 @@ impl Application {
             drop(incoming);
 
             let result = state.close().await;
+            while let Ok(completed) = storage_results.try_recv() {
+                if let Err(error) = completed(&mut state) {
+                    state.emit("error", json!({"message":error.to_string()}));
+                }
+            }
             while let Ok(commit) = core_commits.try_recv() {
                 state.commit_outcome(false, commit);
             }
@@ -566,6 +652,7 @@ impl Application {
     pub fn has_background_reply(method: &str, params: &Value) -> bool {
         rpc_method(method, params).is_ok_and(|method| {
             is_config_edit(method)
+                || is_dictionary_edit(method)
                 || matches!(
                     method,
                     "list_devices"
@@ -576,6 +663,8 @@ impl Application {
                         | "initialize"
                         | "snapshot"
                         | "get_dictionary_learning"
+                        | "delete_recording"
+                        | "flush_recording_saves"
                 )
         })
     }
@@ -650,6 +739,7 @@ impl State {
         self.config.config.public()
     }
     fn config_changed(&mut self) {
+        self.config_revision += 1;
         if self.active.is_none() {
             self.mode = self
                 .config
@@ -661,7 +751,8 @@ impl State {
         }
         self.emit(
             "config_changed",
-            json!({"config":self.public_config(),"api_key_set":self.key_present()}),
+            json!({"config":self.public_config(),"api_key_set":self.key_present(),
+                "config_revision":self.config_revision}),
         );
         self.emit("audio_input_status", self.input_status());
         self.prepare_audio();
@@ -814,26 +905,27 @@ impl State {
         json!([{"key":"api_key","status":if self.key_present(){"ok"}else{"error"},"details":if self.key_present(){"configured"}else{"API key is missing"}},
             {"key":"microphone_permission","status":match permission{Some(3)=>"ok",Some(1|2)=>"error",_=>"unknown"},
                 "details":match permission{Some(3)=>"authorized",Some(0)=>"not_determined",Some(1)=>"restricted",Some(2)=>"denied",_=>"unavailable"}},
-            {"key":"input_device","status":if permission!=Some(3){"unknown"}else if count>0{"ok"}else{"error"},"details":if permission!=Some(3){"visibility_limited".into()}else{format!("{count} available")}},
+            {"key":"input_device","status":if permission!=Some(3) || self.device_applied == 0 {"unknown"}else if count>0{"ok"}else{"error"},
+                "details":if permission!=Some(3){"visibility_limited".into()}else if self.device_applied == 0 {"enumerating".into()}else{format!("{count} available")}},
             {"key":"accessibility","status":platform("accessibility"),"details":if self.platform_status["accessibility"]==true{"trusted"}else{"missing"}},
             {"key":"hotkey_listener","status":platform("hotkey_listener"),"details":if self.platform_status["hotkey_listener"]==true{"running"}else{"not started"}}])
     }
-    async fn write_dictionary<T: Send + 'static>(
-        &mut self,
-        operation: impl FnOnce(&mut LearningStore, &mut crate::dictionary::Dictionary) -> Result<T>
-        + Send
-        + 'static,
-    ) -> Result<T> {
-        let (result, snapshot) = self
-            .learning
-            .call(move |store, dictionary| {
-                let result = operation(store, dictionary);
-                Ok((result, DictionarySnapshot::from(&*dictionary)))
-            })
-            .await?;
-        self.dictionary = snapshot;
-        result
+    fn queue_learning<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut LearningStore, &mut Dictionary) -> Result<T> + Send + 'static,
+        complete: impl FnOnce(&mut State, Result<T>) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let completions = self.storage_completions.clone();
+        let tracked = self.blocking_jobs.token();
+        // Enqueue on the actor and publish completions from the same FIFO
+        // owner. Independently scheduled receipt tasks could reorder edits.
+        self.learning.enqueue(move |store, dictionary| {
+            let _tracked = tracked;
+            let result = operation(store, dictionary);
+            let _ = completions.send(Box::new(move |state| complete(state, result)));
+        })
     }
+
     fn learning_records_on_worker(store: &LearningStore) -> Result<Value> {
         let jobs = store.list_for_ui(100)?;
         let mut metadata =
@@ -869,13 +961,14 @@ impl State {
         Ok(
             json!({"version":crate::PRODUCT_VERSION,"runtime":"rust","state":self.state,"current_mode":self.mode,"generation":self.generation,
             "latched":self.latched,"microphone_test":self.active.as_ref().is_some_and(|active|active.microphone_test),
-            "config":self.public_config(),"api_key_set":self.key_present(),"asr_models":CONTRACT["asr_models"],"llm_models":CONTRACT["llm_models"],
-            "polish_prompt_presets":CONTRACT["prompt_presets"],"devices":self.devices()?,"dictionary":self.dictionary.entries.as_ref(),
+            "config":self.public_config(),"api_key_set":self.key_present(),"config_revision":self.config_revision,
+            "asr_models":CONTRACT["asr_models"],"llm_models":CONTRACT["llm_models"],
+            "polish_prompt_presets":CONTRACT["prompt_presets"],"devices":self.devices()?,
             "dictionary_path":self.dictionary_path,
             "recordings":self.history.list(),"recording_storage":self.history.storage_summary(),
             "audio_input_status":self.input_status(),"environment_checks":self.environment(),"backend_data_dir":self.options.data_dir,
             "pending_pastes":self.pending_pastes.values().collect::<Vec<_>>(),"last_result":self.last_result,
-            "learning_snapshot_revision":self.learning_snapshot_revision,"devices_revision":self.device_applied}),
+            "devices_revision":self.device_applied}),
         )
     }
     fn defer_learning_read(&mut self, method: &str, reply: Reply) {
@@ -890,35 +983,37 @@ impl State {
             } else {
                 Some(self.snapshot()?)
             };
-            let records = self.learning.submit(move |store, _| {
-                let _permit = permit;
-                Self::learning_records_on_worker(store)
-            })?;
-            Ok((snapshot, records))
+            Ok((permit, snapshot))
         })();
-        match read {
-            Ok((snapshot, records)) => {
-                self.tasks.spawn(async move {
-                    let result = records
-                        .await
-                        .context("learning worker stopped")
-                        .and_then(|result| result)
-                        .map(|records| {
-                            if let Some(mut snapshot) = snapshot {
-                                snapshot["dictionary_learning_records"] = records;
-                                snapshot
-                            } else {
-                                records
-                            }
-                        });
-                    let _ = reply.send(result);
-                });
-            }
+        let (permit, snapshot) = match read {
+            Ok(read) => read,
             Err(error) => {
                 let _ = reply.send(Err(error));
+                return;
             }
+        };
+        if let Err(error) = self.queue_learning(
+            |store, _| Self::learning_records_on_worker(store),
+            move |state, result| {
+                let _permit = permit;
+                let _ = reply.send(result.map(|records| {
+                    if let Some(mut snapshot) = snapshot {
+                        snapshot["dictionary_learning_records"] = records;
+                        snapshot["dictionary"] = json!(state.dictionary.entries.as_ref());
+                        snapshot["learning_snapshot_revision"] =
+                            json!(state.learning_snapshot_revision);
+                        snapshot
+                    } else {
+                        records
+                    }
+                }));
+                Ok(())
+            },
+        ) {
+            self.emit("error", json!({"message":error.to_string()}));
         }
     }
+
     fn active_host(&mut self) -> &mut Host {
         if self.active.as_ref().is_some_and(|a| a.microphone_test) {
             &mut self.preview
@@ -960,6 +1055,7 @@ impl State {
         }
     }
     async fn start(&mut self, params: &Value, microphone_test: bool) -> Result<Value> {
+        let started = Instant::now();
         ensure!(
             self.active.is_none(),
             "a recording or microphone test is already active"
@@ -1019,17 +1115,21 @@ impl State {
         self.preview_path = None;
         self.generation += 1;
         let generation = self.generation;
-        let core = if microphone_test {
-            self.preview
-                .start(StartRequest { source, asr: None })
-                .await?
-        } else if provider.model_info()["transport"] == "realtime_ws" {
-            self.host
-                .start_external(source, provider.clone().external()?)
-                .await?
+        let external = (!microphone_test && provider.model_info()["transport"] == "realtime_ws")
+            .then(|| provider.clone().external())
+            .transpose()?;
+        let host = if microphone_test {
+            &mut self.preview
         } else {
-            self.host.start(StartRequest { source, asr: None }).await?
+            &mut self.host
         };
+        let core = host
+            .start_with_acceptance(StartRequest { source, asr: None }, external, || {
+                if !microphone_test {
+                    diagnostics::record(Stage::AcceptedGeneration, started.elapsed());
+                }
+            })
+            .await?;
         if let Some(jpeg) = initial_screen_frame
             && let Err(error) = self.host.append_image(core.generation, jpeg)
         {
@@ -1281,23 +1381,36 @@ impl State {
             method if is_config_edit(method) => {
                 self.save_config(method, &params, reply);
             }
+            method if is_dictionary_edit(method) => {
+                self.defer_dictionary_edit(method, params, reply)
+            }
+            "delete_recording" => self.defer_recording_delete(&params, reply),
+            "flush_recording_saves" if self.options.allow_test_sources => {
+                match self
+                    .host
+                    .flush_commits()
+                    .await
+                    .and_then(|()| self.history.queue_flush())
+                {
+                    Ok(receipt) => {
+                        self.blocking_jobs.spawn(async move {
+                            let result = async {
+                                receipt.await?.map_err(anyhow::Error::msg)?;
+                                Ok(json!({"ok":true}))
+                            }
+                            .await;
+                            let _ = reply.send(result);
+                        });
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                }
+            }
             "initialize" | "snapshot" | "get_dictionary_learning" => {
                 self.defer_learning_read(method, reply);
             }
-            "list_devices" | "refresh_devices" => {
-                let Ok(slot) = self.device_jobs.try_reserve() else {
-                    let _ = reply.send(Err(anyhow::anyhow!(
-                        "device enumeration queue is unavailable"
-                    )));
-                    return;
-                };
-                self.device_requested += 1;
-                let seq = self.device_requested;
-                let native = self.options.native.clone();
-                slot.send(Box::new(move || {
-                    Some(Internal::Devices(seq, enumerate_devices(native), reply))
-                }));
-            }
+            "list_devices" | "refresh_devices" => self.queue_device_enumeration(Some(reply)),
             "export_diagnostics" => {
                 let path = match required(&params, "path") {
                     Ok(path) => PathBuf::from(path),
@@ -1375,6 +1488,296 @@ impl State {
         }
     }
 
+    fn defer_dictionary_edit(&mut self, method: &str, params: Value, reply: Reply) {
+        let admitted = (|| {
+            let permit = self
+                .storage_edits
+                .clone()
+                .try_acquire_owned()
+                .context("storage edit queue is full")?;
+            let evidence = if method == "submit_correction" {
+                let evidence = learning::evidence(params.get("evidence").unwrap_or(&params))?;
+                ensure!(
+                    self.learning_allowed(&evidence),
+                    "dictionary learning is disabled or this app is excluded"
+                );
+                Some(evidence)
+            } else {
+                None
+            };
+            Ok((permit, evidence))
+        })();
+        let (permit, evidence) = match admitted {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let method = method.to_owned();
+        let renamed_terms = self.learning_renamed_terms.clone();
+        if let Err(error) = self.queue_learning(
+            move |store, dictionary| {
+                let mut change = None;
+                let result = match method.as_str() {
+                    "add_dict_entry"
+                    | "update_dict_entry"
+                    | "batch_add_dict_entries"
+                    | "remove_dict_entry"
+                    | "restore_dict_entries"
+                    | "reload_dict" => Self::edit_dictionary(
+                        &method,
+                        &params,
+                        store,
+                        dictionary,
+                        &renamed_terms,
+                        &mut change,
+                    )
+                    .map(|value| (value, true)),
+                    _ => Self::edit_learning(
+                        &method,
+                        &params,
+                        store,
+                        dictionary,
+                        evidence,
+                        &mut change,
+                    )
+                    .map(|value| (value, false)),
+                };
+                Ok((DictionarySnapshot::from(&*dictionary), change, result))
+            },
+            move |state, receipt| {
+                let _permit = permit;
+                let result = receipt.and_then(|(dictionary, change, result)| {
+                    state.dictionary = dictionary;
+                    let (response, dictionary_edit) = result?;
+                    if dictionary_edit {
+                        state.learning_snapshot_revision += 1;
+                        state.emit(
+                            "dictionary_changed",
+                            json!(state.dictionary.entries.as_ref()),
+                        );
+                    }
+                    if let Some(change) = change {
+                        if change["source"] == "observation" && !state.shutdown.is_cancelled() {
+                            state.schedule_learning(Duration::ZERO);
+                        }
+                        state.learning_changed(change);
+                    }
+                    Ok(response)
+                });
+                let _ = reply.send(result);
+                Ok(())
+            },
+        ) {
+            self.emit("error", json!({"message":error.to_string()}));
+        }
+    }
+
+    fn edit_dictionary(
+        method: &str,
+        params: &Value,
+        store: &mut LearningStore,
+        dictionary: &mut Dictionary,
+        renamed_terms: &Mutex<HashSet<String>>,
+        change: &mut Option<Value>,
+    ) -> Result<Value> {
+        Ok(match method {
+            "add_dict_entry" => {
+                dictionary.add(required(params, "term")?, &params["aliases"])?;
+                json!({"ok":true})
+            }
+            "update_dict_entry" => {
+                let old_term = required(params, "old_term")?;
+                let term = required(params, "term")?;
+                let expected = params
+                    .get("expected_aliases")
+                    .filter(|value| !value.is_null())
+                    .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
+                    .transpose()
+                    .context("invalid expected_aliases")?;
+                dictionary.update(old_term, term, &params["aliases"], expected.as_deref())?;
+                if old_term != term.trim() {
+                    renamed_terms.lock().unwrap().insert(old_term.into());
+                    if store.supersede_renamed_term(old_term, now())? > 0 {
+                        *change = Some(Self::learning_data(store, None, "rename"));
+                    }
+                }
+                json!({"ok":true})
+            }
+            "batch_add_dict_entries" => {
+                let raw = params["entries"]
+                    .as_array()
+                    .context("entries array is required")?;
+                let items = raw
+                    .iter()
+                    .map(|entry| {
+                        (
+                            entry["term"].as_str().unwrap_or_default().to_owned(),
+                            entry["aliases"].clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                json!({"ok":true,"summary":dictionary.batch_add(&items)?})
+            }
+            "remove_dict_entry" => {
+                json!({"ok":true,"removed":dictionary.remove(required(params, "term")?)?})
+            }
+            "restore_dict_entries" => {
+                let entries: Vec<crate::dictionary::RemovedEntry> = serde_json::from_value(
+                    params
+                        .get("entries")
+                        .cloned()
+                        .context("entries array is required")?,
+                )
+                .context("invalid restore entries")?;
+                json!({"ok":true,"restored":dictionary.restore(&entries)?})
+            }
+            "reload_dict" => json!({"ok":true,"count":dictionary.reload()?}),
+            _ => unreachable!("unsupported dictionary edit"),
+        })
+    }
+
+    fn edit_learning(
+        method: &str,
+        params: &Value,
+        store: &mut LearningStore,
+        dictionary: &mut Dictionary,
+        evidence: Option<Value>,
+        change: &mut Option<Value>,
+    ) -> Result<Value> {
+        let (response, id, source) = match method {
+            "submit_correction" => {
+                let evidence = evidence.expect("validated correction evidence");
+                let observation = learning::string(&evidence, "observation_id");
+                let observation = if observation.is_empty() {
+                    Uuid::new_v4().to_string()
+                } else {
+                    observation.to_owned()
+                };
+                let candidates = learning::split(&evidence, &observation);
+                let queued = store.enqueue(&candidates, now())?.len();
+                (
+                    json!({"ok":true,"queued":queued,"observation_id":observation}),
+                    None,
+                    "observation",
+                )
+            }
+            "approve_dictionary_learning"
+            | "reject_dictionary_learning"
+            | "undo_dictionary_learning" => {
+                let id = required(params, "id")?;
+                let ok = match method {
+                    "approve_dictionary_learning" => store.approve_with_override(
+                        id,
+                        dictionary,
+                        params.get("term").and_then(Value::as_str),
+                        params.get("aliases").filter(|value| !value.is_null()),
+                        now(),
+                    ),
+                    "reject_dictionary_learning" => store.reject(id, now()),
+                    _ => store.undo(id, dictionary, now()),
+                }?;
+                let source = if method == "undo_dictionary_learning" {
+                    "undo"
+                } else {
+                    "review"
+                };
+                (json!({"ok":ok}), Some(id), source)
+            }
+            "reject_all_dictionary_learning" => {
+                let ids = params["ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                let rejected = store.reject_many(&ids, now())?;
+                (json!({"ok":true,"rejected":rejected}), None, "review")
+            }
+            "clear_dictionary_learning_history" => (
+                json!({"ok":true,"cleared":store.clear_history()?}),
+                None,
+                "clear",
+            ),
+            _ => unreachable!("unsupported learning edit"),
+        };
+        *change = Some(Self::learning_data(store, id, source));
+        Ok(response)
+    }
+
+    fn defer_recording_delete(&mut self, params: &Value, reply: Reply) {
+        let admitted = (|| {
+            let id = required(params, "id")?;
+            ensure!(crate::history::safe_basename(id), "invalid recording ID");
+            ensure!(
+                !(self
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| !a.microphone_test && !a.core_done)
+                    && self
+                        .host
+                        .status()
+                        .recording_id
+                        .is_some_and(|recording| recording.to_string() == id)),
+                "Recording is still being saved"
+            );
+            let permit = self
+                .storage_edits
+                .clone()
+                .try_acquire_owned()
+                .context("storage edit queue is full")?;
+            Ok((id.to_owned(), permit))
+        })();
+        let (id, permit) = match admitted {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        if let Some((active, cancel)) = &self.retry
+            && *active == id
+        {
+            cancel.cancel();
+        }
+        let tracked = self.blocking_jobs.token();
+        let completions = self.storage_completions.clone();
+        let deleted_id = id.clone();
+        if let Err(error) = self.history.delete_deferred(&id, move |result| {
+            let _tracked = tracked;
+            let _ = completions.send(Box::new(move |state| {
+                let _permit = permit;
+                let _ = reply.send(result.map(|deleted| {
+                    state.emit("recording_deleted", json!({"id":deleted_id}));
+                    json!({"ok":deleted})
+                }));
+                Ok(())
+            }));
+        }) {
+            self.emit("error", json!({"message":error.to_string()}));
+        }
+    }
+
+    fn queue_device_enumeration(&mut self, reply: Option<Reply>) {
+        let Ok(slot) = self.device_jobs.as_ref().unwrap().try_reserve() else {
+            let error = anyhow::anyhow!("device enumeration queue is unavailable");
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(error));
+            } else {
+                self.emit("error", json!({"message":error.to_string()}));
+            }
+            return;
+        };
+        self.device_requested += 1;
+        let seq = self.device_requested;
+        let native = self.options.native.clone();
+        slot.send(Box::new(move || {
+            Some(Internal::Devices(seq, enumerate_devices(native), reply))
+        }));
+    }
+
     fn config_edit(
         base: &Config,
         method: &str,
@@ -1384,6 +1787,26 @@ impl State {
         let mut next = base.clone();
         match method {
             "set_config" => next.apply_update(required(params, "key")?, &params["value"])?,
+            "set_api_key" => next.apply_update(
+                "api_key",
+                params
+                    .get("api_key")
+                    .or_else(|| params.get("value"))
+                    .context("API key value is required")?,
+            )?,
+            "set_config_batch" => match &params["updates"] {
+                Value::Object(updates) => {
+                    for (key, value) in updates {
+                        next.apply_update(key, value)?;
+                    }
+                }
+                Value::Array(updates) => {
+                    for update in updates {
+                        next.apply_update(required(update, "key")?, &update["value"])?;
+                    }
+                }
+                _ => bail!("updates must be an object or an array of key/value edits"),
+            },
             "sync_form_state" => {
                 let mut form = params
                     .get("state")
@@ -1446,9 +1869,7 @@ impl State {
                 yaml.len() as u64 <= crate::persistence::MAX_DOCUMENT_BYTES,
                 "document exceeds size limit"
             );
-            let revision = self.config_revision + 1;
-            let receipt = self.config_writer.enqueue(revision, mutation.clone())?;
-            self.config_revision = revision;
+            let (revision, receipt) = self.config_writer.enqueue(mutation.clone())?;
             self.pending_config.push_back((revision, mutation));
             self.config.config = next;
             Ok(receipt)
@@ -1461,7 +1882,7 @@ impl State {
             }
         };
         let outcome = match method {
-            "set_config" => self
+            "set_config" if params["key"].as_str().unwrap().starts_with("audio.") => self
                 .preview_setting(params["key"].as_str().unwrap(), &params["value"])
                 .map(|()| json!({"ok":true})),
             "set_device" if self.active.as_ref().is_some_and(|a| a.microphone_test) => {
@@ -1481,7 +1902,14 @@ impl State {
                 .await
                 .context("configuration writer stopped")
                 .and_then(|saved| saved.map_err(|error| anyhow::anyhow!("{error}")));
-            let _ = reply.send(saved.and(outcome));
+            let _ = reply.send(saved.and_then(|status| {
+                outcome.map(|mut response| {
+                    if matches!(status, crate::persistence::Durability::DirectorySyncFailed) {
+                        response["durability"] = json!("directory_sync_failed");
+                    }
+                    response
+                })
+            }));
         });
     }
 
@@ -1502,6 +1930,18 @@ impl State {
         if self.config.config.0 != live.0 || completed.result.is_err() {
             self.config.config = live;
             self.config_changed();
+        }
+        if matches!(
+            completed.result,
+            Ok(crate::persistence::Durability::DirectorySyncFailed)
+        ) {
+            self.emit(
+                "warning",
+                json!({
+                    "message":"Configuration published, but parent-directory sync failed twice",
+                    "durability":"directory_sync_failed"
+                }),
+            );
         }
     }
 
@@ -1731,145 +2171,11 @@ impl State {
                 Ok(json!({"ok":true}))
             }
             "get_dictionary" => Ok(json!(self.dictionary.entries.as_ref())),
-            "add_dict_entry" => {
-                self.write_dictionary(move |_, dictionary| {
-                    dictionary.add(required(&params, "term")?, &params["aliases"])
-                })
-                .await?;
-                self.emit(
-                    "dictionary_changed",
-                    json!(self.dictionary.entries.as_ref()),
-                );
-                Ok(json!({"ok":true}))
-            }
-            "update_dict_entry" => {
-                let old_term = required(&params, "old_term")?.to_owned();
-                let renamed = old_term != required(&params, "term")?.trim();
-                let tracked_term = old_term.clone();
-                let superseded = self
-                    .write_dictionary(move |learning, dictionary| {
-                        let expected = params
-                            .get("expected_aliases")
-                            .filter(|value| !value.is_null())
-                            .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
-                            .transpose()
-                            .context("invalid expected_aliases")?;
-                        dictionary.update(
-                            &old_term,
-                            required(&params, "term")?,
-                            &params["aliases"],
-                            expected.as_deref(),
-                        )?;
-                        let superseded = if renamed {
-                            learning.supersede_renamed_term(&old_term, now())?
-                        } else {
-                            0
-                        };
-                        Ok(superseded)
-                    })
-                    .await?;
-                if renamed && self.learning_busy {
-                    self.learning_renamed_terms.insert(tracked_term);
-                }
-                self.emit(
-                    "dictionary_changed",
-                    json!(self.dictionary.entries.as_ref()),
-                );
-                if superseded > 0 {
-                    self.learning_changed(None, "rename").await;
-                }
-                Ok(json!({"ok":true}))
-            }
-            "batch_add_dict_entries" => {
-                let raw_entries = params
-                    .get("entries")
-                    .and_then(Value::as_array)
-                    .context("entries array is required")?;
-                let items = raw_entries
-                    .iter()
-                    .map(|entry| {
-                        (
-                            entry["term"].as_str().unwrap_or_default().to_owned(),
-                            entry["aliases"].clone(),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                let summary = self
-                    .write_dictionary(move |_, dictionary| dictionary.batch_add(&items))
-                    .await?;
-                self.emit(
-                    "dictionary_changed",
-                    json!(self.dictionary.entries.as_ref()),
-                );
-                Ok(json!({"ok":true,"summary":summary}))
-            }
-            "remove_dict_entry" => {
-                let removed = self
-                    .write_dictionary(move |_, dictionary| {
-                        dictionary.remove(required(&params, "term")?)
-                    })
-                    .await?;
-                self.emit(
-                    "dictionary_changed",
-                    json!(self.dictionary.entries.as_ref()),
-                );
-                Ok(json!({"ok":true,"removed":removed}))
-            }
-            "restore_dict_entries" => {
-                let entries: Vec<crate::dictionary::RemovedEntry> = serde_json::from_value(
-                    params
-                        .get("entries")
-                        .cloned()
-                        .context("entries array is required")?,
-                )
-                .context("invalid restore entries")?;
-                let restored = self
-                    .write_dictionary(move |_, dictionary| dictionary.restore(&entries))
-                    .await?;
-                self.emit(
-                    "dictionary_changed",
-                    json!(self.dictionary.entries.as_ref()),
-                );
-                Ok(json!({"ok":true,"restored":restored}))
-            }
-            "reload_dict" => {
-                let count = self
-                    .write_dictionary(|_, dictionary| dictionary.reload())
-                    .await?;
-                self.emit(
-                    "dictionary_changed",
-                    json!(self.dictionary.entries.as_ref()),
-                );
-                Ok(json!({"ok":true,"count":count}))
-            }
             "list_recordings" | "get_recordings" => {
                 self.emit("recordings_changed",json!({"recordings":self.history.list(),"storage":self.history.storage_summary()}));
                 Ok(json!(self.history.list()))
             }
             "storage_summary" => Ok(self.history.storage_summary()),
-            "delete_recording" => {
-                let id = required(&params, "id")?;
-                ensure!(
-                    !(self
-                        .active
-                        .as_ref()
-                        .is_some_and(|a| !a.microphone_test && !a.core_done)
-                        && self
-                            .host
-                            .status()
-                            .recording_id
-                            .is_some_and(|recording| recording.to_string() == id)),
-                    "Recording is still being saved"
-                );
-                if let Some((active, cancel)) = &self.retry
-                    && active == id
-                {
-                    cancel.cancel();
-                }
-                let deleted = self.history.delete_async(id).await?;
-                self.emit("recording_deleted", json!({"id":id}));
-                Ok(json!({"ok":deleted}))
-            }
             "play_recording" => {
                 let id = required(&params, "id")?;
                 let path = self.history.path(id).context("Recording file not found")?;
@@ -1936,80 +2242,6 @@ impl State {
                 self.start_model_check();
                 Ok(json!({"ok":true}))
             }
-            "submit_correction" => {
-                let evidence = learning::evidence(params.get("evidence").unwrap_or(&params))?;
-                ensure!(
-                    self.learning_allowed(&evidence),
-                    "dictionary learning is disabled or this app is excluded"
-                );
-                let observation = if learning::string(&evidence, "observation_id").is_empty() {
-                    Uuid::new_v4().to_string()
-                } else {
-                    learning::string(&evidence, "observation_id").into()
-                };
-                let candidates = learning::split(&evidence, &observation);
-                let queued = self
-                    .learning
-                    .call(move |store, _| Ok(store.enqueue(&candidates, now())?.len()))
-                    .await?;
-                self.learning_changed(None, "observation").await;
-                self.schedule_learning(Duration::ZERO);
-                Ok(json!({"ok":true,"queued":queued,"observation_id":observation}))
-            }
-            "approve_dictionary_learning"
-            | "reject_dictionary_learning"
-            | "undo_dictionary_learning" => {
-                let id = required(&params, "id")?.to_owned();
-                let job_id = id.clone();
-                let operation = method.to_owned();
-                let ok = self
-                    .write_dictionary(move |store, dictionary| match operation.as_str() {
-                        "approve_dictionary_learning" => store.approve_with_override(
-                            &job_id,
-                            dictionary,
-                            params.get("term").and_then(Value::as_str),
-                            params.get("aliases").filter(|value| !value.is_null()),
-                            now(),
-                        ),
-                        "reject_dictionary_learning" => store.reject(&job_id, now()),
-                        _ => store.undo(&job_id, dictionary, now()),
-                    })
-                    .await?;
-                self.learning_changed(
-                    Some(&id),
-                    if method == "undo_dictionary_learning" {
-                        "undo"
-                    } else {
-                        "review"
-                    },
-                )
-                .await;
-                Ok(json!({"ok":ok}))
-            }
-            "reject_all_dictionary_learning" => {
-                let ids: Vec<String> = params
-                    .get("ids")
-                    .and_then(Value::as_array)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let rejected = self
-                    .learning
-                    .call(move |store, _| store.reject_many(&ids, now()))
-                    .await?;
-                self.learning_changed(None, "review").await;
-                Ok(json!({"ok":true,"rejected":rejected}))
-            }
-            "clear_dictionary_learning_history" => {
-                let cleared = self.learning.call(|store, _| store.clear_history()).await?;
-                self.learning_changed(None, "clear").await;
-                Ok(json!({"ok":true,"cleared":cleared}))
-            }
             "open_config_file" | "open_dict_file" => {
                 let path = if method == "open_config_file" {
                     &self.config.path
@@ -2035,12 +2267,6 @@ impl State {
                     "external URL is not allowed"
                 );
                 self.emit("open_url", json!({"url":url.as_str()}));
-                Ok(json!({"ok":true}))
-            }
-            "flush_recording_saves" if self.options.allow_test_sources => {
-                let core = self.host.flush_commits().await;
-                let history = self.history.flush().await;
-                core.and(history)?;
                 Ok(json!({"ok":true}))
             }
             _ => bail!("unknown method: {method}"),
@@ -2188,30 +2414,22 @@ impl State {
                 .iter()
                 .any(|id| id == &evidence["app_bundle_id"])
     }
-    async fn learning_changed(&mut self, id: Option<&str>, source: &str) {
-        self.learning_snapshot_revision += 1;
-        let job_id = id.map(str::to_owned);
-        let (job, records) = self
-            .learning
-            .call(move |store, _| {
-                let job = job_id.and_then(|id| store.get(&id).ok().flatten());
-                Ok((
-                    job,
-                    Self::learning_records_on_worker(store).unwrap_or(json!([])),
-                ))
-            })
-            .await
-            .unwrap_or((None, json!([])));
-        self.emit(
-            "dictionary_learning_changed",
-            json!({"id":id,"source":source,"status":job.as_ref().map(|j|j.status.clone()),
+    fn learning_data(store: &LearningStore, id: Option<&str>, source: &str) -> Value {
+        let job = id.and_then(|id| store.get(id).ok().flatten());
+        json!({"id":id,"source":source,"status":job.as_ref().map(|j|j.status.clone()),
             "term":job.as_ref().and_then(|j|j.result.as_ref()).map(|d|d.term.clone()),
             "aliases":job.as_ref().and_then(|j|j.result.as_ref()).map(|d|d.aliases.clone()),
-            "records":records,"dictionary":self.dictionary.entries.as_ref(),
-            "learning_snapshot_revision":self.learning_snapshot_revision}),
-        );
+            "records":Self::learning_records_on_worker(store).unwrap_or(json!([]))})
     }
-    async fn start_learning(&mut self) -> Result<()> {
+
+    fn learning_changed(&mut self, mut data: Value) {
+        self.learning_snapshot_revision += 1;
+        data["dictionary"] = json!(self.dictionary.entries.as_ref());
+        data["learning_snapshot_revision"] = json!(self.learning_snapshot_revision);
+        self.emit("dictionary_learning_changed", data);
+    }
+
+    fn start_learning(&mut self) -> Result<()> {
         if self.learning_busy
             || self.observation_writes != 0
             || self.config.config.get("dictionary_learning.enabled") != true
@@ -2219,9 +2437,8 @@ impl State {
         {
             return Ok(());
         }
-        let (job, due, prefiltered) = self
-            .learning
-            .call(|store, dictionary| {
+        self.queue_learning(
+            |store, dictionary| {
                 let job = store.claim(now())?;
                 let due = if job.is_none() {
                     store.next_due()?
@@ -2233,18 +2450,33 @@ impl State {
                     .filter(|job| job.result.is_none() && job.apply_origin != "review")
                     .and_then(|job| learning::prefilter_indexed(&job.evidence, &dictionary.folded));
                 Ok((job, due, prefiltered))
-            })
-            .await?;
-        let Some(job) = job else {
-            if let Some(due) = due {
-                self.schedule_learning(Duration::from_secs_f64((due - now()).clamp(0.05, 60.0)));
-            }
-            return Ok(());
-        };
-        self.learning_snapshot_revision += 1;
+            },
+            |state, result| {
+                state.learning_busy = false;
+                let (job, due, prefiltered) = result?;
+                if state.shutdown.is_cancelled() {
+                    return Ok(());
+                }
+                if let Some(job) = job {
+                    state.learning_snapshot_revision += 1;
+                    state.learning_busy = true;
+                    state.launch_learning(job, prefiltered);
+                } else if let Some(due) = due {
+                    state.schedule_learning(Duration::from_secs_f64(
+                        (due - now()).clamp(0.05, 60.0),
+                    ));
+                }
+                Ok(())
+            },
+        )?;
+        self.learning_busy = true;
+        self.learning_renamed_terms = Arc::default();
+        Ok(())
+    }
+
+    fn launch_learning(&mut self, job: Job, prefiltered: Option<Decision>) {
         let excluded = !self.learning_allowed(&job.evidence);
         self.learning_busy = true;
-        self.learning_renamed_terms.clear();
         let internal = self.internal.clone();
         let provider = self.provider("");
         let native = self.options.native.clone();
@@ -2289,7 +2521,6 @@ impl State {
                 .send(Internal::Learning(Box::new(job), result))
                 .await;
         });
-        Ok(())
     }
     fn finish_result(
         &mut self,
@@ -2580,8 +2811,13 @@ impl State {
                     self.prepare_audio();
                     self.emit("devices_changed",json!({"devices":devices,"selected_device":self.config.config.get("audio.input_device"),
                         "audio_input_status":self.input_status(),"devices_revision":self.device_applied}));
+                    self.emit("environment_changed", self.environment());
                 }
-                let _ = reply.send(result);
+                if let Some(reply) = reply {
+                    let _ = reply.send(result);
+                } else if let Err(error) = result {
+                    return Err(error);
+                }
             }
             Internal::BackgroundError(error) => return Err(error),
             Internal::ObservationProjected {
@@ -2621,25 +2857,11 @@ impl State {
                 };
                 completion.report(result)?;
             }
-            Internal::ObservationStored(revision, result) => {
-                self.observation_writes -= 1;
-                self.schedule_learning(Duration::ZERO);
-                let records = result?;
-                if revision == self.learning_snapshot_revision {
-                    self.emit(
-                        "dictionary_learning_changed",
-                        json!({"id":null,"source":"observation",
-                        "status":null,"term":null,"aliases":null,"records":records,
-                        "dictionary":self.dictionary.entries.as_ref(),
-                        "learning_snapshot_revision":revision}),
-                    );
-                }
-            }
             Internal::WakeLearning(deadline) => {
                 if self.learning_deadline == Some(deadline) {
                     self.learning_deadline = None;
                     self.learning_timer = None;
-                    self.start_learning().await?;
+                    self.start_learning()?;
                 }
             }
             Internal::ObservationPoll(id, seq) => {
@@ -2678,81 +2900,106 @@ impl State {
                 }
             }
             Internal::Learning(job, result) => {
-                self.learning_busy = false;
-                let renamed = std::mem::take(&mut self.learning_renamed_terms);
+                let renamed = self.learning_renamed_terms.clone();
                 let allowed = self.learning_allowed(&job.evidence);
                 let id = job.id.clone();
                 let observation_id = job.observation_id.clone();
-                let result = self
-                    .write_dictionary(move |store, dictionary| {
-                        if !allowed && job.apply_origin != "review" {
-                            store.finish(
-                                &job.id,
-                                "ignored",
-                                &Decision::ignore("learning_disabled_or_excluded"),
-                                None,
-                                now(),
-                            )?;
-                            return Ok(());
-                        }
-                        match result {
-                            Ok((decision, identities)) => {
-                                let decision = if renamed.contains(decision.term.trim()) {
-                                    Decision::ignore("dictionary_conflict")
-                                } else if job.apply_origin == "review" {
-                                    decision
-                                } else {
-                                    let checked = learning::validate_indexed(
-                                        &decision,
-                                        &job.evidence,
-                                        &dictionary.folded,
-                                    );
-                                    store.authorize(&job, checked, now(), |a, _| {
-                                        identities.contains(a)
-                                    })?
-                                };
-                                if decision.action == "add"
-                                    || (job.apply_origin == "review" && decision.action != "ignore")
-                                {
-                                    if let Err(error) = store.apply(
-                                        &job,
-                                        &decision,
-                                        dictionary,
-                                        &job.apply_origin,
-                                        now(),
-                                    ) {
-                                        store.failure(&job, &error.to_string(), true, now())?;
-                                    }
-                                } else {
-                                    store.finish(
-                                        &job.id,
-                                        if decision.action == "review" {
-                                            "review"
+                self.queue_learning(
+                    move |store, dictionary| {
+                        (|| -> Result<()> {
+                            if !allowed && job.apply_origin != "review" {
+                                store.finish(
+                                    &job.id,
+                                    "ignored",
+                                    &Decision::ignore("learning_disabled_or_excluded"),
+                                    None,
+                                    now(),
+                                )?;
+                                return Ok(());
+                            }
+                            match result {
+                                Ok((decision, identities)) => {
+                                    let decision =
+                                        if renamed.lock().unwrap().contains(decision.term.trim()) {
+                                            Decision::ignore("dictionary_conflict")
+                                        } else if job.apply_origin == "review" {
+                                            decision
                                         } else {
-                                            "ignored"
-                                        },
-                                        &decision,
-                                        None,
-                                        now(),
-                                    )?;
+                                            let checked = learning::validate_indexed(
+                                                &decision,
+                                                &job.evidence,
+                                                &dictionary.folded,
+                                            );
+                                            store.authorize(&job, checked, now(), |a, _| {
+                                                identities.contains(a)
+                                            })?
+                                        };
+                                    if decision.action == "add"
+                                        || (job.apply_origin == "review"
+                                            && decision.action != "ignore")
+                                    {
+                                        if let Err(error) = store.apply(
+                                            &job,
+                                            &decision,
+                                            dictionary,
+                                            &job.apply_origin,
+                                            now(),
+                                        ) {
+                                            store.failure(&job, &error.to_string(), true, now())?;
+                                        }
+                                    } else {
+                                        store.finish(
+                                            &job.id,
+                                            if decision.action == "review" {
+                                                "review"
+                                            } else {
+                                                "ignored"
+                                            },
+                                            &decision,
+                                            None,
+                                            now(),
+                                        )?;
+                                    }
+                                }
+                                Err(error) => {
+                                    let message = error.to_string();
+                                    let retryable = message.contains("timed out")
+                                        || ["408", "409", "425", "429", "500", "502", "503", "504"]
+                                            .iter()
+                                            .any(|s| message.contains(s));
+                                    store.failure(&job, &message, retryable, now())?;
                                 }
                             }
-                            Err(error) => {
-                                let message = error.to_string();
-                                let retryable = message.contains("timed out")
-                                    || ["408", "409", "425", "429", "500", "502", "503", "504"]
-                                        .iter()
-                                        .any(|s| message.contains(s));
-                                store.failure(&job, &message, retryable, now())?;
-                            }
+                            Ok(())
+                        })()?;
+                        let change = Self::learning_data(store, Some(&id), "automatic");
+                        let notification = store.claim_notification(&observation_id);
+                        Ok((
+                            DictionarySnapshot::from(&*dictionary),
+                            change,
+                            observation_id,
+                            notification,
+                        ))
+                    },
+                    |state, result| {
+                        state.learning_busy = false;
+                        if !state.shutdown.is_cancelled() {
+                            state.schedule_learning(Duration::ZERO);
+                        }
+                        let (dictionary, change, observation_id, notification) = result?;
+                        state.dictionary = dictionary;
+                        state.learning_changed(change);
+                        if let Some(terms) = notification?
+                            && !terms.is_empty()
+                        {
+                            state.emit(
+                                "dictionary_learning_summary",
+                                json!({"id":observation_id,"terms":terms}),
+                            );
                         }
                         Ok(())
-                    })
-                    .await;
-                self.schedule_learning(Duration::ZERO);
-                result?;
-                self.learning_changed(Some(&id), "automatic").await;
-                self.emit_learning_notification(&observation_id).await?;
+                    },
+                )?;
             }
         }
         Ok(())
@@ -2956,6 +3203,7 @@ impl State {
     }
     async fn close(&mut self) -> std::result::Result<(), CloseFailure> {
         self.shutdown.cancel();
+        self.device_jobs.take();
         self.pending_pastes.clear();
         self.observation = None;
         self.abort_observation_timer();
@@ -3014,21 +3262,6 @@ impl State {
                 configuration_only,
             })
         }
-    }
-    async fn emit_learning_notification(&mut self, observation_id: &str) -> Result<()> {
-        let id = observation_id.to_owned();
-        if let Some(terms) = self
-            .learning
-            .call(move |store, _| store.claim_notification(&id))
-            .await?
-            && !terms.is_empty()
-        {
-            self.emit(
-                "dictionary_learning_summary",
-                json!({"id": observation_id, "terms": terms}),
-            );
-        }
-        Ok(())
     }
     fn schedule_observation(&mut self, id: String) {
         self.schedule_observation_after(id, Duration::from_millis(100));
@@ -3130,26 +3363,24 @@ impl State {
             "observation storage queue is full"
         );
         let before_write = self.options.observation_write_hook.clone();
-        let receipt = self.learning.submit(move |store, _| {
-            if let Some(hook) = before_write {
-                hook();
-            }
-            store.enqueue(&correction.candidates, now())?;
-            Ok(Self::learning_records_on_worker(store).unwrap_or(json!([])))
-        })?;
+        self.queue_learning(
+            move |store, _| {
+                if let Some(hook) = before_write {
+                    hook();
+                }
+                store.enqueue(&correction.candidates, now())?;
+                Ok(Self::learning_data(store, None, "observation"))
+            },
+            |state, result| {
+                state.observation_writes -= 1;
+                if !state.shutdown.is_cancelled() {
+                    state.schedule_learning(Duration::ZERO);
+                }
+                state.learning_changed(result?);
+                Ok(())
+            },
+        )?;
         self.observation_writes += 1;
-        self.learning_snapshot_revision += 1;
-        let revision = self.learning_snapshot_revision;
-        let internal = self.internal.clone();
-        self.tasks.spawn(async move {
-            let result = receipt
-                .await
-                .context("learning worker stopped")
-                .and_then(|result| result);
-            let _ = internal
-                .send(Internal::ObservationStored(revision, result))
-                .await;
-        });
         Ok(())
     }
 }
@@ -3158,6 +3389,8 @@ fn ui_method(action: &str) -> Result<&'static str> {
     Ok(match action {
         "revealApiKey" => "reveal_api_key",
         "setConfig" => "set_config",
+        "setConfigBatch" => "set_config_batch",
+        "setApiKey" => "set_api_key",
         "previewConfig" => "preview_config",
         "syncFormState" => "sync_form_state",
         "setAsrModel" => "set_asr_model",

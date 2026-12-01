@@ -106,9 +106,15 @@ pub async fn finish(
             }
         } else {
             let model = provider.fallback_model();
-            provider
+            let started = std::time::Instant::now();
+            let completion = provider
                 .transcribe_file(path, &model, cancel, partial.clone())
-                .await?
+                .await?;
+            vocal_more_core::diagnostics::record(
+                vocal_more_core::diagnostics::Stage::ProviderFinal,
+                started.elapsed(),
+            );
+            completion
         };
     ensure!(!cancel.is_cancelled(), "recording cancelled");
     let raw = completion.text.trim().to_owned();

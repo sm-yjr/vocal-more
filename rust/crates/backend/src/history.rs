@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Frontend-compatible history backed by streamed core recordings.
-use crate::persistence::atomic_write_limited;
+use crate::persistence::prepare_atomic_write_limited;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -8,10 +8,14 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 use vocal_more_core::recording::{Recording, RecordingStore};
 
@@ -29,6 +33,10 @@ struct Index {
     deleted: HashSet<String>,
     #[serde(skip)]
     storage: StorageSummary,
+    #[serde(skip)]
+    pending_deletes: HashMap<String, Arc<PendingDelete>>,
+    #[serde(skip)]
+    delete_sequence: u64,
 }
 
 #[derive(Clone, Default)]
@@ -39,6 +47,27 @@ struct StorageSummary {
 }
 
 impl Index {
+    fn restore_failed_deletes(&mut self) {
+        let mut restored = Vec::new();
+        self.pending_deletes.retain(|id, edit| {
+            if edit.failed.load(Ordering::Relaxed) {
+                self.deleted.remove(id);
+                restored.push(edit.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !restored.is_empty() {
+            restored.sort_by_key(|edit| edit.sequence);
+            for edit in restored {
+                let position = edit.position.min(self.recordings.len());
+                self.recordings.insert(position, edit.row.clone());
+            }
+            self.refresh_storage();
+        }
+    }
+
     fn refresh_storage(&mut self) {
         self.storage = StorageSummary::default();
         for row in &self.recordings {
@@ -72,6 +101,15 @@ pub(crate) struct SaveFailure {
 
 type WriteResult = std::result::Result<(), String>;
 type Receipt = mpsc::Receiver<WriteResult>;
+type PublishReply = Box<dyn FnOnce(WriteResult) + Send>;
+type HistoryHook = Arc<dyn Fn() + Send + Sync>;
+
+struct PendingDelete {
+    row: Value,
+    position: usize,
+    sequence: u64,
+    failed: AtomicBool,
+}
 
 enum Publication {
     Write {
@@ -80,9 +118,11 @@ enum Publication {
         pending: Option<PendingWrite>,
         recording: Option<(Option<u64>, String)>,
         remove_source: Option<PathBuf>,
-        reply: mpsc::Sender<WriteResult>,
+        delete: Option<Arc<PendingDelete>>,
+        reply: PublishReply,
     },
-    Flush(mpsc::Sender<WriteResult>),
+    Flush(oneshot::Sender<WriteResult>),
+    Barrier(PublishReply),
 }
 
 struct Publisher {
@@ -91,6 +131,7 @@ struct Publisher {
     errors: Arc<Mutex<Vec<String>>>,
     failures: broadcast::Sender<SaveFailure>,
     pending: PendingWrites,
+    before_write: Arc<OnceLock<HistoryHook>>,
 }
 
 type PendingWrites = Arc<Mutex<HashMap<String, usize>>>;
@@ -124,6 +165,8 @@ impl Publisher {
         let (failures, _) = broadcast::channel(128);
         let worker_errors = errors.clone();
         let worker_failures = failures.clone();
+        let before_write = Arc::new(OnceLock::<HistoryHook>::new());
+        let worker_hook = before_write.clone();
         let runtime = tokio::runtime::Handle::current();
         let worker = std::thread::Builder::new()
             .name("vocal-more-history".into())
@@ -134,21 +177,51 @@ impl Publisher {
                     match publication {
                         Publication::Write {
                             store,
-                            index,
+                            mut index,
                             pending,
                             recording,
                             remove_source,
+                            delete,
                             reply,
                         } => {
-                            obsolete_sources.extend(remove_source);
+                            // A later snapshot may have captured an optimistic
+                            // deletion while its own publication was stalled.
+                            if index
+                                .pending_deletes
+                                .values()
+                                .any(|edit| edit.failed.load(Ordering::Relaxed))
+                            {
+                                Arc::make_mut(&mut index).restore_failed_deletes();
+                            }
+                            let mut published = false;
                             let result = (|| -> Result<()> {
+                                if let Some(hook) = worker_hook.get() {
+                                    hook();
+                                }
                                 let _timing =
                                     vocal_more_core::diagnostics::Timing::new("history_index");
-                                atomic_write_limited(
+                                let durability = prepare_atomic_write_limited(
                                     &store.directory().join("history.json"),
                                     &serde_json::to_vec(index.as_ref())?,
                                     MAX_INDEX_BYTES,
-                                )?;
+                                )?
+                                .commit_with_sync_hook(None)?;
+                                published = true;
+                                obsolete_sources.extend(remove_source);
+                                // The old WAV is the recovery copy until the
+                                // replacement index is confirmed durable.
+                                durability.require_sync()?;
+                                if let Some((Some(_), id)) = &recording
+                                    && index
+                                        .recordings
+                                        .iter()
+                                        .any(|row| row["id"] == *id && row["status"] == "success")
+                                {
+                                    vocal_more_core::diagnostics::record(
+                                        vocal_more_core::diagnostics::Stage::ResultDurable,
+                                        Duration::ZERO,
+                                    );
+                                }
                                 cleaned.retain(|id| index.deleted.contains(id));
                                 for id in &index.deleted {
                                     if !safe_basename(id) || cleaned.contains(id) {
@@ -181,6 +254,18 @@ impl Publisher {
                                 Ok(())
                             })()
                             .map_err(|error| format!("{error:#}"));
+                            if let Some(edit) = delete {
+                                let mut live = state.lock().unwrap();
+                                let live = Arc::make_mut(&mut live);
+                                if published {
+                                    if let Some((_, id)) = &recording {
+                                        live.pending_deletes.remove(id);
+                                    }
+                                } else {
+                                    edit.failed.store(true, Ordering::Relaxed);
+                                    live.restore_failed_deletes();
+                                }
+                            }
                             if let Err(message) = &result {
                                 let (generation, recording_id) = recording
                                     .map_or((None, None), |(generation, id)| {
@@ -195,7 +280,7 @@ impl Publisher {
                             }
                             drop(pending);
                             drop(store);
-                            let _ = reply.send(result);
+                            reply(result);
                         }
                         Publication::Flush(reply) => {
                             let errors = worker_errors.lock().unwrap();
@@ -205,6 +290,7 @@ impl Publisher {
                                 Err(errors.join("; "))
                             });
                         }
+                        Publication::Barrier(reply) => reply(Ok(())),
                     }
                 }
             })?;
@@ -217,6 +303,7 @@ impl Publisher {
             errors,
             failures,
             pending: Arc::default(),
+            before_write,
         })
     }
 
@@ -252,6 +339,8 @@ pub struct History {
     archive: Arc<tokio::sync::Mutex<()>>,
     pinned: Arc<Mutex<HashSet<String>>>,
     publisher: Arc<Publisher>,
+    #[cfg(test)]
+    before_archive_rename: Option<HistoryHook>,
 }
 
 impl History {
@@ -429,6 +518,8 @@ impl History {
             state,
             archive: Arc::new(tokio::sync::Mutex::new(())),
             pinned: Arc::new(Mutex::new(HashSet::new())),
+            #[cfg(test)]
+            before_archive_rename: None,
         };
         if dirty {
             let receipt = history.publish(index, None, None)?;
@@ -441,7 +532,8 @@ impl History {
         &self.store
     }
     pub fn list(&self) -> Vec<Value> {
-        let mut items = self.state.lock().unwrap().recordings.clone();
+        let index = self.state.lock().unwrap().clone();
+        let mut items = index.recordings.clone();
         let pending = self.publisher.pending.lock().unwrap();
         for item in &mut items {
             if item["id"]
@@ -501,6 +593,26 @@ impl History {
         remove_source: Option<PathBuf>,
     ) -> Result<Receipt> {
         let (reply, receipt) = mpsc::channel();
+        self.publish_with_reply(
+            index,
+            recording,
+            remove_source,
+            None,
+            Box::new(move |result| {
+                let _ = reply.send(result);
+            }),
+        )?;
+        Ok(receipt)
+    }
+
+    fn publish_with_reply(
+        &self,
+        index: Arc<Index>,
+        recording: Option<(Option<u64>, String)>,
+        remove_source: Option<PathBuf>,
+        delete: Option<Arc<PendingDelete>>,
+        reply: PublishReply,
+    ) -> Result<()> {
         let pending = recording.as_ref().map(|(_, id)| {
             *self
                 .publisher
@@ -520,19 +632,28 @@ impl History {
             pending,
             recording,
             remove_source,
+            delete,
             reply,
-        })?;
-        Ok(receipt)
+        })
     }
 
+    pub(crate) fn set_write_hook_for_test(&self, hook: Option<HistoryHook>) {
+        if let Some(hook) = hook {
+            assert!(self.publisher.before_write.set(hook).is_ok());
+        }
+    }
     pub(crate) fn subscribe_failures(&self) -> broadcast::Receiver<SaveFailure> {
         self.publisher.failures.subscribe()
     }
 
     pub async fn flush(&self) -> Result<()> {
-        let (reply, receipt) = mpsc::channel();
+        self.queue_flush()?.await?.map_err(anyhow::Error::msg)
+    }
+
+    pub(crate) fn queue_flush(&self) -> Result<oneshot::Receiver<WriteResult>> {
+        let (reply, receipt) = oneshot::channel();
         self.publisher.send(Publication::Flush(reply))?;
-        tokio::task::spawn_blocking(move || wait_for_write(receipt)).await?
+        Ok(receipt)
     }
 
     pub async fn close(&self) -> Result<()> {
@@ -729,51 +850,56 @@ impl History {
     }
 
     pub fn delete(&self, id: &str) -> Result<bool> {
-        let Some((receipt, removed, pos)) = self.queue_delete(id)? else {
-            return Ok(false);
-        };
-        if let Err(error) = wait_for_write(receipt) {
-            self.rollback_delete(id, removed, pos);
-            return Err(error);
-        }
-        Ok(true)
+        let (done, receipt) = mpsc::channel();
+        self.delete_deferred(id, move |result| {
+            let _ = done.send(result);
+        })?;
+        receipt.recv().context("history publisher stopped")?
     }
 
     pub async fn delete_async(&self, id: &str) -> Result<bool> {
-        let Some((receipt, removed, pos)) = self.queue_delete(id)? else {
-            return Ok(false);
-        };
-        if let Err(error) = tokio::task::spawn_blocking(move || wait_for_write(receipt)).await? {
-            self.rollback_delete(id, removed, pos);
-            return Err(error);
-        }
-        Ok(true)
+        let (done, receipt) = oneshot::channel();
+        self.delete_deferred(id, move |result| {
+            let _ = done.send(result);
+        })?;
+        receipt.await.context("history publisher stopped")?
     }
 
-    fn rollback_delete(&self, id: &str, removed: Value, pos: usize) {
-        let mut index = self.state.lock().unwrap();
-        let next = Arc::make_mut(&mut index);
-        if next.deleted.remove(id) && !next.recordings.iter().any(|r| r["id"] == id) {
-            let insert_at = pos.min(next.recordings.len());
-            next.recordings.insert(insert_at, removed);
-            next.refresh_storage();
-        }
-    }
-
-    pub(crate) fn queue_delete(&self, id: &str) -> Result<Option<(Receipt, Value, usize)>> {
+    pub(crate) fn delete_deferred(
+        &self,
+        id: &str,
+        reply: impl FnOnce(Result<bool>) + Send + 'static,
+    ) -> Result<()> {
         ensure!(safe_basename(id), "invalid recording ID");
         let mut index = self.state.lock().unwrap();
         let Some(pos) = index.recordings.iter().position(|r| r["id"] == id) else {
-            return Ok(None);
+            return self
+                .publisher
+                .send(Publication::Barrier(Box::new(move |_| reply(Ok(false)))));
         };
         let mut next = index.as_ref().clone();
-        let removed = next.recordings.remove(pos);
+        next.delete_sequence += 1;
+        let edit = Arc::new(PendingDelete {
+            row: next.recordings.remove(pos),
+            position: pos,
+            sequence: next.delete_sequence,
+            failed: AtomicBool::new(false),
+        });
         next.deleted.insert(id.into());
+        next.pending_deletes.insert(id.into(), edit.clone());
         next.refresh_storage();
         let next = Arc::new(next);
-        let receipt = self.publish(next.clone(), Some((None, id.into())), None)?;
+        self.publish_with_reply(
+            next.clone(),
+            Some((None, id.into())),
+            None,
+            Some(edit),
+            Box::new(move |result| {
+                reply(result.map(|()| true).map_err(anyhow::Error::msg));
+            }),
+        )?;
         *index = next;
-        Ok(Some((receipt, removed, pos)))
+        Ok(())
     }
 
     pub fn storage_summary(&self) -> Value {
@@ -870,53 +996,81 @@ impl History {
         encoded: PathBuf,
         cancel: &CancellationToken,
     ) -> Result<Option<u64>> {
-        let id = candidate["id"].as_str().context("recording ID missing")?;
         let original_size = fs::metadata(&source)?.len();
         let encoded_size = fs::metadata(&encoded)?.len();
         if encoded_size >= original_size {
             return Ok(None);
         }
-        let hash_source = source.clone();
-        let hash_encoded = encoded.clone();
-        let hash_cancel = cancel.clone();
-        tokio::task::spawn_blocking(move || {
-            verify_archive(&hash_source, &hash_encoded, &hash_cancel)
+        let history = self.clone();
+        let candidate = candidate.clone();
+        let cancel = cancel.clone();
+        let receipt = tokio::task::spawn_blocking(move || {
+            verify_archive(&source, &encoded, &cancel)?;
+            history.publish_archive(
+                &candidate,
+                source,
+                encoded,
+                (original_size, encoded_size),
+                &cancel,
+            )
         })
         .await??;
+        let Some(receipt) = receipt else {
+            return Ok(None);
+        };
+        tokio::task::spawn_blocking(move || wait_for_write(receipt)).await??;
+        Ok(Some(original_size - encoded_size))
+    }
+
+    fn publish_archive(
+        &self,
+        candidate: &Value,
+        source: PathBuf,
+        encoded: PathBuf,
+        (original_size, encoded_size): (u64, u64),
+        cancel: &CancellationToken,
+    ) -> Result<Option<Receipt>> {
+        let id = candidate["id"].as_str().context("recording ID missing")?;
         ensure!(!cancel.is_cancelled(), "history compaction cancelled");
-        let receipt = {
+        if !source.exists() {
+            return Ok(None);
+        }
+        let filename = format!("{id}.flac");
+        let destination = self.store.directory().join(&filename);
+        #[cfg(test)]
+        if let Some(hook) = &self.before_archive_rename {
+            hook();
+        }
+        fs::rename(&encoded, &destination)?;
+        // A delete, pin, or update can run during the rename. Publish only
+        // against the current index; an unreferenced archive is ours to remove.
+        let receipt = (|| {
             let mut index = self.state.lock().unwrap();
+            let pinned = self.pinned.lock().unwrap();
             let mut next = index.as_ref().clone();
             let Some(current) = next.recordings.iter_mut().find(|r| r["id"] == id) else {
                 return Ok(None);
             };
             if current["filename"] != candidate["filename"]
-                || self.pinned.lock().unwrap().contains(id)
-                || !source.exists()
+                || pinned.contains(id)
+                || cancel.is_cancelled()
             {
                 return Ok(None);
             }
-            let filename = format!("{id}.flac");
-            let destination = self.store.directory().join(&filename);
-            fs::rename(&encoded, &destination)?;
             current["filename"] = json!(filename);
             current["storage_format"] = json!("flac");
             current["original_bytes"] = json!(original_size);
             current["stored_bytes"] = json!(encoded_size);
             next.refresh_storage();
             let next = Arc::new(next);
-            let receipt = match self.publish(next.clone(), Some((None, id.into())), Some(source)) {
-                Ok(receipt) => receipt,
-                Err(error) => {
-                    let _ = fs::remove_file(&destination);
-                    return Err(error);
-                }
-            };
+            let receipt = self.publish(next.clone(), Some((None, id.into())), Some(source))?;
             *index = next;
-            receipt
-        };
-        tokio::task::spawn_blocking(move || wait_for_write(receipt)).await??;
-        Ok(Some(original_size - encoded_size))
+            Ok(Some(receipt))
+        })();
+        if !matches!(receipt, Ok(Some(_))) {
+            let _ = remove_if_present(&destination);
+        }
+        receipt
     }
 
     pub fn import_legacy(&self, source: &Path) -> Result<usize> {
@@ -1011,7 +1165,7 @@ impl History {
     }
 }
 
-fn safe_basename(value: &str) -> bool {
+pub(crate) fn safe_basename(value: &str) -> bool {
     !value.is_empty()
         && value.trim() == value
         && !value.contains(['/', '\\', '\0'])
@@ -1098,6 +1252,103 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn later_publication_cannot_persist_a_rejected_deletion() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let history = History::open_directory(dir.path()).await?;
+        let mut ids = Vec::new();
+        for generation in 1..=2 {
+            let mut writer = history.store().create(generation, "fixture").await?;
+            writer.append(&[1, 0]).await?;
+            let record = writer.finish("completed", "fixture".into(), None).await?;
+            history.register_completed(&record, "realtime_long", "auto", "fixture", Value::Null)?;
+            ids.push(record.id.to_string());
+        }
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let started = entered.clone();
+        let (release, gate) = mpsc::channel();
+        let gate = Mutex::new(gate);
+        history.set_write_hook_for_test(Some(Arc::new(move || {
+            started.notify_one();
+            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(3));
+        })));
+        let (reply, first) = oneshot::channel();
+        history.delete_deferred(&ids[0], move |result| {
+            let _ = reply.send(result);
+        })?;
+        tokio::time::timeout(Duration::from_secs(2), entered.notified()).await?;
+        let (reply, second) = oneshot::channel();
+        history.delete_deferred(&ids[1], move |result| {
+            let _ = reply.send(result);
+        })?;
+        let path = dir.path().join("history.json");
+        fs::remove_file(&path)?;
+        fs::create_dir(&path)?;
+        release.send(())?;
+        tokio::time::timeout(Duration::from_secs(2), entered.notified()).await?;
+        assert!(first.await?.is_err());
+        fs::remove_dir(&path)?;
+        release.send(())?;
+        assert!(second.await??);
+        let live = history.list();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0]["id"], ids[0]);
+        assert!(history.close().await.is_err());
+        drop(history);
+        let reopened = History::open_directory(dir.path()).await?;
+        assert_eq!(reopened.list(), live);
+        reopened.close().await
+    }
+
+    #[tokio::test]
+    async fn compaction_rename_does_not_hold_history_state_and_rechecks_deletion() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut history = History::open_directory(dir.path()).await?;
+        let mut writer = history.store().create(1, "fixture").await?;
+        writer.append(&[1, 0, 2, 0]).await?;
+        let record = writer.finish("completed", "fixture".into(), None).await?;
+        history.register_completed(&record, "realtime_long", "auto", "fixture", Value::Null)?;
+        let id = record.id.to_string();
+        let source = dir.path().join(&record.filename);
+        let encoded = dir.path().join("verified.flac");
+        // Exercise the publication after verification independently of afconvert.
+        fs::write(&encoded, [1u8])?;
+        let candidate = history.get(&id).context("missing WAV fixture")?;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let entered = started.clone();
+        let (release, waiting) = mpsc::channel();
+        let waiting = Mutex::new(waiting);
+        history.before_archive_rename = Some(Arc::new(move || {
+            entered.notify_one();
+            let _ = waiting.lock().unwrap().recv_timeout(Duration::from_secs(3));
+        }));
+        let compacting = history.clone();
+        let archive = tokio::task::spawn_blocking(move || {
+            compacting.publish_archive(
+                &candidate,
+                source,
+                encoded,
+                (48, 1),
+                &CancellationToken::new(),
+            )
+        });
+        tokio::time::timeout(Duration::from_secs(2), started.notified()).await?;
+        let reader = history.clone();
+        let listed = tokio::time::timeout(
+            Duration::from_millis(50),
+            tokio::task::spawn_blocking(move || reader.list()),
+        )
+        .await
+        .context("history.list waited for the archive rename")??;
+        assert_eq!(listed[0]["id"], id);
+        assert!(tokio::time::timeout(Duration::from_secs(1), history.delete_async(&id)).await??);
+        release.send(())?;
+        assert!(archive.await??.is_none());
+        assert!(!dir.path().join(format!("{id}.flac")).exists());
+        assert!(history.list().is_empty());
+        history.close().await
+    }
+
+    #[tokio::test]
     async fn ordered_publication_never_resurrects_a_deleted_pending_record() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let history = History::open(RecordingStore::open(dir.path()).await?).await?;
@@ -1115,7 +1366,7 @@ mod tests {
         assert!(history.path(&id).is_some());
         history.queue_update((Some(1), &id), "pending", None, None, None)?;
         assert_eq!(history.get(&id).unwrap()["status"], "pending");
-        history.queue_delete(&id)?;
+        history.delete_deferred(&id, |_| {})?;
         assert!(history.get(&id).is_none());
         assert!(
             history

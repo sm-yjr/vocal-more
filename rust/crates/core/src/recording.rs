@@ -491,6 +491,7 @@ impl RecordingWriter {
         if self.sealed {
             return Ok(());
         }
+        let started = std::time::Instant::now();
         let _timing = crate::diagnostics::Timing::new("core_seal");
         self.ensure_open().await?;
         let mut writer = self.writer.take().unwrap();
@@ -507,6 +508,7 @@ impl RecordingWriter {
         self.record.filename = format!("{}.wav", self.record.id);
         fs::rename(&self.partial, self.store.0.dir.join(&self.record.filename)).await?;
         self.sealed = true;
+        crate::diagnostics::record(crate::diagnostics::Stage::WavSealed, started.elapsed());
         Ok(())
     }
 

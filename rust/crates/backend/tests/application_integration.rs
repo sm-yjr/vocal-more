@@ -781,17 +781,35 @@ async fn failed_commit(history_failure: bool) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
+fn native_device_fixture(dir: &Path, body: &str) -> Result<vocal_more_core::audio::NativeAudio> {
+    let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core");
+    let source = dir.join("device_fixture.c");
+    let library = dir.join("device_fixture.dylib");
+    std::fs::write(&source, body)?;
+    let output = std::process::Command::new("cc")
+        .args(["-dynamiclib", "-pthread", "-I"])
+        .arg(core.join("tests"))
+        .arg("-I")
+        .arg(core.join("../../../native/audio/include"))
+        .arg(source)
+        .arg("-o")
+        .arg(&library)
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "device fixture compile failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    vocal_more_core::audio::NativeAudio::load(&library)
+}
+
+#[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repro_wave1_actor_stall_flips_short_tap_into_hold_and_delays_cancel() -> Result<()> {
-    use vocal_more_core::audio::NativeAudio;
-
     let temp = tempfile::tempdir()?;
-    let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core");
-    let source = temp.path().join("slow_devices.c");
-    let library = temp.path().join("slow_devices.dylib");
     // Reuse the device-free ABI fixture, adding a delay only after startup.
-    std::fs::write(
-        &source,
+    let native = native_device_fixture(
+        temp.path(),
         r#"
 #include <errno.h>
 #define vm_audio_list_devices fixture_list_devices
@@ -809,27 +827,12 @@ int32_t vm_audio_list_devices(char *buffer, size_t capacity) {
 }
 "#,
     )?;
-    let output = std::process::Command::new("cc")
-        .args(["-dynamiclib", "-pthread", "-I"])
-        .arg(core.join("tests"))
-        .arg("-I")
-        .arg(core.join("../../../native/audio/include"))
-        .arg(source)
-        .arg("-o")
-        .arg(&library)
-        .output()?;
-    ensure!(
-        output.status.success(),
-        "slow-device fixture compile failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
     let fixture = Fixture::new().await?;
     let mut options = Options::new(temp.path().join("data"));
     options.endpoints = Endpoints::loopback(&fixture.http, &fixture.ws)?;
     options.environment_key = Some("synthetic-secret-must-never-leave-process".into());
     options.allow_test_sources = true;
-    options.native = Some(NativeAudio::load(&library)?);
+    options.native = Some(native);
     let app = Application::open(options).await?;
     app.call("set_mode", json!({"mode":"realtime_long"}))
         .await?;
@@ -838,8 +841,11 @@ int32_t vm_audio_list_devices(char *buffer, size_t capacity) {
         json!({"key":"asr.model","value":"qwen-audio-3.1-asr-flash-message"}),
     )
     .await?;
-    let old_snapshot = app.call("snapshot", json!({})).await?;
     let mut events = app.subscribe();
+    if app.call("snapshot", json!({})).await?["devices_revision"] == 0 {
+        event(&mut events, "devices_changed").await?;
+    }
+    let old_snapshot = app.call("snapshot", json!({})).await?;
     app.call(
         "hotkey_pressed",
         json!({"source":{"kind":"stream"},"edge_ms":1_000}),
@@ -878,7 +884,12 @@ int32_t vm_audio_list_devices(char *buffer, size_t capacity) {
         after["state"]
     );
     assert_eq!(devices.await?[0]["name"], "fixture mic");
-    let refreshed = event(&mut events, "devices_changed").await?;
+    let refreshed = loop {
+        let changed = event(&mut events, "devices_changed").await?;
+        if changed["devices_revision"].as_u64() > old_snapshot["devices_revision"].as_u64() {
+            break changed;
+        }
+    };
     let revision = refreshed["devices_revision"]
         .as_u64()
         .context("device enumeration event missing revision")?;
@@ -887,6 +898,76 @@ int32_t vm_audio_list_devices(char *buffer, size_t capacity) {
     assert_eq!(new_snapshot["devices_revision"], revision);
     assert_eq!(new_snapshot["devices"], refreshed["devices"]);
     app.close().await?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn first_native_device_enumeration_does_not_hold_open_or_runtime_shutdown() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let entered = temp.path().join("entered");
+    let release = temp.path().join("release");
+    let native = native_device_fixture(
+        temp.path(),
+        &format!(
+            r#"
+#define vm_audio_list_devices fixture_list_devices
+#include "native_fixture.c"
+#undef vm_audio_list_devices
+
+int32_t vm_audio_list_devices(char *buffer, size_t capacity) {{
+    FILE *marker = fopen({entered:?}, "w");
+    if (!marker) return -1;
+    fclose(marker);
+    while (access({release:?}, F_OK) != 0 && access({dir:?}, F_OK) == 0) usleep(1000);
+    return fixture_list_devices(buffer, capacity);
+}}
+"#,
+            dir = temp.path()
+        ),
+    )?;
+    let mut options = Options::new(temp.path().join("data"));
+    options.native = Some(native);
+    // Reproduce the driver's runtime lifetime. Notify only after its runtime
+    // is dropped, while the C call still waits for the release marker.
+    let (ready, initialized) = tokio::sync::oneshot::channel();
+    let (closed, shutdown) = tokio::sync::oneshot::channel();
+    let driver = std::thread::spawn(move || {
+        let result = (|| -> Result<()> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(async {
+                let app = timeout(Duration::from_secs(5), Application::open(options))
+                    .await
+                    .context("open waited for the first device enumeration")??;
+                timeout(Duration::from_secs(3), async {
+                    while !entered.exists() {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .context("native enumeration did not reach the barrier")?;
+                let initial = app.call("initialize", json!({})).await?;
+                assert_eq!(initial["devices_revision"], 0);
+                assert_eq!(initial["devices"], json!([]));
+                let _ = ready.send(());
+                let error = timeout(Duration::from_millis(2450), app.close())
+                    .await
+                    .context("application close exceeded the device cleanup deadline")?
+                    .unwrap_err();
+                assert!(error.to_string().contains("blocking jobs did not finish"));
+                Ok(())
+            })
+        })();
+        let _ = closed.send(result);
+    });
+    let startup = timeout(Duration::from_secs(9), initialized).await;
+    let result = timeout(Duration::from_millis(2700), shutdown).await;
+    std::fs::write(release, [])?;
+    result.context("driver runtime did not shut down within the cleanup deadline")???;
+    startup??;
+    driver.join().unwrap();
     Ok(())
 }
 
@@ -1290,6 +1371,9 @@ async fn learning_reads_wait_for_observation_storage_without_delaying_cancel() -
 
     let mut snapshot = app.submit("snapshot", json!({})).await?;
     let mut records = app.submit("get_dictionary_learning", json!({})).await?;
+    app.call("set_config", json!({"key":"ui.language","value":"en"}))
+        .await?;
+    let changed = event(&mut events, "config_changed").await?;
     let cancel = app.submit("cancel", json!({})).await?;
     timeout(Duration::from_millis(500), cancel)
         .await
@@ -1304,6 +1388,9 @@ async fn learning_reads_wait_for_observation_storage_without_delaying_cancel() -
     ));
     release.send(())?;
     let snapshot = snapshot.await??;
+    assert!(snapshot["config_revision"].as_u64() < changed["config_revision"].as_u64());
+    assert_eq!(snapshot["config"]["ui"]["language"], "zh");
+    assert_eq!(changed["config"]["ui"]["language"], "en");
     assert!(
         snapshot["learning_snapshot_revision"]
             .as_u64()
@@ -1370,19 +1457,15 @@ async fn delayed_observation_records_cannot_restore_cleared_history() -> Result<
     let clear = app
         .submit("clear_dictionary_learning_history", json!({}))
         .await?;
-    let mut barrier = app.submit("status", json!({})).await?;
-    // Clear waits on the same FIFO worker and holds the actor until its fresh
-    // records are published. The preceding observation still owns the older view.
-    assert!(
-        timeout(Duration::from_millis(80), &mut barrier)
-            .await
-            .is_err()
-    );
+    timeout(Duration::from_millis(50), app.call("status", json!({}))).await??;
     release.send(())?;
     assert_eq!(clear.await??["cleared"], 1);
-    barrier.await??;
-    let cleared = event(&mut events, "dictionary_learning_changed").await?;
-    assert_eq!(cleared["source"], "clear");
+    let cleared = loop {
+        let change = event(&mut events, "dictionary_learning_changed").await?;
+        if change["source"] == "clear" {
+            break change;
+        }
+    };
     assert_eq!(initial["learning_snapshot_revision"], 0);
     let snapshot = snapshot.await??;
     assert!(
@@ -1421,6 +1504,514 @@ async fn delayed_observation_records_cannot_restore_cleared_history() -> Result<
         }
     }
     app.close().await
+}
+
+async fn release_and_cancel_while_storage_is_blocked(app: &Application) -> Result<()> {
+    timeout(Duration::from_millis(50), async {
+        app.call("hotkey_released", json!({"edge_ms":1_200}))
+            .await?;
+        assert_eq!(app.call("status", json!({})).await?["latched"], true);
+        app.call("cancel", json!({})).await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("release and cancel waited for storage")?
+}
+
+#[tokio::test]
+async fn dictionary_fifo_behind_observation_write_does_not_delay_control() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let mut options = fixture.options(temp.path())?;
+    let (entered, release) = gate_observation_write(&mut options);
+    let app = Application::open(options).await?;
+    let mut events = app.subscribe();
+    let (id, edited) = prepare_observation(&app, &mut events).await?;
+    app.call(
+        "finish_observation",
+        json!({"observation_id":id,"focused":edited}),
+    )
+    .await?;
+    timeout(Duration::from_secs(2), entered.notified()).await?;
+    idle(&app).await?;
+    app.call("set_mode", json!({"mode":"realtime_long"}))
+        .await?;
+    app.call(
+        "hotkey_pressed",
+        json!({"source":{"kind":"stream"},"edge_ms":1_000}),
+    )
+    .await?;
+
+    let add = json!({"action":"addDictEntry","term":"First","aliases":["one"]});
+    assert!(Application::has_background_reply("ui_action", &add));
+    let mut admitted = app.submit("ui_action", add).await?;
+    let updated = app
+        .submit(
+            "update_dict_entry",
+            json!({
+                "old_term":"First","term":"Second","aliases":["two"],"expected_aliases":["one"]
+            }),
+        )
+        .await?;
+    release_and_cancel_while_storage_is_blocked(&app).await?;
+    assert!(matches!(
+        admitted.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+
+    // Shutdown drains both admitted edits and their replies in FIFO order.
+    let close = app.close();
+    tokio::pin!(close);
+    assert!(
+        timeout(Duration::from_millis(25), &mut close)
+            .await
+            .is_err()
+    );
+    release.send(())?;
+    assert_eq!(admitted.await??["ok"], true);
+    assert_eq!(updated.await??["ok"], true);
+    close.await?;
+    let dictionary =
+        vocal_more_backend::dictionary::Dictionary::open(&temp.path().join("dictionary.yaml"))?;
+    assert_eq!(
+        serde_json::to_value(dictionary.entries.as_ref())?,
+        json!([{"term":"Second","aliases":["two"]}])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn recording_deletion_fifo_does_not_delay_control() -> Result<()> {
+    use vocal_more_backend::history::History;
+
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("recordings");
+    let history = History::open_directory(&path).await?;
+    let mut writer = history.store().create(1, "fixture").await?;
+    writer.append(&[1, 0, 2, 0]).await?;
+    let record = writer
+        .finish("completed", "fixture transcript".into(), None)
+        .await?;
+    history.register_completed(
+        &record,
+        "realtime_long",
+        "auto",
+        "fixture transcript",
+        Value::Null,
+    )?;
+    history.close().await?;
+    drop(history);
+
+    let mut options = fixture.options(temp.path())?;
+    let entered = Arc::new(Notify::new());
+    let started = entered.clone();
+    let (release, gate) = std::sync::mpsc::channel();
+    let gate = Mutex::new(gate);
+    let first_write = AtomicBool::new(true);
+    options.set_history_write_hook_for_test(move || {
+        if first_write.swap(false, Ordering::Relaxed) {
+            started.notify_one();
+            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(4));
+        }
+    });
+    let app = Application::open(options).await?;
+    app.call("set_mode", json!({"mode":"realtime_long"}))
+        .await?;
+    app.call(
+        "hotkey_pressed",
+        json!({"source":{"kind":"stream"},"edge_ms":1_000}),
+    )
+    .await?;
+    let params = json!({"id":record.id});
+    assert!(Application::has_background_reply(
+        "delete_recording",
+        &params
+    ));
+    let mut deleted = app.submit("delete_recording", params.clone()).await?;
+    timeout(Duration::from_secs(2), entered.notified()).await?;
+    let mut duplicate = app.submit("delete_recording", params).await?;
+    release_and_cancel_while_storage_is_blocked(&app).await?;
+    assert!(matches!(
+        deleted.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        duplicate.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+
+    let close = app.close();
+    tokio::pin!(close);
+    assert!(
+        timeout(Duration::from_millis(25), &mut close)
+            .await
+            .is_err()
+    );
+    release.send(())?;
+    assert_eq!(deleted.await??["ok"], true);
+    assert_eq!(duplicate.await??["ok"], false);
+    close.await?;
+    let reopened = History::open_directory(&path).await?;
+    assert!(reopened.get(&record.id.to_string()).is_none());
+    assert!(!path.join(&record.filename).exists());
+    reopened.close().await
+}
+
+#[test]
+fn bridge_can_dispatch_control_while_all_storage_mutation_receipts_are_pending() {
+    // Keep this matrix independent of the classifier used by handle_command.
+    for method in [
+        "add_dict_entry",
+        "update_dict_entry",
+        "batch_add_dict_entries",
+        "remove_dict_entry",
+        "restore_dict_entries",
+        "reload_dict",
+        "submit_correction",
+        "approve_dictionary_learning",
+        "reject_dictionary_learning",
+        "undo_dictionary_learning",
+        "reject_all_dictionary_learning",
+        "clear_dictionary_learning_history",
+        "delete_recording",
+        "flush_recording_saves",
+    ] {
+        assert!(
+            Application::has_background_reply(method, &json!({})),
+            "{method}"
+        );
+    }
+    for action in [
+        "addDictEntry",
+        "updateDictEntry",
+        "batchAddDictEntries",
+        "removeDictEntry",
+        "restoreDictEntries",
+        "reloadDict",
+        "approveDictionaryLearning",
+        "rejectDictionaryLearning",
+        "rejectAllDictionaryLearning",
+        "undoDictionaryLearning",
+        "clearDictionaryLearningHistory",
+        "deleteRecording",
+    ] {
+        assert!(
+            Application::has_background_reply("ui_action", &json!({"action":action})),
+            "{action}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn config_revision_advances_on_optimistic_edit_rollback_and_later_edit() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let app = Application::open(Options::new(temp.path().into())).await?;
+    // The bridge forwards the initialize reply as the initialized event.
+    let initialized = app.call("initialize", json!({})).await?;
+    assert_eq!(initialized["config_revision"], 1);
+    assert_eq!(app.call("snapshot", json!({})).await?["config_revision"], 1);
+    let mut events = app.subscribe();
+    app.call("set_config", json!({"key":"ui.language","value":"en"}))
+        .await?;
+    let saved = event(&mut events, "config_changed").await?;
+    let path = temp.path().join("config.yaml");
+    std::fs::remove_file(&path)?;
+    std::fs::create_dir(&path)?;
+    assert!(
+        app.call("set_api_key", json!({"api_key":"synthetic-rejected-key"}))
+            .await
+            .is_err()
+    );
+    let optimistic = event(&mut events, "config_changed").await?;
+    let rollback = event(&mut events, "config_changed").await?;
+    assert_eq!(optimistic["api_key_set"], true);
+    assert_eq!(rollback["api_key_set"], false);
+    let snapshot = app.call("snapshot", json!({})).await?;
+    for field in ["config_revision", "api_key_set", "config"] {
+        assert_eq!(snapshot[field], rollback[field]);
+    }
+    std::fs::remove_dir(&path)?;
+    app.call("set_config_batch", json!({"updates":{"ui.language":"zh"}}))
+        .await?;
+    let edited = event(&mut events, "config_changed").await?;
+    assert_eq!(edited["config"]["ui"]["language"], "zh");
+    let revisions = [&initialized, &saved, &optimistic, &rollback, &edited]
+        .map(|payload| payload["config_revision"].as_u64().unwrap());
+    assert!(revisions.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(
+        app.call("snapshot", json!({})).await?["config_revision"],
+        revisions[4]
+    );
+    app.close().await
+}
+
+#[tokio::test]
+async fn prompt_category_replay_excludes_rejected_category_from_yaml() -> Result<()> {
+    use vocal_more_backend::config::ConfigRepository;
+
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("config.yaml");
+    let mut options = Options::new(temp.path().into());
+    options.allow_test_sources = true;
+    let entered = Arc::new(Notify::new());
+    let started = entered.clone();
+    let (release, gate) = std::sync::mpsc::channel();
+    let gate = Mutex::new(gate);
+    options.set_config_write_hook_for_test(move |revision| {
+        if revision <= 2 {
+            started.notify_one();
+            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(4));
+        }
+    });
+    let app = Application::open(options).await?;
+    let rejected = app
+        .submit(
+            "set_config",
+            json!({
+                "key":"llm.prompt_overrides.tone","value":"Rejected prompt"
+            }),
+        )
+        .await?;
+    timeout(Duration::from_secs(2), entered.notified()).await?;
+    let saved = app
+        .submit(
+            "set_config_batch",
+            json!({"updates":{
+                "llm.prompt_overrides.persona":"Accepted prompt"
+            }}),
+        )
+        .await?;
+    let optimistic = app.call("get_config", json!({})).await?;
+    assert_eq!(
+        optimistic["llm"]["prompt_overrides"]["tone"]["enabled"],
+        true
+    );
+    assert_eq!(
+        optimistic["llm"]["prompt_overrides"]["persona"]["enabled"],
+        true
+    );
+    std::fs::remove_file(&path)?;
+    std::fs::create_dir(&path)?;
+    release.send(())?;
+    timeout(Duration::from_secs(2), entered.notified()).await?;
+    assert!(rejected.await?.is_err());
+    std::fs::remove_dir(&path)?;
+    release.send(())?;
+    saved.await??;
+
+    let config = ConfigRepository::open(&path)?.config;
+    assert_eq!(
+        config.get("llm.prompt_overrides"),
+        &json!({
+            "persona":{"enabled":true,"prompt":"Accepted prompt"}
+        })
+    );
+    assert_eq!(app.call("get_config", json!({})).await?, config.public());
+
+    // Explicit whole-object writes and disabled drafts remain compatible.
+    app.call(
+        "set_config",
+        json!({"key":"llm.prompt_overrides","value":{
+            "persona":{"enabled":false,"prompt":"Stored draft"},
+            "tone":{"enabled":true,"prompt":"A tone"}
+        }}),
+    )
+    .await?;
+    app.call(
+        "set_config_batch",
+        json!({"updates":[
+            {"key":"llm.prompt_overrides.tone","value":""},
+            {"key":"llm.prompt_overrides.level","value":"Another prompt"}
+        ]}),
+    )
+    .await?;
+    app.call(
+        "set_config",
+        json!({"key":"llm.prompt_overrides.level","value":null}),
+    )
+    .await?;
+    assert_eq!(
+        ConfigRepository::open(&path)?
+            .config
+            .get("llm.prompt_overrides"),
+        &json!({"persona":{"enabled":false,"prompt":"Stored draft"}})
+    );
+    app.close().await
+}
+
+#[tokio::test]
+async fn post_rename_sync_failure_keeps_published_config_and_reports_uncertain_durability()
+-> Result<()> {
+    use std::sync::atomic::AtomicUsize;
+    use vocal_more_backend::config::ConfigRepository;
+
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("config.yaml");
+    let mut options = Options::new(temp.path().into());
+    options.allow_test_sources = true;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counted = attempts.clone();
+    let published_path = path.clone();
+    options.set_config_directory_sync_hook_for_test(move || {
+        assert_eq!(
+            ConfigRepository::open(&published_path)
+                .unwrap()
+                .config
+                .get("api_key"),
+            "synthetic-published-key"
+        );
+        if counted.fetch_add(1, Ordering::Relaxed) < 3 {
+            Err(std::io::Error::other("injected post-rename failure"))
+        } else {
+            Ok(())
+        }
+    });
+    let app = Application::open(options).await?;
+    let mut events = app.subscribe();
+    let receipt = app
+        .call("set_api_key", json!({"value":"synthetic-published-key"}))
+        .await?;
+    assert_eq!(
+        receipt,
+        json!({"ok":true,"durability":"directory_sync_failed"})
+    );
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    let change = event(&mut events, "config_changed").await?;
+    let snapshot = app.call("snapshot", json!({})).await?;
+    assert_eq!(snapshot["config_revision"], change["config_revision"]);
+    assert_eq!(snapshot["api_key_set"], true);
+    assert_eq!(
+        snapshot["config"],
+        ConfigRepository::open(&path)?.config.public()
+    );
+    assert_eq!(
+        event(&mut events, "warning").await?["durability"],
+        "directory_sync_failed"
+    );
+    app.call("reveal_api_key", json!({})).await?;
+    assert_eq!(
+        event(&mut events, "api_key_revealed").await?["value"],
+        "synthetic-published-key"
+    );
+
+    // A later write must replay against the already-published document. The
+    // next sync attempt fails once and succeeds on retry.
+    let receipt = app
+        .call("set_config", json!({"key":"ui.language","value":"zh"}))
+        .await?;
+    assert_eq!(receipt, json!({"ok":true}));
+    assert_eq!(attempts.load(Ordering::Relaxed), 4);
+    app.close().await?;
+    let reopened = ConfigRepository::open(&path)?.config;
+    assert_eq!(reopened.get("api_key"), "synthetic-published-key");
+    assert_eq!(reopened.get("ui.language"), "zh");
+    Ok(())
+}
+
+#[tokio::test]
+async fn fixture_session_emits_ordered_content_free_trace() -> Result<()> {
+    const CHILD: &str = "VOCAL_MORE_TRACE_FIXTURE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let fixture = Fixture::new().await?;
+        let temp = tempfile::tempdir()?;
+        let app = fixture.app(temp.path()).await?;
+        app.call("list_devices", json!({})).await?;
+        let mut events = app.subscribe();
+        let (id, edited) = prepare_observation(&app, &mut events).await?;
+        app.call("flush_recording_saves", json!({})).await?;
+        app.call(
+            "finish_observation",
+            json!({"observation_id":id,"focused":edited}),
+        )
+        .await?;
+        app.close().await?;
+        // Keep the process and trace worker alive until the parent reads the trace.
+        let mut ack = String::new();
+        std::io::stdin().read_line(&mut ack)?;
+        assert_eq!(ack, "trace received\n");
+        return Ok(());
+    }
+
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut child = tokio::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "fixture_session_emits_ordered_content_free_trace",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env("VOCAL_MORE_TRACE_TIMINGS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("missing fixture stdin")?;
+    let mut lines = BufReader::new(child.stderr.take().context("missing fixture stderr")?).lines();
+    let required = [
+        "device_enum",
+        "config_write",
+        "accepted_generation",
+        "first_pcm",
+        "last_pcm",
+        "wav_sealed",
+        "provider_final",
+        "result_durable",
+        "ax_projection",
+    ];
+    let mut index = 0;
+    let mut last = 0;
+    timeout(Duration::from_secs(10), async {
+        while let Some(line) = lines.next_line().await? {
+            for content in [
+                "rust文本",
+                "Rust文本",
+                "synthetic-secret-must-never-leave-process",
+            ] {
+                assert!(!line.contains(content), "trace leaked fixture content");
+            }
+            let Some(stage) = line.strip_prefix("vocal_more_timing stage=") else {
+                continue;
+            };
+            let fields = stage.split_ascii_whitespace().collect::<Vec<_>>();
+            assert_eq!(fields.len(), 3, "{line}");
+            assert!(
+                fields[0]
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c == '_')
+            );
+            let elapsed: f64 = fields[1]
+                .strip_prefix("elapsed_ms=")
+                .context("elapsed")?
+                .parse()?;
+            assert!(elapsed.is_finite() && elapsed >= 0.0);
+            let timestamp: u64 = fields[2]
+                .strip_prefix("timestamp_ms=")
+                .context("timestamp")?
+                .parse()?;
+            assert!(timestamp >= last, "{line}");
+            last = timestamp;
+            if required.get(index) == Some(&fields[0]) {
+                index += 1;
+                if index == required.len() {
+                    stdin.write_all(b"trace received\n").await?;
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .with_context(|| format!("waiting for fixture trace after {index} stages"))??;
+    assert_eq!(
+        index,
+        required.len(),
+        "missing trace stage {:?}",
+        required.get(index)
+    );
+    assert!(child.wait().await?.success());
+    Ok(())
 }
 
 /// Offline latency control: generated PCM, loopback provider, disposable history.

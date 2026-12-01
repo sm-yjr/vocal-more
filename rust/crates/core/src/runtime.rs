@@ -414,7 +414,7 @@ impl Host {
     }
 
     pub async fn start(&mut self, request: StartRequest) -> Result<Status> {
-        self.start_inner(request, None).await
+        self.start_with_acceptance(request, None, || {}).await
     }
 
     pub async fn start_external(&mut self, source: Source, asr: ExternalAsr) -> Result<Status> {
@@ -422,7 +422,7 @@ impl Host {
             !asr.model.is_empty() && asr.model.len() <= 256,
             "invalid ASR model"
         );
-        self.start_inner(StartRequest { source, asr: None }, Some(asr))
+        self.start_with_acceptance(StartRequest { source, asr: None }, Some(asr), || {})
             .await
     }
 
@@ -430,10 +430,12 @@ impl Host {
         self.active.as_ref().map(|active| active.state.clone())
     }
 
-    async fn start_inner(
+    /// Report admission after validation and reservation, before PCM can arrive.
+    pub async fn start_with_acceptance(
         &mut self,
         request: StartRequest,
         external: Option<ExternalAsr>,
+        on_accepted: impl FnOnce(),
     ) -> Result<Status> {
         let started_at = Instant::now();
         if let Some(active) = &self.active {
@@ -494,6 +496,7 @@ impl Host {
         let input_high_watermark = Arc::new(AtomicUsize::new(0));
         let context = Session {
             started_at,
+            last_pcm: None,
             source: request.source.clone(),
             asr: request.asr,
             external,
@@ -515,6 +518,7 @@ impl Host {
             durable: self.durable.clone(),
             commit_failures: self.commit_failures.clone(),
         };
+        on_accepted();
         let task = tokio::spawn(context.run());
         self.active = Some(Active {
             generation,
@@ -610,11 +614,14 @@ impl Host {
             return Ok(());
         }
         if matches!(active.source, Source::Stream) {
-            active
+            let slot = active
                 .input
-                .try_send(Input::Finish)
+                .try_reserve()
                 .context("input queue full or closed; finish was not accepted")?;
+            crate::diagnostics::record(crate::diagnostics::Stage::StopAdmitted, Duration::ZERO);
+            slot.send(Input::Finish);
         } else {
+            crate::diagnostics::record(crate::diagnostics::Stage::StopAdmitted, Duration::ZERO);
             active.stop.cancel();
             active.wake.signal();
         }
@@ -693,6 +700,7 @@ impl Host {
 
 struct Session {
     started_at: Instant,
+    last_pcm: Option<Duration>,
     source: Source,
     asr: Option<RealtimeConfig>,
     external: Option<ExternalAsr>,
@@ -791,14 +799,15 @@ impl Session {
         // Accepted queued PCM is retained even if the transport failed. This is
         // a bounded drain (160 blocks), never an unbounded retry or network call.
         while let Ok(input) = self.input_rx.try_recv() {
-            if let Input::Pcm(pcm, _) = input
-                && let Err(error) = self.writer.append(&pcm).await
-            {
-                outcome = Err(error);
-                break;
+            if let Input::Pcm(pcm, _) = input {
+                self.observe_pcm(self.started_at.elapsed());
+                if let Err(error) = self.writer.append(&pcm).await {
+                    outcome = Err(error);
+                    break;
+                }
             }
         }
-        let seal = self.writer.seal_audio().await;
+        let seal = self.seal_audio().await;
         let cancelled = {
             let mut committing = self.committing.lock().expect("commit barrier");
             *committing = true;
@@ -939,6 +948,12 @@ impl Session {
                         finished || result.is_err(),
                         "provider completed before audio input finished"
                     );
+                    if result.is_ok() {
+                        crate::diagnostics::record(
+                            crate::diagnostics::Stage::ProviderFinal,
+                            self.started_at.elapsed(),
+                        );
+                    }
                     return result;
                 }
                 Event::Input(Some(Input::Ready)) => {
@@ -975,6 +990,7 @@ impl Session {
                     });
                     let observed_at = std::time::Instant::now();
                     let observed_elapsed = self.started_at.elapsed();
+                    self.observe_pcm(observed_elapsed);
                     let projected = self.writer.pcm_bytes() + pcm.len() as u64;
                     let network_result = if network.is_none() {
                         Ok(())
@@ -1000,7 +1016,6 @@ impl Session {
                     };
                     let queue_depth = crate::AUDIO_QUEUE_BLOCKS - network_tx.capacity();
                     self.writer.append(&pcm).await?;
-                    let mut first_pcm = false;
                     self.state.send_modify(|s| {
                         s.audio_rms = rms;
                         if rms >= SPEECH_RMS_THRESHOLD {
@@ -1011,18 +1026,11 @@ impl Session {
                         if s.startup_timing_ms.first_pcm_ms.is_none() {
                             s.startup_timing_ms.first_pcm_ms =
                                 Some(observed_elapsed.as_secs_f64() * 1000.0);
-                            first_pcm = true;
                         }
                         if s.phase == Phase::Starting {
                             s.phase = Phase::Recording;
                         }
                     });
-                    if first_pcm {
-                        crate::diagnostics::record(
-                            crate::diagnostics::Stage::FirstPcm,
-                            observed_elapsed,
-                        );
-                    }
                     if let Err(mut error) = network_result {
                         if network_tx.is_closed()
                             && let Some(task) = network.take()
@@ -1078,12 +1086,25 @@ impl Session {
                     self.send_network(network_tx, NetworkInput::Finish).await?;
                     // No producer can append after this FIFO boundary. Overlap
                     // the durable WAV seal with provider response latency.
-                    self.writer.seal_audio().await?;
+                    self.seal_audio().await?;
                 }
                 Event::Input(Some(Input::Fault(error))) => bail!(error),
                 Event::Input(None) => bail!("audio source closed without finish"),
             }
         }
+    }
+
+    fn observe_pcm(&mut self, elapsed: Duration) {
+        if self.last_pcm.replace(elapsed).is_none() {
+            crate::diagnostics::record(crate::diagnostics::Stage::FirstPcm, elapsed);
+        }
+    }
+
+    async fn seal_audio(&mut self) -> Result<()> {
+        if let Some(elapsed) = self.last_pcm.take() {
+            crate::diagnostics::record(crate::diagnostics::Stage::LastPcm, elapsed);
+        }
+        self.writer.seal_audio().await
     }
 
     async fn send_network(

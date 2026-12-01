@@ -65,6 +65,10 @@ pub enum Stage {
     WavSealed,
     ProviderFinal,
     ResultDurable,
+    ConfigWrite,
+    DeviceEnum,
+    AxProjection,
+    QuitStart,
     QuitComplete,
 }
 impl Stage {
@@ -95,13 +99,17 @@ impl Stage {
             Self::WavSealed => "wav_sealed",
             Self::ProviderFinal => "provider_final",
             Self::ResultDurable => "result_durable",
+            Self::ConfigWrite => "config_write",
+            Self::DeviceEnum => "device_enum",
+            Self::AxProjection => "ax_projection",
+            Self::QuitStart => "quit_start",
             Self::QuitComplete => "quit_complete",
         }
     }
 }
 
 enum TraceEvent {
-    Stage(Stage, Duration),
+    Stage(Stage, Duration, u64),
     Timing(&'static str, Duration),
 }
 
@@ -116,14 +124,20 @@ impl TraceSink {
         let _ = thread::Builder::new()
             .name("vocal-more-trace".into())
             .spawn(move || {
+                let mut last_timestamp = 0;
                 for event in receiver {
                     let _ = match event {
-                        TraceEvent::Stage(stage, elapsed) => writeln!(
-                            writer,
-                            "vocal_more_timing stage={} elapsed_ms={:.3}",
-                            stage.name(),
-                            elapsed.as_secs_f64() * 1000.0
-                        ),
+                        TraceEvent::Stage(stage, elapsed, timestamp) => {
+                            // Concurrent producers can enqueue in a different
+                            // order from their clock reads.
+                            last_timestamp = last_timestamp.max(timestamp);
+                            writeln!(
+                                writer,
+                                "vocal_more_timing stage={} elapsed_ms={:.3} timestamp_ms={last_timestamp}",
+                                stage.name(),
+                                elapsed.as_secs_f64() * 1000.0
+                            )
+                        }
                         TraceEvent::Timing(name, elapsed) => {
                             writeln!(
                                 writer,
@@ -154,7 +168,7 @@ impl TraceSink {
 
 pub fn record(stage: Stage, elapsed: Duration) {
     if *ENABLED {
-        trace_sink().try_record(TraceEvent::Stage(stage, elapsed));
+        trace_sink().try_record(TraceEvent::Stage(stage, elapsed, monotonic_ms()));
     }
 }
 pub struct Span {
@@ -253,6 +267,10 @@ mod tests {
             (Stage::WavSealed, "wav_sealed"),
             (Stage::ProviderFinal, "provider_final"),
             (Stage::ResultDurable, "result_durable"),
+            (Stage::ConfigWrite, "config_write"),
+            (Stage::DeviceEnum, "device_enum"),
+            (Stage::AxProjection, "ax_projection"),
+            (Stage::QuitStart, "quit_start"),
             (Stage::QuitComplete, "quit_complete"),
         ] {
             let name = stage.name();
@@ -291,7 +309,7 @@ mod tests {
         let (done, completed) = mpsc::channel();
         let producer = thread::spawn(move || {
             for _ in 0..64 {
-                sink.try_record(TraceEvent::Stage(Stage::FirstPcm, Duration::ZERO));
+                sink.try_record(TraceEvent::Stage(Stage::FirstPcm, Duration::ZERO, 0));
             }
             done.send(sink.dropped_count()).unwrap();
         });

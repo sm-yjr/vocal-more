@@ -460,9 +460,12 @@ impl Observation {
         if let Some(hook) = &self.before_projection {
             hook();
         }
-        let ProjectionOutcome::Projected(text) =
+        let projected = {
+            use vocal_more_core::diagnostics::{Span, Stage};
+            let _timing = Span::new(Stage::AxProjection);
             project_bounded(baseline, current, Some(span.clone()), MAX_PROJECTION_OPS)
-        else {
+        };
+        let ProjectionOutcome::Projected(text) = projected else {
             return None;
         };
         if text == self.latest {

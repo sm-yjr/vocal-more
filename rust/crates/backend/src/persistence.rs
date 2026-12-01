@@ -21,8 +21,19 @@ pub fn read_yaml(path: &Path) -> Result<Option<Value>> {
 }
 
 pub fn write_yaml(path: &Path, value: &impl serde::Serialize) -> Result<()> {
+    write_yaml_with_sync_hook(path, value, None)?.require_sync()
+}
+
+pub(crate) type DirectorySyncHook = std::sync::Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>;
+
+pub(crate) fn write_yaml_with_sync_hook(
+    path: &Path,
+    value: &impl serde::Serialize,
+    before_sync: Option<&DirectorySyncHook>,
+) -> Result<Durability> {
     let text = serde_saphyr::to_string(value).context("cannot serialize settings document")?;
-    atomic_write(path, text.as_bytes())
+    prepare_atomic_write_limited(path, text.as_bytes(), MAX_DOCUMENT_BYTES)?
+        .commit_with_sync_hook(before_sync)
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -35,17 +46,63 @@ pub struct PreparedWrite {
     temporary: tempfile::TempPath,
     destination: std::path::PathBuf,
 }
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Durability {
+    Confirmed,
+    DirectorySyncFailed,
+}
+
+impl Durability {
+    pub(crate) fn require_sync(self) -> Result<()> {
+        ensure!(
+            matches!(self, Self::Confirmed),
+            "document published, but parent-directory sync failed twice"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn warn_if_uncertain(self) {
+        if matches!(self, Self::DirectorySyncFailed) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "warning: document published, but parent-directory sync failed twice"
+            );
+        }
+    }
+}
+
 impl PreparedWrite {
     pub fn commit(self) -> Result<()> {
+        self.commit_with_sync_hook(None)?.require_sync()
+    }
+
+    // An error here means the destination was never replaced. Directory
+    // sync can only affect the durability of an already published document.
+    pub(crate) fn commit_with_sync_hook(
+        self,
+        before_sync: Option<&DirectorySyncHook>,
+    ) -> Result<Durability> {
+        let parent = self
+            .destination
+            .parent()
+            .context("document needs a parent directory")?;
         fs::rename(&self.temporary, &self.destination)?;
-        #[cfg(unix)]
-        fs::File::open(
-            self.destination
-                .parent()
-                .context("document needs a parent directory")?,
-        )?
-        .sync_all()?;
-        Ok(())
+        let sync_parent = || -> std::io::Result<()> {
+            if let Some(hook) = before_sync {
+                hook()?;
+            }
+            #[cfg(unix)]
+            fs::File::open(parent)?.sync_all()?;
+            #[cfg(not(unix))]
+            let _ = parent;
+            Ok(())
+        };
+        Ok(if sync_parent().is_ok() || sync_parent().is_ok() {
+            Durability::Confirmed
+        } else {
+            Durability::DirectorySyncFailed
+        })
     }
 }
 
