@@ -3,8 +3,7 @@
 //! backend; stale screen frames and paste work never cross session boundaries.
 use crate::{
     bridge::{
-        BackendDriver, CONTROL_EVENT_CAPACITY, CommandSink, ControlEvent, Request, UiEvent,
-        UiReceivers, durable_request,
+        BackendDriver, CommandSink, ControlEvent, Request, UiEvent, UiReceivers, durable_request,
     },
     capsule::Capsule,
     delivery::{Delivery, PasteLane},
@@ -33,6 +32,19 @@ gpui_kit::actions!(
 
 struct ReopenHost(WeakEntity<DesktopHost>);
 impl Global for ReopenHost {}
+
+fn dispatch_ui_pair(
+    audio_level: Option<UiEvent>,
+    next: UiEvent,
+    mut dispatch: impl FnMut(UiEvent, bool),
+) {
+    // The second event is already out of the channel. Quit may drain the
+    // channel only once both events have been handled.
+    if let Some(audio_level) = audio_level {
+        dispatch(audio_level, false);
+    }
+    dispatch(next, true);
+}
 
 /// Request completion and session presentation have different epochs when
 /// several toggles are admitted before the first starting event reaches AppKit.
@@ -109,6 +121,40 @@ struct ScreenSession {
     last_capture: Instant,
 }
 impl ScreenSession {
+    fn reserve(slot: &mut Option<Self>, request: &mut Request, commands: &CommandSink) -> bool {
+        if !commands.can_start_in_epoch(request.epoch)
+            || slot
+                .as_ref()
+                .is_some_and(|screen| screen.epoch == request.epoch)
+        {
+            return false;
+        }
+        let now = Instant::now();
+        request.params["screen_context"] = json!(true);
+        *slot = Some(Self {
+            request: request.id,
+            epoch: request.epoch,
+            generation: None,
+            initial: None,
+            started: now,
+            last_capture: now,
+        });
+        true
+    }
+
+    fn complete_start(slot: &mut Option<Self>, id: u64, generation: Option<u64>) -> bool {
+        let Some(screen) = slot.as_mut().filter(|screen| screen.request == id) else {
+            return false;
+        };
+        let Some(generation) = generation else {
+            *slot = None;
+            return false;
+        };
+        screen.generation = Some(generation);
+        screen.started = Instant::now();
+        true
+    }
+
     fn capture_deadline(&self, state: &str, now: Instant) -> Option<Instant> {
         (self.generation.is_some()
             && now.duration_since(self.started) < Duration::from_secs(230)
@@ -283,20 +329,16 @@ impl DesktopHost {
             let drain_commands = this.commands.clone();
             cx.spawn(async move |host, cx| {
                 let mut audio_level = None;
-                let mut controls_drained = 0;
                 'drain: loop {
                     for _ in 0..128 {
-                        if controls.is_empty() || controls_drained == CONTROL_EVENT_CAPACITY {
-                            controls_drained = 0;
-                            if drain_commands.control_fallback_pending()
-                                && host.update(cx, |host, cx| host.control_fallback(cx)).is_err()
-                            {
+                        for (_, request) in drain_commands.take_control_fallback() {
+                            if host.update(cx, |host, cx| host.control(request, cx)).is_err() {
                                 break 'drain;
                             }
                         }
                         if events.is_empty()
                             && let Some(event) = audio_level.take()
-                            && host.update(cx, |host, cx| host.event(event, cx)).is_err()
+                            && host.update(cx, |host, cx| host.event(event, true, cx)).is_err()
                         {
                             break 'drain;
                         }
@@ -305,13 +347,9 @@ impl DesktopHost {
                             biased;
                             control = controls.recv() => {
                                 let Ok(control) = control else { break 'drain };
-                                controls_drained += 1;
-                                if host.update(cx, |host, cx| {
-                                    match control {
-                                        ControlEvent::Intent(_, request) => host.control(request, cx),
-                                        ControlEvent::CheckFallback => host.control_fallback(cx),
-                                    }
-                                }).is_err() {
+                                // A wake marker just makes us check the lane again.
+                                if let ControlEvent::Intent(_, request) = control
+                                    && host.update(cx, |host, cx| host.control(request, cx)).is_err() {
                                     break 'drain;
                                 }
                             }
@@ -320,11 +358,9 @@ impl DesktopHost {
                                 if matches!(&event, UiEvent::Backend { method, .. } if method == "audio_level") {
                                     audio_level = Some(event);
                                 } else if host.update(cx, |host, cx| {
-                                    // Flush waveform samples before the next bulk event.
-                                    if let Some(event) = audio_level.take() {
-                                        host.event(event, cx);
-                                    }
-                                    host.event(event, cx);
+                                    dispatch_ui_pair(audio_level.take(), event, |event, poll| {
+                                        host.event(event, poll, cx);
+                                    });
                                 }).is_err() {
                                     break 'drain;
                                 }
@@ -332,7 +368,7 @@ impl DesktopHost {
                         }
                     }
                     if let Some(event) = audio_level.take()
-                        && host.update(cx, |host, cx| host.event(event, cx)).is_err()
+                        && host.update(cx, |host, cx| host.event(event, true, cx)).is_err()
                     {
                         break;
                     }
@@ -422,7 +458,7 @@ impl DesktopHost {
             });
         }
     }
-    fn event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
+    fn event(&mut self, event: UiEvent, poll_admission: bool, cx: &mut Context<Self>) {
         if self.closing {
             self.retain_shutdown_error(&event);
             return;
@@ -446,12 +482,8 @@ impl DesktopHost {
                 self.backend_event(&method, params, cx)
             }
         }
-        self.poll_admission(cx);
-    }
-    fn control_fallback(&mut self, cx: &mut Context<Self>) {
-        let sink = self.commands.clone();
-        for request in sink.take_control_fallback_requests() {
-            self.control(request, cx);
+        if poll_admission {
+            self.poll_admission(cx);
         }
     }
     fn control(&mut self, request: Request, cx: &mut Context<Self>) {
@@ -511,6 +543,7 @@ impl DesktopHost {
                 request.admitted_at.elapsed(),
             );
             if self.snapshot["state"] == "idle"
+                && self.commands.can_start_in_epoch(request.epoch)
                 && matches!(
                     request.method.as_str(),
                     "hotkey_pressed" | "toggle_recording"
@@ -636,6 +669,7 @@ impl DesktopHost {
         ) && self.snapshot["state"] == "idle"
         {
             if self.snapshot["config"]["cursor_context_enabled"] == true
+                && self.commands.can_start_in_epoch(request.epoch)
                 && let Some(platform) = &mut self.platform
             {
                 self.cursor_context = Some(CursorContextSession {
@@ -647,24 +681,33 @@ impl DesktopHost {
                 let _ = platform
                     .capture_context(json!({"request": request.id, "epoch": request.epoch}));
             }
-            if self.snapshot["config"]["screen_context_enabled"] == true && self.screen.is_none() {
-                request.params["screen_context"] = json!(true);
-                let now = Instant::now();
-                self.screen = Some(ScreenSession {
-                    request: request.id,
-                    epoch: request.epoch,
-                    generation: None,
-                    initial: None,
-                    started: now,
-                    last_capture: now,
-                });
+            if self.snapshot["config"]["screen_context_enabled"] == true
+                && ScreenSession::reserve(&mut self.screen, &mut request, &self.commands)
+            {
                 self.capture_screen(true);
             }
         }
-        if request.method == "cancel" {
-            self.hotkey_start.take();
-            self.cursor_context = None;
-            self.screen = None;
+        if request.method == "cancel" && !self.commands.cancel_is_stale(request.epoch) {
+            if self
+                .hotkey_start
+                .is_some_and(|(_, epoch, _)| epoch <= request.epoch)
+            {
+                self.hotkey_start = None;
+            }
+            if self
+                .cursor_context
+                .as_ref()
+                .is_some_and(|ctx| ctx.epoch <= request.epoch)
+            {
+                self.cursor_context = None;
+            }
+            if self
+                .screen
+                .as_ref()
+                .is_some_and(|screen| screen.epoch <= request.epoch)
+            {
+                self.screen = None;
+            }
             self.pastes.clear();
             self.deliveries.clear();
             if let Some(capsule) = &mut self.capsule {
@@ -1240,22 +1283,21 @@ impl DesktopHost {
                 }
             }
         }
-        if let Some(screen) = &mut self.screen
-            && screen.request == id
-        {
-            screen.generation = result["generation"].as_u64();
-            screen.started = Instant::now();
+        let generation = result["generation"].as_u64();
+        if ScreenSession::complete_start(&mut self.screen, id, generation) {
             let _ = self.wake.try_send(());
-            if screen.generation.is_some()
-                && let Some(platform) = &self.platform
-            {
+            if let Some(platform) = &self.platform {
                 platform.notify_localized("screen_context_started");
             }
         }
         if let Some(ctx) = &mut self.cursor_context
             && ctx.request == id
         {
-            ctx.generation = result["generation"].as_u64();
+            if generation.is_some() {
+                ctx.generation = generation;
+            } else {
+                self.cursor_context = None;
+            }
         }
         self.send_initial_frame();
         self.send_cursor_context();
@@ -1913,6 +1955,109 @@ fn merge(target: &mut Value, source: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vocal_more_backend::{application::Options, dictionary::Dictionary};
+
+    #[test]
+    fn quit_after_flushing_audio_preserves_the_already_dequeued_durable_edit() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let (driver, commands, ui) = BackendDriver::start(Options::new(data.path().into()))?;
+        assert!(matches!(
+            ui.events.recv_blocking()?,
+            UiEvent::Backend { method, .. } if method == "initialized"
+        ));
+        assert!(commands.emit("audio_level", json!({"rms":0.1})));
+        let edit =
+            commands.request_checked("add_dict_entry", json!({"term":"held during quit"}))?;
+        let wave = ui.events.try_recv()?;
+        let held = ui.events.try_recv()?;
+        assert!(matches!(&held, UiEvent::Request(request) if request.id == edit));
+        commands.request("platform_quit", json!({}));
+
+        let mut processed = Vec::new();
+        dispatch_ui_pair(Some(wave), held, |event, poll| {
+            if !processed.contains(&"quit") {
+                match event {
+                    UiEvent::Request(request) => {
+                        driver.send(request);
+                        processed.push("edit");
+                    }
+                    UiEvent::Backend { method, .. } => {
+                        assert_eq!(method, "audio_level");
+                        processed.push("audio");
+                    }
+                }
+            }
+            if poll && commands.take_quit_request() {
+                driver.close();
+                processed.push("quit");
+            }
+        });
+        assert_eq!(processed, ["audio", "edit", "quit"]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !driver.finished() {
+            anyhow::ensure!(Instant::now() < deadline, "fixture did not finish shutdown");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let dictionary = Dictionary::open(&data.path().join("dictionary.yaml"))?;
+        assert_eq!(dictionary.entries[0].term, "held during quit");
+        Ok(())
+    }
+
+    #[test]
+    fn revoked_and_ignored_starts_leave_screen_context_available_for_the_next_start() -> Result<()>
+    {
+        let data = tempfile::tempdir()?;
+        let (_driver, commands, ui) = BackendDriver::start(Options::new(data.path().into()))?;
+        assert!(matches!(
+            ui.events.recv_blocking()?,
+            UiEvent::Backend { method, .. } if method == "initialized"
+        ));
+        let start = || -> Result<Request> {
+            let id = commands.request("start", json!({}));
+            let UiEvent::Request(request) = ui.events.try_recv()? else {
+                panic!("missing start request");
+            };
+            assert_eq!(request.id, id);
+            Ok(request)
+        };
+        let mut revoked = start()?;
+        commands.request("cancel", json!({}));
+        let mut screen = None;
+        assert!(!ScreenSession::reserve(
+            &mut screen,
+            &mut revoked,
+            &commands
+        ));
+        assert!(screen.is_none());
+        assert!(revoked.params.get("screen_context").is_none());
+
+        let mut ignored = start()?;
+        assert!(ScreenSession::reserve(&mut screen, &mut ignored, &commands));
+        assert!(!ScreenSession::complete_start(
+            &mut screen,
+            ignored.id,
+            None
+        ));
+        assert!(screen.is_none());
+        let mut next = start()?;
+        assert_eq!(ignored.epoch, next.epoch);
+        assert!(ScreenSession::reserve(&mut screen, &mut next, &commands));
+        assert!(!ScreenSession::complete_start(
+            &mut screen,
+            ignored.id,
+            None
+        ));
+        assert!(ScreenSession::complete_start(
+            &mut screen,
+            next.id,
+            Some(17)
+        ));
+        assert!(
+            matches!(screen, Some(slot) if slot.request == next.id && slot.generation == Some(17))
+        );
+        Ok(())
+    }
+
     fn screen() -> ScreenSession {
         let now = Instant::now();
         ScreenSession {

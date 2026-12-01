@@ -208,7 +208,66 @@ fn repro_wave1_saturated_queue_drops_hotkey_release_and_capture_end() -> Result<
 }
 
 #[test]
-fn saturated_control_queues_latch_critical_ui_intents_and_report_backend_rejection() -> Result<()> {
+fn saturated_ui_control_queue_preserves_fallback_requests_for_dispatch() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let host = Host::start(data.path())?;
+    for _ in 0..CONTROL_EVENT_CAPACITY {
+        host.sink.request("hotkey_pressed", json!({}));
+    }
+    let cancel = host.sink.request_checked("cancel", json!({}))?;
+    let release = host.sink.request_checked("hotkey_released", json!({}))?;
+    let capture_end = host
+        .sink
+        .send_control(ControlIntent::EndHotkeyCapture { lease_id: 42 });
+    assert_eq!(host.sink.take_control_fallback().count(), 0);
+    for _ in 0..CONTROL_EVENT_CAPACITY {
+        host.controls.try_recv()?;
+    }
+
+    let mut dispatched = Vec::new();
+    let mut platform_capture_end = None;
+    for (intent, request) in host.sink.take_control_fallback() {
+        dispatched.push(request.id);
+        if let ControlIntent::EndHotkeyCapture { lease_id } = intent {
+            // The production Host keeps this action on the platform side.
+            assert_eq!(request.method, "end_hotkey_capture");
+            assert_eq!(request.params["lease_id"], lease_id);
+            platform_capture_end = Some((request.id, lease_id));
+        } else {
+            host.driver.send_control(request);
+        }
+    }
+    assert_eq!(dispatched, [cancel, release, capture_end]);
+    assert_eq!(platform_capture_end, Some((capture_end, 42)));
+    assert_eq!(host.sink.take_control_fallback().count(), 0);
+    let deadline = Instant::now() + DEADLINE;
+    let mut responses = Vec::new();
+    while responses.len() < 2 {
+        match host.events.try_recv() {
+            Ok(UiEvent::Backend { method, params, .. }) if method == "rpc_response" => {
+                responses.push(params["request_id"].as_u64().unwrap());
+            }
+            Ok(UiEvent::Backend { method, params, .. })
+                if matches!(method.as_str(), "rpc_error" | "backend_disconnected") =>
+            {
+                bail!("{method}: {params}");
+            }
+            Ok(_) => {}
+            Err(async_channel::TryRecvError::Empty) => {
+                ensure!(Instant::now() < deadline, "fallback responses timed out");
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    assert_eq!(responses, [cancel, release]);
+    assert!(host.sink.take_overflow().is_none());
+    host.driver.close();
+    host.await_clean_finish()
+}
+
+#[test]
+fn saturated_backend_control_queue_reports_rejection() -> Result<()> {
     let data = tempfile::tempdir()?;
     let host = Host::start(data.path())?;
     let checkpoint = host.admit(
@@ -225,12 +284,6 @@ fn saturated_control_queues_latch_critical_ui_intents_and_report_backend_rejecti
         queued.push(host.sink.request("hotkey_pressed", json!({})));
     }
     assert_eq!(host.controls.len(), CONTROL_EVENT_CAPACITY);
-    host.sink.request("cancel", json!({}));
-    host.sink.request("hotkey_released", json!({}));
-    host.sink
-        .send_control(ControlIntent::EndHotkeyCapture { lease_id: 42 });
-    assert_eq!(host.sink.take_control_fallback(), (true, true, true));
-    assert_eq!(host.sink.take_control_fallback(), (false, false, false));
     assert!(host.sink.take_overflow().is_none());
 
     for id in queued.into_iter().take(CONTROL_COMMAND_CAPACITY + 1) {
