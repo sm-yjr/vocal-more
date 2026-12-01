@@ -399,8 +399,45 @@ async fn failed_warm_resume_preserves_admitted_pcm_and_does_not_retry() -> Resul
     let samples = hound::WavReader::open(store.directory().join(&record.filename))?
         .into_samples::<i16>()
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    assert!(samples.into_iter().eq(1000..1640));
+    let frames = 32 * vocal_more_core::BLOCK_FRAMES + 333;
+    assert_eq!(samples.len(), frames);
+    assert!(samples.into_iter().eq(1000..1000 + frames as i16));
     host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn configuration_change_cannot_retry_without_frame_stats() -> Result<()> {
+    for (gain, expected_error) in [
+        (19.0, "frame counters unavailable"),
+        (21.0, "proof of zero admitted frames"),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let (native, gate) = fixture_with_flags(
+            temp.path(),
+            &[
+                "-DVM_TEST_WARM",
+                "-DVM_TEST_ROUTE_CHANGE",
+                "-DVM_TEST_NO_FRAME_STATS",
+            ],
+        )?;
+        let mut host = Host::new(
+            RecordingStore::open(temp.path().join("store")).await?,
+            Some(native.clone()),
+            None,
+        );
+        let start = request(gain);
+        if gain == 19.0 {
+            assert!(native.prepare_idle(&start.source)?);
+            until(&host, |_| native.diagnostics()["warm_prepared"] == true).await?;
+        }
+        host.start(start).await?;
+        let done = wait_terminal(&host, Duration::from_secs(2)).await?;
+        assert_eq!(done.phase, Phase::Failed, "{done:?}");
+        assert!(done.error.unwrap().contains(expected_error));
+        assert_eq!(gate.count("vm_test_creates"), 1);
+        host.shutdown().await?;
+    }
     Ok(())
 }
 
@@ -553,6 +590,61 @@ async fn stalled_consumer_cannot_extend_an_admitted_stop() -> Result<()> {
 #[tokio::test]
 async fn stale_queued_pcm_cannot_hide_a_stalled_producer() -> Result<()> {
     stalled_consumer(true).await
+}
+
+#[tokio::test]
+async fn active_tap_survives_when_the_native_owner_blocks_on_the_core_fifo() -> Result<()> {
+    use vocal_more_core::{AUDIO_QUEUE_BLOCKS, BLOCK_BYTES};
+
+    let temp = tempfile::tempdir()?;
+    let (native, gate) = fixture_with_flags(
+        temp.path(),
+        &[
+            "-DVM_TEST_WARM",
+            "-DVM_TEST_MILESTONE3",
+            "-DVM_TEST_TAP_AGE",
+        ],
+    )?;
+    let mut host = Host::new(
+        RecordingStore::open(temp.path().join("store")).await?,
+        Some(native),
+        None,
+    );
+    let generation = host.start(request(1.0)).await?.generation;
+    until(&host, |h| {
+        h.status().archived_pcm_bytes == BLOCK_BYTES as u64
+    })
+    .await?;
+
+    // Without yielding this current-thread runtime, let the owner read one
+    // block more than the Core FIFO can accept, then observe the tap alone.
+    let blocked_reads = (AUDIO_QUEUE_BLOCKS + 2) as i32;
+    gate.notify("vm_test_trigger_burst");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while gate.count("vm_test_reads") < blocked_reads && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(gate.count("vm_test_reads"), blocked_reads);
+    let admissions = gate.count("vm_test_tap_admissions");
+    std::thread::sleep(Duration::from_millis(3200));
+    assert_eq!(gate.count("vm_test_reads"), blocked_reads);
+    assert!(gate.count("vm_test_tap_admissions") > admissions);
+
+    let mut status = host.subscribe().context("session status")?;
+    let resumed = timeout(
+        Duration::from_secs(2),
+        status.wait_for(|s| s.observed_pcm_bytes > BLOCK_BYTES as u64 || s.phase.terminal()),
+    )
+    .await??
+    .clone();
+    assert_eq!(resumed.phase, Phase::Recording, "{resumed:?}");
+    host.finish(generation)?;
+    assert_eq!(
+        wait_terminal(&host, Duration::from_secs(2)).await?.phase,
+        Phase::Completed
+    );
+    host.shutdown().await?;
+    Ok(())
 }
 
 async fn stalled_consumer(test_liveness: bool) -> Result<()> {

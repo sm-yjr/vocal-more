@@ -56,7 +56,7 @@ typedef struct vm_audio_frame_stats {
     uint64_t accepted_frames;     // Source frames admitted to the raw ring.
     uint64_t drained_frames;      // Output frames returned by vm_audio_read.
     uint64_t discarded_frames;    // Converted frames dropped or abandoned.
-    uint64_t rejected_tap_frames; // Source frames rejected while admission is open.
+    uint64_t rejected_tap_frames; // Rejected source frames whose length can be read safely.
 } vm_audio_frame_stats_t;
 
 VM_AUDIO_EXPORT uint32_t vm_audio_abi_version(void);
@@ -93,13 +93,15 @@ VM_AUDIO_EXPORT int32_t vm_audio_microphone_authorization(void);
 VM_AUDIO_EXPORT uint64_t vm_audio_route_epoch(void);
 VM_AUDIO_EXPORT bool vm_audio_route_matches(vm_audio_stream *stream);
 
-// Create on the stream owner after start/resume. A token owns only the current
-// session's read notification and can outlive the stream or a later resume.
-// Signal may run on another thread. The caller keeps the token alive until
-// signal returns. A wake returns VM_AUDIO_READ_TIMEOUT without discarding PCM.
+// Create on the stream owner after start/resume. A token owns the current
+// session's read notification and tap clock and can outlive the stream.
+// Signal and tap-age reads may run on another thread while it owns the token.
+// A wake returns VM_AUDIO_READ_TIMEOUT without discarding PCM.
 VM_AUDIO_EXPORT vm_audio_wake *vm_audio_wake_create(vm_audio_stream *stream);
 VM_AUDIO_EXPORT void vm_audio_wake_signal(vm_audio_wake *wake);
 VM_AUDIO_EXPORT void vm_audio_wake_destroy(vm_audio_wake *wake);
+// Monotonic time since the tap last admitted frames, or UINT64_MAX before admission.
+VM_AUDIO_EXPORT uint64_t vm_audio_wake_tap_age_ns(const vm_audio_wake *wake);
 
 // Opt into normalized RMS of the quantized PCM returned by vm_audio_read.
 // Call on the stream owner before start. The original level is the default.
@@ -156,8 +158,12 @@ VM_AUDIO_EXPORT int32_t vm_audio_resume(
 );
 
 // Optional two-phase ABI 2 extensions. One owner thread serializes all stream
-// calls and is the sole PCM reader. Other threads may only signal an owned
-// wake token. Legacy pause/stop callers retain their reader overlap contract.
+// calls and is the sole PCM reader. Legacy pause/stop callers retain their
+// reader overlap contract.
+// Opt in before start/resume to preserve PCM when the output ring fills.
+// On a late start failure with admitted frames, read through END and finish
+// cold. Startup failure has already closed input for that drain.
+VM_AUDIO_EXPORT void vm_audio_enable_two_phase(vm_audio_stream *stream);
 //
 // Begin closes tap admission immediately. Any callback already admitted can
 // finish its raw write before EOS. Begin never joins the converter. Read

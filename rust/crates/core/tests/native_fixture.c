@@ -29,7 +29,7 @@ static _Atomic int released = 0;
 static _Atomic int entered = 0;
 static _Atomic int creates = 0, destroys = 0, starts = 0, prepares = 0, reads = 0, route = 0;
 static _Atomic int enumerations = 0, channel_changes = 0, legacy_stops = 0;
-#ifdef VM_TEST_ROUTE_CHANGE
+#if defined(VM_TEST_ROUTE_CHANGE) || defined(VM_TEST_TAP_AGE)
 static _Atomic int burst_triggered = 0;
 void vm_test_trigger_burst(void) { atomic_store(&burst_triggered, 1); }
 #endif
@@ -103,13 +103,49 @@ struct vm_audio_wake {
     pthread_cond_t ready;
     _Atomic int refs;
     int pending;
+#ifdef VM_TEST_TAP_AGE
+    pthread_t tap;
+    _Atomic bool tap_running;
+    _Atomic uint64_t last_tap_ns;
+#endif
 };
+
+#ifdef VM_TEST_TAP_AGE
+static _Atomic int tap_admissions = 0;
+int vm_test_tap_admissions(void) { return atomic_load(&tap_admissions); }
+static uint64_t monotonic_ns(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+}
+static void *produce_tap(void *context) {
+    vm_audio_wake *wake = context;
+    while (atomic_load(&wake->tap_running)) {
+        atomic_store(&wake->last_tap_ns, monotonic_ns());
+        atomic_fetch_add(&tap_admissions, 1);
+        usleep(20000);
+    }
+    return NULL;
+}
+static void stop_tap(vm_audio_wake *wake) {
+    if (wake && atomic_exchange(&wake->tap_running, false)) pthread_join(wake->tap, NULL);
+}
+uint64_t vm_audio_wake_tap_age_ns(const vm_audio_wake *wake) {
+    uint64_t last = atomic_load(&wake->last_tap_ns);
+    return last == 0 ? UINT64_MAX : monotonic_ns() - last;
+}
+#endif
 
 static vm_audio_wake *new_wake(void) {
     vm_audio_wake *wake = calloc(1, sizeof(*wake));
     pthread_mutex_init(&wake->lock, NULL);
     pthread_cond_init(&wake->ready, NULL);
     atomic_init(&wake->refs, 1);
+#ifdef VM_TEST_TAP_AGE
+    atomic_init(&wake->tap_running, true);
+    atomic_init(&wake->last_tap_ns, 0);
+    if (pthread_create(&wake->tap, NULL, produce_tap, wake) != 0) abort();
+#endif
     return wake;
 }
 
@@ -195,6 +231,9 @@ int32_t vm_audio_resume(vm_audio_stream *s, char *error, size_t size) {
     }
 #endif
 #ifdef VM_TEST_MILESTONE3
+#ifdef VM_TEST_TAP_AGE
+    stop_tap(s->wake);
+#endif
     vm_audio_wake_destroy(s->wake);
     s->wake = new_wake();
 #endif
@@ -240,12 +279,16 @@ int32_t vm_audio_finish_drain(vm_audio_stream *s, int32_t keep_warm, uint32_t *f
     }
     if (partial && s->mode != 12) return -1;
     if (keep_warm) atomic_fetch_add(&warm_finishes, 1);
+#ifdef VM_TEST_TAP_AGE
+    stop_tap(s->wake);
+#endif
     s->draining = 0;
     s->end_read = 0;
     s->stopped = 1;
     return 0;
 }
 
+#ifndef VM_TEST_NO_FRAME_STATS
 int32_t vm_audio_frame_stats(const vm_audio_stream *s, vm_audio_frame_stats_t *out) {
     if (!pthread_equal(s->owner, pthread_self())) abort();
     if (!out) return -1;
@@ -256,11 +299,12 @@ int32_t vm_audio_frame_stats(const vm_audio_stream *s, vm_audio_frame_stats_t *o
 #ifdef VM_TEST_ROUTE_CHANGE
     // Mode 25 admitted a block before resume failed. Mode 26 fills a
     // fixed native backlog once, before the owner starts reading it.
-    if (s->mode == 25 && s->stopped) out->accepted_frames = s->frames;
+    if (s->mode == 25 && s->stopped) out->accepted_frames = 32 * s->frames + 333;
     if (s->mode == 26) out->accepted_frames = 128 * s->frames;
 #endif
     return 0;
 }
+#endif
 #endif
 int32_t vm_audio_stop(vm_audio_stream *s, char *error, size_t size) {
     check(s);
@@ -278,11 +322,11 @@ int32_t vm_audio_read(vm_audio_stream *s, int16_t *dst, uint32_t capacity,
     uint32_t *frames, float *rms, uint32_t timeout, char *error, size_t size) {
     check(s);
 #ifdef VM_TEST_ROUTE_CHANGE
-    if (s->mode == 25 && s->stopped && s->drained_frames == 0) {
-        *frames = capacity;
+    if (s->mode == 25 && s->stopped && s->drained_frames < 32 * capacity + 333) {
+        *frames = s->drained_frames < 32 * capacity ? capacity : 333;
         *rms = 0.01f;
-        for (uint32_t i = 0; i < capacity; ++i) dst[i] = 1000 + i;
-        s->drained_frames += capacity;
+        for (uint32_t i = 0; i < *frames; ++i) dst[i] = 1000 + s->drained_frames + i;
+        s->drained_frames += *frames;
         return VM_AUDIO_READ_DATA;
     }
 #endif
@@ -329,6 +373,8 @@ int32_t vm_audio_read(vm_audio_stream *s, int16_t *dst, uint32_t capacity,
 #ifdef VM_TEST_ROUTE_CHANGE
     if ((s->mode == 20 || s->mode == 27) && s->blocks == 1) {
         if (s->mode == 20) block_until_released();
+        s->runtime_fault_code = VM_AUDIO_RUNTIME_FAULT_CONFIG_CHANGE;
+        s->runtime_faults++;
         s->discontinuities |= VM_AUDIO_DISCONTINUITY_CONFIG_CHANGE;
         return VM_AUDIO_READ_TIMEOUT;
     }
@@ -356,7 +402,15 @@ int32_t vm_audio_read(vm_audio_stream *s, int16_t *dst, uint32_t capacity,
         return 0;
     }
 #endif
-    usleep(10000); if (s->mode == 5) return 0;
+#ifdef VM_TEST_TAP_AGE
+    if (s->blocks == 1) {
+        while (!atomic_load(&burst_triggered)) usleep(1000);
+    }
+    if (s->blocks >= 162) usleep(10000);
+#else
+    usleep(10000);
+#endif
+    if (s->mode == 5) return 0;
     *frames = capacity; *rms = 0.01f;
     for (uint32_t i = 0; i < capacity; ++i) dst[i] = 42 + (s->mode == 8 ? s->blocks : 0);
 #ifdef VM_TEST_MILESTONE3
@@ -375,6 +429,9 @@ int32_t vm_audio_read(vm_audio_stream *s, int16_t *dst, uint32_t capacity,
 void vm_audio_destroy(vm_audio_stream *s) {
     check(s);
     if (s->mode == 6) abort();
+#ifdef VM_TEST_TAP_AGE
+    stop_tap(s->wake);
+#endif
 #ifdef VM_TEST_MILESTONE3
     vm_audio_wake_destroy(s->wake);
 #endif

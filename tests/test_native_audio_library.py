@@ -152,6 +152,7 @@ def test_native_audio_library_builds_and_uses_accelerate_dsp(tmp_path):
         corrupt_source, len(corrupt_source), 1.0, True, recovered_pcm, ctypes.byref(rms)
     ) == 0
     assert list(recovered_pcm) == [8191, 0, 0, 8191, -8191, 16383]
+    assert np.isfinite(rms.value)
 
     # 4th-order Butterworth high-pass filter (-24 dB/oct): strongly attenuates
     # 60 Hz HVAC hum while preserving 800 Hz speech energy.
@@ -358,4 +359,8 @@ def test_audio_pipeline_scalar_parity_and_session_wake(tmp_path):
         check=True,
         timeout=60,
     )
-    subprocess.run([str(probe)], check=True, timeout=10)
+    result = subprocess.run([str(probe)], check=True, timeout=10, capture_output=True, text=True)
+    assert "worker high-pass and limiter recovered on the next clean block" in result.stdout
+    assert "legacy route change drained PCM and reported configuration fault" in result.stdout
+    assert "late resume failure drained all 32 slots and the odd tail" in result.stdout
+    assert "tap guard rejected reentry before getters" in result.stdout

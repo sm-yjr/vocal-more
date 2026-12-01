@@ -36,6 +36,7 @@ struct Fixture {
     requests: Arc<Mutex<Vec<Value>>>,
     sessions: Arc<Mutex<Vec<Value>>>,
     fail_ws: Arc<AtomicBool>,
+    stream_sentence: Arc<AtomicBool>,
     stall: Arc<AtomicBool>,
     arrived: Arc<Notify>,
     classification_gate: Arc<Mutex<Option<Arc<Notify>>>>,
@@ -89,6 +90,7 @@ impl Fixture {
             requests: Arc::new(Mutex::new(vec![])),
             sessions: Arc::new(Mutex::new(vec![])),
             fail_ws: Arc::new(AtomicBool::new(false)),
+            stream_sentence: Arc::new(AtomicBool::new(false)),
             stall: Arc::new(AtomicBool::new(false)),
             arrived: Arc::new(Notify::new()),
             classification_gate: Arc::default(),
@@ -118,10 +120,12 @@ impl Fixture {
             }
         }));
         let broken = fixture.fail_ws.clone();
+        let stream_sentence = fixture.stream_sentence.clone();
         let sessions = fixture.sessions.clone();
         fixture.tasks.push(tokio::spawn(async move {
             let mut clients=tokio::task::JoinSet::new();
             loop {tokio::select!{client=ws.accept()=>{let Ok((stream,_))=client else{break};let broken=broken.clone();let sessions=sessions.clone();
+                let mut send_sentence = stream_sentence.load(Ordering::Relaxed);
                 clients.spawn(async move {
                     let mut socket=accept_hdr_async(stream,|r:&Request,response:Response|{assert!(!r.headers().contains_key("authorization"));Ok(response)}).await.unwrap();
                     let first=socket.next().await.unwrap().unwrap();let first:Value=serde_json::from_str(first.to_text().unwrap()).unwrap();
@@ -132,6 +136,11 @@ impl Fixture {
                     while let Some(Ok(message))=socket.next().await {
                         if broken.load(Ordering::Relaxed) && (message.is_binary() || message.to_text().is_ok_and(|t|t.contains("input_audio_buffer.append"))) {
                             let _=socket.send(Message::Text(json!({"type":"error","error":{"code":"FixtureNetworkDown"}}).to_string().into())).await;break
+                        }
+                        if recognition && message.is_binary() && send_sentence {
+                            send_sentence = false;
+                            let sentence = json!({"header":{"event":"result-generated","task_id":task},"payload":{"output":{"sentence":{"sentence_end":true,"sentence_id":1,"text":"已识别的句子"}}}});
+                            if socket.send(Message::Text(sentence.to_string().into())).await.is_err(){return}
                         }
                         let Ok(raw)=message.to_text() else{continue};let Ok(value)=serde_json::from_str::<Value>(raw) else{continue};
                         let replies=if value["type"]=="input_audio_buffer.commit" {vec![json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"final","transcript":"原始的rust文本"})]}
@@ -458,6 +467,113 @@ async fn archive_overflow_reports_failed_history_without_fallback_or_paste() -> 
         assert_ne!(message["method"], "paste_requested");
     }
     assert!(fixture.requests.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn application_close_waits_past_the_archive_progress_notice() -> Result<()> {
+    use tokio_util::sync::CancellationToken;
+
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let release = CancellationToken::new();
+    let _release_on_drop = release.clone().drop_guard();
+    let mut options = fixture.options(temp.path())?;
+    options.stall_first_archive_write_for_test(1024, release.clone());
+    let app = Application::open(options).await?;
+    app.call("set_asr_model", json!({"model":"qwen3.5-omni-plus"}))
+        .await?;
+    let started = app
+        .call("start", json!({"source":{"kind":"stream"}}))
+        .await?;
+    let pcm = [1, 0, 2, 0, 3, 0];
+    app.call(
+        "append",
+        json!({"generation":started["generation"],"pcm_base64":STANDARD.encode(pcm)}),
+    )
+    .await?;
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let core = app.call("status", json!({})).await?["core"].clone();
+            if core["observed_pcm_bytes"] == pcm.len() {
+                assert_eq!(core["archived_pcm_bytes"], 0);
+                return Ok::<_, anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await??;
+
+    let mut close = Box::pin(app.close());
+    assert!(
+        timeout(Duration::from_millis(5200), &mut close)
+            .await
+            .is_err()
+    );
+    release.cancel();
+    timeout(Duration::from_secs(2), close).await??;
+    let id = started["recording_id"].as_str().context("recording ID")?;
+    let wav = tokio::fs::read(temp.path().join("recordings").join(format!("{id}.wav"))).await?;
+    assert_eq!(&wav[44..], &pcm);
+    Ok(())
+}
+
+#[tokio::test]
+async fn archive_seal_failure_revokes_an_unclaimed_streaming_paste() -> Result<()> {
+    use vocal_more_core::BLOCK_BYTES;
+
+    let fixture = Fixture::new().await?;
+    fixture.stream_sentence.store(true, Ordering::Relaxed);
+    let temp = tempfile::tempdir()?;
+    let app = fixture.app(temp.path()).await?;
+    app.call("set_mode", json!({"mode":"realtime_long"}))
+        .await?;
+    for key in ["auto_paste", "streaming_paste"] {
+        app.call("set_config", json!({"key":key,"value":true}))
+            .await?;
+    }
+    app.call(
+        "set_asr_model",
+        json!({"model":"qwen-audio-3.1-asr-flash-streaming"}),
+    )
+    .await?;
+    let mut events = app.subscribe();
+    let started = app
+        .call("start", json!({"source":{"kind":"stream"}}))
+        .await?;
+    let generation = &started["generation"];
+    for _ in 0..5 {
+        app.call(
+            "append",
+            json!({"generation":generation,"pcm_base64":STANDARD.encode([7; BLOCK_BYTES])}),
+        )
+        .await?;
+    }
+    let paste = event(&mut events, "paste_requested").await?;
+    assert_eq!(paste["streaming"], true);
+    assert_eq!(paste["generation"], *generation);
+    assert_eq!(paste["text"], "已识别的句子");
+
+    let id = started["recording_id"].as_str().context("recording ID")?;
+    tokio::fs::create_dir(temp.path().join("recordings").join(format!("{id}.wav"))).await?;
+    app.call("finish", json!({"generation":generation})).await?;
+    let failed = event(&mut events, "error").await?;
+    assert!(
+        failed["message"]
+            .as_str()
+            .unwrap()
+            .contains("recording seal failed")
+    );
+    idle(&app).await?;
+    assert_eq!(
+        app.call("status", json!({})).await?["core"]["archive_error"],
+        failed["message"]
+    );
+    let claimed = app
+        .call("claim_paste", json!({"token":paste["token"]}))
+        .await?;
+    assert_eq!(claimed, json!({"cancelled":true}));
+    assert!(app.close().await.is_err());
     Ok(())
 }
 

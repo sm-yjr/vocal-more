@@ -352,7 +352,9 @@ async fn qwen38_screen_context_sends_jpeg_after_audio_and_uses_semantic_response
 async fn qwen38_rolls_over_before_the_context_limit_and_merges_results() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("ws://{}", listener.local_addr()?);
+    let (segment_ready, first_segment_ready) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
+        let mut segment_ready = Some(segment_ready);
         // The first admission fails after the provider has read session.update.
         // Retrying must reuse the segment's buffered PCM and context.
         let (stream, _) = listener.accept().await?;
@@ -381,6 +383,9 @@ async fn qwen38_rolls_over_before_the_context_limit_and_merges_results() -> Resu
                 );
             }
             send(&mut socket, json!({"type":"session.updated"})).await?;
+            if let Some(ready) = segment_ready.take() {
+                ready.send(()).unwrap();
+            }
             let mut pcm = Vec::new();
             loop {
                 let event: Value = serde_json::from_str(next(&mut socket).await?.to_text()?)?;
@@ -419,7 +424,9 @@ async fn qwen38_rolls_over_before_the_context_limit_and_merges_results() -> Resu
         .await?
         .generation;
     host.update_context(generation, json!({"before_cursor":"RolloverContextMarker"}))?;
-    for value in 1..=8 {
+    host.append(generation, vec![1; 1280].into())?;
+    timeout(Duration::from_secs(3), first_segment_ready).await??;
+    for value in 2..=8 {
         loop {
             match host.append(generation, vec![value; 1280].into()) {
                 Ok(()) => break,

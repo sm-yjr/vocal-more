@@ -4,6 +4,7 @@
 #include "../src/VocalMoreAudio.mm"
 #include "Wave2NumberedCapture.h"
 
+#include <array>
 #include <cassert>
 #include <cinttypes>
 #include <cstdio>
@@ -12,16 +13,27 @@
 @interface ProbeInputNode : NSObject
 @property(nonatomic) BOOL failRemoval;
 @property(nonatomic, strong) AVAudioFormat *format;
+@property(nonatomic, copy) AVAudioNodeTapBlock tap;
+- (void)installTapOnBus:(AVAudioNodeBus)bus bufferSize:(AVAudioFrameCount)size
+    format:(AVAudioFormat *)format block:(AVAudioNodeTapBlock)block;
+- (BOOL)isVoiceProcessingEnabled;
 - (void)removeTapOnBus:(AVAudioNodeBus)bus;
 - (AVAudioFormat *)outputFormatForBus:(AVAudioNodeBus)bus;
 @end
 
 @implementation ProbeInputNode
+- (void)installTapOnBus:(AVAudioNodeBus)bus bufferSize:(AVAudioFrameCount)size
+    format:(AVAudioFormat *)format block:(AVAudioNodeTapBlock)block {
+    assert(bus == 0 && size > 0 && format == self.format);
+    self.tap = block;
+}
+- (BOOL)isVoiceProcessingEnabled { return YES; }
 - (void)removeTapOnBus:(AVAudioNodeBus)bus {
     assert(bus == 0);
     if (self.failRemoval) {
         @throw [NSException exceptionWithName:@"ProbeTapRemoval" reason:nil userInfo:nil];
     }
+    self.tap = nil;
 }
 - (AVAudioFormat *)outputFormatForBus:(AVAudioNodeBus)bus {
     assert(bus == 0);
@@ -31,11 +43,20 @@
 
 @interface ProbeEngine : NSObject
 @property(nonatomic) BOOL failStop;
+@property(nonatomic, copy) void (^startHook)(void);
+- (void)prepare;
+- (BOOL)startAndReturnError:(NSError **)error;
 - (void)stop;
 - (BOOL)isRunning;
 @end
 
 @implementation ProbeEngine
+- (void)prepare {}
+- (BOOL)startAndReturnError:(NSError **)error {
+    (void)error;
+    if (self.startHook) self.startHook();
+    return YES;
+}
 - (void)stop {
     if (self.failStop) {
         @throw [NSException exceptionWithName:@"ProbeEngineStop" reason:nil userInfo:nil];
@@ -47,10 +68,12 @@
 @end
 
 @interface ProbePCMBuffer : AVAudioPCMBuffer
+@property(nonatomic) uint32_t lengthReads;
 @end
 
 @implementation ProbePCMBuffer
 - (AVAudioFrameCount)frameLength {
+    ++self.lengthReads;
     const AVAudioFrameCount frames = [super frameLength];
     return frames == 0 ? 0 : frames - 1;
 }
@@ -267,6 +290,39 @@ void verify_nonfinite_limiter_input() {
     }
 }
 
+void verify_worker_recovers_after_nonfinite_input() {
+    constexpr uint32_t block_frames = wave2::block_frames;
+    std::array<float, block_frames> tone;
+    for (uint32_t i = 0; i < block_frames; ++i) {
+        tone[i] = 0.35F * std::sin(2.0 * M_PI * 800.0 * i / 16000.0);
+    }
+    const auto capture = [&](float sample) {
+        vm_audio_stream stream(16000, block_frames, 4, false, 4.0F, true, 173.0F, true);
+        AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:16000 channels:1];
+        stream.converter_input = [[AVAudioPCMBuffer alloc]
+            initWithPCMFormat:format frameCapacity:block_frames];
+        stream.raw_queue = std::make_unique<RawQueue>(4, block_frames);
+        auto first = tone;
+        first[7] = sample;
+        first[9] = std::isfinite(sample) ? 0.0F : std::numeric_limits<float>::infinity();
+        assert(stream.raw_queue->push(first.data(), block_frames));
+        assert(stream.raw_queue->push(tone.data(), block_frames));
+        stream.raw_queue->end();
+        worker_main(&stream, block_frames);
+        std::array<int16_t, 2 * block_frames> pcm;
+        for (uint32_t offset = 0; offset < pcm.size(); offset += block_frames) {
+            uint32_t frames = 0;
+            float rms = 0.0F;
+            assert(vm_audio_read(&stream, pcm.data() + offset, block_frames, &frames, &rms, 0, nullptr, 0)
+                == VM_AUDIO_READ_DATA);
+            assert(frames == block_frames && std::isfinite(rms) && rms > 0.1F);
+        }
+        return pcm;
+    };
+    assert(capture(std::numeric_limits<float>::quiet_NaN()) == capture(0.0F));
+    std::puts("worker high-pass and limiter recovered on the next clean block");
+}
+
 void verify_resampled_whisper_drain() {
     constexpr uint32_t block_frames = wave2::block_frames;
     constexpr uint32_t source_frames = 3 * (wave2::slots * block_frames + wave2::tail_frames);
@@ -440,6 +496,7 @@ void verify_tap_validation() {
     vm_audio_stream stream(16000, frames, 4, false, 1, false, 0, false);
     stream.raw_queue = std::make_unique<RawQueue>(RawQueueBudget{32, 4, frames}, 2);
     RealtimeTapContext tap(stream.raw_queue.get(), monotonic_now_ns());
+    tap.accepting.store(true);
     const TapBufferAccess access;
     const auto make_buffer = [&](AVAudioCommonFormat type, uint32_t channels, BOOL interleaved) {
         AVAudioFormat *format = [[AVAudioFormat alloc] initWithCommonFormat:type
@@ -491,9 +548,16 @@ void verify_tap_validation() {
     // Hold the producer guard during a concurrent ingress. A rejected callback
     // must neither publish data nor release the first producer's guard.
     assert(!tap.tap_in_flight.exchange(true, std::memory_order_acquire));
-    std::thread reentered([&] { reject(valid); });
+    std::thread reentered([&] {
+        assert(!enqueue_tap_input(tap, [&] {
+            assert(false && "reentrant tap reached buffer access");
+            return valid;
+        }));
+    });
     reentered.join();
     assert(tap.tap_in_flight.load());
+    assert(vm_audio_dropped_blocks(&stream) == ++dropped);
+    assert(stream.raw_queue->rejected.load() == rejected_frames);
     tap.tap_in_flight.store(false, std::memory_order_release);
 
     assert(enqueue_tap_input(tap, [&] { return valid; }));
@@ -502,30 +566,41 @@ void verify_tap_validation() {
     assert(vm_audio_dropped_blocks(&stream) == dropped);
 }
 
-void verify_tap_subclass_dispatch() {
+void verify_tap_rejects_uncached_classes() {
     constexpr uint32_t frames = 8;
     RawQueue ring(4, frames);
     RealtimeTapContext tap(&ring, monotonic_now_ns());
+    tap.accepting.store(true);
     const TapBufferAccess access;
     ProbeAudioFormat *format = [[ProbeAudioFormat alloc] initStandardFormatWithSampleRate:16000 channels:1];
     ProbePCMBuffer *buffer = [[ProbePCMBuffer alloc] initWithPCMFormat:format frameCapacity:frames];
-    assert(buffer != nil && buffer.format == format);
+    assert(buffer != nil);
     buffer.frameLength = frames;
-    assert(buffer.audioBufferList->mBuffers[0].mDataByteSize == frames * sizeof(float));
-    std::fill_n(buffer.floatChannelData[0], frames, 0.25F);
-
-    assert(enqueue_tap_input(tap, [&] { return access.read(buffer); }));
-    uint32_t read_frames = 0;
-    float destination[frames] = {};
-    assert(ring.pop(destination, frames, read_frames) == RawQueue::ReadState::Data);
-    assert(read_frames == frames - 1 && ring.accepted.load() == frames - 1);
-    assert(destination[frames - 2] == 0.25F && destination[frames - 1] == 0.0F);
-    assert(ring.dropped() == 0 && ring.rejected.load() == 0);
-
-    format.reportInterleaved = YES;
+    buffer.lengthReads = 0;
     assert(!enqueue_tap_input(tap, [&] { return access.read(buffer); }));
-    assert(ring.dropped() == 1 && ring.rejected.load() == frames - 1);
-    assert(ring.pop(destination, frames, read_frames) == RawQueue::ReadState::Timeout);
+    assert(buffer.lengthReads == 0);
+    assert(ring.dropped() == 1 && ring.rejected.load() == 0);
+
+    AVAudioPCMBuffer *known_buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:frames];
+    assert(known_buffer.format == format);
+    known_buffer.frameLength = frames;
+    assert(!enqueue_tap_input(tap, [&] { return access.read(known_buffer); }));
+    assert(ring.dropped() == 2 && ring.rejected.load() == frames);
+
+    // Reenter from an accessor boundary using a known buffer. The losing
+    // callback must return before any accessor is executed.
+    AVAudioFormat *known_format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:16000 channels:1];
+    known_buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:known_format frameCapacity:frames];
+    known_buffer.frameLength = frames;
+    assert(enqueue_tap_input(tap, [&] {
+        assert(!enqueue_tap_input(tap, [&] {
+            assert(false && "reentrant tap invoked a getter");
+            return access.read(known_buffer);
+        }));
+        return access.read(known_buffer);
+    }));
+    assert(ring.dropped() == 3 && ring.accepted.load() == frames && ring.rejected.load() == frames);
+    std::puts("tap guard rejected reentry before getters");
 }
 
 void verify_raw_ring_budget() {
@@ -605,6 +680,7 @@ void verify_worker_downmix() {
         buffer.frameLength = frames;
         stream.source_sample_rate.store(16000);
         RealtimeTapContext tap(stream.raw_queue.get(), monotonic_now_ns());
+        tap.accepting.store(true);
         const TapBufferAccess access;
         const TapInput input = access.read(buffer);
         float *const *samples = buffer.floatChannelData;
@@ -686,6 +762,7 @@ void verify_same_rate_and_wake() {
     std::copy(std::begin(source), std::end(source), tap_buffer.floatChannelData[0]);
     const TapBufferAccess access;
     RealtimeTapContext tap(stream->raw_queue.get(), monotonic_now_ns());
+    tap.accepting.store(true);
     assert(enqueue_tap_input(tap, [&] { return access.read(tap_buffer); }));
     assert(enqueue_tap_input(tap, [&] { return access.read(tap_buffer); }));
     stream->raw_queue->end();
@@ -869,6 +946,21 @@ void verify_configuration_change_drains_and_clears() {
     [center postNotificationName:AVAudioEngineConfigurationChangeNotification object:[ProbeEngine new]];
     assert(!stream.pcm_queue->wake->pending.load());
     assert(vm_audio_take_discontinuity(&stream) == 0);
+
+    float block[8];
+    std::fill(std::begin(block), std::end(block), 0.25F);
+    for (int i = 0; i < 4; ++i) consume_converted(&stream, block, 8);
+    assert(stream.raw_queue->push(block, 8));
+    assert(stream.raw_queue->push(block, 3));
+    auto full = dispatch_semaphore_create(0);
+    auto resume = dispatch_semaphore_create(0);
+    stream.pcm_queue->before_full_wait_for_test = [full, resume, blocked = false]() mutable {
+        if (std::exchange(blocked, true)) return;
+        dispatch_semaphore_signal(full);
+        assert(dispatch_semaphore_wait(resume, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0);
+    };
+    stream.worker = std::thread(worker_main, &stream, 8);
+    assert(dispatch_semaphore_wait(full, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0);
     [center postNotificationName:AVAudioEngineConfigurationChangeNotification object:engine];
     assert(stream.pcm_queue->wake->pending.load());
     assert(vm_audio_take_discontinuity(&stream) == VM_AUDIO_DISCONTINUITY_CONFIG_CHANGE);
@@ -881,21 +973,20 @@ void verify_configuration_change_drains_and_clears() {
     assert(!stream.pcm_queue->wake->pending.load());
     assert(stream.configuration->changed.load());
 
-    const float block[8] = {};
-    for (int i = 0; i < 4; ++i) consume_converted(&stream, block, 8);
-    assert(stream.raw_queue->push(block, 8));
-    assert(stream.raw_queue->push(block, 3));
-    stream.worker = std::thread(worker_main, &stream, 8);
+    dispatch_semaphore_signal(resume);
     uint32_t total = 0;
     for (;;) {
         const auto state = vm_audio_read(&stream, pcm, 8, &frames, &rms, 1000, nullptr, 0);
         if (state == VM_AUDIO_READ_END) break;
         assert(state == VM_AUDIO_READ_DATA);
+        assert(std::all_of(pcm, pcm + frames, [](int16_t sample) { return sample == 8191; }));
         total += frames;
     }
     assert(total == 43 && vm_audio_dropped_blocks(&stream) == 0);
-    uint32_t flags = 0;
-    assert(vm_audio_finish_drain(&stream, 0, &flags) == 0 && flags == VM_AUDIO_CLEANUP_ALL);
+    assert(vm_audio_runtime_fault_count(&stream) == 1);
+    assert(vm_audio_runtime_fault_code(&stream) == VM_AUDIO_RUNTIME_FAULT_CONFIG_CHANGE);
+    assert(vm_audio_stop(&stream, nullptr, 0) == 0);
+    std::puts("legacy route change drained PCM and reported configuration fault");
     [center postNotificationName:AVAudioEngineConfigurationChangeNotification object:engine];
     assert(vm_audio_take_discontinuity(&stream) == 0);
     assert(vm_audio_take_discontinuity(nullptr) == 0);
@@ -913,6 +1004,7 @@ void verify_warm_resume_fault_codes() {
     stream.raw_capacity = stream.native_buffer_frames = 8;
     stream.raw_queue = std::make_unique<RawQueue>(4, 8);
     stream.prepared_tap_format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:16000 channels:1];
+    stream.tap_access.emplace();
     stream.converter_input = [[AVAudioPCMBuffer alloc] initWithPCMFormat:stream.prepared_tap_format frameCapacity:8];
     input.format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:48000 channels:1];
     assert(vm_audio_resume(&stream, nullptr, 0) == -1);
@@ -934,6 +1026,71 @@ void verify_warm_resume_fault_codes() {
     assert(vm_audio_stop(&stream, nullptr, 0) == 0);
 }
 
+void verify_late_resume_failure_drains_full_ring() {
+    constexpr auto block_frames = wave2::block_frames;
+    constexpr auto total_frames = wave2::slots * block_frames + wave2::tail_frames;
+    vm_audio_stream stream(16000, block_frames, wave2::slots, false, 1, false, 0, false);
+    auto *engine = [ProbeEngine new];
+    auto *input = [ProbeInputNode new];
+    stream.engine = (AVAudioEngine *)engine;
+    stream.input_node = (AVAudioInputNode *)input;
+    stream.voice_processing = false;
+    stream.paused = true;
+    stream.tap_channels = 1;
+    stream.raw_capacity = stream.native_buffer_frames = block_frames;
+    stream.raw_queue = std::make_unique<RawQueue>(wave2::slots + 1, block_frames);
+    stream.prepared_tap_format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:16000 channels:1];
+    stream.tap_access.emplace();
+    stream.converter_input = [[AVAudioPCMBuffer alloc]
+        initWithPCMFormat:stream.prepared_tap_format frameCapacity:block_frames];
+    input.format = stream.prepared_tap_format;
+    AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:input.format frameCapacity:block_frames];
+    AVAudioTime *time = [AVAudioTime timeWithSampleTime:0 atRate:16000];
+    auto *pcm_queue = stream.pcm_queue.get();
+    engine.startHook = ^{
+        for (uint32_t offset = 0; offset < total_frames;) {
+            buffer.frameLength = std::min(block_frames, total_frames - offset);
+            for (uint32_t i = 0; i < buffer.frameLength; ++i) {
+                const auto sample = wave2::numbered_sample(offset + i);
+                buffer.floatChannelData[0][i] = (sample + (sample < 0 ? -0.25F : 0.25F)) / 32767.0F;
+            }
+            input.tap(buffer, time);
+            offset += buffer.frameLength;
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (!pcm_queue->full_for_test() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        assert(pcm_queue->full_for_test());
+    };
+    vm_audio_enable_two_phase(&stream);
+    char error[128]{};
+    assert(vm_audio_resume(&stream, error, sizeof(error)) != 0);
+    assert(std::strstr(error, "Running voice-processing state mismatch") != nullptr);
+    assert(stream.drain_started && stream.pcm_queue->full_for_test());
+
+    uint32_t offset = 0;
+    for (;;) {
+        int16_t pcm[block_frames];
+        uint32_t frames = 0;
+        float rms = 0.0F;
+        const auto state = vm_audio_read(&stream, pcm, block_frames, &frames, &rms, 1000, nullptr, 0);
+        if (state == VM_AUDIO_READ_END) break;
+        if (state == VM_AUDIO_READ_TIMEOUT && offset == 0) continue;
+        assert(state == VM_AUDIO_READ_DATA);
+        assert(frames == std::min(block_frames, total_frames - offset));
+        for (uint32_t i = 0; i < frames; ++i) assert(pcm[i] == wave2::numbered_sample(offset + i));
+        offset += frames;
+    }
+    uint32_t flags = 0;
+    assert(vm_audio_finish_drain(&stream, 0, &flags) == 0 && flags == VM_AUDIO_CLEANUP_ALL);
+    vm_audio_frame_stats_t stats{};
+    assert(vm_audio_frame_stats(&stream, &stats) == 0);
+    assert(offset == total_frames && stats.accepted_frames == total_frames && stats.drained_frames == total_frames);
+    assert(stats.discarded_frames == 0 && vm_audio_dropped_blocks(&stream) == 0);
+    std::puts("late resume failure drained all 32 slots and the odd tail");
+}
+
 }  // namespace
 
 int main() {
@@ -942,10 +1099,11 @@ int main() {
         verify_dsp_snapshot_under_concurrent_updates();
         verify_unity_gain_limiter();
         verify_nonfinite_limiter_input();
+        verify_worker_recovers_after_nonfinite_input();
         verify_resampled_whisper_drain();
         verify_numbered_full_ring_drain();
         verify_tap_validation();
-        verify_tap_subclass_dispatch();
+        verify_tap_rejects_uncached_classes();
         verify_raw_ring_budget();
         verify_raw_descriptor_exhaustion();
         verify_worker_downmix();
@@ -956,5 +1114,6 @@ int main() {
         verify_destroy_during_full_drain();
         verify_configuration_change_drains_and_clears();
         verify_warm_resume_fault_codes();
+        verify_late_resume_failure_drains_full_ring();
     }
 }

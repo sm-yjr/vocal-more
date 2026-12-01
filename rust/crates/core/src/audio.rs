@@ -180,6 +180,7 @@ const VM_AUDIO_CLEANUP_ALL: u32 = 0x0f;
 // ABI 2 reserves codes 3 through 5 for tap, engine, and voice-processing cleanup.
 const VM_AUDIO_CLEANUP_FAULT_CODES: std::ops::RangeInclusive<i32> = 3..=5;
 const VM_AUDIO_ROUTE_FAULT_CODES: std::ops::RangeInclusive<i32> = 6..=7;
+const VM_AUDIO_FAULT_CONFIG_CHANGE: i32 = 7;
 
 #[derive(Clone, Copy, Default, Serialize)]
 #[repr(C)]
@@ -227,6 +228,7 @@ struct WakeApi {
     create: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     signal: Destroy,
     destroy: Destroy,
+    tap_age_ns: Option<unsafe extern "C" fn(*const c_void) -> u64>,
 }
 
 struct WakeToken {
@@ -270,6 +272,15 @@ impl SessionWake {
     }
 
     pub(crate) fn last_producer_pcm_at(&self) -> Option<Instant> {
+        if let Some(wake) = self.0.wake.lock().unwrap().as_ref()
+            && let Some(tap_age_ns) = wake.api.tap_age_ns
+        {
+            // The token owns the session clock across all native teardown.
+            let age = unsafe { tap_age_ns(wake.raw.as_ptr()) };
+            return (age != u64::MAX)
+                .then(|| Instant::now().checked_sub(Duration::from_nanos(age)))
+                .flatten();
+        }
         *self.0.last_producer_pcm_at.lock().unwrap()
     }
 
@@ -278,11 +289,10 @@ impl SessionWake {
     }
 
     fn attach(&self, handle: &Handle<'_>) {
-        if let Some(api) = handle.symbols.wake
-            && let Some(raw) = NonNull::new(unsafe { (api.create)(handle.raw) })
-        {
-            *self.0.wake.lock().unwrap() = Some(WakeToken { raw, api });
-        }
+        let token = handle.symbols.wake.and_then(|api| {
+            NonNull::new(unsafe { (api.create)(handle.raw) }).map(|raw| WakeToken { raw, api })
+        });
+        *self.0.wake.lock().unwrap() = token;
     }
 }
 
@@ -403,6 +413,7 @@ struct NativeSymbols {
     first_pcm: Option<Counter>,
     prepare: Option<Lifecycle>,
     resume: Option<Lifecycle>,
+    enable_two_phase: Option<Destroy>,
     begin_drain: Option<BeginDrain>,
     finish_drain: Option<FinishDrain>,
     frame_stats: Option<FrameStats>,
@@ -467,6 +478,7 @@ impl NativeAudio {
                         create: *library.get(b"vm_audio_wake_create\0").ok()?,
                         signal: *library.get(b"vm_audio_wake_signal\0").ok()?,
                         destroy: *library.get(b"vm_audio_wake_destroy\0").ok()?,
+                        tap_age_ns: library.get(b"vm_audio_wake_tap_age_ns\0").ok().map(|v| *v),
                     })
                 })(),
                 enable_pcm_rms: library.get(b"vm_audio_enable_pcm_rms\0").ok().map(|v| *v),
@@ -496,6 +508,7 @@ impl NativeAudio {
                     .get::<Lifecycle>(b"vm_audio_resume\0")
                     .ok()
                     .map(|v| *v),
+                enable_two_phase: library.get(b"vm_audio_enable_two_phase\0").ok().map(|v| *v),
                 begin_drain: library.get(b"vm_audio_begin_drain\0").ok().map(|v| *v),
                 finish_drain: library.get(b"vm_audio_finish_drain\0").ok().map(|v| *v),
                 frame_stats: library.get(b"vm_audio_frame_stats\0").ok().map(|v| *v),
@@ -1057,6 +1070,12 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
     } else {
         symbols.start
     };
+    let two_phase = symbols.begin_drain.zip(symbols.finish_drain);
+    if two_phase.is_some()
+        && let Some(enable) = symbols.enable_two_phase
+    {
+        unsafe { enable(handle.raw) };
+    }
     let started = std::time::Instant::now();
     let code = unsafe { start(handle.raw, error.as_mut_ptr(), error.len()) };
     let mut discontinuity_reported = false;
@@ -1068,24 +1087,24 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
     };
     let failed_start = code != 0;
     let initial_stats = symbols.read_frame_stats(handle.raw);
+    let mut route_changed = handle.take_discontinuity();
     if failed_start {
-        ensure!(
-            handle.take_discontinuity()
-                || symbols.fault_code.is_some_and(|read| unsafe {
-                    VM_AUDIO_ROUTE_FAULT_CODES.contains(&read(handle.raw))
-                }),
-            "native audio start failed; check microphone permission and default input"
-        );
-        if initial_stats.is_some_and(NativeFrameStats::has_pcm) {
-            report_discontinuity(true);
-            // The failed resume stops the tap and converter. Read the queued
-            // prefix through END before closing the handle or reporting failure.
-        } else if initial_stats.is_some() || symbols.frame_stats.is_none() {
+        route_changed |= symbols
+            .fault_code
+            .is_some_and(|read| unsafe { VM_AUDIO_ROUTE_FAULT_CODES.contains(&read(handle.raw)) });
+        if route_changed && initial_stats.is_some_and(|stats| !stats.has_pcm()) {
             return Ok(CaptureEnd::RetryRoute);
-        } else {
-            report_discontinuity(true);
+        }
+        if route_changed && initial_stats.is_none() {
             bail!("native audio start failed during a route change; frame counters unavailable");
         }
+        ensure!(
+            initial_stats.is_some_and(NativeFrameStats::has_pcm),
+            "native audio start failed; check microphone permission and default input"
+        );
+        // The failed start already closed admission. Read the queued prefix
+        // through END before closing the handle or reporting failure.
+        report_discontinuity(route_changed);
     }
     if cancel.is_cancelled() {
         return Ok(CaptureEnd::Closed);
@@ -1117,11 +1136,9 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
         return Ok(CaptureEnd::Closed);
     }
     let mut stopping = failed_start;
-    let two_phase = symbols.begin_drain.zip(symbols.finish_drain);
     let mut drain = None;
     let mut dsp_changed = false;
     let mut first_pcm = true;
-    let mut route_changed = failed_start;
     let capacity = device.map_or(crate::BLOCK_FRAMES, |d| d.block_frames as usize);
     let mut read_buf = vec![0i16; capacity];
     loop {
@@ -1207,20 +1224,21 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
                 }
             }
             2 => break,
-            _ if failed_start => break,
             _ => bail!("native audio read failed"),
         }
     }
-    ensure!(
-        !failed_start,
-        "native audio start failed after admitting PCM during a route change"
-    );
+    if failed_start {
+        handle.close_cold(symbols.finish_drain)?;
+        bail!("native audio start failed after admitting PCM");
+    }
     // The wake can overtake PCM already in the native ring. Only retry if
     // draining the invalidated graph proves there was no PCM to preserve.
     if route_changed && first_pcm && !stop.is_cancelled() {
         ensure!(
-            !clock.last_stats.has_pcm(),
-            "native audio route changed after admitting frames without readable PCM"
+            symbols
+                .read_frame_stats(handle.raw)
+                .is_some_and(|stats| !stats.has_pcm()),
+            "native audio route changed without readable PCM or proof of zero admitted frames"
         );
         return Ok(CaptureEnd::RetryRoute);
     }
@@ -1238,8 +1256,13 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
     report_discontinuity(route_changed && (!first_pcm || clock.last_stats.has_pcm()));
     let drops = unsafe { (symbols.dropped)(handle.raw) };
     let faults = unsafe { (symbols.faults)(handle.raw) };
+    let drained_route_fault = route_changed
+        && faults == 1
+        && symbols
+            .fault_code
+            .is_some_and(|read| unsafe { read(handle.raw) == VM_AUDIO_FAULT_CONFIG_CHANGE });
     ensure!(
-        drops == 0 && faults == 0,
+        drops == 0 && (faults == 0 || drained_route_fault),
         "native audio reported {drops} dropped blocks and {faults} runtime faults"
     );
     Ok(if warm_finished && !dsp_changed && !route_changed {

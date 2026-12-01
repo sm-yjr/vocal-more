@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -268,6 +269,7 @@ struct PCMSlot {
 struct WakeState {
     dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
     std::atomic<bool> pending{false};
+    std::atomic<uint64_t> last_tap_ns{0};
 
     void signal() noexcept {
         if (!pending.exchange(true, std::memory_order_acq_rel)) {
@@ -504,11 +506,15 @@ static_assert(std::atomic<uint32_t>::is_always_lock_free);
 static_assert(std::atomic<bool>::is_always_lock_free);
 
 struct RealtimeTapContext {
-    RealtimeTapContext(RawQueue *requested_queue, uint64_t requested_start_time_ns)
-        : queue(requested_queue), start_time_ns(requested_start_time_ns) {}
+    RealtimeTapContext(
+        RawQueue *requested_queue, uint64_t requested_start_time_ns,
+        std::shared_ptr<WakeState> requested_progress = nullptr
+    ) : queue(requested_queue), start_time_ns(requested_start_time_ns),
+        progress(std::move(requested_progress)) {}
 
     RawQueue *queue;
     uint64_t start_time_ns;
+    const std::shared_ptr<WakeState> progress;
     std::atomic<uint64_t> first_tap_latency_ns{0};
     std::atomic<bool> accepting{false};
     std::atomic<uint32_t> callbacks_in_flight{0};
@@ -518,7 +524,7 @@ struct RealtimeTapContext {
 class RealtimeTapCallbackScope final {
 public:
     explicit RealtimeTapCallbackScope(RealtimeTapContext *context) noexcept
-        : context_(context) {
+        : context_(context), producer_(!context->tap_in_flight.exchange(true, std::memory_order_acquire)) {
         // accepting and callbacks_in_flight are one stop handshake. Sequential
         // consistency prevents the store-buffering execution where stop sees
         // zero in-flight callbacks while a late callback sees accepting=true.
@@ -529,6 +535,7 @@ public:
     RealtimeTapCallbackScope &operator=(const RealtimeTapCallbackScope &) = delete;
 
     ~RealtimeTapCallbackScope() {
+        if (producer_) context_->tap_in_flight.store(false, std::memory_order_release);
         context_->callbacks_in_flight.fetch_sub(1, std::memory_order_seq_cst);
     }
 
@@ -536,8 +543,11 @@ public:
         return context_->accepting.load(std::memory_order_seq_cst);
     }
 
+    bool producer() const noexcept { return producer_; }
+
 private:
     RealtimeTapContext *context_;
+    const bool producer_;
 };
 
 struct TapInput {
@@ -546,68 +556,61 @@ struct TapInput {
     const AudioBufferList *buffers;
 };
 
-// Resolve AVFoundation's read-only buffer accessors on the owner thread.
-// Use cached accessors for known implementations and preserve subclass
-// dispatch for any other buffer or format.
+// Prepare accessors for the two AVFoundation buffer implementations off the tap.
+// Unknown exact classes are rejected without dispatch, lazy lookup, or getters.
 struct TapBufferAccess {
-    const Class buffer_class = [AVAudioPCMBuffer class];
+    struct BufferMethods {
+        const Class cls;
+        uint32_t (* const length)(id, SEL);
+        const void *(* const format)(id, SEL);
+        const AudioBufferList *(* const list)(id, SEL);
+
+        explicit BufferMethods(Class type)
+            : cls(type),
+              length(type == Nil ? nullptr : reinterpret_cast<decltype(length)>(
+                  class_getMethodImplementation(type, @selector(frameLength)))),
+              format(type == Nil ? nullptr : reinterpret_cast<decltype(format)>(
+                  class_getMethodImplementation(type, @selector(format)))),
+              list(type == Nil ? nullptr : reinterpret_cast<decltype(list)>(
+                  class_getMethodImplementation(type, @selector(audioBufferList)))) {}
+    };
+
+    const BufferMethods pcm{[AVAudioPCMBuffer class]};
+    const BufferMethods shared{objc_getClass("AVAudioSharedPCMBuffer")};
     const Class format_class = [AVAudioFormat class];
-    const SEL length_selector = @selector(frameLength);
-    const SEL format_selector = @selector(format);
-    const SEL list_selector = @selector(audioBufferList);
-    const SEL description_selector = @selector(streamDescription);
-    uint32_t (* const length)(id, SEL) =
-        reinterpret_cast<decltype(length)>(class_getMethodImplementation(buffer_class, length_selector));
-    const void *(* const format)(id, SEL) =
-        reinterpret_cast<decltype(format)>(class_getMethodImplementation(buffer_class, format_selector));
-    const AudioBufferList *(* const list)(id, SEL) =
-        reinterpret_cast<decltype(list)>(class_getMethodImplementation(buffer_class, list_selector));
     const AudioStreamBasicDescription *(* const description)(id, SEL) =
-        reinterpret_cast<decltype(description)>(class_getMethodImplementation(format_class, description_selector));
-    const Class shared_buffer_class = shared_class_with_base_accessors();
+        reinterpret_cast<decltype(description)>(
+            class_getMethodImplementation(format_class, @selector(streamDescription)));
 
     TapInput read(AVAudioPCMBuffer *__unsafe_unretained buffer) const noexcept {
         if (buffer == nil) return {};
         const Class cls = object_getClass(buffer);
-        if (cls == buffer_class || cls == shared_buffer_class) {
-            return {length(buffer, length_selector),
-                describe_format((__bridge AVAudioFormat *)format(buffer, format_selector)),
-                list(buffer, list_selector)};
-        }
-        const uint32_t frames = buffer.frameLength;
-        // Keep an overridden format getter's result alive while copying its
-        // stream description, even if the buffer doesn't own the result.
-        [[clang::objc_precise_lifetime]] AVAudioFormat *buffer_format = buffer.format;
-        return {frames, describe_format(buffer_format), buffer.audioBufferList};
-    }
-
-private:
-    AudioStreamBasicDescription describe_format(AVAudioFormat *__unsafe_unretained buffer_format) const noexcept {
-        const auto *stream_description = object_getClass(buffer_format) == format_class
-            ? description(buffer_format, description_selector) : buffer_format.streamDescription;
-        return stream_description == nullptr ? AudioStreamBasicDescription{} : *stream_description;
-    }
-
-    Class shared_class_with_base_accessors() const noexcept {
-        // Some AVFoundation versions use this internal class for tap buffers.
-        // Its absence or any accessor override leaves it on the dispatch path.
-        const Class cls = objc_lookUpClass("AVAudioSharedPCMBuffer");
-        if (cls != Nil &&
-            class_getMethodImplementation(cls, length_selector) == reinterpret_cast<IMP>(length) &&
-            class_getMethodImplementation(cls, format_selector) == reinterpret_cast<IMP>(format) &&
-            class_getMethodImplementation(cls, list_selector) == reinterpret_cast<IMP>(list)) {
-            return cls;
-        }
-        return Nil;
+        const auto *methods = cls == pcm.cls ? &pcm : cls == shared.cls ? &shared : nullptr;
+        if (methods == nullptr) return {};
+        const auto frames = methods->length(buffer, @selector(frameLength));
+        __unsafe_unretained AVAudioFormat *format =
+            (__bridge AVAudioFormat *)methods->format(buffer, @selector(format));
+        if (object_getClass(format) != format_class) return {frames, {}, nullptr};
+        const auto *asbd = description(format, @selector(streamDescription));
+        if (asbd == nullptr) return {frames, {}, nullptr};
+        return {frames, *asbd, methods->list(buffer, @selector(audioBufferList))};
     }
 };
 
 template <typename ReadInput>
-bool enqueue_tap_input(RealtimeTapContext &tap, ReadInput read) noexcept {
-    const bool reentered = tap.tap_in_flight.exchange(true, std::memory_order_acquire);
-    const TapInput input = read();
+bool enqueue_tap_input(
+    RealtimeTapContext &tap, ReadInput read, const ConfigurationChange *configuration = nullptr
+) noexcept {
+    RealtimeTapCallbackScope scope(&tap);
+    // A callback arriving after close must never dereference the retired ring.
+    if (!scope.accepting() ||
+        (configuration != nullptr && configuration->changed.load(std::memory_order_acquire))) {
+        return false;
+    }
     RawQueue &queue = *tap.queue;
-    if (reentered) return queue.reject(input.frames);
+    // A rejected producer cannot query how many frames the callback contains.
+    if (!scope.producer()) return queue.reject(0);
+    const TapInput input = read();
     const auto &format = input.format;
     const auto *buffers = input.buffers;
     const uint32_t channels = queue.channels();
@@ -625,15 +628,15 @@ bool enqueue_tap_input(RealtimeTapContext &tap, ReadInput read) noexcept {
             plane.mDataByteSize / sizeof(float) >= input.frames;
         planes[c] = static_cast<const float *>(plane.mData);
     }
-    // Publish the first-tap timing before the worker can observe the samples.
-    if (valid && tap.first_tap_latency_ns.load(std::memory_order_relaxed) == 0) {
-        const uint64_t now = monotonic_now_ns();
+    if (!valid) return queue.reject(input.frames);
+    const uint64_t now = monotonic_now_ns();
+    if (tap.first_tap_latency_ns.load(std::memory_order_relaxed) == 0) {
         tap.first_tap_latency_ns.store(
             now > tap.start_time_ns ? now - tap.start_time_ns : 1, std::memory_order_release);
     }
-    const bool accepted = valid ? queue.push_channels(planes, input.frames) : queue.reject(input.frames);
-    tap.tap_in_flight.store(false, std::memory_order_release);
-    return accepted;
+    if (!queue.push_channels(planes, input.frames)) return false;
+    if (tap.progress != nullptr) tap.progress->last_tap_ns.store(now, std::memory_order_release);
+    return true;
 }
 
 bool close_raw_if_quiet(RawQueue *raw, const RealtimeTapContext *tap) noexcept {
@@ -649,13 +652,13 @@ public:
     PCMQueue(uint32_t blocks, uint32_t frames_per_slot)
         : SPSCQueueBase(blocks, frames_per_slot), wake(std::make_shared<WakeState>()) {}
 
-    void reset() {
-        // Existing tokens continue to own the previous session's semaphore.
+    void reset(bool two_phase = false) {
+        // Existing tokens continue to own the previous session's wake and tap clock.
         wake = std::make_shared<WakeState>();
         SPSCQueueBase::reset();
         drained.store(0, std::memory_order_relaxed);
         discarded.store(0, std::memory_order_relaxed);
-        mode_.store(Mode::Legacy, std::memory_order_relaxed);
+        mode_.store(two_phase ? Mode::TwoPhase : Mode::Legacy, std::memory_order_relaxed);
     }
 
     void end() noexcept {
@@ -670,6 +673,12 @@ public:
 #ifdef VM_AUDIO_PIPELINE_PROBE
     std::function<void()> before_full_wait_for_test;
     std::function<void()> before_tap_close_for_test;
+
+    bool full_for_test() noexcept {
+        uint64_t position = 0;
+        PCMSlot *slot = nullptr;
+        return !reserve_write(position, slot);
+    }
 #endif
 
     void close_input(RealtimeTapContext *tap, RawQueue *raw, bool abort) {
@@ -734,8 +743,10 @@ public:
 #endif
             std::unique_lock lock(space_mutex_);
             const auto preserve = [&] {
-                return draining() || (mode_.load(std::memory_order_relaxed) == Mode::Legacy &&
-                    config_changed != nullptr && config_changed->load(std::memory_order_acquire));
+                const auto mode = mode_.load(std::memory_order_relaxed);
+                return mode == Mode::Draining || mode == Mode::TwoPhase ||
+                    (mode == Mode::Legacy && config_changed != nullptr &&
+                     config_changed->load(std::memory_order_acquire));
             };
             if (preserve()) {
                 space_available_.wait(lock, [&] {
@@ -809,7 +820,7 @@ public:
     }
 
 private:
-    enum class Mode { Legacy, LegacyStopping, Draining, Aborted };
+    enum class Mode { Legacy, TwoPhase, LegacyStopping, Draining, Aborted };
     std::atomic<Mode> mode_{Mode::Legacy};
     std::mutex space_mutex_;
     std::condition_variable space_available_;
@@ -1116,6 +1127,7 @@ struct vm_audio_stream {
     AVAudioEngine *__strong engine = nil;
     AVAudioInputNode *__strong input_node = nil;
     AVAudioFormat *__strong prepared_tap_format = nil;
+    std::optional<TapBufferAccess> tap_access;
     id __strong configuration_observer = nil;
     const std::shared_ptr<ConfigurationChange> configuration = std::make_shared<ConfigurationChange>();
     AVAudioConverter *__strong converter = nil;
@@ -1149,6 +1161,7 @@ struct vm_audio_stream {
     bool stop_completed = false;
     bool terminal_cleanup_ok = false;
     uint32_t terminal_cleanup_flags = 0;
+    bool two_phase = false;
     bool drain_started = false;
     bool drain_keep_warm = false;
     bool drain_end_read = false;
@@ -1180,6 +1193,12 @@ void observe_configuration_changes(vm_audio_stream *stream) {
 void record_runtime_fault(vm_audio_stream *stream, int32_t code) noexcept {
     stream->runtime_fault_code.store(code, std::memory_order_release);
     stream->runtime_fault_count.fetch_add(1, std::memory_order_relaxed);
+}
+
+void sanitize_samples(float *samples, uint32_t frames) noexcept {
+    for (uint32_t i = 0; i < frames; ++i) {
+        if (!std::isfinite(samples[i])) samples[i] = 0.0F;
+    }
 }
 
 void highpass_in_place(
@@ -1333,8 +1352,13 @@ void worker_main(vm_audio_stream *stream, uint32_t raw_capacity) noexcept {
                 constexpr auto idle_poll = std::chrono::microseconds(1000);
                 const auto startup_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
                 auto backoff = fast_poll;
+                bool configuration_fault_recorded = false;
                 while (!conversion_failed && !stream->pcm_queue->aborted()) {
                     if (stream->configuration->changed.load(std::memory_order_acquire)) {
+                        if (!configuration_fault_recorded) {
+                            record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_CONFIG_CHANGE);
+                            configuration_fault_recorded = true;
+                        }
                         auto *tap = stream->tap_context.get();
                         if (tap != nullptr) tap->accepting.store(false, std::memory_order_seq_cst);
                         close_raw_if_quiet(stream->raw_queue.get(), tap);
@@ -1360,6 +1384,7 @@ void worker_main(vm_audio_stream *stream, uint32_t raw_capacity) noexcept {
                         continue;
                     }
                     backoff = fast_poll;
+                    for (uint32_t c = 0; c < channels; ++c) sanitize_samples(planes[c], frames);
                     if (channels > 1) {
                         coherent_downmix(planes, channels, frames, input, downmix_scratch.data());
                     }
@@ -1451,7 +1476,7 @@ bool install_session_locked(
     stream->highpass_filter.reset();
     stream->dynamics.reset();
     [stream->converter reset];
-    stream->pcm_queue->reset();
+    stream->pcm_queue->reset(stream->two_phase);
     stream->raw_queue->reset();
     stream->drain_end_read = false;
     observe_configuration_changes(stream);
@@ -1471,29 +1496,24 @@ bool install_session_locked(
     }
     stream->tap_context = std::make_shared<RealtimeTapContext>(
         stream->raw_queue.get(),
-        stream->start_time_ns.load(std::memory_order_acquire)
+        stream->start_time_ns.load(std::memory_order_acquire),
+        stream->pcm_queue->wake
     );
     stream->tap_context->accepting.store(true, std::memory_order_seq_cst);
     const std::shared_ptr<RealtimeTapContext> captured_context =
         stream->tap_context;
     const auto configuration = stream->configuration;
-    // Allow the pause path to clean up any partially installed tap or worker.
+    // Both cleanup paths can now stop a partially installed session.
     stream->started.store(true, std::memory_order_release);
+    const TapBufferAccess access = *stream->tap_access;
+    stream->worker = std::thread(worker_main, stream, stream->raw_capacity);
     stream->tap_needs_removal = true;
-    const TapBufferAccess access;
     [input_node installTapOnBus:0
         bufferSize:stream->native_buffer_frames
         format:tap_format
-        block:^(AVAudioPCMBuffer *__unsafe_unretained buffer, AVAudioTime *__unsafe_unretained when) {
-            (void)when;
-            RealtimeTapCallbackScope callback_scope(captured_context.get());
-            // Closing admission intentionally ignores late callbacks, which
-            // must never dereference the possibly retired raw queue.
-            if (callback_scope.accepting() && !configuration->changed.load(std::memory_order_acquire)) {
-                enqueue_tap_input(*captured_context, [&] { return access.read(buffer); });
-            }
+        block:^(AVAudioPCMBuffer *__unsafe_unretained buffer, AVAudioTime *__unsafe_unretained) {
+            enqueue_tap_input(*captured_context, [&] { return access.read(buffer); }, configuration.get());
         }];
-    stream->worker = std::thread(worker_main, stream, stream->raw_capacity);
     [engine prepare];
     NSError *start_error = nil;
     if (![engine startAndReturnError:&start_error]) {
@@ -1787,6 +1807,20 @@ void vm_audio_wake_destroy(vm_audio_wake *wake) {
     delete wake;
 }
 
+uint64_t vm_audio_wake_tap_age_ns(const vm_audio_wake *wake) {
+    if (wake == nullptr) return UINT64_MAX;
+    const auto last = wake->state->last_tap_ns.load(std::memory_order_acquire);
+    if (last == 0) return UINT64_MAX;
+    const auto now = monotonic_now_ns();
+    return now >= last ? now - last : 0;
+}
+
+void vm_audio_enable_two_phase(vm_audio_stream *stream) {
+    if (stream != nullptr && !stream->started.load(std::memory_order_acquire)) {
+        stream->two_phase = true;
+    }
+}
+
 void vm_audio_enable_pcm_rms(vm_audio_stream *stream) {
     if (stream != nullptr && !stream->started.load(std::memory_order_acquire)) {
         stream->pcm_rms = true;
@@ -1993,6 +2027,7 @@ int32_t vm_audio_prepare(
                             AVAudioFormat *hardware_format =
                                 [input_node outputFormatForBus:0];
                             stream->prepared_tap_format = hardware_format;
+                            stream->tap_access.emplace();
                             const double source_rate = hardware_format.sampleRate;
                             if (!std::isfinite(source_rate) || source_rate <= 0.0 ||
                                 hardware_format.channelCount == 0) {
@@ -2304,10 +2339,17 @@ int32_t vm_audio_resume(
                 error_capacity
             );
             if (resume_result != 0) {
-                // Ensure a partially installed tap/worker cannot outlive the
-                // failed resume. The initialized graph remains terminally
-                // stoppable, but callers should discard this warm handle.
-                pause_session_locked(stream);
+                if (stream->two_phase && stream->worker.joinable()) {
+                    // Return to the reader before joining a worker that may be
+                    // blocked behind full PCM slots. Quiesce callbacks so frame
+                    // stats can prove whether retrying would abandon input.
+                    stream->pcm_queue->close_input(stream->tap_context.get(), stream->raw_queue.get(), false);
+                    stream->drain_started = true;
+                    stream->drain_keep_warm = false;
+                    stop_accepting_tap_callbacks(stream->tap_context);
+                } else {
+                    pause_session_locked(stream);
+                }
                 return -1;
             }
             return 0;
@@ -2414,9 +2456,10 @@ int32_t vm_audio_test_process(
         return -1;
     }
     try {
-        std::vector<float> work(frames, 0.0F);
+        std::vector<float> work(source, source + frames);
+        sanitize_samples(work.data(), frames);
         convert_float_to_pcm(
-            source,
+            work.data(),
             work.data(),
             destination,
             frames,
@@ -2445,6 +2488,7 @@ int32_t vm_audio_test_highpass(
     }
     try {
         std::memcpy(destination, source, frames * sizeof(float));
+        sanitize_samples(destination, frames);
         ButterworthHighpass4 filter(frames);
         filter.ensure_configured(static_cast<double>(sample_rate), static_cast<double>(cutoff_hz));
         filter.process_in_place(destination, frames);

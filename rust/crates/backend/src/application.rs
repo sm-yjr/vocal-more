@@ -312,6 +312,7 @@ struct State {
     learning_timer: Option<AbortHandle>,
     learning_renamed_terms: Arc<Mutex<HashSet<String>>>,
     pending_pastes: HashMap<String, Value>,
+    archive_failed_generation: Option<u64>,
     platform_status: Value,
     claimed_paste: Option<Value>,
     last_result: Value,
@@ -584,6 +585,7 @@ impl Application {
             learning_timer: None,
             learning_renamed_terms: Arc::default(),
             pending_pastes: HashMap::new(),
+            archive_failed_generation: None,
             platform_status: json!({}),
             claimed_paste: None,
             last_result: Value::Null,
@@ -1375,7 +1377,10 @@ impl State {
         provider: &Provider,
         streaming: bool,
     ) {
-        if text.is_empty() || self.paste_blocked {
+        if text.is_empty()
+            || self.paste_blocked
+            || self.archive_failed_generation == Some(self.generation)
+        {
             return;
         }
         if self.pending_pastes.len() >= 64 {
@@ -1390,6 +1395,12 @@ impl State {
             "restore_clipboard":provider.config.get("restore_clipboard"),"observe_correction":!streaming && provider.config.get("dictionary_learning.enabled")==true});
         self.pending_pastes.insert(id, data.clone());
         self.emit("paste_requested", data);
+    }
+
+    fn revoke_archive_pastes(&mut self, generation: u64) {
+        self.archive_failed_generation = Some(generation);
+        self.pending_pastes
+            .retain(|_, paste| paste["generation"].as_u64() != Some(generation));
     }
     async fn handle_command(
         &mut self,
@@ -2143,9 +2154,21 @@ impl State {
                 Ok(json!({"accepted":true}))
             }
             "claim_paste" => {
+                let token = required(&params, "token")?;
+                // Core's live state can lead the status message in the actor queue.
+                if let Some(active) = self.active.as_ref().filter(|a| !a.microphone_test)
+                    && self.host.subscribe().is_some_and(|state| {
+                        let status = state.borrow();
+                        status.generation == active.core_generation
+                            && status.archive_error.is_some()
+                    })
+                {
+                    self.revoke_archive_pastes(active.generation);
+                }
                 let data = self
                     .pending_pastes
-                    .remove(required(&params, "token")?)
+                    .remove(token)
+                    .filter(|paste| paste["generation"].as_u64() != self.archive_failed_generation)
                     .unwrap_or(json!({"cancelled":true}));
                 self.claimed_paste = (data["cancelled"] != true).then_some(data.clone());
                 if self.claimed_paste.is_some() {
@@ -3049,11 +3072,15 @@ impl State {
         Ok(())
     }
     async fn core_status(&mut self, generation: u64, status: Status) -> Result<()> {
-        let Some(active) = self.active.as_mut().filter(|a| {
+        if !self.active.as_ref().is_some_and(|a| {
             a.generation == generation && a.core_generation == status.generation && !a.core_done
-        }) else {
+        }) {
             return Ok(());
-        };
+        }
+        if status.archive_error.is_some() {
+            self.revoke_archive_pastes(generation);
+        }
+        let active = self.active.as_mut().unwrap();
         let microphone_test = active.microphone_test;
         let cancelled = active.cancel.is_cancelled();
         if !status.phase.terminal() {

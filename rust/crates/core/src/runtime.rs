@@ -741,7 +741,12 @@ impl Host {
     }
 
     pub async fn shutdown(&mut self) -> Result<()> {
-        let session = self.stop_session().await;
+        self.shutdown_with_progress_interval(ARCHIVE_STALL_NOTICE)
+            .await
+    }
+
+    async fn shutdown_with_progress_interval(&mut self, progress_interval: Duration) -> Result<()> {
+        let session = self.stop_session(progress_interval).await;
         let commits = self.flush_commits().await;
         match (session, commits) {
             (Err(session), Err(commit)) => bail!("{session}; {commit}"),
@@ -749,7 +754,7 @@ impl Host {
         }
     }
 
-    async fn stop_session(&mut self) -> Result<()> {
+    async fn stop_session(&mut self, progress_interval: Duration) -> Result<()> {
         let Some(active) = self.active.as_mut() else {
             return Ok(());
         };
@@ -764,11 +769,16 @@ impl Host {
         }
         active.stop.cancel();
         active.wake.signal();
-        // Keep ownership on timeout so admitted archive writes can finish and
-        // a later shutdown can join the same session.
-        let result = timeout(ARCHIVE_STALL_NOTICE, &mut active.task)
-            .await
-            .context("shutdown deadline exceeded; recording cleanup is still pending")?;
+        let started = Instant::now();
+        let result = loop {
+            if let Ok(result) = timeout(progress_interval, &mut active.task).await {
+                break result;
+            }
+            eprintln!(
+                "Vocal More shutdown is still waiting for recording cleanup after {:.1}s",
+                started.elapsed().as_secs_f64()
+            );
+        };
         self.active = None;
         if let Err(error) = result.context("session worker failed during shutdown")? {
             self.durable_errors.push(error.to_string());
@@ -1454,6 +1464,34 @@ pub async fn records(host: &Host) -> Result<Vec<Recording>> {
 mod tests {
     use super::*;
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn shutdown_keeps_waiting_for_admitted_archive_writes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut host = Host::new(RecordingStore::open(dir.path()).await?, None, None);
+        let (entered, writing) = oneshot::channel();
+        let (release, stalled) = oneshot::channel();
+        host.archive_options.before_first_write = Some(Box::pin(async move {
+            let _ = entered.send(());
+            let _ = stalled.await;
+        }));
+        let start = host.start(StartRequest::default()).await?;
+        let id = start.recording_id.context("recording ID")?;
+        let pcm = Bytes::from_static(&[1, 0, 2, 0, 3, 0]);
+        host.append(start.generation, pcm.clone())?;
+        timeout(Duration::from_secs(2), writing).await??;
+
+        let interval = Duration::from_millis(20);
+        let mut shutdown = Box::pin(host.shutdown_with_progress_interval(interval));
+        assert!(timeout(interval * 3, &mut shutdown).await.is_err());
+        release
+            .send(())
+            .expect("archive writer still owns the admitted block");
+        timeout(Duration::from_secs(2), shutdown).await??;
+        let wav = tokio::fs::read(dir.path().join(format!("{id}.wav"))).await?;
+        assert_eq!(&wav[44..], pcm.as_ref());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn archive_budget_exhaustion_keeps_only_the_admitted_prefix() -> Result<()> {

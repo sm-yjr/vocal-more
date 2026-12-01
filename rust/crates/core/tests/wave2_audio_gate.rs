@@ -62,11 +62,12 @@ async fn wave2_gate_first_pcm_publication_p99_under_250ms_disk_stall() -> Result
 mod macos {
     use super::*;
     use anyhow::ensure;
+    use sha2::{Digest, Sha256};
     use std::{path::Path, process::Command};
     use tokio::sync::oneshot;
     use vocal_more_core::{
         BLOCK_FRAMES, SAMPLE_RATE,
-        audio::{Dsp, NativeAudio, Source},
+        audio::{DeviceOptions, Dsp, NativeAudio, Source},
         runtime::{ExternalAsr, ExternalAsrRunner},
     };
 
@@ -138,14 +139,42 @@ mod macos {
     }
 
     #[tokio::test]
-    async fn wave2_gate_numbered_pcm_full_ring_odd_tail_slow_disk_hung_provider() -> Result<()> {
+    async fn wave2_gate_full_ring_odd_tail_slow_disk_hung_provider() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let dylib = dir.path().join("wave2_audio_fixture.dylib");
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wave2_audio_fixture.mm");
         compile_fixture(&source, &dylib, true)?;
-        let native = NativeAudio::load(&dylib)?;
+        for resampled in [false, true] {
+            verify_archive_drain(dir.path(), &dylib, resampled).await?;
+        }
+        Ok(())
+    }
+
+    async fn verify_archive_drain(dir: &Path, dylib: &Path, resampled: bool) -> Result<()> {
+        let (name, source_rate) = if resampled {
+            ("resampled", 48000)
+        } else {
+            ("numbered", 16000)
+        };
+        let frames = (RING_SLOTS + EXTRA_BLOCKS) * BLOCK_FRAMES + TAIL_FRAMES;
+        let expected = if resampled {
+            let mut samples = vec![0i16; frames];
+            // SAFETY: this library is our freshly built fixture. The output
+            // buffer contains exactly the frames requested by the fixture ABI.
+            unsafe {
+                let fixture = libloading::Library::new(dylib)?;
+                let reference = fixture.get::<unsafe extern "C" fn(*mut i16, u32) -> i32>(
+                    b"vm_wave2_resampled_reference\0",
+                )?;
+                ensure!(reference(samples.as_mut_ptr(), frames as u32) == 0);
+            }
+            samples.into_iter().flat_map(i16::to_le_bytes).collect()
+        } else {
+            numbered_pcm(frames)
+        };
+        let native = NativeAudio::load(dylib)?;
         let mut host = Host::new(
-            RecordingStore::open(dir.path().join("store")).await?,
+            RecordingStore::open(dir.join(name)).await?,
             Some(native.clone()),
             None,
         );
@@ -161,16 +190,26 @@ mod macos {
                 unreachable!()
             })
         });
+        let dsp = Dsp {
+            gain: 1.0,
+            highpass_enabled: false,
+            soft_limiter: false,
+            ..Dsp::default()
+        };
+        let source = if resampled {
+            Source::ConfiguredNative {
+                dsp,
+                device: DeviceOptions {
+                    input_device: Some(name.into()),
+                    ..DeviceOptions::default()
+                },
+            }
+        } else {
+            Source::Native { dsp }
+        };
         let started = host
             .start_external(
-                Source::Native {
-                    dsp: Dsp {
-                        gain: 1.0,
-                        highpass_enabled: false,
-                        soft_limiter: false,
-                        ..Dsp::default()
-                    },
-                },
+                source,
                 ExternalAsr {
                     model: "closed-receiver-fixture".into(),
                     audio_limit_bytes: None,
@@ -200,8 +239,6 @@ mod macos {
         let stopped_at = Instant::now();
         host.finish(started.generation)?;
 
-        let frames = (RING_SLOTS + EXTRA_BLOCKS) * BLOCK_FRAMES + TAIL_FRAMES;
-        let expected = numbered_pcm(frames);
         let bytes = expected.len() as u64;
         let sealed = timeout(DEADLINE, status.wait_for(|s| s.sealed_pcm_bytes == bytes))
             .await??
@@ -210,7 +247,7 @@ mod macos {
         assert_eq!(sealed.phase, Phase::Finishing);
         assert_eq!(sealed.archived_pcm_bytes, bytes);
         assert_eq!(sealed.observed_pcm_bytes, bytes);
-        assert!(!sealed.native_busy);
+        assert!(!host.status().native_busy);
         assert!(sealed.archive_error.is_none());
         assert_eq!(
             runner_dropped.try_recv(),
@@ -233,13 +270,20 @@ mod macos {
             .into_iter()
             .flatten()
             .collect::<Vec<_>>();
-        let actual_digest = digest(&actual);
-        assert_eq!(actual_digest, digest(&expected));
+        let actual_digest = Sha256::digest(&actual);
+        assert_eq!(actual_digest, Sha256::digest(&expected));
         assert_eq!(actual, expected);
 
         let diagnostics = native.diagnostics();
         let session = &diagnostics["last_session"];
-        assert_eq!(session["frame_stats"]["accepted_frames"], frames);
+        assert_eq!(
+            session["source_sample_rate_hz"].as_f64(),
+            Some(source_rate as f64)
+        );
+        assert_eq!(
+            session["frame_stats"]["accepted_frames"],
+            frames * source_rate / SAMPLE_RATE as usize
+        );
         assert_eq!(session["frame_stats"]["drained_frames"], frames);
         assert_eq!(session["frame_stats"]["discarded_frames"], 0);
         assert_eq!(session["frame_stats"]["rejected_tap_frames"], 0);
@@ -257,7 +301,7 @@ mod macos {
         let abort_latency = stopped_at.elapsed();
         host.shutdown().await?;
         println!(
-            "Core numbered: {frames} PCM16 samples, {bytes} bytes, {TAIL_FRAMES} tail, FNV-1a-64={actual_digest:016x}, discarded=0, dropped=0, sealed at {:.3} ms, runner abort observed at {:.3} ms after stop",
+            "Core {name}: {frames} PCM16 samples, {bytes} bytes, {TAIL_FRAMES} tail, SHA-256={actual_digest:x}, discarded=0, dropped=0, sealed at {:.3} ms, runner abort observed at {:.3} ms after stop",
             seal_latency.as_secs_f64() * 1000.0,
             abort_latency.as_secs_f64() * 1000.0,
         );
