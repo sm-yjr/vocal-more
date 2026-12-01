@@ -575,7 +575,7 @@ impl Platform {
         self.playback.stop(id);
     }
     pub fn play_preview(&mut self, wav_base64: &str) -> Result<()> {
-        self.playback.preview(wav_base64)
+        self.playback.preview(wav_base64, None)
     }
     pub fn stop_preview(&mut self) {
         self.playback.stop_preview();
@@ -708,9 +708,10 @@ impl Platform {
                 Path::new(data["path"].as_str().context("缺少录音路径")?),
             )?,
             "stop_recording" => self.stop_playback(data["id"].as_str()),
-            "mic_test_playback" => {
-                self.play_preview(data["wav_base64"].as_str().context("缺少麦克风试听数据")?)?
-            }
+            "mic_test_playback" => self.playback.preview(
+                data["wav_base64"].as_str().context("缺少麦克风试听数据")?,
+                data["generation"].as_u64(),
+            )?,
             "stop_mic_test_playback" => self.stop_preview(),
             "recording_deleted" => self.stop_playback(data["id"].as_str()),
             "copy_transcript" => {

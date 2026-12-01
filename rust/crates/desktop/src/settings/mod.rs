@@ -51,6 +51,11 @@ pub(super) enum Control {
     Slider(Entity<SliderState>),
     Toggle,
 }
+
+enum ConfigDraft {
+    Input(&'static str),
+    Prompt(&'static str),
+}
 #[derive(Clone, Debug)]
 struct SearchTarget {
     tab: Tab,
@@ -85,6 +90,9 @@ pub struct Settings {
     shortcut_filter: Entity<InputState>,
     pub(super) controls: HashMap<&'static str, Control>,
     pub(super) prompts: HashMap<&'static str, Entity<TextareaState>>,
+    dirty_fields: HashSet<&'static str>,
+    dirty_prompts: HashSet<&'static str>,
+    dirty_api_key: bool,
     scene_editor: Option<scenes::Editor>,
     pub(super) prompt_category: &'static str,
     pub(super) term: Entity<InputState>,
@@ -99,6 +107,10 @@ pub struct Settings {
     pub(super) model_checking: bool,
     pub(super) model_results: Value,
     pub(super) mic: MicState,
+    mic_take_id: u64,
+    mic_start_request: Option<u64>,
+    mic_generation: Option<u64>,
+    mic_stop_request: Option<u64>,
     mic_meter: Entity<pages::MicMeterView>,
     calibration_meter: Entity<pages::MicMeterView>,
     pub(super) diagnostics_copied: bool,
@@ -126,6 +138,7 @@ pub struct Settings {
     history_limit: usize,
     pub(super) expanded_meetings: HashSet<String>,
     pending: HashMap<u64, String>,
+    pending_config_drafts: HashMap<u64, Vec<ConfigDraft>>,
     rejected_action: Option<String>,
     closed: bool,
 }
@@ -196,6 +209,9 @@ impl Settings {
             commands,
             controls: HashMap::new(),
             prompts: HashMap::new(),
+            dirty_fields: HashSet::new(),
+            dirty_prompts: HashSet::new(),
+            dirty_api_key: false,
             scene_editor: None,
             prompt_category: "output_type",
             term: cx.new(|cx| InputState::new(window, cx)),
@@ -210,6 +226,10 @@ impl Settings {
             model_checking: false,
             model_results: json!([]),
             mic: MicState::Idle,
+            mic_take_id: 0,
+            mic_start_request: None,
+            mic_generation: None,
+            mic_stop_request: None,
             mic_meter: cx.new(|_| pages::MicMeterView::new("mic-level")),
             calibration_meter: cx.new(|_| pages::MicMeterView::new("calibration-level")),
             mic_error: None,
@@ -233,6 +253,7 @@ impl Settings {
             history_limit: components::PAGE_SIZE,
             expanded_meetings: HashSet::new(),
             pending: HashMap::new(),
+            pending_config_drafts: HashMap::new(),
             rejected_action: None,
             closed: false,
         };
@@ -262,18 +283,29 @@ impl Settings {
                     cx.subscribe_in(
                         &input,
                         window,
-                        move |this, input, event: &InputEvent, window, cx| {
-                            if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                        move |this, input, event: &InputEvent, window, cx| match event {
+                            InputEvent::Change if key == "api_key" => this.dirty_api_key = true,
+                            InputEvent::Change => {
+                                this.dirty_fields.insert(key);
+                            }
+                            InputEvent::Blur | InputEvent::PressEnter { .. }
+                                if this.input_is_dirty(key) =>
+                            {
                                 let draft = input.read(cx).value().to_string();
                                 let value = if matches!(field.kind, Kind::List) {
                                     schema::list_from_text(&draft)
                                 } else {
                                     json!(draft.trim())
                                 };
-                                if get(this.config(), key) != &value {
+                                if this.is_blank_masked_key(key, &value)
+                                    || get(this.config(), key) == &value
+                                {
+                                    this.clear_input_dirty(key);
+                                } else {
                                     this.set_config(key, value, window, cx);
                                 }
                             }
+                            _ => {}
                         },
                     )
                     .detach();
@@ -367,16 +399,20 @@ impl Settings {
             cx.subscribe_in(
                 &input,
                 window,
-                move |this, input, event: &InputEvent, window, cx| {
-                    if matches!(event, InputEvent::Blur) && this.prompt_enabled(category) {
+                move |this, input, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        this.dirty_prompts.insert(category);
+                    }
+                    InputEvent::Blur if this.dirty_prompts.contains(category) => {
                         this.set_prompt(
                             category,
-                            true,
+                            this.prompt_enabled(category),
                             input.read(cx).value().to_string(),
                             window,
                             cx,
                         );
                     }
+                    _ => {}
                 },
             )
             .detach();
@@ -626,6 +662,32 @@ impl Settings {
         }
         options
     }
+    fn input_is_dirty(&self, key: &str) -> bool {
+        if key == "api_key" {
+            self.dirty_api_key
+        } else {
+            self.dirty_fields.contains(key)
+        }
+    }
+    fn clear_input_dirty(&mut self, key: &str) {
+        if key == "api_key" {
+            self.dirty_api_key = false;
+        } else {
+            self.dirty_fields.remove(key);
+        }
+    }
+    fn is_blank_masked_key(&self, key: &str, value: &Value) -> bool {
+        key == "api_key"
+            && value == ""
+            && !self.show_key
+            && get(self.config(), "_api_key_set") == true
+    }
+    fn clear_key_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dirty_api_key = false;
+        if let Some(Control::Input(input)) = self.controls.get("api_key") {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+    }
     pub(super) fn set_config(
         &mut self,
         key: &str,
@@ -638,6 +700,8 @@ impl Settings {
             cx.notify();
             return;
         }
+        self.clear_input_dirty(key);
+        let clear_key = key == "api_key" && (!self.show_key || value == "");
         let request = match self
             .commands
             .request_checked("set_config", json!({"key":key,"value":value}))
@@ -651,25 +715,40 @@ impl Settings {
                 if key == "api_key" {
                     self.show_key = false;
                     if let Some(Control::Input(input)) = self.controls.get("api_key") {
-                        input.update(cx, |input, cx| {
-                            input.set_masked(true, window, cx);
-                            input.set_value("", window, cx);
-                        });
+                        input.update(cx, |input, cx| input.set_masked(true, window, cx));
                     }
+                    self.clear_key_input(window, cx);
                 }
-                self.sync_controls(window, cx, true);
+                self.sync_controls(window, cx);
                 cx.notify();
                 return;
             }
         };
         self.pending.insert(request, key.to_owned());
+        if key == "llm.prompt_overrides" {
+            let previous = get(self.config(), key);
+            let prompts = self
+                .prompts
+                .keys()
+                .copied()
+                .filter(|&category| previous[category] != value[category])
+                .map(ConfigDraft::Prompt)
+                .collect();
+            self.pending_config_drafts.insert(request, prompts);
+        } else if let Some((&key, Control::Input(_))) = self.controls.get_key_value(key) {
+            self.pending_config_drafts
+                .insert(request, vec![ConfigDraft::Input(key)]);
+        }
         put(self.config_mut(), key, value);
+        if clear_key {
+            self.clear_key_input(window, cx);
+        }
         self.refresh_config(window, cx);
         if key == "ui.advanced_settings" {
             self.advanced_sections.clear();
         }
         if key.starts_with("ui.") || key.starts_with("asr.") {
-            self.sync_controls(window, cx, false);
+            self.sync_controls(window, cx);
         }
         self.error = None;
         cx.notify();
@@ -746,18 +825,38 @@ impl Settings {
             Ok(request) => request,
             Err(error) => {
                 self.error = Some(error.to_string());
-                self.sync_controls(window, cx, true);
+                self.sync_controls(window, cx);
                 cx.notify();
                 return;
             }
         };
         self.pending.insert(request, "sync_form_state".to_owned());
+        let prompts = patch.pointer("/llm/prompt_overrides");
+        let previous_prompts = &self.config()["llm"]["prompt_overrides"];
+        let drafts: Vec<_> = self
+            .controls
+            .iter()
+            .filter_map(|(&key, control)| {
+                (matches!(control, Control::Input(_))
+                    && (key != "api_key" || patch["api_key"] != "")
+                    && key.split('.').try_fold(&patch, Value::get).is_some())
+                .then_some(ConfigDraft::Input(key))
+            })
+            .chain(self.prompts.keys().filter_map(|&category| {
+                prompts
+                    .is_some_and(|prompts| previous_prompts[category] != prompts[category])
+                    .then_some(ConfigDraft::Prompt(category))
+            }))
+            .collect();
+        if !drafts.is_empty() {
+            self.pending_config_drafts.insert(request, drafts);
+        }
         merge_config_patch(self.config_mut(), &patch);
         if patch.pointer("/asr/scenes").is_some() {
             self.scenes = parse_scenes(self.config());
         }
         self.refresh_config(window, cx);
-        self.sync_controls(window, cx, true);
+        self.sync_controls(window, cx);
         self.error = None;
         cx.notify();
     }
@@ -1094,8 +1193,17 @@ impl Settings {
         }
         request
     }
-    pub fn allows_mic_playback(&self) -> bool {
-        !self.closed && matches!(self.tab, Tab::Audio | Tab::Engine)
+    fn is_current_mic_event(&self, params: &Value) -> bool {
+        self.mic_generation
+            .is_some_and(|generation| params["generation"].as_u64() == Some(generation))
+    }
+    pub fn allows_mic_playback(&self, params: &Value) -> bool {
+        !self.closed
+            && matches!(self.tab, Tab::Audio | Tab::Engine)
+            && self.mic == MicState::Done
+            && self.mic_playable
+            && self.mic_playback_requested
+            && self.is_current_mic_event(params)
     }
     pub(super) fn recover_rejected_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(action) = self.rejected_action.take() else {
@@ -1115,7 +1223,7 @@ impl Settings {
                 input.update(cx, |input, cx| input.set_masked(true, window, cx));
             }
         }
-        self.sync_controls(window, cx, true);
+        self.sync_controls(window, cx);
     }
     /// Placeholders follow the interface language; examples read as examples
     /// so they are not mistaken for saved entries.
@@ -1142,19 +1250,18 @@ impl Settings {
         }
         self.dict.sync_placeholders(self.english(), window, cx);
     }
-    fn sync_controls(&mut self, window: &mut Window, cx: &mut Context<Self>, force: bool) {
+    fn sync_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // GPUI's set_value suppresses InputEvent::Change for programmatic edits.
         for field in schema::FIELDS {
             let value = get(self.config(), field.key);
             match &self.controls[field.key] {
                 Control::Input(input) => {
-                    if field.key == "api_key" && !self.show_key && value == "" {
+                    if self.input_is_dirty(field.key) || field.key == "api_key" && !self.show_key {
                         continue;
                     }
-                    if force || !input.read(cx).focus_handle(cx).is_focused(window) {
-                        let text = schema::display_value(value);
-                        if input.read(cx).value().as_ref() != text {
-                            input.update(cx, |input, cx| input.set_value(text, window, cx));
-                        }
+                    let text = schema::display_value(value);
+                    if input.read(cx).value().as_ref() != text {
+                        input.update(cx, |input, cx| input.set_value(text, window, cx));
                     }
                 }
                 Control::Select(select) => {
@@ -1202,7 +1309,7 @@ impl Settings {
         }
         for &(category, _, _) in schema::PROMPT_CATEGORIES {
             let input = &self.prompts[category];
-            if force || !input.read(cx).focus_handle(cx).is_focused(window) {
+            if !self.dirty_prompts.contains(category) {
                 let text = self.prompt_text(category);
                 if input.read(cx).value().as_ref() != text {
                     input.update(cx, |input, cx| input.set_value(text, window, cx));
@@ -1254,9 +1361,13 @@ impl Settings {
         if !overrides.is_object() {
             overrides = json!({});
         }
-        overrides[category] = json!({"enabled":enabled,"prompt":prompt});
-        self.set_config("llm.prompt_overrides", overrides, window, cx);
-        self.sync_controls(window, cx, true);
+        self.dirty_prompts.remove(category);
+        let value = json!({"enabled":enabled,"prompt":prompt});
+        if overrides[category] != value {
+            overrides[category] = value;
+            self.set_config("llm.prompt_overrides", overrides, window, cx);
+        }
+        self.sync_controls(window, cx);
     }
     pub(super) fn switch_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.transition_to_tab(tab, true, window, cx);
@@ -1299,7 +1410,7 @@ impl Settings {
             self.action("getRecordings", json!({}), cx);
         }
         if changed {
-            self.sync_controls(window, cx, false);
+            self.sync_controls(window, cx);
             cx.notify();
         }
     }
@@ -1409,25 +1520,38 @@ impl Settings {
         if suggestion_records_changed {
             self.refresh_dictionary_suggestions();
         }
-        self.sync_controls(window, cx, true);
+        self.sync_controls(window, cx);
         true
     }
 
     pub(super) fn start_mic(&mut self, cx: &mut Context<Self>) {
+        self.mic_take_id += 1;
+        self.mic_generation = None;
+        self.mic_stop_request = None;
+        if self.mic_playing || self.mic_playback_requested {
+            self.commands.request("stop_mic_test_playback", json!({}));
+            self.mic_playback_requested = false;
+        }
         self.mic = MicState::Starting;
         self.mic_error = None;
         self.mic_playable = false;
         self.mic_playing = false;
         self.mic_auto_play = self.calibration.phase.is_none();
         self.configure_meters(cx);
-        self.action("startMicTest", json!({}), cx);
+        let request = self.action("startMicTest", json!({}), cx);
+        self.mic_start_request = (request != 0).then_some(request);
     }
     pub(super) fn stop_mic(&mut self) {
-        if matches!(self.mic, MicState::Starting | MicState::Recording) {
-            self.action_request("stopMicTest", json!({}));
+        self.mic_take_id += 1;
+        if self.mic_stop_request.is_none()
+            && matches!(self.mic, MicState::Starting | MicState::Recording)
+        {
+            let request = self.action_request("stopMicTest", json!({}));
+            self.mic_stop_request = (request != 0).then_some(request);
         }
     }
     pub(super) fn close_calibration(&mut self) {
+        self.mic_take_id += 1;
         if self.calibration.open {
             self.mic_auto_play = false;
         }
@@ -1444,6 +1568,7 @@ impl Settings {
     fn mic_started(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.mic = MicState::Recording;
         self.calibration.starting = false;
+        let take_id = self.mic_take_id;
         let epoch = self.calibration.epoch;
         let phase = self.calibration.phase;
         let duration = phase.map(calibration::Phase::duration_ms).unwrap_or(5500);
@@ -1452,7 +1577,8 @@ impl Settings {
                 .timer(Duration::from_millis(duration))
                 .await;
             _ = this.update_in(cx, |this, _, cx| {
-                if this.mic == MicState::Recording
+                if this.mic_take_id == take_id
+                    && this.mic == MicState::Recording
                     && this.calibration.epoch == epoch
                     && this.calibration.phase == phase
                 {
@@ -1571,13 +1697,7 @@ impl Settings {
                 }
                 self.snapshot["config"] = config;
                 self.update_preferences(prefs, window, cx);
-                if !self.show_key
-                    && let Some(Control::Input(input)) = self.controls.get("api_key")
-                    && !input.read(cx).value().is_empty()
-                {
-                    input.update(cx, |input, cx| input.set_value("", window, cx));
-                }
-                self.sync_controls(window, cx, false);
+                self.sync_controls(window, cx);
             }
             "api_key_revealed" => {
                 if !self.show_key
@@ -1585,11 +1705,23 @@ impl Settings {
                 {
                     return;
                 }
-                self.sync_controls(window, cx, true);
+                self.sync_controls(window, cx);
             }
             "rpc_response" => {
                 let id = params["request_id"].as_u64().unwrap_or_default();
+                self.pending_config_drafts.remove(&id);
                 let mut changed = false;
+                // The driver publishes the start response before forwarding
+                // notifications for the accepted backend generation.
+                if self.mic_start_request == Some(id) {
+                    self.mic_start_request = None;
+                    self.mic_generation = params["result"]["generation"].as_u64();
+                    if self.mic_generation.is_none() {
+                        self.mic = MicState::Idle;
+                        self.calibration.phase = None;
+                        changed = true;
+                    }
+                }
                 if self.capture_begin_request == Some(id) {
                     self.capture_begin_request = None;
                     self.capture_lease_id = params["result"]["lease_id"].as_u64();
@@ -1603,7 +1735,7 @@ impl Settings {
                     ) {
                         self.scene_editor = None;
                     }
-                    changed = matches!(
+                    changed |= matches!(
                         action.as_str(),
                         "save_dictation_scene"
                             | "delete_dictation_scene"
@@ -1625,20 +1757,41 @@ impl Settings {
                     self.capture_begin_request = None;
                 }
                 let key = self.pending.remove(&id);
+                if key.as_deref() == Some("startMicTest") && self.mic_start_request != Some(id) {
+                    return;
+                }
+                if key.as_deref() == Some("stopMicTest") {
+                    if self.mic_stop_request != Some(id) {
+                        return;
+                    }
+                    self.mic_stop_request = None;
+                }
                 self.on_dictionary_rpc_error(id, key.as_deref());
                 let message = params["message"].as_str().unwrap_or("Request failed");
                 if !capture_failed && key.is_none() && self.error.as_deref() == Some(message) {
                     return;
                 }
                 self.error = Some(message.to_owned());
-                if key.as_deref() == Some("api_key") {
-                    self.show_key = false;
-                    if let Some(Control::Input(input)) = self.controls.get("api_key") {
-                        input.update(cx, |input, cx| {
-                            input.set_masked(true, window, cx);
-                            input.set_value("", window, cx);
-                        });
+                if let Some(drafts) = self.pending_config_drafts.remove(&id) {
+                    for draft in drafts {
+                        match draft {
+                            ConfigDraft::Input("api_key") => {
+                                self.show_key = false;
+                                if let Some(Control::Input(input)) = self.controls.get("api_key") {
+                                    input
+                                        .update(cx, |input, cx| input.set_masked(true, window, cx));
+                                }
+                                self.clear_key_input(window, cx);
+                            }
+                            ConfigDraft::Input(key) => self.clear_input_dirty(key),
+                            ConfigDraft::Prompt(category) => {
+                                self.dirty_prompts.remove(category);
+                            }
+                        }
                     }
+                    // A rollback event may already have updated the snapshot
+                    // while these editors were still protected as dirty.
+                    self.sync_controls(window, cx);
                 }
                 if key.as_deref().is_some_and(|key| {
                     key == "sync_form_state"
@@ -1657,6 +1810,7 @@ impl Settings {
                     self.commands.request("snapshot", json!({}));
                 }
                 if key.as_deref() == Some("startMicTest") {
+                    self.mic_start_request = None;
                     self.mic = MicState::Error;
                     self.mic_error = self.error.clone();
                     self.calibration.phase = None;
@@ -1673,7 +1827,7 @@ impl Settings {
                     return;
                 }
                 if devices_changed {
-                    self.sync_controls(window, cx, false);
+                    self.sync_controls(window, cx);
                 }
             }
             "audio_input_status" => {
@@ -1844,12 +1998,21 @@ impl Settings {
                 }
             }
             "mic_test_started" => {
-                if self.mic == MicState::Recording {
+                if self.mic != MicState::Starting
+                    || self.mic_stop_request.is_some()
+                    || !self.is_current_mic_event(params)
+                {
                     return;
                 }
                 self.mic_started(window, cx);
             }
             "mic_test_level" => {
+                if self.mic != MicState::Recording
+                    || self.mic_stop_request.is_some()
+                    || !self.is_current_mic_event(params)
+                {
+                    return;
+                }
                 let rms = params["rms"].as_f64().unwrap_or_default();
                 self.calibration.sample(rms);
                 for meter in [&self.mic_meter, &self.calibration_meter] {
@@ -1858,7 +2021,9 @@ impl Settings {
                 return;
             }
             "mic_test_complete" => {
-                if self.mic == MicState::Done && self.mic_playable {
+                if !matches!(self.mic, MicState::Starting | MicState::Recording)
+                    || !self.is_current_mic_event(params)
+                {
                     return;
                 }
                 self.mic = MicState::Done;
@@ -1873,32 +2038,32 @@ impl Settings {
                 }
             }
             "mic_test_error" => {
-                let message = params["message"].as_str().unwrap_or_default();
-                if self.mic == MicState::Error
-                    && self.mic_error.as_deref() == Some(message)
-                    && self.calibration.phase.is_none()
+                if !matches!(self.mic, MicState::Starting | MicState::Recording)
+                    || !self.is_current_mic_event(params)
                 {
                     return;
                 }
+                let message = params["message"].as_str().unwrap_or_default();
                 self.mic = MicState::Error;
                 self.mic_error = Some(message.into());
                 self.calibration.phase = None;
             }
             "mic_test_playback" => {
-                self.mic_playback_requested = false;
-                if !self.allows_mic_playback() || self.mic_playable && self.mic_playing {
+                if !self.allows_mic_playback(params) {
                     return;
                 }
-                self.mic_playable = true;
+                self.mic_playback_requested = false;
                 self.mic_playing = true;
             }
             "mic_test_playback_ended" | "micTestPlaybackEnded" => {
-                self.mic_playback_requested = false;
-                if !std::mem::take(&mut self.mic_playing) {
+                if !self.is_current_mic_event(params) || !std::mem::take(&mut self.mic_playing) {
                     return;
                 }
             }
             "mic_test_playback_error" => {
+                if self.mic != MicState::Done || !self.is_current_mic_event(params) {
+                    return;
+                }
                 self.mic_playing = false;
                 self.mic_playback_requested = false;
                 self.mic_error = Some(
@@ -2011,58 +2176,60 @@ impl Settings {
     pub fn flush(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
         let mut failed = Vec::new();
         for field in schema::FIELDS {
+            if !self.input_is_dirty(field.key) {
+                continue;
+            }
             let Some(Control::Input(input)) = self.controls.get(field.key) else {
                 continue;
             };
             let text = input.read(cx).value().to_string();
-            if matches!(field.kind, Kind::Secret)
-                && text.is_empty()
-                && !self.show_key
-                && get(self.config(), "_api_key_set") == true
-            {
-                continue;
-            }
             let value = if matches!(field.kind, Kind::List) {
                 schema::list_from_text(&text)
             } else {
                 json!(text.trim())
             };
-            if get(self.config(), field.key) != &value {
+            if !self.is_blank_masked_key(field.key, &value)
+                && get(self.config(), field.key) != &value
+            {
                 if let Err((zh, en)) = schema::validate(field.key, &value) {
                     failed.push(format!(
                         "{}: {}",
                         field.title(self.english()),
                         self.text(zh, en)
                     ));
+                    continue;
                 } else if let Err(error) = self
                     .commands
                     .request_checked("set_config", json!({"key":field.key,"value":value}))
                 {
                     failed.push(format!("{}: {error}", field.title(self.english())));
+                    continue;
                 }
+                put(self.config_mut(), field.key, value);
             }
+            self.clear_input_dirty(field.key);
         }
-        let mut overrides = self.config()["llm"]["prompt_overrides"].clone();
-        let mut changed = false;
-        for &(category, _, _) in schema::PROMPT_CATEGORIES {
-            if self.prompt_enabled(category) {
+        if !self.dirty_prompts.is_empty() {
+            let mut overrides = self.config()["llm"]["prompt_overrides"].clone();
+            for &category in &self.dirty_prompts {
                 let draft = self.prompts[category].read(cx).value().to_string();
-                if overrides[category]["prompt"].as_str() != Some(&draft) {
-                    overrides[category]["prompt"] = json!(draft);
-                    changed = true;
-                }
+                overrides[category] =
+                    json!({"enabled":self.prompt_enabled(category),"prompt":draft});
             }
-        }
-        if changed
-            && let Err(error) = self.commands.request_checked(
-                "set_config",
-                json!({"key":"llm.prompt_overrides","value":overrides}),
-            )
-        {
-            failed.push(format!(
-                "{}: {error}",
-                self.text("自定义提示词", "Custom prompts")
-            ));
+            if self.config()["llm"]["prompt_overrides"] != overrides
+                && let Err(error) = self.commands.request_checked(
+                    "set_config",
+                    json!({"key":"llm.prompt_overrides","value":overrides}),
+                )
+            {
+                failed.push(format!(
+                    "{}: {error}",
+                    self.text("自定义提示词", "Custom prompts")
+                ));
+            } else {
+                put(self.config_mut(), "llm.prompt_overrides", overrides);
+                self.dirty_prompts.clear();
+            }
         }
         if !failed.is_empty() {
             let message = format!(
@@ -2160,7 +2327,7 @@ fn merge_config_patch(target: &mut Value, patch: &Value) {
 #[cfg(all(test, feature = "ui-test"))]
 mod tests {
     use super::{
-        InputEvent, calibration,
+        Control, InputEvent, MicState, calibration,
         schema::{get, put},
     };
     use crate::{
@@ -2169,7 +2336,248 @@ mod tests {
     };
     use gpui_kit::{HeadlessAppContext, NoopTextSystem};
     use serde_json::json;
-    use std::{cell::Cell, rc::Rc, sync::Arc};
+    use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
+
+    #[test]
+    fn snapshot_resync_preserves_dirty_prompt_draft_and_masked_api_key() -> anyhow::Result<()> {
+        let data = tempfile::tempdir()?;
+        let (_driver, sink, _ui) = BackendDriver::start(
+            vocal_more_backend::application::Options::new(data.path().into()),
+        )?;
+        let mut app = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+        app.update(gpui_kit::init);
+        app.update(theme::install)?;
+        let mut snapshot = json!({"config":{
+            "api_key":"",
+            "ui":{"onboarding_completed":true},
+            "llm":{"prompt_overrides":{"output_type":{"enabled":true,"prompt":"Saved prompt"}}}
+        },"api_key_set":true});
+        let (window, settings) = app.update(|cx| super::open(snapshot.clone(), sink, cx))?;
+        let (prompt, key, proxy, endpoint) = app.update(|cx| {
+            let settings = settings.read(cx);
+            let input = |key| {
+                let Control::Input(input) = &settings.controls[key] else {
+                    panic!("expected text input {key}");
+                };
+                input.clone()
+            };
+            (
+                settings.prompts["output_type"].clone(),
+                input("api_key"),
+                input("network.proxy_url"),
+                input("asr.realtime_url"),
+            )
+        });
+        app.update_window(window, |_, window, cx| {
+            prompt.update(cx, |input, cx| {
+                input.set_value("Unsaved prompt", window, cx);
+                cx.emit(InputEvent::Change);
+            });
+            key.update(cx, |input, cx| {
+                input.set_value("synthetic-unsaved-key", window, cx);
+                cx.emit(InputEvent::Change);
+            });
+            proxy.update(cx, |input, cx| {
+                input.set_value("http://localhost:8000", window, cx);
+                cx.emit(InputEvent::Change);
+            });
+        })?;
+        snapshot["config"]["network"] = json!({"proxy_url":"http://localhost:8001"});
+        snapshot["config"]["asr"] = json!({"realtime_url":"first remote update"});
+        snapshot["config"]["llm"]["prompt_overrides"]["output_type"]["prompt"] =
+            json!("Incoming prompt");
+        app.update_window(window, |_, window, cx| {
+            settings.update(cx, |settings, cx| {
+                settings.on_event("resync", &snapshot, window, cx)
+            });
+        })?;
+        snapshot["config"]["ui"]["advanced_settings"] = json!(true);
+        snapshot["config"]["asr"]["realtime_url"] = json!("second remote update");
+        app.update_window(window, |_, window, cx| {
+            settings.update(cx, |settings, cx| {
+                settings.on_event("config_changed", &snapshot, window, cx);
+            });
+        })?;
+        app.update(|cx| {
+            assert_eq!(prompt.read(cx).value().as_ref(), "Unsaved prompt");
+            assert_eq!(key.read(cx).value().as_ref(), "synthetic-unsaved-key");
+            assert!(key.read(cx).presentation().is_masked());
+            assert_eq!(proxy.read(cx).value().as_ref(), "http://localhost:8000");
+            assert_eq!(endpoint.read(cx).value().as_ref(), "second remote update");
+            assert!(!settings.read(cx).input_is_dirty("asr.realtime_url"));
+            key.update(cx, |_, cx| cx.emit(InputEvent::Blur));
+        });
+        app.update(|cx| {
+            assert!(key.read(cx).value().is_empty());
+            assert!(!settings.read(cx).dirty_api_key);
+            settings.update(cx, |settings, cx| settings.flush(cx))
+        })?;
+        app.update(|cx| {
+            let settings = settings.read(cx);
+            assert!(settings.dirty_fields.is_empty());
+            assert!(settings.dirty_prompts.is_empty());
+        });
+        app.update_window(window, |_, window, _| window.remove_window())?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_config_edits_restore_only_their_own_controls() -> anyhow::Result<()> {
+        let data = tempfile::tempdir()?;
+        let (_driver, sink, _ui) = BackendDriver::start(
+            vocal_more_backend::application::Options::new(data.path().into()),
+        )?;
+        let mut app = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+        app.update(gpui_kit::init);
+        app.update(theme::install)?;
+        let snapshot = json!({"config":{
+            "api_key":"",
+            "network":{"proxy_url":""},
+            "llm":{"prompt_overrides":{"output_type":{"enabled":true,"prompt":"Saved prompt"}}}
+        },"api_key_set":false});
+        let (window, settings) = app.update(|cx| super::open(snapshot.clone(), sink, cx))?;
+        let (key, proxy, prompt, other_prompt) = app.update(|cx| {
+            let settings = settings.read(cx);
+            let input = |key| {
+                let Control::Input(input) = &settings.controls[key] else {
+                    panic!("expected text input {key}");
+                };
+                input.clone()
+            };
+            (
+                input("api_key"),
+                input("network.proxy_url"),
+                settings.prompts["output_type"].clone(),
+                settings.prompts["level"].clone(),
+            )
+        });
+        app.update_window(window, |_, window, cx| {
+            settings.update(cx, |settings, cx| {
+                settings.set_config("api_key", json!("submitted-key"), window, cx);
+                settings.apply_form_patch(
+                    json!({"api_key":"","network":{"proxy_url":"http://localhost:8000"}}),
+                    window,
+                    cx,
+                );
+                settings.set_prompt("output_type", true, "Submitted prompt".into(), window, cx);
+            });
+            for (input, draft) in [(&key, "key draft"), (&proxy, "proxy draft")] {
+                input.update(cx, |input, cx| {
+                    input.set_value(draft, window, cx);
+                    cx.emit(InputEvent::Change);
+                });
+            }
+            for (input, draft) in [(&prompt, "prompt draft"), (&other_prompt, "other draft")] {
+                input.update(cx, |input, cx| {
+                    input.set_value(draft, window, cx);
+                    cx.emit(InputEvent::Change);
+                });
+            }
+        })?;
+        app.update_window(window, |_, window, cx| {
+            settings.update(cx, |settings, cx| {
+                settings.on_event("config_changed", &snapshot, window, cx);
+                assert_eq!(proxy.read(cx).value().as_ref(), "proxy draft");
+                for failed in ["sync_form_state", "llm.prompt_overrides", "api_key"] {
+                    let request_id = settings
+                        .pending
+                        .iter()
+                        .find_map(|(id, action)| (action == failed).then_some(*id))
+                        .expect("submitted config request");
+                    settings.on_event(
+                        "rpc_error",
+                        &json!({"request_id":request_id,"message":"save failed"}),
+                        window,
+                        cx,
+                    );
+                    assert_eq!(other_prompt.read(cx).value().as_ref(), "other draft");
+                    if failed != "api_key" {
+                        assert_eq!(key.read(cx).value().as_ref(), "key draft");
+                    }
+                }
+                assert!(key.read(cx).value().is_empty());
+                assert!(proxy.read(cx).value().is_empty());
+                assert_eq!(prompt.read(cx).value().as_ref(), "Saved prompt");
+                assert!(settings.dirty_prompts.contains("level"));
+            });
+        })?;
+        app.update_window(window, |_, window, _| window.remove_window())?;
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_mic_test_timer_from_take_a_cannot_stop_take_b() -> anyhow::Result<()> {
+        let data = tempfile::tempdir()?;
+        let (_driver, sink, ui) = BackendDriver::start(
+            vocal_more_backend::application::Options::new(data.path().into()),
+        )?;
+        let mut app = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+        app.update(gpui_kit::init);
+        app.update(theme::install)?;
+        let (window, settings) = app.update(|cx| {
+            super::open(
+                json!({"config":{"ui":{"onboarding_completed":true}}}),
+                sink,
+                cx,
+            )
+        })?;
+        let start = |app: &mut HeadlessAppContext, generation| -> anyhow::Result<()> {
+            app.update(|cx| settings.update(cx, |settings, cx| settings.start_mic(cx)));
+            let request = std::iter::from_fn(|| ui.events.try_recv().ok())
+                .find_map(|event| match event {
+                    UiEvent::Request(request) if request.params["action"] == "startMicTest" => {
+                        Some(request)
+                    }
+                    _ => None,
+                })
+                .expect("mic start request");
+            app.update_window(window, |_, window, cx| {
+                settings.update(cx, |settings, cx| {
+                    if generation == 2 {
+                        settings.on_event("mic_test_started", &json!({"generation":1}), window, cx);
+                        assert!(settings.mic == MicState::Starting);
+                    }
+                    settings.on_event("rpc_response", &json!({
+                        "request_id":request.id,"method":"ui_action","result":{"generation":generation}
+                    }), window, cx);
+                    settings.on_event("mic_test_started", &json!({"generation":generation}), window, cx);
+                });
+            })?;
+            app.run_until_parked();
+            Ok(())
+        };
+        start(&mut app, 1)?;
+        app.advance_clock(Duration::from_millis(1000));
+        app.update(|cx| settings.update(cx, |settings, _| settings.stop_mic()));
+        app.update_window(window, |_, window, cx| {
+            settings.update(cx, |settings, cx| {
+                settings.on_event("mic_test_complete", &json!({"generation":1}), window, cx);
+            });
+        })?;
+        start(&mut app, 2)?;
+        app.advance_clock(Duration::from_millis(4500));
+        app.run_until_parked();
+        let stale_stop = std::iter::from_fn(|| ui.events.try_recv().ok()).any(|event| {
+            matches!(event, UiEvent::Request(request) if request.params["action"] == "stopMicTest")
+        });
+        assert!(!stale_stop, "take A's 5,500 ms timer stopped take B");
+        app.update_window(window, |_, window, cx| {
+            settings.update(cx, |settings, cx| {
+                for event in ["mic_test_complete", "mic_test_error", "mic_test_playback"] {
+                    settings.on_event(event, &json!({"generation":1}), window, cx);
+                    assert!(settings.mic == MicState::Recording);
+                    assert!(!settings.mic_playable);
+                }
+            });
+        })?;
+        app.advance_clock(Duration::from_millis(1000));
+        app.run_until_parked();
+        assert!(std::iter::from_fn(|| ui.events.try_recv().ok()).any(|event| {
+            matches!(event, UiEvent::Request(request) if request.params["action"] == "stopMicTest")
+        }));
+        app.update_window(window, |_, window, _| window.remove_window())?;
+        Ok(())
+    }
 
     #[test]
     fn mic_samples_and_input_commits_use_separate_notification_paths() -> anyhow::Result<()> {
@@ -2199,13 +2607,20 @@ mod tests {
         });
         app.update(|cx| {
             settings.update(cx, |settings, _| {
+                settings.mic = MicState::Recording;
+                settings.mic_generation = Some(1);
                 settings.calibration.phase = Some(calibration::Phase::Quiet);
             });
         });
         for rms in [0.01, 0.01, 0.02] {
             app.update_window(window, |_, window, cx| {
                 settings.update(cx, |settings, cx| {
-                    settings.on_event("mic_test_level", &json!({"rms":rms}), window, cx);
+                    settings.on_event(
+                        "mic_test_level",
+                        &json!({"generation":1,"rms":rms}),
+                        window,
+                        cx,
+                    );
                 });
             })?;
         }
@@ -2233,6 +2648,7 @@ mod tests {
             app.update_window(window, |_, window, cx| {
                 input.update(cx, |input, cx| {
                     input.set_value(value, window, cx);
+                    cx.emit(InputEvent::Change);
                     cx.emit(InputEvent::Focus);
                 });
             })?;

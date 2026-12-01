@@ -1183,22 +1183,22 @@ impl DesktopHost {
                 let allowed = self
                     .settings
                     .as_ref()
-                    .is_some_and(|(_, view)| view.read(cx).allows_mic_playback());
+                    .is_some_and(|(_, view)| view.read(cx).allows_mic_playback(&params));
                 if !allowed {
                     return;
                 }
                 let _ = self.wake.try_send(());
                 if let Some(platform) = &mut self.platform
-                    && let Some(data) = params["wav_base64"].as_str()
-                    && let Err(error) = platform.play_preview(data)
+                    && let Err(error) = platform.action(method, &params)
                 {
                     let message = error.to_string();
                     self.notify(&message);
                     self.forward_settings(
                         "mic_test_playback_error",
-                        &json!({"message":message}),
+                        &json!({"generation":params["generation"],"message":message}),
                         cx,
                     );
+                    return;
                 }
             }
             "open_file" | "open_url" | "microphone_permission_required" => {

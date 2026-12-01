@@ -15,7 +15,7 @@ pub struct Playback {
     commands: CommandSink,
     player: Option<Retained<AnyObject>>,
     id: Option<String>,
-    preview: Option<Retained<AnyObject>>,
+    preview: Option<(Retained<AnyObject>, Option<u64>)>,
     last_poll: Instant,
 }
 impl Playback {
@@ -73,7 +73,7 @@ impl Playback {
             );
         }
     }
-    pub fn preview(&mut self, encoded: &str) -> Result<()> {
+    pub fn preview(&mut self, encoded: &str, generation: Option<u64>) -> Result<()> {
         self.stop(None);
         self.stop_preview();
         if encoded.len() > 4 * 1024 * 1024 {
@@ -93,17 +93,17 @@ impl Playback {
         if !ok {
             bail!("无法启动麦克风试听");
         }
-        self.preview = Some(player);
+        self.preview = Some((player, generation));
         Ok(())
     }
     pub fn stop_preview(&mut self) {
-        if let Some(player) = self.preview.take() {
+        if let Some((player, generation)) = self.preview.take() {
             unsafe {
                 let _: () = msg_send![&*player, stop];
             }
             self.commands.request(
                 "platform_event",
-                json!({"method":"micTestPlaybackEnded","params":{}}),
+                json!({"method":"micTestPlaybackEnded","params":{"generation":generation}}),
             );
         }
     }
@@ -134,7 +134,7 @@ impl Playback {
         if ended {
             self.stop(None);
         }
-        let preview_ended = self.preview.as_ref().is_some_and(|player| unsafe {
+        let preview_ended = self.preview.as_ref().is_some_and(|(player, _)| unsafe {
             let playing: bool = msg_send![&**player, isPlaying];
             !playing
         });

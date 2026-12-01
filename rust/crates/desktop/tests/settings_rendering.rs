@@ -229,6 +229,22 @@ mod macos {
                 })
                 .count()
         }
+        fn wait_for_config_edit(&mut self, since: usize, key: &str, outcome: &str) -> Result<()> {
+            self.wait(|this| {
+                this.intents[since..]
+                    .iter()
+                    .zip(&this.intent_ids[since..])
+                    .any(|((method, params), id)| {
+                        method == "set_config"
+                            && params["key"] == key
+                            && this
+                                .terminal
+                                .get(id)
+                                .is_some_and(|(method, _)| method == outcome)
+                    })
+            })
+            .with_context(|| format!("waiting for {outcome} for the {key} edit"))
+        }
         fn wait(&mut self, predicate: impl Fn(&Self) -> bool) -> Result<()> {
             let deadline = Instant::now() + Duration::from_secs(5);
             while !predicate(self) {
@@ -1612,8 +1628,9 @@ mod macos {
             "show/hide did not change actual Metal pixels"
         );
         this.shot("key-hidden-with-saved-status")?;
+        let mark = this.intents.len();
         this.click("clear-api-key")?;
-        this.settle()?;
+        this.wait_for_config_edit(mark, "api_key", "rpc_response")?;
         assert_eq!(this.call("snapshot", json!({}))?["api_key_set"], false);
 
         // A real persistence failure restores the optimistic UI from backend
@@ -1627,7 +1644,9 @@ mod macos {
         fs::create_dir(&config_path)?;
         this.click("engine")?;
         this.scroll_to("api_key")?;
+        let mark = this.intents.len();
         this.edit("api_key", "rejected-synthetic-key")?;
+        this.wait_for_config_edit(mark, "api_key", "rpc_error")?;
         let public = this.call("snapshot", json!({}))?;
         assert_eq!(public["api_key_set"], false);
         assert_eq!(public["config"]["api_key"], "");
@@ -1644,14 +1663,10 @@ mod macos {
         );
         this.click("general")?;
         this.scroll_to("auto_paste")?;
+        let mark = this.intents.len();
         this.click("auto_paste")?;
-        this.settle()?;
-        ensure!(
-            this.terminal
-                .values()
-                .any(|(method, params)| method == "rpc_error" && params["method"] == "set_config"),
-            "GUI save did not hit backend rejection"
-        );
+        this.wait_for_config_edit(mark, "auto_paste", "rpc_error")?;
+        this.call("snapshot", json!({}))?;
         assert_eq!(this.find("auto_paste")?.checked(), before);
         assert!(this.find("dismiss-settings-error")?.visible());
         this.shot("save-rejected-and-readback-restored")?;
@@ -2034,6 +2049,112 @@ mod macos {
         Ok(())
     }
 
+    fn snapshot_resync_preserves_dirty_prompt_draft_and_masked_api_key(
+        this: &mut Harness,
+    ) -> Result<()> {
+        let view = this.view.clone();
+        this.click("polish")?;
+        this.top()?;
+        this.set("enable_polish", json!(true))?;
+        this.scroll_to("custom-prompt-enabled")?;
+        this.ensure_toggle("custom-prompt-enabled", true)?;
+        let prompt = this
+            .cx
+            .update(|cx| view.read(cx).testing_prompt_id("output_type"))
+            .context("missing custom prompt input")?;
+        this.scroll_to(prompt.clone())?;
+        this.click(prompt.clone())?;
+        this.window(|window, cx| {
+            window.press("cmd-a", cx);
+            window.input("Unsaved native prompt", cx);
+        })?;
+        let mut snapshot = this.call("snapshot", json!({}))?;
+        snapshot["config"]["llm"]["prompt_overrides"]["output_type"]["prompt"] =
+            json!("Prompt delivered by resync");
+        assert!(this.sink.emit("resync", snapshot));
+        this.set("ui.color_scheme", json!("dark"))?;
+        assert_eq!(this.find(prompt)?.value(), Some("Unsaved native prompt"));
+
+        this.click("engine")?;
+        this.top()?;
+        this.scroll_to("api_key")?;
+        this.click("api_key")?;
+        this.window(|window, cx| window.input("synthetic-unsaved-key", cx))?;
+        let snapshot = this.call("snapshot", json!({}))?;
+        assert!(this.sink.emit("resync", snapshot));
+        this.set("ui.color_scheme", json!("light"))?;
+        assert_eq!(
+            this.cx
+                .update(|cx| view.read(cx).testing_input_value("api_key", cx))
+                .as_deref(),
+            Some("synthetic-unsaved-key")
+        );
+        assert_eq!(
+            this.cx
+                .update(|cx| view.read(cx).testing_input_masked("api_key", cx)),
+            Some(true)
+        );
+        this.window(|window, cx| {
+            window.press("cmd-a", cx);
+            window.press("backspace", cx);
+            window.blur(cx);
+        })?;
+        this.settle()?;
+        Ok(())
+    }
+
+    fn ordinary_mic_test_timer_from_take_a_cannot_stop_take_b(this: &mut Harness) -> Result<()> {
+        this.click("audio")?;
+        this.top()?;
+        this.scroll_to("start-mic-test")?;
+        this.click("start-mic-test")?;
+        this.wait_preview("ordinary take A recording", |this| {
+            this.cx.update(|cx| this.view.read(cx).testing_mic_state()) == "recording"
+        })?;
+        let generation = this.call_preview("status", json!({}))?["generation"].clone();
+        this.call_preview(
+            "append",
+            json!({"generation":generation,"pcm_base64":STANDARD.encode(32i16.to_le_bytes().repeat(640))}),
+        )?;
+        this.cx.advance_clock(Duration::from_millis(1000));
+        this.pump()?;
+        this.scroll_to("stop-mic-test")?;
+        this.click("stop-mic-test")?;
+        this.wait_preview("ordinary take A complete", |this| {
+            this.cx.update(|cx| this.view.read(cx).testing_mic_state()) == "done"
+        })?;
+        assert_eq!(this.call_preview("status", json!({}))?["state"], "idle");
+        this.pump()?;
+        this.scroll_to("start-mic-test")?;
+        this.click("start-mic-test")?;
+        this.wait_preview("ordinary take B recording", |this| {
+            this.cx.update(|cx| this.view.read(cx).testing_mic_state()) == "recording"
+        })?;
+        let before = this.intents.len();
+        this.cx.advance_clock(Duration::from_millis(4500));
+        this.pump_backend()?;
+        assert_eq!(
+            this.cx.update(|cx| this.view.read(cx).testing_mic_state()),
+            "recording"
+        );
+        assert!(
+            this.intents[before..]
+                .iter()
+                .all(|(_, params)| params["action"] != "stopMicTest"),
+            "take A's timer sent a stop during take B"
+        );
+        let generation = this.call_preview("status", json!({}))?["generation"].clone();
+        this.call_preview(
+            "append",
+            json!({"generation":generation,"pcm_base64":STANDARD.encode(32i16.to_le_bytes().repeat(640))}),
+        )?;
+        this.click("engine")?;
+        this.wait_preview("ordinary take B complete", |this| {
+            this.cx.update(|cx| this.view.read(cx).testing_mic_state()) == "done"
+        })?;
+        Ok(())
+    }
+
     fn calibration(this: &mut Harness) -> Result<()> {
         this.click("audio")?;
         this.top()?;
@@ -2412,6 +2533,8 @@ mod macos {
                 "controls",
                 "scenes",
                 "dictionary",
+                "drafts",
+                "mic-timer",
                 "calibration",
                 "onboarding",
                 "admission",
@@ -2447,11 +2570,21 @@ mod macos {
                 "Native dictionary workbench: batch, inline edit, search quick-add, undo restore, suggestions, privacy draft merge, reload passed"
             );
         }
+        if case == "all" || case == "drafts" {
+            snapshot_resync_preserves_dirty_prompt_draft_and_masked_api_key(&mut this)?;
+            println!(
+                "Native custom prompt and masked API key drafts survived resync and config changes"
+            );
+        }
         if case == "all" || case == "calibration" {
             calibration(&mut this)?;
             println!(
                 "Native calibration quiet/whisper/apply/cancel with actual PCM preview backend passed"
             );
+        }
+        if case == "all" || case == "mic-timer" {
+            ordinary_mic_test_timer_from_take_a_cannot_stop_take_b(&mut this)?;
+            println!("Native ordinary mic test survived the previous take's timer");
         }
         if case == "all" || case == "onboarding" {
             onboarding(&mut this)?;

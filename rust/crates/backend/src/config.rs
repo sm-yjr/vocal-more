@@ -584,9 +584,17 @@ impl ConfigRepository {
 pub(crate) type ConfigWriteResult = std::result::Result<(), std::sync::Arc<str>>;
 pub(crate) type ConfigWriteHook = std::sync::Arc<dyn Fn(u64) + Send + Sync>;
 
+#[derive(Clone)]
+pub(crate) struct ConfigWriteProgress {
+    pub revision: u64,
+    pub result: ConfigWriteResult,
+    pub last_persisted_config: Option<std::sync::Arc<Config>>,
+}
+
 struct PendingConfig {
     revision: u64,
     yaml: String,
+    snapshot: Option<std::sync::Arc<Config>>,
     replies: Vec<tokio::sync::oneshot::Sender<ConfigWriteResult>>,
 }
 
@@ -596,7 +604,7 @@ pub struct ConfigWriter {
     revision: u64,
     pending: std::sync::Arc<std::sync::Mutex<Option<PendingConfig>>>,
     wake: tokio::sync::mpsc::Sender<()>,
-    completed: tokio::sync::watch::Receiver<(u64, ConfigWriteResult)>,
+    completed: tokio::sync::watch::Receiver<ConfigWriteProgress>,
 }
 
 impl ConfigWriter {
@@ -611,7 +619,11 @@ impl ConfigWriter {
         let pending = Arc::new(Mutex::new(None::<PendingConfig>));
         let work = pending.clone();
         let (wake, mut ready) = mpsc::channel(1);
-        let (completed_tx, completed) = watch::channel((0, Ok(())));
+        let (completed_tx, completed) = watch::channel(ConfigWriteProgress {
+            revision: 0,
+            result: Ok(()),
+            last_persisted_config: None,
+        });
         tokio::spawn(async move {
             while ready.recv().await.is_some() {
                 let Some(batch) = work.lock().unwrap().take() else {
@@ -620,6 +632,7 @@ impl ConfigWriter {
                 let PendingConfig {
                     revision,
                     yaml,
+                    snapshot,
                     replies,
                 } = batch;
                 let path = path.clone();
@@ -634,10 +647,17 @@ impl ConfigWriter {
                 .map_err(anyhow::Error::from)
                 .and_then(|result| result)
                 .map_err(|error| Arc::from(format!("cannot save configuration: {error}")));
+                // Publish the durable state before any caller can observe its receipt.
+                completed_tx.send_modify(|completed| {
+                    completed.revision = revision;
+                    completed.result = result.clone();
+                    if result.is_ok() {
+                        completed.last_persisted_config = snapshot;
+                    }
+                });
                 for reply in replies {
                     let _ = reply.send(result.clone());
                 }
-                let _ = completed_tx.send_replace((revision, result));
             }
         });
         Self {
@@ -652,6 +672,28 @@ impl ConfigWriter {
         &mut self,
         revision: u64,
         serialized_yaml: String,
+    ) -> Result<tokio::sync::oneshot::Receiver<ConfigWriteResult>> {
+        self.enqueue_inner(revision, serialized_yaml, None)
+    }
+
+    pub(crate) fn enqueue_snapshot(
+        &mut self,
+        revision: u64,
+        serialized_yaml: String,
+        snapshot: Config,
+    ) -> Result<tokio::sync::oneshot::Receiver<ConfigWriteResult>> {
+        self.enqueue_inner(
+            revision,
+            serialized_yaml,
+            Some(std::sync::Arc::new(snapshot)),
+        )
+    }
+
+    fn enqueue_inner(
+        &mut self,
+        revision: u64,
+        serialized_yaml: String,
+        snapshot: Option<std::sync::Arc<Config>>,
     ) -> Result<tokio::sync::oneshot::Receiver<ConfigWriteResult>> {
         use tokio::sync::mpsc::error::TrySendError;
 
@@ -685,17 +727,25 @@ impl ConfigWriter {
         *pending = Some(PendingConfig {
             revision,
             yaml: serialized_yaml,
+            snapshot,
             replies,
         });
         self.revision = revision;
         Ok(receipt)
     }
 
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<ConfigWriteProgress> {
+        self.completed.clone()
+    }
+
     pub async fn flush(&self) -> Result<()> {
         let mut completed = self.completed.clone();
         let result = completed
-            .wait_for(|(revision, _)| *revision >= self.revision)
+            .wait_for(|completed| completed.revision >= self.revision)
             .await?;
-        result.1.clone().map_err(|error| anyhow::anyhow!("{error}"))
+        result
+            .result
+            .clone()
+            .map_err(|error| anyhow::anyhow!("{error}"))
     }
 }

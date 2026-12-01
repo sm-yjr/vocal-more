@@ -394,13 +394,7 @@ impl Settings {
                                     }
                                     if !this.show_key {
                                         this.snapshot["config"]["api_key"] = json!("");
-                                        if let Some(Control::Input(input)) =
-                                            this.controls.get("api_key")
-                                        {
-                                            input.update(cx, |input, cx| {
-                                                input.set_value("", window, cx)
-                                            });
-                                        }
+                                        this.clear_key_input(window, cx);
                                     }
                                     cx.notify();
                                 })),
@@ -412,13 +406,6 @@ impl Settings {
                                 .disabled(get(self.config(), "_api_key_set") != true)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.set_config("api_key", json!(""), window, cx);
-                                    if let Some(Control::Input(input)) =
-                                        this.controls.get("api_key")
-                                    {
-                                        input.update(cx, |input, cx| {
-                                            input.set_value("", window, cx)
-                                        });
-                                    }
                                 })),
                         )
                         .into_any_element()
@@ -2324,7 +2311,6 @@ impl Settings {
                                     ))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.set_config("asr.realtime_url", json!(""), window, cx);
-                                        this.sync_controls(window, cx, true);
                                     })),
                             ),
                         );
@@ -2578,7 +2564,7 @@ impl Settings {
                                 .selected(this.prompt_category == category)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.prompt_category = category;
-                                    this.sync_controls(window, cx, false);
+                                    this.sync_controls(window, cx);
                                     cx.notify();
                                 }))
                                 .into_any_element()

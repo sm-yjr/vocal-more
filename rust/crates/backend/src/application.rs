@@ -3,7 +3,7 @@
 use crate::{
     billing,
     catalog::CONTRACT,
-    config::{Config, ConfigRepository, ConfigWriteHook, ConfigWriter},
+    config::{Config, ConfigRepository, ConfigWriteHook, ConfigWriteProgress, ConfigWriter},
     context::{self, RecentHistory},
     history::{History, SaveFailure},
     http::Completion,
@@ -212,8 +212,11 @@ struct State {
     cached_devices: Value,
     options: Options,
     config: ConfigRepository,
+    initial_persisted_config: Config,
     config_writer: ConfigWriter,
     config_revision: u64,
+    // A failed write can roll back live settings while a newer snapshot is queued.
+    pending_config: Option<Config>,
     device_jobs: mpsc::Sender<BlockingJob>,
     device_requested: u64,
     device_applied: u64,
@@ -387,6 +390,7 @@ impl Application {
         if !config.path.exists() {
             crate::persistence::write_yaml(&config.path, &config.config.0)?;
         }
+        let initial_persisted_config = config.config.clone();
         // Match Python startup: environment credentials initialize the live
         // config; later explicit UI edits own that value until the next launch.
         if let Some(key) = options
@@ -408,6 +412,7 @@ impl Application {
             tokio::task::spawn_blocking(move || enumerate_devices(native)).await??;
         let config_writer =
             ConfigWriter::with_hook(config.path.clone(), options.config_write_hook.take());
+        let mut config_writes = config_writer.subscribe();
         let mut tasks = JoinSet::new();
         let blocking_jobs = TaskTracker::new();
         let shutdown = CancellationToken::new();
@@ -420,8 +425,10 @@ impl Application {
             preview: Host::new(preview_store, options.native.clone(), None),
             mode: config.config.get("default_mode").as_str().unwrap().into(),
             config,
+            initial_persisted_config,
             config_writer,
             config_revision: 0,
+            pending_config: None,
             device_jobs,
             device_requested: 0,
             device_applied: 0,
@@ -482,7 +489,17 @@ impl Application {
                     command=receiver.recv()=>{
                         let Some(command)=command else {break};
                         if command.method == "shutdown" { break; }
+                        // The writer publishes before replying. Reconcile here
+                        // even when the command wins the select against that update.
+                        if config_writes.has_changed().unwrap_or(false) {
+                            let completed = config_writes.borrow_and_update().clone();
+                            state.reconcile_config_write(&completed);
+                        }
                         state.handle_command(command).await;
+                    },
+                    Ok(())=config_writes.changed()=>{
+                        let completed = config_writes.borrow_and_update().clone();
+                        state.reconcile_config_write(&completed);
                     },
                     message=incoming.recv()=>{if let Some(message)=message && let Err(error)=state.handle_internal(message).await {state.emit("error",json!({"message":error.to_string()}));}},
                     Ok(commit)=core_commits.recv()=>state.commit_outcome(false, commit),
@@ -1343,7 +1360,11 @@ impl State {
     }
 
     fn config_edit(&self, method: &str, params: &Value) -> Result<Config> {
-        let mut next = self.config.config.clone();
+        let mut next = self
+            .pending_config
+            .as_ref()
+            .unwrap_or(&self.config.config)
+            .clone();
         match method {
             "set_config" => next.apply_update(required(params, "key")?, &params["value"])?,
             "sync_form_state" => {
@@ -1398,9 +1419,15 @@ impl State {
             let yaml =
                 serde_saphyr::to_string(&next.0).context("cannot serialize settings document")?;
             let revision = self.config_revision + 1;
-            let receipt = self.config_writer.enqueue(revision, yaml)?;
+            let receipt = self
+                .config_writer
+                .enqueue_snapshot(revision, yaml, next.clone())?;
             self.config_revision = revision;
-            self.config.config = next;
+            if let Some(pending) = &mut self.pending_config {
+                *pending = next;
+            } else {
+                self.config.config = next;
+            }
             Ok(receipt)
         })();
         let receipt = match admitted {
@@ -1418,14 +1445,16 @@ impl State {
                 self.cancel().inspect(|_| {
                     self.emit(
                         "mic_test_error",
-                        json!({"message":"Input device changed; start the microphone test again"}),
+                        json!({"generation":self.generation,"message":"Input device changed; start the microphone test again"}),
                     );
                 })
             }
             "set_mode" => Ok(json!({"ok":true,"mode":params["mode"]})),
             _ => Ok(json!({"ok":true})),
         };
-        self.config_changed();
+        if self.pending_config.is_none() {
+            self.config_changed();
+        }
         self.tasks.spawn(async move {
             let saved = receipt
                 .await
@@ -1433,6 +1462,27 @@ impl State {
                 .and_then(|saved| saved.map_err(|error| anyhow::anyhow!("{error}")));
             let _ = reply.send(saved.and(outcome));
         });
+    }
+
+    fn reconcile_config_write(&mut self, completed: &ConfigWriteProgress) {
+        if completed.result.is_err() {
+            // Keep newer accepted edits available to the writer and subsequent
+            // edits while publishing the last durable snapshot to readers.
+            if completed.revision == self.config_revision {
+                self.pending_config = None;
+            } else if self.pending_config.is_none() {
+                self.pending_config = Some(self.config.config.clone());
+            }
+            let persisted = completed
+                .last_persisted_config
+                .as_deref()
+                .unwrap_or(&self.initial_persisted_config);
+            self.config.config.clone_from(persisted);
+            self.config_changed();
+        } else if let Some(pending) = self.pending_config.take() {
+            self.config.config = pending;
+            self.config_changed();
+        }
     }
 
     async fn dispatch(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -1852,7 +1902,8 @@ impl State {
                     bytes.len() <= 32000 * 6 + 44,
                     "microphone test exceeds playback limit"
                 );
-                let data = json!({"wav_base64":STANDARD.encode(bytes)});
+                let data =
+                    json!({"generation":self.generation,"wav_base64":STANDARD.encode(bytes)});
                 self.emit("mic_test_playback", data.clone());
                 Ok(data)
             }
@@ -2001,7 +2052,7 @@ impl State {
         .contains(&key)
         {
             self.cancel()?;
-            self.emit("mic_test_error",json!({"message":"Audio capture settings changed; start the microphone test again"}));
+            self.emit("mic_test_error",json!({"generation":self.generation,"message":"Audio capture settings changed; start the microphone test again"}));
         } else if let Some(native) = &self.options.native {
             native.preview_dsp(dsp(&active.provider.config))?;
         }
@@ -2801,7 +2852,7 @@ impl State {
                     Some(self.preview.store().directory().join(format!("{id}.wav")));
                 self.emit("mic_test_complete",json!({"generation":generation,"duration_seconds":status.pcm_bytes as f64/32000.0}));
             } else if !cancelled {
-                self.emit("mic_test_error",json!({"message":status.error.unwrap_or("No microphone audio captured".into())}));
+                self.emit("mic_test_error",json!({"generation":generation,"message":status.error.unwrap_or("No microphone audio captured".into())}));
             }
             if status.recording.is_none() {
                 self.pending_commits.remove(&(true, status.generation, id));

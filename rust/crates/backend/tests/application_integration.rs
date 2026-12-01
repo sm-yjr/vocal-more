@@ -1069,21 +1069,88 @@ async fn config_writer_preserves_monotonic_revision_order_under_rapid_edits() ->
 async fn configuration_io_error_reaches_the_caller_and_close() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let app = Application::open(Options::new(temp.path().into())).await?;
+    app.call("set_config", json!({"key":"ui.language","value":"zh"}))
+        .await?;
+    let mut events = app.subscribe();
     let path = temp.path().join("config.yaml");
     std::fs::remove_file(&path)?;
     std::fs::create_dir(&path)?;
     let error = app
-        .call("set_config", json!({"key":"ui.language","value":"zh"}))
+        .call(
+            "set_config",
+            json!({"key":"api_key","value":"rejected-synthetic-key"}),
+        )
         .await
         .unwrap_err();
     assert!(error.to_string().contains("cannot save configuration"));
+    let snapshot = app.call("snapshot", json!({})).await?;
+    assert_eq!(snapshot["api_key_set"], false);
+    assert_eq!(snapshot["config"]["api_key"], "");
+    assert_eq!(snapshot["config"]["ui"]["language"], "zh");
+    assert_eq!(
+        event(&mut events, "config_changed").await?["api_key_set"],
+        true
+    );
+    let reverted = event(&mut events, "config_changed").await?;
+    assert_eq!(reverted["api_key_set"], false);
+    assert_eq!(reverted["config"]["api_key"], "");
+    let error = app.close().await.unwrap_err();
+    assert!(error.to_string().contains("cannot save configuration"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_config_write_rolls_back_while_a_newer_revision_is_pending() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("config.yaml");
+    let mut options = Options::new(temp.path().into());
+    options.allow_test_sources = true;
+    let entered = Arc::new(Notify::new());
+    let started = entered.clone();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let blocked = Mutex::new(blocked);
+    options.set_config_write_hook_for_test(move |_| {
+        started.notify_one();
+        blocked
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+    });
+    let app = Application::open(options).await?;
+    let first = app
+        .submit(
+            "set_config",
+            json!({"key":"api_key","value":"synthetic-key"}),
+        )
+        .await?;
+    timeout(Duration::from_secs(3), entered.notified()).await?;
+    let later = app
+        .submit("set_config", json!({"key":"ui.language","value":"zh"}))
+        .await?;
     assert_eq!(
         app.call("get_config", json!({})).await?["ui"]["language"],
         "zh"
     );
-    let error = app.close().await.unwrap_err();
-    assert!(error.to_string().contains("cannot save configuration"));
-    Ok(())
+
+    std::fs::remove_file(&path)?;
+    std::fs::create_dir(&path)?;
+    release.send(())?;
+    timeout(Duration::from_secs(3), entered.notified()).await?;
+    let failure = timeout(Duration::from_secs(3), first).await??.unwrap_err();
+    assert!(failure.to_string().contains("cannot save configuration"));
+    let rolled_back = timeout(Duration::from_secs(3), app.call("snapshot", json!({}))).await??;
+    assert_eq!(rolled_back["api_key_set"], false);
+
+    std::fs::remove_dir(&path)?;
+    release.send(())?;
+    timeout(Duration::from_secs(3), later).await???;
+    let saved = app.call("snapshot", json!({})).await?;
+    // The newer full snapshot includes the edits queued before the failure.
+    assert_eq!(saved["api_key_set"], true);
+    assert_eq!(saved["config"]["api_key"], "");
+    assert_eq!(saved["config"]["ui"]["language"], "zh");
+    app.close().await
 }
 
 async fn prepare_observation(
