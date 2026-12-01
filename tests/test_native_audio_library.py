@@ -136,6 +136,16 @@ def test_native_audio_library_builds_and_uses_accelerate_dsp(tmp_path):
     # Must be smoothly compressed and strictly below full-scale hard clipping.
     assert 12000 < loud_pcm[-1] < 31200
 
+    # Near-unity software gain still runs the limiter on a separate work buffer.
+    hot_source = (ctypes.c_float * 2)(1.2, -1.2)
+    hot_pcm = (ctypes.c_int16 * 2)()
+    for gain in (1.0, 1.0000005):
+        assert library.vm_audio_test_process(hot_source, 2, gain, True, hot_pcm, ctypes.byref(rms)) == 0
+        assert 30000 < hot_pcm[0] < 32767
+        assert -32767 < hot_pcm[1] < -30000
+        assert library.vm_audio_test_process(hot_source, 2, gain, False, hot_pcm, ctypes.byref(rms)) == 0
+        assert list(hot_pcm) == [32767, -32767]
+
     # 4th-order Butterworth high-pass filter (-24 dB/oct): strongly attenuates
     # 60 Hz HVAC hum while preserving 800 Hz speech energy.
     library.vm_audio_test_highpass.argtypes = [

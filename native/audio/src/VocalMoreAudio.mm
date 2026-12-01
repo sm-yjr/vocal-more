@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -969,22 +970,64 @@ struct LowVoiceDynamics {
     }
 };
 
+struct DspSnapshot {
+    float gain;
+    bool highpass_enabled;
+    float highpass_frequency;
+    bool soft_limiter;
+
+    uint64_t pack() const noexcept {
+        // Float32 bit patterns in this range fit in 30 bits after subtracting
+        // the base. The range includes every effective cutoff of the filter,
+        // and zero is reserved for an inactive cutoff.
+        uint32_t cutoff = 0;
+        if (highpass_frequency > 0.0F) {
+            cutoff = std::bit_cast<uint32_t>(std::clamp(highpass_frequency, kMinCutoff, kMaxCutoff))
+                - kCutoffBase;
+        }
+        return std::bit_cast<uint32_t>(gain) | (static_cast<uint64_t>(cutoff) << 32)
+            | (highpass_enabled ? kHighpassFlag : 0) | (soft_limiter ? kLimiterFlag : 0);
+    }
+
+    static DspSnapshot unpack(uint64_t packed) noexcept {
+        const auto cutoff = static_cast<uint32_t>((packed >> 32) & kCutoffMask);
+        return {
+            std::bit_cast<float>(static_cast<uint32_t>(packed)),
+            (packed & kHighpassFlag) != 0,
+            cutoff == 0 ? 0.0F : std::bit_cast<float>(cutoff + kCutoffBase),
+            (packed & kLimiterFlag) != 0,
+        };
+    }
+
+private:
+    static constexpr float kMinCutoff = 0x1p-32F;
+    static constexpr float kMaxCutoff = 0x1p32F;
+    static constexpr uint32_t kCutoffBase = std::bit_cast<uint32_t>(kMinCutoff) - 1;
+    static constexpr uint64_t kCutoffMask = (uint64_t{1} << 30) - 1;
+    static constexpr uint64_t kHighpassFlag = uint64_t{1} << 62;
+    static constexpr uint64_t kLimiterFlag = uint64_t{1} << 63;
+    static_assert(std::bit_cast<uint32_t>(kMaxCutoff) - kCutoffBase <= kCutoffMask);
+};
+
 void convert_float_to_pcm(
     const float *source,
     float *work,
     int16_t *destination,
     uint32_t frames,
-    float gain,
-    bool soft_limiter,
+    const DspSnapshot &dsp,
     float sample_rate,
     LowVoiceDynamics *dynamics,
     float &rms,
     bool pcm_rms = false
 ) noexcept {
-    const bool apply_gain = std::abs(gain - 1.0F) > 1.0e-6F;
+    const bool apply_gain = std::abs(dsp.gain - 1.0F) > 1.0e-6F;
     if (!pcm_rms) vDSP_rmsqv(source, 1, &rms, frames);
-    if (apply_gain) vDSP_vsmul(source, 1, &gain, work, 1, frames);
-    if (soft_limiter && apply_gain) {
+    if (apply_gain) {
+        vDSP_vsmul(source, 1, &dsp.gain, work, 1, frames);
+    } else if (dsp.soft_limiter && source != work) {
+        std::memcpy(work, source, frames * sizeof(float));
+    }
+    if (dsp.soft_limiter) {
         if (dynamics != nullptr) {
             dynamics->process_in_place(work, frames, sample_rate);
         } else {
@@ -994,7 +1037,7 @@ void convert_float_to_pcm(
     }
     const float lower = -1.0F;
     const float upper = 1.0F;
-    vDSP_vclip(apply_gain ? work : source, 1, &lower, &upper, work, 1, frames);
+    vDSP_vclip(apply_gain || dsp.soft_limiter ? work : source, 1, &lower, &upper, work, 1, frames);
     const float scale = 32767.0F;
     vDSP_vsmul(work, 1, &scale, work, 1, frames);
     vDSP_vfix16(work, 1, destination, 1, frames);
@@ -1003,7 +1046,7 @@ void convert_float_to_pcm(
         vDSP_rmsqv(work, 1, &rms, frames);
         rms *= 1.0F / 32768.0F;
     } else if (apply_gain) {
-        rms = std::min(1.0F, rms * gain);
+        rms = std::min(1.0F, rms * dsp.gain);
     }
 }
 
@@ -1027,10 +1070,9 @@ struct vm_audio_stream {
         : target_sample_rate(requested_sample_rate),
           block_frames(requested_block_frames),
           automatic_gain(requested_automatic_gain),
-          gain(requested_gain),
-          highpass_enabled(requested_highpass),
-          highpass_frequency(requested_highpass_frequency),
-          soft_limiter(requested_limiter),
+          dsp(DspSnapshot{
+              requested_gain, requested_highpass, requested_highpass_frequency, requested_limiter
+          }.pack()),
           pcm_queue(std::make_unique<PCMQueue>(requested_queue_blocks, requested_block_frames)),
           pending(requested_block_frames, 0.0F),
           pcm_work(requested_block_frames, 0),
@@ -1045,10 +1087,10 @@ struct vm_audio_stream {
     AudioDeviceID selected_device = kAudioObjectUnknown;
     NSString *__strong route_uid = nil;
     UInt32 route_channels = 0;
-    std::atomic<float> gain;
-    std::atomic<bool> highpass_enabled;
-    std::atomic<float> highpass_frequency;
-    std::atomic<bool> soft_limiter;
+    std::atomic<uint64_t> dsp;
+#ifdef VM_AUDIO_PIPELINE_PROBE
+    std::function<void(const DspSnapshot &)> observe_dsp_for_test;
+#endif
 
     AVAudioEngine *__strong engine = nil;
     AVAudioInputNode *__strong input_node = nil;
@@ -1096,16 +1138,14 @@ void record_runtime_fault(vm_audio_stream *stream, int32_t code) noexcept {
     stream->runtime_fault_count.fetch_add(1, std::memory_order_relaxed);
 }
 
-void highpass_in_place(vm_audio_stream *stream, float *samples, uint32_t frames) noexcept {
-    if (!stream->highpass_enabled.load(std::memory_order_relaxed)) {
-        return;
-    }
-    const float frequency = stream->highpass_frequency.load(std::memory_order_relaxed);
-    if (frequency <= 0.0F) {
+void highpass_in_place(
+    vm_audio_stream *stream, float *samples, uint32_t frames, const DspSnapshot &dsp
+) noexcept {
+    if (!dsp.highpass_enabled || dsp.highpass_frequency <= 0.0F) {
         return;
     }
     const double rate = static_cast<double>(stream->target_sample_rate);
-    stream->highpass_filter.ensure_configured(rate, static_cast<double>(frequency));
+    stream->highpass_filter.ensure_configured(rate, static_cast<double>(dsp.highpass_frequency));
     stream->highpass_filter.process_in_place(samples, frames);
 }
 
@@ -1113,20 +1153,23 @@ void publish_pending(vm_audio_stream *stream, uint32_t frames) noexcept {
     if (frames == 0) {
         return;
     }
-    highpass_in_place(stream, stream->pending.data(), frames);
-    const float gain = stream->automatic_gain
-        ? 1.0F
-        : stream->gain.load(std::memory_order_relaxed);
-    const bool limiter = !stream->automatic_gain
-        && stream->soft_limiter.load(std::memory_order_relaxed);
+    // Take one snapshot for the whole PCM block, including the final partial block.
+    auto dsp = DspSnapshot::unpack(stream->dsp.load(std::memory_order_acquire));
+    if (stream->automatic_gain) {
+        dsp.gain = 1.0F;
+        dsp.soft_limiter = false;
+    }
+#ifdef VM_AUDIO_PIPELINE_PROBE
+    if (stream->observe_dsp_for_test) stream->observe_dsp_for_test(dsp);
+#endif
+    highpass_in_place(stream, stream->pending.data(), frames, dsp);
     float rms = 0.0F;
     convert_float_to_pcm(
         stream->pending.data(),
         stream->pending.data(),
         stream->pcm_work.data(),
         frames,
-        gain,
-        limiter,
+        dsp,
         static_cast<float>(stream->target_sample_rate),
         &stream->dynamics,
         rms,
@@ -2229,10 +2272,10 @@ void vm_audio_set_dsp(
     if (stream == nullptr) {
         return;
     }
-    stream->gain.store(software_gain, std::memory_order_relaxed);
-    stream->highpass_enabled.store(highpass_enabled, std::memory_order_relaxed);
-    stream->highpass_frequency.store(highpass_frequency, std::memory_order_relaxed);
-    stream->soft_limiter.store(soft_limiter, std::memory_order_relaxed);
+    stream->dsp.store(
+        DspSnapshot{software_gain, highpass_enabled, highpass_frequency, soft_limiter}.pack(),
+        std::memory_order_release
+    );
 }
 
 double vm_audio_source_sample_rate(vm_audio_stream *stream) {
@@ -2305,8 +2348,7 @@ int32_t vm_audio_test_process(
             work.data(),
             destination,
             frames,
-            software_gain,
-            soft_limiter,
+            DspSnapshot{software_gain, false, 0.0F, soft_limiter},
             16000.0F,
             nullptr,
             *out_rms

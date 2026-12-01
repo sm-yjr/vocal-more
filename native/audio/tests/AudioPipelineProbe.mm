@@ -131,6 +131,212 @@ void verify_dsp() {
     }
 }
 
+void verify_dsp_snapshot_under_concurrent_updates() {
+    constexpr uint32_t blocks = 64000;
+    constexpr uint32_t block_frames = 8;
+    vm_audio_stream stream(16000, block_frames, 4, false, 1.0F, false, 80.0F, false);
+    uint32_t observed = 0;
+    bool profile_b = false;
+    auto first_block_loaded = dispatch_semaphore_create(0);
+    auto writer_ready = dispatch_semaphore_create(0);
+    auto start_updates = dispatch_semaphore_create(0);
+    stream.observe_dsp_for_test = [&](const DspSnapshot &dsp) {
+        const bool profile_a = dsp.gain == 1.0F && !dsp.highpass_enabled &&
+            dsp.highpass_frequency == 80.0F && !dsp.soft_limiter;
+        profile_b = dsp.gain == 8.0F && dsp.highpass_enabled &&
+            dsp.highpass_frequency == 320.0F && dsp.soft_limiter;
+        assert(profile_a || profile_b);
+        if (++observed == 1) {
+            assert(profile_a);
+            // Publish B after the first block loads A, before either DSP stage.
+            dispatch_semaphore_signal(first_block_loaded);
+            dispatch_semaphore_wait(writer_ready, DISPATCH_TIME_FOREVER);
+        }
+    };
+    BiquadSection first, second;
+    first.configure_highpass(16000, 320, ButterworthHighpass4::kQ1);
+    second.configure_highpass(16000, 320, ButterworthHighpass4::kQ2);
+    float envelope = 0.0F;
+    const auto process_block = [&] {
+        const float signal[block_frames] = {0.25F};
+        consume_converted(&stream, signal, block_frames);
+        int16_t pcm[block_frames];
+        uint32_t frames = 0;
+        float rms = 0.0F;
+        assert(stream.pcm_queue->pop(pcm, block_frames, frames, rms, 0) == PCMQueue::ReadState::Data);
+        assert(frames == block_frames);
+        for (uint32_t i = 0; i < block_frames; ++i) {
+            float sample = signal[i];
+            if (profile_b) {
+                sample = static_cast<float>(second.process(first.process(sample)));
+                sample = reference_dynamics(sample * 8.0F, envelope, 16000.0F);
+            }
+            const auto expected = static_cast<int16_t>(sample * 32767.0F);
+            assert(std::abs(pcm[i] - expected) <= 1);
+        }
+    };
+    std::atomic<bool> reader_done{false};
+    std::thread writer([&] {
+        dispatch_semaphore_wait(first_block_loaded, DISPATCH_TIME_FOREVER);
+        vm_audio_set_dsp(&stream, 8.0F, true, 320.0F, true);
+        dispatch_semaphore_signal(writer_ready);
+        dispatch_semaphore_wait(start_updates, DISPATCH_TIME_FOREVER);
+        uint32_t updates = 0;
+        do {
+            vm_audio_set_dsp(&stream, 1.0F, false, 80.0F, false);
+            vm_audio_set_dsp(&stream, 8.0F, true, 320.0F, true);
+            updates += 2;
+        } while (updates < blocks || !reader_done.load(std::memory_order_acquire));
+    });
+    process_block();
+    assert(observed == 1 && !profile_b);
+    process_block();
+    assert(observed == 2 && profile_b);
+    dispatch_semaphore_signal(start_updates);
+    for (uint32_t i = 0; i < blocks; ++i) process_block();
+    reader_done.store(true, std::memory_order_release);
+    writer.join();
+    assert(observed == blocks + 2 && stream.pcm_queue->dropped() == 0);
+}
+
+void verify_unity_gain_limiter() {
+    constexpr float input[] = {0.05F, 0.95F, 1.2F, -1.2F, -0.95F, -0.05F};
+    int16_t limited[std::size(input)];
+    int16_t linear[std::size(input)];
+    float limited_rms = 0.0F;
+    float linear_rms = 0.0F;
+    assert(vm_audio_test_process(input, std::size(input), 1.0F, true, limited, &limited_rms) == 0);
+    assert(vm_audio_test_process(input, std::size(input), 1.0F, false, linear, &linear_rms) == 0);
+    assert(linear[2] == 32767 && linear[3] == -32767);
+    assert(limited[0] == linear[0] && limited[5] == linear[5]);
+    assert(limited[1] < limited[2] && limited[1] < linear[1]);
+    assert(limited[3] < limited[4] && limited[4] > linear[4]);
+    assert(limited_rms == linear_rms);
+    float envelope = 0.0F;
+    for (size_t i = 0; i < std::size(input); ++i) {
+        const auto expected = static_cast<int16_t>(32767.0F * reference_dynamics(input[i], envelope, 16000.0F));
+        assert(std::abs(limited[i] - expected) <= 1);
+        assert(std::abs(limited[i]) < 32767);
+    }
+}
+
+void verify_resampled_whisper_drain() {
+    constexpr uint32_t source_frames = 4809;
+    constexpr uint32_t raw_capacity = 512;
+    constexpr uint32_t block_frames = 127;
+    constexpr float rate = 16000.0F;
+    constexpr float gain = 31.6227766F;
+    const float cutoff = std::nextafter(173.0F, 174.0F);
+    AVAudioFormat *source_format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:48000 channels:1];
+    AVAudioFormat *target_format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:rate channels:1];
+    assert(source_format && target_format);
+
+    AVAudioPCMBuffer *input = [[AVAudioPCMBuffer alloc] initWithPCMFormat:source_format frameCapacity:source_frames];
+    assert(input);
+    input.frameLength = source_frames;
+    float *samples = input.floatChannelData[0];
+    for (uint32_t i = 0; i < source_frames; ++i) {
+        const float amplitude = i < 600 ? 0.0316227766F : (i < 3300 ? 0.055F : 0.0018F);
+        samples[i] = amplitude * std::sin(2.0 * M_PI * 800.0 * i / 48000.0);
+    }
+    samples[0] = 0.0316227766F; // -30 dBFS onset impulse.
+    samples[1200] = 0.24F;      // Plosive during the voiced region.
+    samples[source_frames - 7] = -0.006F; // Quiet impulse inside the converter's tail.
+
+    // Convert the full input in one shot with EOS as the reference for the
+    // worker's fragmented input and separate drain.
+    AVAudioConverter *reference = [[AVAudioConverter alloc] initFromFormat:source_format toFormat:target_format];
+    AVAudioPCMBuffer *resampled = [[AVAudioPCMBuffer alloc]
+        initWithPCMFormat:target_format frameCapacity:4096];
+    assert(reference && resampled);
+    reference.sampleRateConverterQuality = AVAudioQualityHigh;
+    __block bool supplied = false;
+    AVAudioConverterInputBlock provider = ^AVAudioBuffer *(
+        AVAudioPacketCount, AVAudioConverterInputStatus *state
+    ) {
+        if (!supplied) {
+            supplied = true;
+            *state = AVAudioConverterInputStatus_HaveData;
+            return input;
+        }
+        *state = AVAudioConverterInputStatus_EndOfStream;
+        return nil;
+    };
+    std::vector<float> converted;
+    for (;;) {
+        resampled.frameLength = 0;
+        NSError *error = nil;
+        const auto status = [reference convertToBuffer:resampled error:&error withInputFromBlock:provider];
+        assert(error == nil && converted.size() + resampled.frameLength <= source_frames / 3);
+        const float *output = resampled.floatChannelData[0];
+        converted.insert(converted.end(), output, output + resampled.frameLength);
+        if (status == AVAudioConverterOutputStatus_EndOfStream) break;
+        assert(status == AVAudioConverterOutputStatus_HaveData && resampled.frameLength > 0);
+    }
+    assert(converted.size() == source_frames / 3);
+
+    vm_audio_stream stream(rate, block_frames, 4, false, gain, true, cutoff, true);
+    stream.raw_queue = std::make_unique<RawQueue>(32, raw_capacity);
+    stream.converter_input = [[AVAudioPCMBuffer alloc] initWithPCMFormat:source_format frameCapacity:raw_capacity];
+    stream.converter_output = [[AVAudioPCMBuffer alloc] initWithPCMFormat:target_format frameCapacity:4096];
+    stream.converter = [[AVAudioConverter alloc] initFromFormat:source_format toFormat:target_format];
+    assert(stream.converter && stream.converter_input && stream.converter_output);
+    stream.converter.sampleRateConverterQuality = AVAudioQualityHigh;
+    stream.source_sample_rate.store(48000);
+    stream.observe_dsp_for_test = [&](const DspSnapshot &dsp) {
+        assert(dsp.gain == gain && dsp.highpass_enabled && dsp.highpass_frequency == cutoff && dsp.soft_limiter);
+    };
+    for (uint32_t offset = 0; offset < source_frames;) {
+        const uint32_t frames = std::min(401U, source_frames - offset);
+        assert(stream.raw_queue->push(samples + offset, frames));
+        offset += frames;
+    }
+
+    stream.started.store(true);
+    assert(vm_audio_begin_drain(&stream, 1) == 0);
+    stream.worker = std::thread(worker_main, &stream, raw_capacity);
+    std::vector<int16_t> pcm;
+    uint32_t last_frames = 0;
+    bool control_wake_seen = false;
+    for (;;) {
+        int16_t block[block_frames];
+        uint32_t frames = 0;
+        float rms = 0.0F;
+        const auto state = vm_audio_read(&stream, block, block_frames, &frames, &rms, 500, nullptr, 0);
+        if (state == VM_AUDIO_READ_END) break;
+        if (state == VM_AUDIO_READ_TIMEOUT) {
+            // Begin-drain supplies one control wake before PCM.
+            assert(!control_wake_seen && pcm.empty());
+            control_wake_seen = true;
+            continue;
+        }
+        assert(state == VM_AUDIO_READ_DATA && frames > 0);
+        assert(last_frames == 0 || last_frames == block_frames);
+        last_frames = frames;
+        pcm.insert(pcm.end(), block, block + frames);
+    }
+    uint32_t flags = 0;
+    assert(vm_audio_finish_drain(&stream, 1, &flags) == 0 && flags == VM_AUDIO_CLEANUP_ALL);
+    assert(vm_audio_runtime_fault_count(&stream) == 0 && vm_audio_dropped_blocks(&stream) == 0);
+    vm_audio_frame_stats_t stats{};
+    assert(vm_audio_frame_stats(&stream, &stats) == 0);
+    assert(stats.accepted_frames == source_frames && stats.drained_frames == pcm.size());
+    assert(stats.discarded_frames == 0 && stats.rejected_tap_frames == 0);
+    assert(pcm.size() == converted.size() && last_frames == pcm.size() % block_frames);
+
+    BiquadSection first, second;
+    first.configure_highpass(rate, cutoff, ButterworthHighpass4::kQ1);
+    second.configure_highpass(rate, cutoff, ButterworthHighpass4::kQ2);
+    float envelope = 0.0F;
+    for (size_t i = 0; i < pcm.size(); ++i) {
+        const float filtered = static_cast<float>(second.process(first.process(converted[i])));
+        const float limited = reference_dynamics(filtered * gain, envelope, rate);
+        const auto expected = static_cast<int16_t>(32767.0F * limited);
+        assert(std::abs(pcm[i] - expected) <= 1 && std::abs(pcm[i]) < 32767);
+    }
+    assert(std::abs(pcm.front()) > 1000 && std::abs(pcm.back()) > 100);
+}
+
 void verify_tap_validation() {
     constexpr uint32_t frames = 8;
     vm_audio_stream stream(16000, frames, 4, false, 1, false, 0, false);
@@ -556,6 +762,9 @@ void verify_destroy_during_full_drain() {
 int main() {
     @autoreleasepool {
         verify_dsp();
+        verify_dsp_snapshot_under_concurrent_updates();
+        verify_unity_gain_limiter();
+        verify_resampled_whisper_drain();
         verify_tap_validation();
         verify_tap_subclass_dispatch();
         verify_raw_ring_budget();
