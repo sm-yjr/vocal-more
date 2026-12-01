@@ -240,14 +240,16 @@ fn run(
                         Some(warm) => warm.handle,
                         None => create_handle(symbols, &request.dsp, request.device.as_ref())?,
                     };
-                    handle.track_session = true;
+                    handle.session_success = Some(true);
                     if request.cancel.is_cancelled()
                         || request.stop.is_cancelled()
                         || closed.is_cancelled()
                     {
                         return Ok(());
                     }
-                    let reusable = capture(&handle, &request, reused)?;
+                    let captured = capture(&handle, &request, reused);
+                    handle.session_success = Some(captured.is_ok());
+                    let reusable = captured?;
                     if reusable
                         && symbols.supports_reuse()
                         && request.stop.is_cancelled()
@@ -255,10 +257,10 @@ fn run(
                         && !closed.is_cancelled()
                         && symbols.controls.lock().unwrap().dsp.is_none()
                     {
-                        // pause drained EOS and removed tap/consumer. A resumed
+                        // Drain reached EOS and removed the tap. A resumed
                         // session resets queues, converter and stateful DSP.
                         symbols.finish_session(true, Some(symbols.snapshot(handle.raw)));
-                        handle.track_session = false;
+                        handle.session_success = None;
                         warm = Some(Warm {
                             handle,
                             dsp: request.dsp.clone(),
@@ -271,6 +273,7 @@ fn run(
                 })();
                 symbols.finish_session(result.is_ok(), None);
                 symbols.set_warm(warm.is_some());
+                drop(request.lease);
                 match result {
                     Ok(()) => {
                         let _ = request.tx.blocking_send(Input::Finish);
@@ -279,7 +282,6 @@ fn run(
                         let _ = request.tx.blocking_send(Input::Fault(error.to_string()));
                     }
                 }
-                drop(request.lease);
             }
         }
     }

@@ -172,6 +172,19 @@ type Read = unsafe extern "C" fn(
 ) -> i32;
 type Destroy = unsafe extern "C" fn(*mut c_void);
 type Counter = unsafe extern "C" fn(*mut c_void) -> u64;
+type BeginDrain = unsafe extern "C" fn(*mut c_void, i32) -> i32;
+type FinishDrain = unsafe extern "C" fn(*mut c_void, i32, *mut u32) -> i32;
+type FrameStats = unsafe extern "C" fn(*const c_void, *mut NativeFrameStats) -> i32;
+const VM_AUDIO_CLEANUP_ALL: u32 = 0x0f;
+
+#[derive(Clone, Copy, Default, Serialize)]
+#[repr(C)]
+struct NativeFrameStats {
+    accepted_frames: u64,
+    drained_frames: u64,
+    discarded_frames: u64,
+    rejected_tap_frames: u64,
+}
 
 #[derive(Clone, Copy)]
 struct WakeApi {
@@ -228,6 +241,7 @@ struct NativeObservation {
     agc: Option<bool>,
     first_tap: Option<u64>,
     first_pcm: Option<u64>,
+    frame_stats: Option<NativeFrameStats>,
 }
 
 #[derive(Clone, Copy)]
@@ -265,6 +279,9 @@ impl SessionDiagnostics {
         if let Some(observation) = self.observation {
             value["queue_dropped_blocks"] = json!(observation.dropped);
             value["runtime_fault_count"] = json!(observation.faults);
+            if let Some(frame_stats) = observation.frame_stats {
+                value["frame_stats"] = json!(frame_stats);
+            }
             if let Some(rate) = observation.source_rate {
                 value["source_sample_rate_hz"] = json!(rate);
             }
@@ -328,6 +345,9 @@ struct NativeSymbols {
     prepare: Option<Lifecycle>,
     pause: Option<Lifecycle>,
     resume: Option<Lifecycle>,
+    begin_drain: Option<BeginDrain>,
+    finish_drain: Option<FinishDrain>,
+    frame_stats: Option<FrameStats>,
     start: Lifecycle,
     stop: Lifecycle,
     read: Read,
@@ -420,6 +440,9 @@ impl NativeAudio {
                     .get::<Lifecycle>(b"vm_audio_resume\0")
                     .ok()
                     .map(|v| *v),
+                begin_drain: library.get(b"vm_audio_begin_drain\0").ok().map(|v| *v),
+                finish_drain: library.get(b"vm_audio_finish_drain\0").ok().map(|v| *v),
+                frame_stats: library.get(b"vm_audio_frame_stats\0").ok().map(|v| *v),
                 start: *library.get(b"vm_audio_start\0")?,
                 stop: *library.get(b"vm_audio_stop\0")?,
                 read: *library.get(b"vm_audio_read\0")?,
@@ -542,7 +565,9 @@ impl NativeAudio {
 }
 impl NativeSymbols {
     fn supports_reuse(&self) -> bool {
-        self.prepare.is_some() && self.pause.is_some() && self.resume.is_some()
+        self.prepare.is_some()
+            && self.resume.is_some()
+            && (self.pause.is_some() || self.begin_drain.zip(self.finish_drain).is_some())
     }
     fn devices(&self) -> Result<Value> {
         let call = self
@@ -584,6 +609,10 @@ impl NativeSymbols {
                 agc: self.agc.map(|read| read(raw)),
                 first_tap: self.first_tap.map(|read| read(raw)),
                 first_pcm: self.first_pcm.map(|read| read(raw)),
+                frame_stats: self.frame_stats.and_then(|read| {
+                    let mut stats = NativeFrameStats::default();
+                    (read(raw, &mut stats) == 0).then_some(stats)
+                }),
             }
         }
     }
@@ -594,8 +623,13 @@ impl NativeSymbols {
             && matches!(current.phase, "active" | "starting")
         {
             current.observation = observation;
+            if !success {
+                current.phase = "failed";
+            }
             state.last = Some(current);
-            current.phase = if success { "inactive" } else { "failed" };
+            if success {
+                current.phase = "inactive";
+            }
             state.current = Some(current);
         }
     }
@@ -615,7 +649,7 @@ impl Drop for NativeLease {
 struct Handle<'a> {
     raw: *mut c_void,
     symbols: &'a NativeSymbols,
-    track_session: bool,
+    session_success: Option<bool>,
 }
 impl Drop for Handle<'_> {
     fn drop(&mut self) {
@@ -624,9 +658,11 @@ impl Drop for Handle<'_> {
         // and its code pinned until process exit, avoiding another active graph.
         let mut error = [0 as c_char; 512];
         let stopped = unsafe { (self.symbols.stop)(self.raw, error.as_mut_ptr(), error.len()) };
-        if self.track_session {
-            self.symbols
-                .finish_session(stopped == 0, Some(self.symbols.snapshot(self.raw)));
+        if let Some(success) = self.session_success {
+            self.symbols.finish_session(
+                success && stopped == 0,
+                Some(self.symbols.snapshot(self.raw)),
+            );
         }
         if stopped == 0 {
             unsafe { (self.symbols.destroy)(self.raw) }
@@ -794,7 +830,7 @@ fn create_handle<'a>(
     Ok(Handle {
         raw,
         symbols,
-        track_session: false,
+        session_success: None,
     })
 }
 
@@ -855,6 +891,8 @@ fn capture(handle: &Handle<'_>, request: &worker::Capture, resume: bool) -> Resu
     });
     tx.blocking_send(Input::Ready).context("session closed")?;
     let mut stopping = false;
+    let two_phase = symbols.begin_drain.zip(symbols.finish_drain);
+    let mut drain = None;
     let mut dsp_changed = false;
     let mut first_pcm = true;
     let capacity = device.map_or(crate::BLOCK_FRAMES, |d| d.block_frames as usize);
@@ -879,13 +917,22 @@ fn capture(handle: &Handle<'_>, request: &worker::Capture, resume: bool) -> Resu
             };
         }
         if stop.is_cancelled() && !stopping {
-            let stop = if symbols.supports_reuse() {
-                symbols.pause.unwrap()
+            if let Some((begin, finish)) = two_phase {
+                let keep_warm = i32::from(symbols.supports_reuse() && !dsp_changed);
+                ensure!(
+                    unsafe { begin(handle.raw, keep_warm) } == 0,
+                    "native audio begin drain failed"
+                );
+                drain = Some((finish, keep_warm));
             } else {
-                symbols.stop
-            };
-            let code = unsafe { stop(handle.raw, error.as_mut_ptr(), error.len()) };
-            ensure!(code == 0, "native audio stop/pause failed");
+                let stop = if symbols.supports_reuse() {
+                    symbols.pause.unwrap()
+                } else {
+                    symbols.stop
+                };
+                let code = unsafe { stop(handle.raw, error.as_mut_ptr(), error.len()) };
+                ensure!(code == 0, "native audio stop/pause failed");
+            }
             stopping = true;
         }
         let mut frames = 0u32;
@@ -951,11 +998,19 @@ fn capture(handle: &Handle<'_>, request: &worker::Capture, resume: bool) -> Resu
             _ => bail!("native audio read failed"),
         }
     }
+    if let Some((finish, keep_warm)) = drain {
+        let mut flags = 0;
+        let code = unsafe { finish(handle.raw, keep_warm, &mut flags) };
+        ensure!(
+            code == 0 && flags == VM_AUDIO_CLEANUP_ALL,
+            "native audio finish drain failed (status {code}, cleanup flags {flags:#04x})"
+        );
+    }
     let drops = unsafe { (symbols.dropped)(handle.raw) };
     let faults = unsafe { (symbols.faults)(handle.raw) };
     ensure!(
         drops == 0 && faults == 0,
         "native audio reported {drops} dropped blocks and {faults} runtime faults"
     );
-    Ok(!dsp_changed)
+    Ok(stopping && !dsp_changed)
 }

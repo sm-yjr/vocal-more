@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstddef>
 #include <cstdio>
@@ -313,7 +314,6 @@ protected:
         write_position = write_.load(std::memory_order_relaxed);
         const uint64_t read_position = read_.load(std::memory_order_acquire);
         if (write_position - read_position >= capacity_) {
-            dropped_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
         slot = &slots_[write_position % capacity_];
@@ -363,17 +363,31 @@ public:
         : SPSCQueueBase(blocks, frames_per_slot),
           downmix_scratch_(channels > 1 ? 3 * static_cast<size_t>(frames_per_slot) : 0) {}
 
+    void reset() noexcept {
+        SPSCQueueBase::reset();
+        accepted.store(0, std::memory_order_relaxed);
+        rejected.store(0, std::memory_order_relaxed);
+    }
+
+    void reject(uint32_t frames) noexcept {
+        rejected.fetch_add(frames, std::memory_order_relaxed);
+    }
+
     bool push(const float *source, uint32_t frames) noexcept {
         if (source == nullptr || frames == 0) {
+            reject(frames);
             return false;
         }
         if (frames > frames_per_slot_) {
             record_drop();
+            reject(frames);
             return false;
         }
         uint64_t position = 0;
         RawSlot *slot = nullptr;
         if (!reserve_write(position, slot)) {
+            record_drop();
+            reject(frames);
             return false;
         }
         std::memcpy(samples(position), source, frames * sizeof(float));
@@ -381,20 +395,38 @@ public:
         // This method runs on AVAudioEngine's realtime render thread. Atomic
         // publication is sufficient because the worker polls; do not enter
         // libdispatch or perform a potentially locking wakeup here.
+        accepted.fetch_add(frames, std::memory_order_relaxed);
         publish_write(position);
         return true;
     }
 
     bool push_channels(const float *const *source, uint32_t channels, uint32_t frames) noexcept {
-        if (source == nullptr || frames == 0 || channels == 0) return false;
-        if (frames > frames_per_slot_) { record_drop(); return false; }
+        if (source == nullptr || frames == 0 || channels == 0) {
+            reject(frames);
+            return false;
+        }
+        if (frames > frames_per_slot_) {
+            record_drop();
+            reject(frames);
+            return false;
+        }
         channels = std::min(channels, 3U);
-        for (uint32_t c = 0; c < channels; ++c) if (source[c] == nullptr) return false;
+        for (uint32_t c = 0; c < channels; ++c) {
+            if (source[c] == nullptr) {
+                reject(frames);
+                return false;
+            }
+        }
         uint64_t position = 0;
         RawSlot *slot = nullptr;
-        if (!reserve_write(position, slot)) return false;
+        if (!reserve_write(position, slot)) {
+            record_drop();
+            reject(frames);
+            return false;
+        }
         coherent_downmix(source, channels, frames, samples(position), downmix_scratch_.data());
         slot->frames = frames;
+        accepted.fetch_add(frames, std::memory_order_relaxed);
         publish_write(position);
         return true;
     }
@@ -411,6 +443,9 @@ public:
         publish_read(position);
         return ReadState::Data;
     }
+
+    std::atomic<uint64_t> accepted{0};
+    std::atomic<uint64_t> rejected{0};
 
 private:
     std::vector<double> downmix_scratch_;
@@ -461,6 +496,9 @@ public:
         // Existing tokens continue to own the previous session's semaphore.
         wake = std::make_shared<WakeState>();
         SPSCQueueBase::reset();
+        drained.store(0, std::memory_order_relaxed);
+        discarded.store(0, std::memory_order_relaxed);
+        mode_.store(Mode::Legacy, std::memory_order_relaxed);
     }
 
     void end() noexcept {
@@ -469,6 +507,40 @@ public:
     }
 
     std::shared_ptr<WakeState> wake;
+    std::atomic<uint64_t> drained{0};
+    std::atomic<uint64_t> discarded{0};
+
+    void begin_drain() {
+        std::lock_guard lock(space_mutex_);
+        mode_.store(Mode::Draining, std::memory_order_release);
+        wake->signal();
+    }
+
+    void abort_drain() noexcept {
+        {
+            std::lock_guard lock(space_mutex_);
+            mode_.store(Mode::Aborted, std::memory_order_release);
+        }
+        space_available_.notify_one();
+    }
+
+    bool draining() const noexcept {
+        return mode_.load(std::memory_order_acquire) == Mode::Draining;
+    }
+
+    bool aborted() const noexcept {
+        return mode_.load(std::memory_order_acquire) == Mode::Aborted;
+    }
+
+    // Only the owner can abandon unread PCM, after the producer has joined.
+    void discard_unread() noexcept {
+        uint64_t position = 0;
+        PCMSlot *slot = nullptr;
+        while (try_read(position, slot) == ReadState::Data) {
+            discarded.fetch_add(slot->frames, std::memory_order_relaxed);
+            publish_read(position);
+        }
+    }
 
     bool push(
         const int16_t *source,
@@ -480,8 +552,19 @@ public:
         }
         uint64_t position = 0;
         PCMSlot *slot = nullptr;
-        if (!reserve_write(position, slot)) {
-            return false;
+        if (aborted() || !reserve_write(position, slot)) {
+            std::unique_lock lock(space_mutex_);
+            if (draining()) {
+                space_available_.wait(lock, [&] {
+                    return aborted() || reserve_write(position, slot);
+                });
+            } else if (!aborted()) {
+                record_drop();
+            }
+            if (aborted() || slot == nullptr) {
+                discarded.fetch_add(frames, std::memory_order_relaxed);
+                return false;
+            }
         }
         std::memcpy(samples(position), source, frames * sizeof(int16_t));
         slot->frames = frames;
@@ -526,7 +609,14 @@ public:
         frames = slot->frames;
         rms = slot->rms;
         std::memcpy(destination, samples(position), frames * sizeof(int16_t));
-        publish_read(position);
+        {
+            // Pair publication with the converter's wait predicate so a pop
+            // between the full check and sleep cannot lose its space wake.
+            std::lock_guard lock(space_mutex_);
+            publish_read(position);
+        }
+        space_available_.notify_one();
+        drained.fetch_add(frames, std::memory_order_relaxed);
         return ReadState::Data;
     }
 
@@ -534,6 +624,11 @@ public:
         return dispatch_semaphore_wait(wake->semaphore, DISPATCH_TIME_NOW) == 0;
     }
 
+private:
+    enum class Mode { Legacy, Draining, Aborted };
+    std::atomic<Mode> mode_{Mode::Legacy};
+    std::mutex space_mutex_;
+    std::condition_variable space_available_;
 };
 
 struct BiquadSection {
@@ -825,6 +920,10 @@ struct vm_audio_stream {
     bool pcm_rms = false;
     bool paused = false;
     bool stop_completed = false;
+    bool drain_started = false;
+    bool drain_keep_warm = false;
+    bool drain_end_read = false;
+    bool drain_tap_removed = false;
 };
 
 namespace {
@@ -958,6 +1057,15 @@ bool run_converter(
     return false;
 }
 
+bool close_raw_if_quiet(vm_audio_stream *stream) noexcept {
+    const auto &tap = stream->tap_context;
+    if (tap == nullptr || tap->callbacks_in_flight.load(std::memory_order_seq_cst) == 0) {
+        stream->raw_queue->end();
+        return true;
+    }
+    return false;
+}
+
 void worker_main(vm_audio_stream *stream, uint32_t raw_capacity) noexcept {
     @autoreleasepool {
         try {
@@ -972,11 +1080,14 @@ void worker_main(vm_audio_stream *stream, uint32_t raw_capacity) noexcept {
                     conversion_failed = true;
                 }
                 auto backoff = std::chrono::microseconds(1000);
-                while (!conversion_failed) {
+                while (!conversion_failed && !stream->pcm_queue->aborted()) {
                     uint32_t frames = 0;
                     const auto state = stream->raw_queue->pop(input, raw_capacity, frames);
                     if (state == RawQueue::ReadState::End) break;
                     if (state == RawQueue::ReadState::Timeout) {
+                        if (stream->pcm_queue->draining() && close_raw_if_quiet(stream)) {
+                            continue;
+                        }
                         std::this_thread::sleep_for(
                             stream->first_pcm_latency_ns.load(std::memory_order_relaxed) == 0
                                 ? std::chrono::microseconds(1000) : backoff);
@@ -998,7 +1109,8 @@ void worker_main(vm_audio_stream *stream, uint32_t raw_capacity) noexcept {
                         }
                     }
                 }
-                if (!conversion_failed && converting && !run_converter(stream, nil, true)) {
+                if (!conversion_failed && !stream->pcm_queue->aborted() &&
+                    converting && !run_converter(stream, nil, true)) {
                     record_runtime_fault(
                         stream,
                         VM_AUDIO_RUNTIME_FAULT_CONVERTER_FAILED
@@ -1022,20 +1134,27 @@ void worker_main(vm_audio_stream *stream, uint32_t raw_capacity) noexcept {
                 VM_AUDIO_RUNTIME_FAULT_CONVERTER_FAILED
             );
         }
+        stream->pcm_queue->discarded.fetch_add(stream->pending_frames, std::memory_order_relaxed);
+        stream->pending_frames = 0;
         // Always release a blocked Python reader, including exception paths.
         stream->pcm_queue->end();
     }
 }
 
-void stop_accepting_tap_callbacks(
-    const std::shared_ptr<RealtimeTapContext> &tap_context
+bool stop_accepting_tap_callbacks(
+    const std::shared_ptr<RealtimeTapContext> &tap_context,
+    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max()
 ) noexcept {
     if (tap_context == nullptr) {
-        return;
+        return true;
     }
     tap_context->accepting.store(false, std::memory_order_seq_cst);
     unsigned yields = 0;
     while (tap_context->callbacks_in_flight.load(std::memory_order_seq_cst) != 0) {
+        if (deadline != std::chrono::steady_clock::time_point::max() &&
+            std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
         if (yields < 64) {
             ++yields;
             std::this_thread::yield();
@@ -1043,6 +1162,7 @@ void stop_accepting_tap_callbacks(
             std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
     }
+    return true;
 }
 
 bool install_session_locked(
@@ -1067,6 +1187,8 @@ bool install_session_locked(
     [stream->converter reset];
     stream->pcm_queue->reset();
     stream->raw_queue->reset();
+    stream->drain_end_read = false;
+    stream->drain_tap_removed = false;
     AVAudioFormat *tap_format = [input_node outputFormatForBus:0];
     const uint32_t capture_channels = std::min(stream->capture_channels, tap_format.channelCount);
     if (capture_channels != stream->tap_channels ||
@@ -1095,6 +1217,7 @@ bool install_session_locked(
             const AVAudioFrameCount frames = buffer.frameLength;
             float *const *channels = buffer.floatChannelData;
             if (frames == 0 || channels == nullptr || channels[0] == nullptr) {
+                captured_context->queue->reject(frames);
                 return;
             }
             if (captured_context->first_tap_latency_ns.load(std::memory_order_relaxed) == 0) {
@@ -1181,9 +1304,109 @@ bool pause_session_locked(vm_audio_stream *stream) noexcept {
     return true;
 }
 
+bool disable_voice_processing(vm_audio_stream *stream) noexcept {
+    if (stream->input_node != nil && stream->voice_processing) {
+        @try {
+            NSError *disable_error = nil;
+            if ([stream->input_node setVoiceProcessingEnabled:NO error:&disable_error]) {
+                return true;
+            }
+        } @catch (NSException *exception) {
+            (void)exception;
+        }
+        record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_DISABLE_VOICE_PROCESSING_FAILED);
+        return false;
+    }
+    return true;
+}
+
+void release_stopped_graph(vm_audio_stream *stream) noexcept {
+    stream->started.store(false, std::memory_order_release);
+    stream->tap_context.reset();
+    stream->converter_input = nil;
+    stream->converter_output = nil;
+    stream->converter = nil;
+    stream->input_node = nil;
+    stream->engine = nil;
+    stream->paused = false;
+    stream->stop_completed = true;
+}
+
+bool finish_drain_locked(vm_audio_stream *stream, bool keep_warm, uint32_t &flags) noexcept {
+    try {
+        if (stream->worker.joinable()) {
+            stream->worker.join();
+        } else {
+            stream->pcm_queue->end();
+        }
+        flags |= VM_AUDIO_CLEANUP_WORKER_EXITED;
+    } catch (...) {
+        // Keep the graph allocated until teardown can prove the worker exited.
+    }
+    if (!stream->drain_tap_removed) {
+        @try {
+            [stream->input_node removeTapOnBus:0];
+            stream->drain_tap_removed = true;
+        } @catch (NSException *exception) {
+            (void)exception;
+            record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_REMOVE_TAP_FAILED);
+        }
+    }
+    if (stream->drain_tap_removed) {
+        flags |= VM_AUDIO_CLEANUP_TAP_REMOVED;
+    }
+    @try {
+        if (keep_warm) {
+            [stream->engine pause];
+        } else {
+            [stream->engine stop];
+        }
+        if (!stream->engine.isRunning) {
+            flags |= VM_AUDIO_CLEANUP_ENGINE_STOPPED;
+        }
+    } @catch (NSException *exception) {
+        (void)exception;
+    }
+    if ((flags & VM_AUDIO_CLEANUP_ENGINE_STOPPED) == 0) {
+        record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_ENGINE_STOP_FAILED);
+    }
+    const auto &tap = stream->tap_context;
+    const auto callback_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    if (stop_accepting_tap_callbacks(tap, callback_deadline)) {
+        flags |= VM_AUDIO_CLEANUP_CALLBACKS_SILENT;
+        if (tap != nullptr) {
+            stream->first_tap_latency_ns.store(
+                tap->first_tap_latency_ns.load(std::memory_order_acquire), std::memory_order_release);
+        }
+    }
+    if (stream->pcm_queue->aborted() && (flags & VM_AUDIO_CLEANUP_WORKER_EXITED) != 0) {
+        stream->pcm_queue->discard_unread();
+    }
+    if (flags != VM_AUDIO_CLEANUP_ALL) {
+        return false;
+    }
+    if (!keep_warm && !disable_voice_processing(stream)) {
+        return false;
+    }
+    stream->drain_started = false;
+    if (keep_warm) {
+        stream->started.store(false, std::memory_order_release);
+        stream->tap_context.reset();
+        stream->paused = true;
+    } else {
+        release_stopped_graph(stream);
+    }
+    return true;
+}
+
 bool stop_stream_locked(vm_audio_stream *stream) noexcept {
     if (stream->stop_completed) {
         return true;
+    }
+    if (stream->drain_started) {
+        stream->pcm_queue->abort_drain();
+        uint32_t flags = 0;
+        return finish_drain_locked(stream, false, flags);
     }
     const std::shared_ptr<RealtimeTapContext> tap_context = stream->tap_context;
     if (tap_context != nullptr) {
@@ -1229,33 +1452,8 @@ bool stop_stream_locked(vm_audio_stream *stream) noexcept {
         // detaching a worker that still references its state.
         return false;
     }
-    if (input_node != nil && stream->voice_processing) {
-        @try {
-            NSError *disable_error = nil;
-            if (![input_node setVoiceProcessingEnabled:NO error:&disable_error]) {
-                (void)disable_error;
-                record_runtime_fault(
-                    stream,
-                    VM_AUDIO_RUNTIME_FAULT_DISABLE_VOICE_PROCESSING_FAILED
-                );
-            }
-        } @catch (NSException *exception) {
-            (void)exception;
-            record_runtime_fault(
-                stream,
-                VM_AUDIO_RUNTIME_FAULT_DISABLE_VOICE_PROCESSING_FAILED
-            );
-        }
-    }
-    stream->started.store(false, std::memory_order_release);
-    stream->tap_context.reset();
-    stream->converter_input = nil;
-    stream->converter_output = nil;
-    stream->converter = nil;
-    stream->input_node = nil;
-    stream->engine = nil;
-    stream->paused = false;
-    stream->stop_completed = true;
+    disable_voice_processing(stream);
+    release_stopped_graph(stream);
     return true;
 }
 
@@ -1656,6 +1854,9 @@ int32_t vm_audio_read(
         return VM_AUDIO_READ_TIMEOUT;
     }
     if (state == PCMQueue::ReadState::End) {
+        if (stream->pcm_queue->draining()) {
+            stream->drain_end_read = true;
+        }
         return VM_AUDIO_READ_END;
     }
     if (state == PCMQueue::ReadState::DestinationTooSmall) {
@@ -1670,6 +1871,60 @@ int32_t vm_audio_read(
     *out_frames = frames;
     *out_rms = rms;
     return VM_AUDIO_READ_DATA;
+}
+
+int32_t vm_audio_begin_drain(vm_audio_stream_t *stream, int32_t keep_warm) {
+    if (stream == nullptr) return -1;
+    return run_abi_guarded([&]() -> int32_t {
+        std::lock_guard lifecycle_guard(stream->lifecycle_mutex);
+        if (!stream->started.load(std::memory_order_acquire) || stream->drain_started) {
+            return -1;
+        }
+        if (stream->tap_context != nullptr) {
+            stream->tap_context->accepting.store(false, std::memory_order_seq_cst);
+        }
+        stream->pcm_queue->begin_drain();
+        stream->drain_started = true;
+        stream->drain_keep_warm = keep_warm != 0;
+        // An already-admitted tap may still publish. In that case the worker
+        // closes the raw input once the callback leaves, without blocking begin.
+        close_raw_if_quiet(stream);
+        return 0;
+    }, nullptr, 0);
+}
+
+int32_t vm_audio_finish_drain(
+    vm_audio_stream_t *stream, int32_t keep_warm, uint32_t *cleanup_flags_out
+) {
+    uint32_t flags = 0;
+    const int32_t result = run_abi_guarded([&]() -> int32_t {
+        if (stream == nullptr) return -1;
+        std::lock_guard lifecycle_guard(stream->lifecycle_mutex);
+        if (!stream->drain_started || !stream->drain_end_read ||
+            stream->drain_keep_warm != (keep_warm != 0) || stream->pcm_queue->aborted()) {
+            return -1;
+        }
+        if (!finish_drain_locked(stream, keep_warm != 0, flags)) {
+            // A partial cleanup can be retried by stop/destroy, with no reuse.
+            stream->pcm_queue->abort_drain();
+            return -1;
+        }
+        return 0;
+    }, nullptr, 0);
+    if (cleanup_flags_out != nullptr) *cleanup_flags_out = flags;
+    return result;
+}
+
+int32_t vm_audio_frame_stats(const vm_audio_stream_t *stream, vm_audio_frame_stats_t *out) {
+    if (stream == nullptr || out == nullptr) return -1;
+    const auto &raw = stream->raw_queue;
+    *out = {
+        raw == nullptr ? 0 : raw->accepted.load(std::memory_order_relaxed),
+        stream->pcm_queue->drained.load(std::memory_order_relaxed),
+        stream->pcm_queue->discarded.load(std::memory_order_relaxed),
+        raw == nullptr ? 0 : raw->rejected.load(std::memory_order_relaxed),
+    };
+    return 0;
 }
 
 int32_t vm_audio_stop(
@@ -1688,7 +1943,9 @@ int32_t vm_audio_stop(
                 write_error(
                     error_buffer,
                     error_capacity,
-                    "Native audio worker could not be joined"
+                    stream->drain_started
+                        ? "Native audio cleanup could not complete"
+                        : "Native audio worker could not be joined"
                 );
                 return -1;
             }
@@ -1712,7 +1969,7 @@ int32_t vm_audio_pause(
     return run_abi_guarded(
         [&]() -> int32_t {
             std::lock_guard<std::mutex> lifecycle_guard(stream->lifecycle_mutex);
-            if (stream->stop_completed || !pause_session_locked(stream)) {
+            if (stream->stop_completed || stream->drain_started || !pause_session_locked(stream)) {
                 write_error(error_buffer, error_capacity, "Native audio session could not pause");
                 return -1;
             }
@@ -1736,6 +1993,10 @@ int32_t vm_audio_resume(
     return run_abi_guarded(
         [&]() -> int32_t {
             std::lock_guard<std::mutex> lifecycle_guard(stream->lifecycle_mutex);
+            if (stream->drain_started) {
+                write_error(error_buffer, error_capacity, "Native audio drain is unfinished");
+                return -1;
+            }
             if (stream->started.load(std::memory_order_acquire)) {
                 return 0;
             }

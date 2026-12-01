@@ -9,7 +9,16 @@
 #include <unistd.h>
 #include <time.h>
 
-struct vm_audio_stream { pthread_t owner; int mode; int stopped; int prepared; int blocks; uint32_t frames; int saved_route; int saved_channels; vm_audio_wake *wake; };
+struct vm_audio_stream {
+    pthread_t owner;
+    int mode, stopped, prepared, blocks, saved_route, saved_channels;
+    uint32_t frames;
+    vm_audio_wake *wake;
+#ifdef VM_TEST_WARM
+    int draining, keep_warm, tail_read, end_read;
+    uint64_t drained_frames;
+#endif
+};
 static _Atomic int released = 0;
 static _Atomic int entered = 0;
 static _Atomic int creates = 0, destroys = 0, starts = 0, prepares = 0, reads = 0, route = 0;
@@ -148,10 +157,46 @@ int32_t vm_audio_resume(vm_audio_stream *s, char *error, size_t size) {
     vm_audio_wake_destroy(s->wake);
     s->wake = new_wake();
 #endif
-    atomic_fetch_add(&starts, 1); s->stopped = 0; s->blocks = 0; return 0;
+    atomic_fetch_add(&starts, 1);
+    s->stopped = s->blocks = s->draining = s->tail_read = s->end_read = 0;
+    s->drained_frames = 0;
+    return 0;
 }
 int32_t vm_audio_pause(vm_audio_stream *s, char *error, size_t size) {
     return vm_audio_stop(s, error, size);
+}
+
+int32_t vm_audio_begin_drain(vm_audio_stream *s, int32_t keep_warm) {
+    check(s);
+    if (s->draining || s->stopped) abort();
+    s->draining = 1;
+    s->keep_warm = keep_warm;
+    return 0;
+}
+
+int32_t vm_audio_finish_drain(vm_audio_stream *s, int32_t keep_warm, uint32_t *flags) {
+    check(s);
+    if (!s->draining || !s->end_read || s->keep_warm != keep_warm) abort();
+    if (s->mode == 3) block_until_released();
+    bool partial = s->mode == 6 || s->mode == 11 || s->mode == 12;
+    if (flags) {
+        *flags = partial ? VM_AUDIO_CLEANUP_ALL & ~VM_AUDIO_CLEANUP_ENGINE_STOPPED
+                         : VM_AUDIO_CLEANUP_ALL;
+    }
+    if (partial && s->mode != 12) return -1;
+    s->draining = 0;
+    s->stopped = 1;
+    return 0;
+}
+
+int32_t vm_audio_frame_stats(const vm_audio_stream *s, vm_audio_frame_stats_t *out) {
+    if (!pthread_equal(s->owner, pthread_self())) abort();
+    if (!out) return -1;
+    *out = (vm_audio_frame_stats_t){
+        .accepted_frames = s->drained_frames,
+        .drained_frames = s->drained_frames,
+    };
+    return 0;
 }
 #endif
 int32_t vm_audio_stop(vm_audio_stream *s, char *error, size_t size) {
@@ -163,6 +208,21 @@ int32_t vm_audio_read(vm_audio_stream *s, int16_t *dst, uint32_t capacity,
     check(s); if (s->stopped) return 2;
     atomic_fetch_add(&reads, 1);
     if (capacity != s->frames) abort();
+#ifdef VM_TEST_WARM
+    if (s->draining && (s->mode != 1 || s->tail_read)) {
+        s->end_read = 1;
+        return VM_AUDIO_READ_END;
+    }
+    if (s->draining) {
+        s->tail_read = 1;
+        *frames = 321;
+        *rms = 0.01f;
+        for (uint32_t i = 0; i < *frames; ++i) dst[i] = 1000 + i;
+        s->drained_frames += *frames;
+        return VM_AUDIO_READ_DATA;
+    }
+    if (s->mode == 10 && s->blocks > 0) return VM_AUDIO_READ_ERROR;
+#endif
 #ifdef VM_TEST_MILESTONE3
     if (s->mode == 9 && s->blocks > 0) {
         await_wake(s->wake);
@@ -180,6 +240,9 @@ int32_t vm_audio_read(vm_audio_stream *s, int16_t *dst, uint32_t capacity,
     }
 #endif
     s->blocks++;
+#ifdef VM_TEST_WARM
+    s->drained_frames += *frames;
+#endif
     return 1;
 }
 void vm_audio_destroy(vm_audio_stream *s) {

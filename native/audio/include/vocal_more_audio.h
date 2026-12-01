@@ -18,6 +18,7 @@ extern "C" {
 #endif
 
 typedef struct vm_audio_stream vm_audio_stream;
+typedef struct vm_audio_stream vm_audio_stream_t;
 typedef struct vm_audio_wake vm_audio_wake;
 
 enum {
@@ -35,6 +36,21 @@ enum {
     VM_AUDIO_RUNTIME_FAULT_ENGINE_STOP_FAILED = 4,
     VM_AUDIO_RUNTIME_FAULT_DISABLE_VOICE_PROCESSING_FAILED = 5,
 };
+
+enum {
+    VM_AUDIO_CLEANUP_CALLBACKS_SILENT = 1u << 0,
+    VM_AUDIO_CLEANUP_TAP_REMOVED = 1u << 1,
+    VM_AUDIO_CLEANUP_WORKER_EXITED = 1u << 2,
+    VM_AUDIO_CLEANUP_ENGINE_STOPPED = 1u << 3,
+    VM_AUDIO_CLEANUP_ALL = 0x0Fu,
+};
+
+typedef struct vm_audio_frame_stats {
+    uint64_t accepted_frames;     // Source frames admitted to the raw ring.
+    uint64_t drained_frames;      // Output frames returned by vm_audio_read.
+    uint64_t discarded_frames;    // Converted frames dropped or abandoned.
+    uint64_t rejected_tap_frames; // Source frames rejected while admission is open.
+} vm_audio_frame_stats_t;
 
 VM_AUDIO_EXPORT uint32_t vm_audio_abi_version(void);
 
@@ -131,6 +147,29 @@ VM_AUDIO_EXPORT int32_t vm_audio_resume(
     char *error_buffer,
     size_t error_capacity
 );
+
+// Optional two-phase ABI 2 extensions. One owner thread serializes all stream
+// calls and is the sole PCM reader. Other threads may only signal an owned
+// wake token. Legacy pause/stop callers retain their reader overlap contract.
+//
+// Begin closes tap admission immediately. Any callback already admitted can
+// finish its raw write before EOS. Begin never joins the converter. Read
+// until VM_AUDIO_READ_END, including timeout wakes and short blocks, then
+// finish with the same keep_warm value. Stop/destroy can instead abort the
+// drain without requiring any further reads.
+VM_AUDIO_EXPORT int32_t vm_audio_begin_drain(vm_audio_stream_t *stream, int32_t keep_warm);
+
+// Reports independently completed cleanup phases, including on failure.
+// ENGINE_STOPPED includes a successfully paused engine if keep_warm != 0.
+// Resume is available only after successful warm cleanup with all bits set.
+// After a cleanup failure, use stop/destroy to retry terminal cleanup.
+VM_AUDIO_EXPORT int32_t vm_audio_finish_drain(
+    vm_audio_stream_t *stream, int32_t keep_warm, uint32_t *cleanup_flags_out);
+
+// Counters reset on session start/resume. Source and output frames can be
+// measured at different sample rates.
+VM_AUDIO_EXPORT int32_t vm_audio_frame_stats(
+    const vm_audio_stream_t *stream, vm_audio_frame_stats_t *out);
 
 // Consumes one owned handle. Passing nullptr is allowed, but passing the same
 // non-null handle again after a successful destroy is undefined.

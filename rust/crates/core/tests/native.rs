@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #![cfg(unix)]
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{path::Path, process::Command, time::Duration};
 use tokio::time::{sleep, timeout};
 use vocal_more_core::{
@@ -95,7 +95,6 @@ fn fixture_with_flags(dir: &Path, flags: &[&str]) -> Result<(NativeAudio, Gate)>
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-#[ignore = "Wave 2 target"]
 async fn repro_wave2_native_pause_drops_tail_when_pcm_ring_full() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let source = temp.path().join("pause_probe.mm");
@@ -114,6 +113,17 @@ int main() {
     @autoreleasepool {
         constexpr uint32_t slots = 32;
         constexpr uint32_t frames_per_block = 640;
+        constexpr uint32_t tail_frames = 321;
+        constexpr uint32_t expected_frames = slots * frames_per_block + tail_frames;
+        const auto sample_at = [](uint32_t index) {
+            return static_cast<int32_t>(index) - 10400;
+        };
+        const auto source_at = [&](uint32_t index) {
+            // Fractional offset keeps the scaled input clear of integer
+            // boundaries, so quantization reliably truncates to sample_at.
+            const int32_t sample = sample_at(index);
+            return (sample + (sample < 0 ? -0.25F : 0.25F)) / 32767.0F;
+        };
         vm_audio_stream stream(16000, frames_per_block, slots, false, 1, false, 0, false);
         stream.raw_queue = std::make_unique<RawQueue>(slots, frames_per_block);
         AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:16000 channels:1];
@@ -121,37 +131,73 @@ int main() {
         assert(stream.converter_input.floatChannelData != nullptr);
         stream.source_sample_rate.store(16000);
 
-        // Withhold reads until pause returns. Thirty-two whole blocks fill
-        // the PCM ring, and one partial block remains for the worker's flush.
-        const std::vector<float> prefix(frames_per_block, 0.25F);
+        std::vector<float> prefix(frames_per_block);
+        std::vector<float> raw_read(frames_per_block);
         for (uint32_t block = 0; block < slots; ++block) {
-            consume_converted(&stream, prefix.data(), frames_per_block);
+            for (uint32_t i = 0; i < frames_per_block; ++i) {
+                prefix[i] = source_at(block * frames_per_block + i);
+            }
+            assert(stream.raw_queue->push(prefix.data(), frames_per_block));
+            uint32_t frames = 0;
+            assert(stream.raw_queue->pop(raw_read.data(), frames_per_block, frames) ==
+                RawQueue::ReadState::Data);
+            assert(frames == frames_per_block);
+            consume_converted(&stream, raw_read.data(), frames);
         }
         assert(vm_audio_dropped_blocks(&stream) == 0);
-        const std::vector<float> tail(frames_per_block / 2, -0.25F);
-        assert(stream.raw_queue->push(tail.data(), frames_per_block / 2));
+        std::vector<float> tail(tail_frames);
+        for (uint32_t i = 0; i < tail_frames; ++i) {
+            tail[i] = source_at(slots * frames_per_block + i);
+        }
+        assert(stream.raw_queue->push(tail.data(), tail_frames));
         stream.started.store(true);
-        stream.worker = std::thread(worker_main, &stream, frames_per_block);
 
+        auto start_worker = dispatch_semaphore_create(0);
+        stream.worker = std::thread([&] {
+            dispatch_semaphore_wait(start_worker, DISPATCH_TIME_FOREVER);
+            worker_main(&stream, frames_per_block);
+        });
         char error[256] = {};
-        assert(vm_audio_pause(&stream, error, sizeof(error)) == 0);
-        assert(vm_audio_runtime_fault_count(&stream) == 0);
+        assert(vm_audio_begin_drain(&stream, 1) == 0);
+        dispatch_semaphore_signal(start_worker);
+        // Leave the ring full while the converter attempts to publish the tail.
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
         int16_t destination[frames_per_block] = {};
         uint32_t total_frames = 0;
-        for (uint32_t block = 0; block <= slots + 1; ++block) {
+        bool ended = false;
+        while (!ended) {
             uint32_t frames = 0;
             float rms = 0;
             const auto state = vm_audio_read(&stream, destination, frames_per_block,
                 &frames, &rms, 50, error, sizeof(error));
             if (state == VM_AUDIO_READ_END) {
-                std::printf("%u frames, %llu dropped blocks\n", total_frames,
-                    static_cast<unsigned long long>(vm_audio_dropped_blocks(&stream)));
-                return 0;
+                ended = true;
+                continue;
+            }
+            if (state == VM_AUDIO_READ_TIMEOUT) {
+                continue;
             }
             assert(state == VM_AUDIO_READ_DATA);
+            assert(frames == (total_frames < slots * frames_per_block ? frames_per_block : tail_frames));
+            assert(total_frames + frames <= expected_frames);
+            for (uint32_t i = 0; i < frames; ++i) {
+                assert(destination[i] == sample_at(total_frames + i));
+            }
             total_frames += frames;
         }
-        return 1;
+        uint32_t flags = 0;
+        assert(vm_audio_finish_drain(&stream, 1, &flags) == 0);
+        assert(flags == VM_AUDIO_CLEANUP_ALL);
+        assert(total_frames == expected_frames);
+        vm_audio_frame_stats_t stats{};
+        assert(vm_audio_frame_stats(&stream, &stats) == 0);
+        assert(stats.accepted_frames == expected_frames);
+        assert(stats.drained_frames == expected_frames);
+        assert(stats.discarded_frames == 0 && stats.rejected_tap_frames == 0);
+        assert(vm_audio_runtime_fault_count(&stream) == 0);
+        assert(vm_audio_dropped_blocks(&stream) == 0);
+        std::printf("%u frames, 0 dropped blocks\n", total_frames);
+        return 0;
     }
 }
 "#,
@@ -164,6 +210,9 @@ int main() {
             "-std=c++20",
             "-fobjc-arc",
             "-fblocks",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
             "-I",
         ])
         .arg(native.join("src"))
@@ -203,12 +252,97 @@ int main() {
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
-    let expected_frames = 32 * vocal_more_core::BLOCK_FRAMES + vocal_more_core::BLOCK_FRAMES / 2;
+    let expected_frames = 32 * vocal_more_core::BLOCK_FRAMES + 321;
     assert_eq!(
         String::from_utf8(output.stdout)?.trim(),
         format!("{expected_frames} frames, 0 dropped blocks"),
-        "pause must preserve the partial PCM tail behind a full ring"
+        "two-phase drain must preserve the partial PCM tail behind a full ring"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_terminal_releases_lease_and_forwards_the_odd_tail() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (native, _) = fixture_mode(temp.path(), true)?;
+    let store = RecordingStore::open(temp.path().join("store")).await?;
+    let mut host = Host::new(store.clone(), Some(native.clone()), None);
+    let generation = host.start(request(1.0)).await?.generation;
+    until(&host, |h| h.status().pcm_bytes > 0).await?;
+    host.finish(generation)?;
+    let completed = wait_terminal(&host, Duration::from_secs(2)).await?;
+    assert_eq!(completed.phase, Phase::Completed);
+    assert!(!completed.native_busy);
+    host.start(request(10.0)).await?;
+
+    let record = completed.recording.context("completed recording missing")?;
+    let mut wav = hound::WavReader::open(store.directory().join(&record.filename))?;
+    let samples: Vec<i16> = wav.samples().collect::<std::result::Result<_, _>>()?;
+    assert_eq!(samples.len() % vocal_more_core::BLOCK_FRAMES, 321);
+    assert!(
+        samples[samples.len() - 321..]
+            .iter()
+            .copied()
+            .eq(1000..1321)
+    );
+
+    let failed = wait_terminal(&host, Duration::from_secs(2)).await?;
+    assert_eq!(failed.phase, Phase::Failed);
+    assert!(!failed.native_busy);
+    host.start(request(1.0)).await?;
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_read_failure_survives_clean_handle_teardown() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (native, gate) = fixture_mode(temp.path(), true)?;
+    let mut host = Host::new(
+        RecordingStore::open(temp.path().join("store")).await?,
+        Some(native.clone()),
+        None,
+    );
+    host.start(request(10.0)).await?;
+    let status = wait_terminal(&host, Duration::from_secs(2)).await?;
+    assert_eq!(status.phase, Phase::Failed);
+    assert!(status.error.unwrap().contains("native audio read failed"));
+    assert_eq!(gate.count("vm_test_destroys"), 1);
+    assert!(!native.quarantined());
+    let diagnostics = native.diagnostics();
+    assert_eq!(diagnostics["phase"], "failed");
+    assert_eq!(diagnostics["last_session"]["phase"], "failed");
+    assert_eq!(diagnostics["frame_stats"]["drained_frames"], 640);
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn partial_drain_cleanup_discards_the_graph_even_with_success_status() -> Result<()> {
+    for gain in [11.0, 12.0] {
+        let temp = tempfile::tempdir()?;
+        let (native, gate) = milestone_fixture(temp.path())?;
+        let mut host = Host::new(
+            RecordingStore::open(temp.path().join("store")).await?,
+            Some(native.clone()),
+            None,
+        );
+        for attempt in 1..=2 {
+            let generation = host.start(request(gain)).await?.generation;
+            until(&host, |h| h.status().pcm_bytes > 0).await?;
+            assert_eq!(native.diagnostics()["warm_reused"], false);
+            host.finish(generation)?;
+            let status = wait_terminal(&host, Duration::from_secs(2)).await?;
+            assert_eq!(status.phase, Phase::Failed);
+            assert!(status.error.unwrap().contains("cleanup flags 0x07"));
+            assert_eq!(native.diagnostics()["phase"], "failed");
+            assert_eq!(native.diagnostics()["warm_prepared"], false);
+            assert_eq!(gate.count("vm_test_creates"), attempt);
+            assert_eq!(gate.count("vm_test_destroys"), attempt);
+            assert!(!status.native_busy && !status.native_quarantined);
+        }
+        host.shutdown().await?;
+    }
     Ok(())
 }
 
