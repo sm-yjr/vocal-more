@@ -779,7 +779,6 @@ async fn failed_commit(history_failure: bool) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Wave 1 target: enabled in Task 6"]
 async fn repro_wave1_actor_stall_flips_short_tap_into_hold_and_delays_cancel() -> Result<()> {
     use vocal_more_core::audio::NativeAudio;
 
@@ -850,25 +849,22 @@ int32_t vm_audio_list_devices(char *buffer, size_t capacity) {
 
     // Enqueue refresh first, then send the release while the baseline actor
     // is occupied. The edge interval is independent of timer scheduling.
-    let (devices, after) = timeout(Duration::from_secs(5), async {
-        tokio::join!(
+    let devices = app.call("refresh_devices", json!({}));
+    tokio::pin!(devices);
+    let after = timeout(Duration::from_secs(5), async {
+        tokio::select! {
             biased;
-            app.call("refresh_devices", json!({})),
-            async {
+            _ = &mut devices => anyhow::bail!("refresh finished before release and cancel could reply"),
+            result = async {
                 sleep(Duration::from_millis(200)).await;
-                app.call("hotkey_released", json!({"edge_ms":1_200}))
-                    .await?;
-                app.call("status", json!({})).await
-            }
-        )
+                app.call("hotkey_released", json!({"edge_ms":1_200})).await?;
+                let after = app.call("status", json!({})).await?;
+                app.call("cancel", json!({})).await?;
+                Ok(after)
+            } => result,
+        }
     })
-    .await?;
-    assert_eq!(devices?[0]["name"], "fixture mic");
-    let after = after?;
-    app.call("cancel", json!({})).await?;
-    app.close().await?;
-
-    // This repro pins 200 ms physical-tap latching. Task 10's Wave 1 gate pins loaded cancel p99.
+    .await??;
     assert!(
         after["latched"] == true
             && matches!(after["state"].as_str(), Some("starting" | "recording")),
@@ -876,7 +872,233 @@ int32_t vm_audio_list_devices(char *buffer, size_t capacity) {
         after["latched"],
         after["state"]
     );
+    assert_eq!(devices.await?[0]["name"], "fixture mic");
+    app.close().await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn hotkey_reconcile_released_does_not_latch_hands_free() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let app = fixture.app(temp.path()).await?;
+    for (mode, recorded) in [
+        ("realtime_long", false),
+        ("realtime_long", true),
+        ("walkie_talkie", true),
+    ] {
+        app.call("set_mode", json!({"mode":mode})).await?;
+        let started = app
+            .call(
+                "hotkey_pressed",
+                json!({"source":{"kind":"stream"},"edge_ms":1_000}),
+            )
+            .await?;
+        if recorded {
+            app.call("append", json!({"generation":started["generation"],"pcm_base64":STANDARD.encode([0u8; 1280])})).await?;
+            timeout(Duration::from_secs(2), async {
+                while app.call("status", json!({})).await?["core"]["startup_timing_ms"]["first_pcm_ms"].is_null() {
+                    sleep(Duration::from_millis(5)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        }
+        app.call("hotkey_reconcile_released", json!({"edge_ms":1_200}))
+            .await?;
+        let after = app.call("status", json!({})).await?;
+        assert_eq!(after["latched"], false);
+        let expected = if recorded { "processing" } else { "cancelling" };
+        assert!(
+            after["state"] == expected || after["state"] == "idle",
+            "{after}"
+        );
+        idle(&app).await?;
+    }
+    app.call("hotkey_reconcile_released", json!({"edge_ms":1_400}))
+        .await?;
+    assert_eq!(app.call("status", json!({})).await?["latched"], false);
+    app.close().await
+}
+
+#[tokio::test]
+async fn config_writer_preserves_monotonic_revision_order_under_rapid_edits() -> Result<()> {
+    use vocal_more_backend::config::ConfigRepository;
+
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let mut options = Options::new(temp.path().into());
+    options.endpoints = Endpoints::loopback(&fixture.http, &fixture.ws)?;
+    options.allow_test_sources = true;
+    let entered = Arc::new(Notify::new());
+    let (release, blocked) = std::sync::mpsc::channel();
+    let blocked = Mutex::new(blocked);
+    let started = entered.clone();
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let observed_writes = writes.clone();
+    options.set_config_write_hook_for_test(move |revision| {
+        observed_writes.lock().unwrap().push(revision);
+        if revision == 1 {
+            started.notify_one();
+            blocked
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }
+    });
+    let app = Application::open(options).await?;
+    let path = temp.path().join("config.yaml");
+    let mut calls = tokio::task::JoinSet::new();
+    timeout(Duration::from_secs(3), async {
+        for revision in 1..=20 {
+            let value = json!(f64::from(revision) / 100.0);
+            let writer = app.clone();
+            let update = value.clone();
+            calls.spawn(async move {
+                let (method, params) = if revision % 2 == 1 {
+                    (
+                        "set_config",
+                        json!({"key":"ui.capsule_custom_x","value":update}),
+                    )
+                } else {
+                    (
+                        "sync_form_state",
+                        json!({"state":{"ui":{"capsule_custom_x":update}}}),
+                    )
+                };
+                writer.call(method, params).await
+            });
+            if revision == 1 {
+                entered.notified().await;
+            }
+            while app.call("get_config", json!({})).await?["ui"]["capsule_custom_x"] != value {
+                tokio::task::yield_now().await;
+            }
+        }
+        assert!(
+            app.call("set_config", json!({"key":"unknown.setting","value":true}))
+                .await
+                .is_err()
+        );
+        assert!(
+            ConfigRepository::open(&path)?
+                .config
+                .get("ui.capsule_custom_x")
+                .is_null()
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+
+    let closing = app.close();
+    tokio::pin!(closing);
+    assert!(
+        timeout(Duration::from_millis(40), &mut closing)
+            .await
+            .is_err()
+    );
+    release.send(())?;
+    closing.await?;
+    while let Some(result) = calls.join_next().await {
+        result??;
+    }
+    assert_eq!(*writes.lock().unwrap(), [1, 20]);
+    assert_eq!(
+        ConfigRepository::open(&path)?
+            .config
+            .get("ui.capsule_custom_x"),
+        &json!(0.20)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn configuration_io_error_reaches_the_caller_and_close() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let app = Application::open(Options::new(temp.path().into())).await?;
+    let path = temp.path().join("config.yaml");
+    std::fs::remove_file(&path)?;
+    std::fs::create_dir(&path)?;
+    let error = app
+        .call("set_config", json!({"key":"ui.language","value":"zh"}))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("cannot save configuration"));
+    assert_eq!(
+        app.call("get_config", json!({})).await?["ui"]["language"],
+        "zh"
+    );
+    let error = app.close().await.unwrap_err();
+    assert!(error.to_string().contains("cannot save configuration"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn observation_projection_rejects_stale_reads_and_enqueues_correction() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let app = fixture.app(temp.path()).await?;
+    let mut events = app.subscribe();
+    app.call(
+        "set_config",
+        json!({"key":"dictionary_learning.enabled","value":true}),
+    )
+    .await?;
+    audio(&app).await?;
+    let paste = event(&mut events, "paste_requested").await?;
+    let token = &paste["token"];
+    app.call("claim_paste", json!({"token":token})).await?;
+    let snapshot = |value: &str| {
+        json!({
+            "pid":42,"target_id":"editor","value":value,"app_bundle_id":"com.example.editor",
+            "app_name":"Editor","is_secure":false,"selection_start":0,"selection_length":0
+        })
+    };
+    let prepared = app
+        .call(
+            "prepare_paste_observation",
+            json!({"token":token,"snapshot":snapshot("")}),
+        )
+        .await?;
+    let observation_id = &prepared["observation_id"];
+    assert!(observation_id.is_string());
+    let poll = event(&mut events, "observation_poll").await?;
+    assert_eq!(poll["observation_id"], *observation_id);
+    let stale = app
+        .call(
+            "poll_observation",
+            json!({
+                "observation_id":observation_id,"poll_seq":0,"focused":snapshot("")
+            }),
+        )
+        .await?;
+    assert_eq!(stale["stale"], true);
+    let baseline = paste["text"].as_str().context("paste text missing")?;
+    let edited = baseline.replace("rust", "Rust");
+    assert_ne!(edited, baseline);
+    app.call(
+        "poll_observation",
+        json!({
+            "observation_id":observation_id,"poll_seq":poll["poll_seq"],"focused":snapshot(baseline)
+        }),
+    )
+    .await?;
+    app.call(
+        "finish_observation",
+        json!({
+            "observation_id":observation_id,"focused":snapshot(&edited)
+        }),
+    )
+    .await?;
+    assert_eq!(
+        event(&mut events, "observation_ended").await?["observation_id"],
+        *observation_id
+    );
+    let stored = event(&mut events, "dictionary_learning_changed").await?;
+    assert_eq!(stored["source"], "observation");
+    assert_eq!(stored["records"][0]["observation_id"], *observation_id);
+    app.close().await
 }
 
 /// Offline latency control: generated PCM, loopback provider, disposable history.

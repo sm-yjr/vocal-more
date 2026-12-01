@@ -1,5 +1,33 @@
 use serde_json::{Value, json};
-use vocal_more_backend::observation::{Observation, Progress, plausible, project};
+use vocal_more_backend::observation::{
+    Observation, Progress, ProjectionOutcome, plausible, project, project_bounded,
+};
+
+#[test]
+fn observation_project_bounded_completes_under_5ms_on_8000_char_repetitive_text() {
+    let left = "界".repeat(3997);
+    let right = "界".repeat(3997);
+    let before = format!("{left}github{right}");
+    let localized = format!("{left}GitHub{right}");
+    let repetitive = format!("前{}GitHub{}后", &left[3..], &right[3..]);
+    for (after, expected) in [
+        (localized.as_str(), Some("GitHub")),
+        (repetitive.as_str(), None),
+    ] {
+        assert_eq!(before.chars().count(), 8_000);
+        assert_eq!(after.chars().count(), 8_000);
+        let start = std::time::Instant::now();
+        let outcome = project_bounded(&before, after, Some(3997..4003), 250_000);
+        let elapsed = start.elapsed();
+        assert!(elapsed < std::time::Duration::from_millis(5), "{elapsed:?}");
+        match (outcome, expected) {
+            (ProjectionOutcome::Projected(actual), Some(expected)) => assert_eq!(actual, expected),
+            (ProjectionOutcome::Uncertain, None) => {}
+            (actual, expected) => panic!("unexpected projection {actual:?}, expected {expected:?}"),
+        }
+    }
+}
+
 fn snapshot(value: &str) -> Value {
     json!({"pid":42,"target_id":"editor","value":value,"app_bundle_id":"com.example.editor","app_name":"Editor","is_secure":false,"selection_start":0,"selection_length":0})
 }

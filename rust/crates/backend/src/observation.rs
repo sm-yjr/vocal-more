@@ -4,6 +4,7 @@
 use crate::learning::{self, DiffCache, length, slice, string};
 use serde_json::{Value, json};
 use std::{
+    ops::Range,
     sync::{LazyLock, OnceLock},
     time::Duration,
 };
@@ -20,33 +21,84 @@ fn bounded(value: &Value) -> Option<String> {
     if value.is_null() || value["is_secure"] == true {
         return None;
     }
-    let text = normalized(string(value, "value"));
-    (length(&text) <= 8000).then_some(text)
+    let raw = string(value, "value");
+    if raw.len() > MAX_AX_SCALARS * 4 {
+        return None;
+    }
+    let text = normalized(raw);
+    (length(&text) <= MAX_AX_SCALARS).then_some(text)
 }
 fn same(a: &Value, b: &Value) -> bool {
     !a.is_null() && !b.is_null() && a["pid"] == b["pid"] && a["target_id"] == b["target_id"]
 }
-fn bounds(before: &str, after: &str) -> (usize, usize, usize) {
-    let a: Vec<_> = before.chars().collect();
-    let b: Vec<_> = after.chars().collect();
-    let prefix = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
-    let mut suffix = 0;
-    while suffix < a.len() - prefix
-        && suffix < b.len() - prefix
-        && a[a.len() - suffix - 1] == b[b.len() - suffix - 1]
-    {
-        suffix += 1;
-    }
+fn changed_bounds(a: &[char], b: &[char]) -> (usize, usize, usize) {
+    let prefix = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
     (prefix, a.len() - suffix, b.len() - suffix)
 }
-pub fn project(baseline: &str, edited: &str, start: usize, end: usize) -> String {
-    if length(baseline) > 8000 || length(edited) > 8000 {
-        return String::new();
+
+fn bounds(before: &str, after: &str) -> (usize, usize, usize) {
+    changed_bounds(
+        &before.chars().collect::<Vec<_>>(),
+        &after.chars().collect::<Vec<_>>(),
+    )
+}
+
+const MAX_AX_SCALARS: usize = 8_000;
+const MAX_PROJECTION_OPS: usize = 250_000;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProjectionOutcome {
+    Projected(String),
+    Uncertain,
+}
+
+fn within_diff_budget(a: usize, b: usize, max_ops: usize) -> bool {
+    // At each depth the matcher searches disjoint subrectangles of the
+    // changed middle. Each split consumes at least one row and column.
+    a.saturating_mul(b).saturating_mul(a.min(b)) <= max_ops
+}
+
+/// Project a pasted range in Unicode scalar offsets. Equal surrounding
+/// context anchors the local window before the recursive matcher runs.
+pub fn project_bounded(
+    before: &str,
+    after: &str,
+    pasted_hint: Option<Range<usize>>,
+    max_ops: usize,
+) -> ProjectionOutcome {
+    let before: Vec<_> = before.chars().take(MAX_AX_SCALARS + 1).collect();
+    let after: Vec<_> = after.chars().take(MAX_AX_SCALARS + 1).collect();
+    let hint = pasted_hint.unwrap_or(0..before.len());
+    if before.len() > MAX_AX_SCALARS
+        || after.len() > MAX_AX_SCALARS
+        || hint.start > hint.end
+        || hint.end > before.len()
+    {
+        return ProjectionOutcome::Uncertain;
     }
+    let (prefix, a_end, b_end) = changed_bounds(&before, &after);
+    if !within_diff_budget(
+        a_end - prefix,
+        b_end - prefix,
+        max_ops.min(MAX_PROJECTION_OPS),
+    ) {
+        return ProjectionOutcome::Uncertain;
+    }
+    // Keep the whole hinted span and exclude verified matching context.
+    // Insertions at either edge of the span remain visible to the matcher.
+    let start = prefix.min(hint.start);
+    let suffix = (before.len() - a_end).min(before.len() - hint.end);
+    let before = &before[start..before.len() - suffix];
+    let after = &after[start..after.len() - suffix];
+    let (start, end) = (hint.start - start, hint.end - start);
     let mut result = String::new();
-    let before: Vec<_> = baseline.chars().collect();
-    let after: Vec<_> = edited.chars().collect();
-    for (tag, [a, b, c, d]) in learning::opcodes(&before, &after) {
+    for (tag, [a, b, c, d]) in learning::opcodes(before, after) {
         if tag == "insert" {
             if start <= a && a <= end {
                 result.extend(&after[c..d]);
@@ -64,7 +116,14 @@ pub fn project(baseline: &str, edited: &str, start: usize, end: usize) -> String
             result.extend(&after[c..d]);
         }
     }
-    result
+    ProjectionOutcome::Projected(result)
+}
+
+pub fn project(baseline: &str, edited: &str, start: usize, end: usize) -> String {
+    match project_bounded(baseline, edited, Some(start..end), MAX_PROJECTION_OPS) {
+        ProjectionOutcome::Projected(text) => text,
+        ProjectionOutcome::Uncertain => String::new(),
+    }
 }
 static SHORT_TERM: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^[\w+#./@-]+(?: [\w+#./@-]+){0,3}$").unwrap());
@@ -255,11 +314,13 @@ impl Observation {
     pub fn prepare(id: String, original: Value, paste: &Value, now: f64) -> Option<Self> {
         let original_text = bounded(&original)?;
         let pasted = normalized(string(paste, "text"));
-        if pasted.is_empty() || length(&pasted) > 8000 {
+        if pasted.is_empty() || length(&pasted) > MAX_AX_SCALARS {
             return None;
         }
         let selection = original["selection_length"].as_u64().unwrap_or(0) as usize;
-        if length(&original_text) + length(&pasted) - length(&original_text).min(selection) > 8000 {
+        if length(&original_text) + length(&pasted) - length(&original_text).min(selection)
+            > MAX_AX_SCALARS
+        {
             return None;
         }
         Some(Self {
@@ -292,7 +353,10 @@ impl Observation {
         string(&self.original, "app_bundle_id")
     }
     pub fn expired(&self, now: f64) -> bool {
-        now >= if self.baseline.is_some() {
+        now >= self.deadline_at()
+    }
+    pub(crate) fn deadline_at(&self) -> f64 {
+        if self.baseline.is_some() {
             self.deadline
         } else {
             self.post_deadline
@@ -310,7 +374,7 @@ impl Observation {
             self.pasted,
             slice(
                 &self.original_text,
-                (start + count).min(length(&self.original_text)),
+                start.saturating_add(count).min(length(&self.original_text)),
                 length(&self.original_text)
             )
         ))
@@ -331,34 +395,74 @@ impl Observation {
         ))
     }
     fn set_baseline(&mut self, baseline: String, current: Option<String>, now: f64) -> bool {
-        if length(&baseline) > 8000 {
+        if length(&baseline) > MAX_AX_SCALARS {
             return false;
         }
         let (change, end, _) = bounds(&self.original_text, &baseline);
-        let positions: Vec<_> = baseline
-            .match_indices(&self.pasted)
-            .map(|(byte, _)| baseline[..byte].chars().count())
-            .collect();
-        let Some(start) = positions.into_iter().min_by_key(|p| p.abs_diff(change)) else {
+        let (mut previous_byte, mut scalar) = (0, 0);
+        let preferred_start = self.original["selection_start"]
+            .as_u64()
+            .filter(|&start| start <= length(&self.original_text) as u64)
+            .map_or(change, |start| start as usize);
+        let pasted_len = length(&self.pasted);
+        let start =
+            if slice(&baseline, preferred_start, preferred_start + pasted_len) == self.pasted {
+                Some(preferred_start)
+            } else {
+                baseline
+                    .match_indices(&self.pasted)
+                    .map(|(byte, _)| {
+                        scalar += baseline[previous_byte..byte].chars().count();
+                        previous_byte = byte;
+                        scalar
+                    })
+                    .min_by_key(|p| p.abs_diff(preferred_start))
+            };
+        let Some(start) = start else {
             return false;
         };
-        let finish = start + length(&self.pasted);
+        let finish = start + pasted_len;
         self.span = Some((start, finish));
         self.original_replaced = slice(&self.original_text, change, end);
         self.latest = slice(&baseline, start, finish);
-        if let Some(current) = current {
-            let projected = project(&baseline, &current, start, finish);
-            if projected != self.latest {
-                self.latest = projected;
-                self.diff.take();
-                self.ime.take();
-                self.last_change = Some(now);
-            }
+        if let Some(current) = current
+            && self
+                .apply_projection(&baseline, &current, start..finish, now)
+                .is_none()
+        {
+            return false;
         }
         self.baseline = Some(baseline);
         self.baseline_set_at = Some(now);
         self.deadline = now + BASE_WINDOW_SECS;
         true
+    }
+    fn apply_projection(
+        &mut self,
+        baseline: &str,
+        current: &str,
+        span: Range<usize>,
+        now: f64,
+    ) -> Option<bool> {
+        let ProjectionOutcome::Projected(text) =
+            project_bounded(baseline, current, Some(span.clone()), MAX_PROJECTION_OPS)
+        else {
+            return None;
+        };
+        if text == self.latest {
+            return Some(false);
+        }
+        let original = slice(baseline, span.start, span.end);
+        let (prefix, a_end, b_end) = bounds(&original, &text);
+        // The eligibility/IME diff also uses the recursive matcher.
+        if !within_diff_budget(a_end - prefix, b_end - prefix, MAX_PROJECTION_OPS) {
+            return None;
+        }
+        self.latest = text;
+        self.diff.take();
+        self.ime.take();
+        self.last_change = Some(now);
+        Some(true)
     }
     fn baseline_span(&self) -> Option<String> {
         let baseline = self.baseline.as_ref()?;
@@ -518,21 +622,19 @@ impl Observation {
             }
             self.last_observed_raw = raw.map(str::to_owned);
             let (start, end) = self.span.unwrap();
-            let projected = project(self.baseline.as_ref().unwrap(), &value, start, end);
-            if projected != self.latest {
-                self.latest = projected;
-                self.diff.take();
-                self.ime.take();
-                self.last_change = Some(now);
-                if let (Some(before), Some(baseline_at)) =
+            let baseline = self.baseline.take().unwrap();
+            let changed = self.apply_projection(&baseline, &value, start..end, now);
+            self.baseline = Some(baseline);
+            let Some(changed) = changed else {
+                return Progress::Finished(None);
+            };
+            if changed
+                && let (Some(before), Some(baseline_at)) =
                     (self.baseline_span(), self.baseline_set_at)
-                    && self.latest != before
-                {
-                    let extended = (now + EDIT_GRACE_SECS).min(baseline_at + MAX_WINDOW_SECS);
-                    if extended > self.deadline {
-                        self.deadline = extended;
-                    }
-                }
+                && self.latest != before
+            {
+                let extended = (now + EDIT_GRACE_SECS).min(baseline_at + MAX_WINDOW_SECS);
+                self.deadline = self.deadline.max(extended);
             }
         }
         if committed

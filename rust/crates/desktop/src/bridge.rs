@@ -9,7 +9,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Instant;
-use vocal_more_backend::application::{Application, Options};
+use vocal_more_backend::application::{Application, CloseFailure, Options};
 use vocal_more_core::diagnostics;
 
 pub const UI_QUEUE_CAPACITY: usize = 1024;
@@ -980,6 +980,13 @@ impl SessionEpochs {
 enum DriverInput {
     Request(Result<Request, async_channel::RecvError>),
     Event(Result<Value, tokio::sync::broadcast::error::RecvError>),
+    Completed(Request, Result<Value>),
+}
+
+struct BackgroundReply {
+    request: Request,
+    receipt: tokio::sync::oneshot::Receiver<Result<Value>>,
+    _span: diagnostics::Span,
 }
 
 async fn next_driver_input(
@@ -1020,12 +1027,44 @@ fn run_driver(
         epochs.annotate(&mut snapshot);
         let _=sink.events.send(UiEvent::Backend { queued_at: std::time::Instant::now(), method: "initialized".into(), params: snapshot }).await;
         let mut fatal = None;
+        let mut background: Option<BackgroundReply> = None;
         loop {
             if sink.shared.closing.load(Ordering::Acquire) {
                 break;
             }
-            let request = match next_driver_input(&control_commands, &commands, &mut events).await {
-                DriverInput::Request(request) => request,
+            let input = if let Some(pending) = &mut background {
+                // Keep the bulk queue ordered while the application owns its
+                // background work. Control retains its independent lane.
+                tokio::select! {
+                    biased;
+                    result = &mut pending.receipt => {
+                        let pending = background.take().unwrap();
+                        DriverInput::Completed(pending.request, result.context("backend stopped before replying").and_then(|result| result))
+                    },
+                    request = control_commands.recv() => DriverInput::Request(request),
+                    event = events.recv(), if !sink.events.is_full() => DriverInput::Event(event),
+                }
+            } else {
+                next_driver_input(&control_commands, &commands, &mut events).await
+            };
+            let (request, completed) = match input {
+                DriverInput::Completed(request, result) => (request, Some(result)),
+                DriverInput::Request(Err(_)) => break,
+                DriverInput::Request(Ok(request)) => {
+                    diagnostics::record(diagnostics::Stage::MainToBackend, request.forwarded_at.elapsed());
+                    if Application::has_background_reply(&request.method, &request.params) && background.is_none() {
+                        let span = diagnostics::Span::new(diagnostics::Stage::BackendRequest);
+                        match app.submit(&request.method, request.params.clone()).await {
+                            Ok(receipt) => {
+                                background = Some(BackgroundReply { request, receipt, _span: span });
+                                continue;
+                            }
+                            Err(error) => (request, Some(Err(error))),
+                        }
+                    } else {
+                        (request, None)
+                    }
+                }
                 DriverInput::Event(event) => {
                     let event = match event {
                         Ok(event) => {
@@ -1051,15 +1090,15 @@ fn run_driver(
                     continue;
                 }
             };
-            let Ok(request) = request else { break };
-            vocal_more_core::diagnostics::record(vocal_more_core::diagnostics::Stage::MainToBackend, request.forwarded_at.elapsed());
             let durable = durable_request(&request);
             let starts_session = session_start(&request.method, &request.params);
             // A priority cancel can overtake an older bulk start. Reject
             // that start before it can open a microphone after cancellation.
             // A delayed or retained cancel cannot act on a newer accepted
             // generation, even if it reached this queue after the restart.
-            let result = if (starts_session && !sink.can_start_in_epoch(request.epoch))
+            let result = if let Some(result) = completed {
+                result
+            } else if (starts_session && !sink.can_start_in_epoch(request.epoch))
                 || (request.method == "cancel" && sink.cancel_is_stale(request.epoch))
             {
                 Ok(json!({"ok":true,"ignored":true}))
@@ -1104,6 +1143,12 @@ fn run_driver(
         if app.call("cancel", json!({})).await.is_err() {
             failures.cleanup_failed = true;
         }
+        if let Some(pending) = background
+            && durable_request(&pending.request)
+            && !matches!(pending.receipt.await, Ok(Ok(_)))
+        {
+            failures.record_durable_failure();
+        }
         while let Ok(request) = commands.try_recv() {
             if durable_request(&request) && app.call(&request.method, request.params).await.is_err() {
                 failures.record_durable_failure();
@@ -1115,7 +1160,11 @@ fn run_driver(
                 failures.record_durable_failure();
             }
         }
-        if app.call("shutdown", json!({})).await.is_err() {
+        if let Err(error) = app.close().await
+            // Config calls already returned a durable receipt, and the
+            // driver delivered or counted each of those failures above.
+            && !error.downcast_ref::<CloseFailure>().is_some_and(CloseFailure::configuration_only)
+        {
             failures.cleanup_failed = true;
         }
         fatal.map_or(Ok(()), Err)
@@ -1164,6 +1213,66 @@ mod tests {
             assert!(Instant::now() < deadline, "backend fixture timed out");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn priority_cancel_overtakes_a_pending_config_receipt() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let path = data.path().join("config.yaml");
+        ConfigRepository::open(&path)?.update("ui.language", &json!("en"))?;
+        let mut options = Options::new(data.path().into());
+        options.allow_test_sources = true;
+        let (started, entered) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let gate = Mutex::new(gate);
+        options.set_config_write_hook_for_test(move |_| {
+            started.send(()).unwrap();
+            gate.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(8))
+                .unwrap();
+        });
+        let (driver, sink, ui) = BackendDriver::start(options)?;
+        wait_until(
+            || matches!(ui.events.try_recv(), Ok(UiEvent::Backend { method, .. }) if method == "initialized"),
+        );
+        let config_id =
+            sink.request_checked("set_config", json!({"key":"ui.language","value":"zh"}))?;
+        wait_until(|| match ui.events.try_recv() {
+            Ok(UiEvent::Request(request)) if request.id == config_id => {
+                driver.send(request);
+                true
+            }
+            _ => false,
+        });
+        entered.recv_timeout(Duration::from_secs(3))?;
+        let cancel_id = sink.request_checked("cancel", json!({}))?;
+        wait_until(|| match ui.controls.try_recv() {
+            Ok(ControlEvent::Intent(_, request)) if request.id == cancel_id => {
+                driver.send_control(request);
+                true
+            }
+            _ => false,
+        });
+        wait_until(
+            || matches!(ui.events.try_recv(), Ok(UiEvent::Backend { method, params, .. }) if method == "rpc_response" && params["request_id"] == cancel_id),
+        );
+        assert_eq!(
+            ConfigRepository::open(&path)?.config.get("ui.language"),
+            "en"
+        );
+        release.send(())?;
+        wait_until(
+            || matches!(ui.events.try_recv(), Ok(UiEvent::Backend { method, params, .. }) if method == "rpc_response" && params["request_id"] == config_id),
+        );
+        driver.close();
+        wait_until(|| driver.finished());
+        assert_eq!(driver.shutdown_failures(), ShutdownFailures::default());
+        assert_eq!(
+            ConfigRepository::open(&path)?.config.get("ui.language"),
+            "zh"
+        );
+        Ok(())
     }
 
     #[test]

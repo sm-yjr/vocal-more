@@ -580,3 +580,122 @@ impl ConfigRepository {
         Ok(())
     }
 }
+
+pub(crate) type ConfigWriteResult = std::result::Result<(), std::sync::Arc<str>>;
+pub(crate) type ConfigWriteHook = std::sync::Arc<dyn Fn(u64) + Send + Sync>;
+
+struct PendingConfig {
+    revision: u64,
+    yaml: String,
+    replies: Vec<tokio::sync::oneshot::Sender<ConfigWriteResult>>,
+}
+
+/// Only this worker can publish an application settings snapshot. A newer
+/// pending snapshot includes every edit in the snapshots it supersedes.
+pub struct ConfigWriter {
+    revision: u64,
+    pending: std::sync::Arc<std::sync::Mutex<Option<PendingConfig>>>,
+    wake: tokio::sync::mpsc::Sender<()>,
+    completed: tokio::sync::watch::Receiver<(u64, ConfigWriteResult)>,
+}
+
+impl ConfigWriter {
+    pub fn new(path: PathBuf) -> Self {
+        Self::with_hook(path, None)
+    }
+
+    pub(crate) fn with_hook(path: PathBuf, before_write: Option<ConfigWriteHook>) -> Self {
+        use std::sync::{Arc, Mutex};
+        use tokio::sync::{mpsc, watch};
+
+        let pending = Arc::new(Mutex::new(None::<PendingConfig>));
+        let work = pending.clone();
+        let (wake, mut ready) = mpsc::channel(1);
+        let (completed_tx, completed) = watch::channel((0, Ok(())));
+        tokio::spawn(async move {
+            while ready.recv().await.is_some() {
+                let Some(batch) = work.lock().unwrap().take() else {
+                    continue;
+                };
+                let PendingConfig {
+                    revision,
+                    yaml,
+                    replies,
+                } = batch;
+                let path = path.clone();
+                let before_write = before_write.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    if let Some(hook) = before_write {
+                        hook(revision);
+                    }
+                    persistence::atomic_write(&path, yaml.as_bytes())
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result)
+                .map_err(|error| Arc::from(format!("cannot save configuration: {error}")));
+                for reply in replies {
+                    let _ = reply.send(result.clone());
+                }
+                let _ = completed_tx.send_replace((revision, result));
+            }
+        });
+        Self {
+            revision: 0,
+            pending,
+            wake,
+            completed,
+        }
+    }
+
+    pub fn enqueue(
+        &mut self,
+        revision: u64,
+        serialized_yaml: String,
+    ) -> Result<tokio::sync::oneshot::Receiver<ConfigWriteResult>> {
+        use tokio::sync::mpsc::error::TrySendError;
+
+        ensure!(
+            revision > self.revision,
+            "configuration revision must increase"
+        );
+        ensure!(
+            serialized_yaml.len() as u64 <= persistence::MAX_DOCUMENT_BYTES,
+            "document exceeds size limit"
+        );
+        let mut pending = self.pending.lock().unwrap();
+        if let Some(batch) = pending.as_mut() {
+            batch.replies.retain(|reply| !reply.is_closed());
+            ensure!(
+                batch.replies.len() < 128,
+                "configuration writer queue is full"
+            );
+        }
+        // Hold the slot lock until the batch has been published. A full wake
+        // queue already has the notification needed for the same slot.
+        if let Err(TrySendError::Closed(())) = self.wake.try_send(()) {
+            bail!("configuration writer stopped");
+        }
+        let (reply, receipt) = tokio::sync::oneshot::channel();
+        let mut replies = pending
+            .take()
+            .map(|batch| batch.replies)
+            .unwrap_or_default();
+        replies.push(reply);
+        *pending = Some(PendingConfig {
+            revision,
+            yaml: serialized_yaml,
+            replies,
+        });
+        self.revision = revision;
+        Ok(receipt)
+    }
+
+    pub async fn flush(&self) -> Result<()> {
+        let mut completed = self.completed.clone();
+        let result = completed
+            .wait_for(|(revision, _)| *revision >= self.revision)
+            .await?;
+        result.1.clone().map_err(|error| anyhow::anyhow!("{error}"))
+    }
+}

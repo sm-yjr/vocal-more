@@ -199,7 +199,15 @@ fn repro_wave1_saturated_queue_drops_hotkey_release_and_capture_end() -> Result<
             _ => {}
         }
     }
-    assert_eq!(completed, [checkpoint_id, release, cancel, first_bulk]);
+    // The checkpoint's durable receipt may race the controls. The queued
+    // status command still waits for both the checkpoint and the controls.
+    assert_eq!(completed.pop(), Some(first_bulk));
+    let checkpoint = completed
+        .iter()
+        .position(|&id| id == checkpoint_id)
+        .unwrap();
+    completed.remove(checkpoint);
+    assert_eq!(completed, [release, cancel]);
     host.driver.close();
     host.await_clean_finish()?;
     Ok(())
@@ -268,14 +276,21 @@ fn saturated_ui_control_queue_preserves_fallback_requests_for_dispatch() -> Resu
 fn saturated_backend_control_queue_reports_rejection() -> Result<()> {
     let data = tempfile::tempdir()?;
     let host = Host::start(data.path())?;
-    let checkpoint = host.admit(
-        "set_config",
-        json!({"key":"ui.language","value":"en"}),
-        false,
-    )?;
+    // Use a synchronous driver reply to park the receiver before filling the
+    // control queue. Config fsync can now overlap admitted controls.
+    let term = "control queue checkpoint";
+    let checkpoint = host.admit("add_dict_entry", json!({"term":term}), false)?;
     host.fill_ui();
     host.driver.send(checkpoint);
-    wait_checkpoint(data.path())?;
+    let deadline = Instant::now() + DEADLINE;
+    while !Dictionary::open(&data.path().join("dictionary.yaml"))?
+        .entries
+        .iter()
+        .any(|entry| entry.term == term)
+    {
+        ensure!(Instant::now() < deadline, "checkpoint did not persist");
+        thread::sleep(Duration::from_millis(1));
+    }
 
     let mut queued = Vec::new();
     for _ in 0..CONTROL_EVENT_CAPACITY {
