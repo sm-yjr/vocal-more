@@ -592,25 +592,12 @@ impl Platform {
         Ok(())
     }
     pub fn begin_export_diagnostics(&mut self) -> bool {
-        if self.closed {
-            return false;
-        }
-        let Some(guard) = DiagnosticsPanelGuard::acquire(&self.diagnostics_panel_open) else {
-            return false;
-        };
-        let queued = Cell::new(Some(guard));
-        let commands = self.commands.clone();
-        let operation = block2::RcBlock::new(move || {
-            catch_callback_unwind(|| {
-                if let Some(guard) = queued.take() {
-                    show_diagnostics_panel(guard, commands.clone());
-                }
-            });
-        });
-        // SAFETY: the main queue runs the block on a later main run-loop turn,
-        // after the GPUI update that requested the panel has returned.
-        unsafe { NSOperationQueue::mainQueue().addOperationWithBlock(&operation) };
-        true
+        !self.closed
+            && begin_diagnostics_export(
+                &self.diagnostics_panel_open,
+                &self.commands,
+                queue_diagnostics_panel,
+            )
     }
     pub fn tick(&mut self, idle: bool) {
         if self.closed {
@@ -821,7 +808,44 @@ fn request_accessibility_permission() {
         }
     }
 }
-fn show_diagnostics_panel(guard: DiagnosticsPanelGuard, commands: CommandSink) {
+type DiagnosticsCompletion = Box<dyn FnOnce(isize, Option<String>) + Send + Sync>;
+
+fn begin_diagnostics_export(
+    panel_open: &Arc<AtomicBool>,
+    commands: &CommandSink,
+    present: impl FnOnce(DiagnosticsCompletion),
+) -> bool {
+    let Some(guard) = DiagnosticsPanelGuard::acquire(panel_open) else {
+        return false;
+    };
+    let commands = commands.clone();
+    present(Box::new(move |response, path| {
+        let _guard = guard;
+        if response == NSModalResponseOK
+            && let Some(path) = path
+        {
+            commands.request("export_diagnostics", json!({"path":path}));
+        }
+    }));
+    true
+}
+
+fn queue_diagnostics_panel(complete: DiagnosticsCompletion) {
+    let queued = Mutex::new(Some(complete));
+    let operation = block2::RcBlock::new(move || {
+        catch_callback_unwind(|| {
+            let complete = queued.lock().unwrap().take();
+            if let Some(complete) = complete {
+                show_diagnostics_panel(complete);
+            }
+        });
+    });
+    // SAFETY: the captures are Send + Sync. The main queue runs the block on
+    // a later main run-loop turn, after the originating GPUI update returns.
+    unsafe { NSOperationQueue::mainQueue().addOperationWithBlock(&operation) };
+}
+
+fn show_diagnostics_panel(complete: DiagnosticsCompletion) {
     let mtm = MainThreadMarker::new().expect("diagnostics panel runs on the main queue");
     let panel = NSSavePanel::savePanel(mtm);
     panel.setNameFieldStringValue(&ns("vocal-more-diagnostics.json"));
@@ -834,17 +858,21 @@ fn show_diagnostics_panel(guard: DiagnosticsPanelGuard, commands: CommandSink) {
     }
     // Keep the panel alive until completion and release the captured panel
     // and gate even if AppKit keeps the block after invoking it.
-    let presented = Cell::new(Some((panel.clone(), guard)));
+    let presented = Cell::new(Some((panel.clone(), complete)));
     let completion = block2::RcBlock::new(move |response| {
         catch_callback_unwind(|| {
-            let Some((panel, _guard)) = presented.take() else {
+            let Some((panel, complete)) = presented.take() else {
                 return;
             };
-            if response == NSModalResponseOK
-                && let Some(path) = panel.URL().and_then(|url| url.path())
-            {
-                commands.request("export_diagnostics", json!({"path":path.to_string()}));
-            }
+            let path = if response == NSModalResponseOK {
+                panel
+                    .URL()
+                    .and_then(|url| url.path())
+                    .map(|path| path.to_string())
+            } else {
+                None
+            };
+            complete(response, path);
         });
     });
     NSApplication::sharedApplication(mtm).activate();
@@ -905,16 +933,32 @@ mod tests {
 
     #[test]
     fn duplicate_export_diagnostics_coalesces_while_panel_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_driver, commands, ui) =
+            BackendDriver::start(Options::new(directory.path().into())).unwrap();
         let panel_open = Arc::new(AtomicBool::new(false));
-        let completion = DiagnosticsPanelGuard::acquire(&panel_open).unwrap();
-        assert!(panel_open.load(Ordering::Acquire));
-        assert!(DiagnosticsPanelGuard::acquire(&panel_open).is_none());
-        drop(completion);
-        assert!(!panel_open.load(Ordering::Acquire));
+        let mut completion = None;
+        let begin = |completion: &mut Option<DiagnosticsCompletion>| {
+            begin_diagnostics_export(&panel_open, &commands, |callback| {
+                assert!(completion.replace(callback).is_none());
+            })
+        };
+        assert!(begin(&mut completion));
+        assert!(!begin(&mut completion));
+        assert!(ui.events.is_empty());
+        completion.take().unwrap()(1, Some("/tmp/diagnostics.json".into()));
+        let UiEvent::Request(request) = ui.events.try_recv().unwrap() else {
+            panic!("expected export request");
+        };
+        assert_eq!(request.method, "export_diagnostics");
+        assert_eq!(request.params, json!({"path":"/tmp/diagnostics.json"}));
+        assert!(ui.events.is_empty());
 
-        let cancelled = DiagnosticsPanelGuard::acquire(&panel_open).unwrap();
-        drop(cancelled);
-        assert!(DiagnosticsPanelGuard::acquire(&panel_open).is_some());
+        assert!(begin(&mut completion));
+        assert!(!begin(&mut completion));
+        completion.take().unwrap()(0, Some("/tmp/ignored.json".into()));
+        assert!(ui.events.is_empty());
+        assert!(begin(&mut completion));
     }
 
     #[test]

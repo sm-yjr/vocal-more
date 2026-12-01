@@ -21,12 +21,16 @@ use objc2::{
     runtime::{AnyClass, AnyObject, Imp, Sel},
     sel,
 };
+use objc2_app_kit::NSApplication;
 use objc2_foundation::NSString;
 use serde_json::json;
 use std::{
     cell::{Cell, RefCell},
     ffi::CStr,
-    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 const CANCEL: usize = 0;
@@ -45,10 +49,11 @@ struct State {
     application: usize,
     // Deferred blocks hold their own installation's flags, so recovery can
     // clear them even if a reentrant callback has borrowed STATE.
-    native_request_queued: Rc<Cell<bool>>,
+    native_request_queued: Arc<AtomicBool>,
+    native_sender: Option<Retained<AnyObject>>,
     commands: CommandSink,
     phase: Phase,
-    pending_native: Rc<Cell<bool>>,
+    pending_native: Arc<AtomicBool>,
     quit_published: bool,
 }
 
@@ -61,7 +66,7 @@ enum Terminate {
     Forward,
     /// A deferred request is already queued or awaiting the backend.
     Ignore,
-    Defer(u64, Rc<Cell<bool>>, Option<CommandSink>),
+    Defer(u64, Arc<AtomicBool>, Option<CommandSink>),
 }
 extern "C" fn defer_terminate(this: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -72,10 +77,11 @@ extern "C" fn defer_terminate(this: *mut AnyObject, _: Sel, sender: *mut AnyObje
             else {
                 return Terminate::Forward;
             };
-            if state.native_request_queued.get() || state.phase == Phase::Waiting {
+            if state.phase == Phase::Waiting
+                || state.native_request_queued.swap(true, Ordering::AcqRel)
+            {
                 return Terminate::Ignore;
             }
-            state.native_request_queued.set(true);
             let commands = (state.phase == Phase::Installed && !state.quit_published).then(|| {
                 state.quit_published = true;
                 state.commands.clone()
@@ -106,20 +112,36 @@ extern "C" fn defer_terminate(this: *mut AnyObject, _: Sel, sender: *mut AnyObje
             // timer starts the ShouldTerminate decision on the next turn.
             commands.request("platform_quit", json!({"native_termination":true}));
         }
-        // Both receiver and sender belong to this main-thread Objective-C
-        // message and must survive until the next native run-loop turn.
-        let application = unsafe { Retained::retain(this) }.expect("live NSApplication receiver");
-        let sender = unsafe { Retained::retain(sender) };
-        let callback = RcBlock::new(move |_timer: *mut AnyObject| {
+        // Keep the sender in main-thread state. AppKit may dispose its block
+        // off the main thread, so the block captures only the request identity.
+        let application = this as usize;
+        let mut sender = unsafe { Retained::retain(sender) };
+        let stored = STATE.with_borrow_mut(|slot| {
+            let Some(state) = slot
+                .as_mut()
+                .filter(|state| state.installation == installation)
+            else {
+                return false;
+            };
+            std::mem::swap(&mut state.native_sender, &mut sender);
+            true
+        });
+        if !stored {
+            return;
+        }
+        drop(sender);
+        let callback = RcBlock::new(sendable_callback(move |_timer: *mut AnyObject| {
             run_deferred_terminate(&native_request_queued, || {
-                let active = STATE.with_borrow(|slot| {
-                    slot.as_ref().is_some_and(|state| {
-                        state.application == Retained::as_ptr(&application) as usize
-                            && state.installation == installation
-                    })
+                let sender = STATE.with_borrow_mut(|slot| {
+                    slot.as_mut()
+                        .filter(|state| {
+                            state.application == application && state.installation == installation
+                        })
+                        .map(|state| state.native_sender.take())
                 });
-                if active {
-                    native_request_queued.set(false);
+                if let Some(sender) = sender {
+                    native_request_queued.store(false, Ordering::Release);
+                    let application = main_application();
                     // A Cocoa timer runs outside the main GCD queue, so the
                     // NSTerminateLater loop can still dispatch GPUI tasks.
                     unsafe {
@@ -128,7 +150,7 @@ extern "C" fn defer_terminate(this: *mut AnyObject, _: Sel, sender: *mut AnyObje
                     }
                 }
             });
-        });
+        }));
         unsafe {
             let timer: Retained<AnyObject> = msg_send![class(c"NSTimer"),timerWithTimeInterval:0.001f64,repeats:false,block:&*callback];
             let run_loop: Retained<AnyObject> = msg_send![class(c"NSRunLoop"), mainRunLoop];
@@ -163,7 +185,7 @@ extern "C" fn should_terminate(this: *mut AnyObject, _: Sel, _: *mut AnyObject) 
                 Phase::Waiting => (LATER, None),
                 Phase::Installed => {
                     state.phase = Phase::Waiting;
-                    state.pending_native.set(true);
+                    state.pending_native.store(true, Ordering::Release);
                     let commands = (!state.quit_published).then(|| {
                         state.quit_published = true;
                         state.commands.clone()
@@ -286,10 +308,11 @@ impl TerminationGate {
                 installation,
                 delegate: Retained::as_ptr(&delegate) as usize,
                 application: Retained::as_ptr(&application) as usize,
-                native_request_queued: Rc::default(),
+                native_request_queued: Arc::default(),
+                native_sender: None,
                 commands,
                 phase: Phase::Installed,
-                pending_native: Rc::default(),
+                pending_native: Arc::default(),
                 quit_published: false,
             })
         });
@@ -335,7 +358,7 @@ impl TerminationGate {
         }
         let delegate = Retained::as_ptr(&self.delegate) as usize;
         let installation = self.installation;
-        let operation = RcBlock::new(move || {
+        let operation = RcBlock::new(sendable_callback(move || {
             run_deferred_finish(
                 &pending_native,
                 || {
@@ -349,25 +372,17 @@ impl TerminationGate {
                     if !should_finish {
                         return;
                     }
-                    pending_native.set(false);
-                    unsafe {
-                        match phase {
-                            Phase::Waiting => {
-                                let _: () =
-                                    msg_send![&*application,replyToApplicationShouldTerminate:true];
-                            }
-                            Phase::Installed => {
-                                let _: () = msg_send![&*application,terminate:std::ptr::null::<AnyObject>()];
-                            }
-                            Phase::Ready => unreachable!(),
-                        }
+                    pending_native.store(false, Ordering::Release);
+                    let application = main_application();
+                    match phase {
+                        Phase::Waiting => application.replyToApplicationShouldTerminate(true),
+                        Phase::Installed => application.terminate(None),
+                        Phase::Ready => unreachable!(),
                     }
                 },
-                || unsafe {
-                    let _: () = msg_send![&*application,replyToApplicationShouldTerminate:false];
-                },
+                || main_application().replyToApplicationShouldTerminate(false),
             );
-        });
+        }));
         unsafe {
             let queue: Retained<AnyObject> = msg_send![class(c"NSOperationQueue"), mainQueue];
             let _: () = msg_send![&*queue,addOperationWithBlock:&*operation];
@@ -377,10 +392,9 @@ impl TerminationGate {
 }
 impl Drop for TerminationGate {
     fn drop(&mut self) {
-        let pending = STATE.with_borrow_mut(|slot| {
-            slot.take()
-                .is_some_and(|state| state.pending_native.replace(false))
-        });
+        let pending = STATE
+            .with_borrow_mut(Option::take)
+            .is_some_and(|state| state.pending_native.swap(false, Ordering::AcqRel));
         // The added methods stay on the GPUI classes; with no state they
         // forward to AppKit's behavior, so nothing needs restoring.
         if pending {
@@ -394,20 +408,30 @@ impl Drop for TerminationGate {
     }
 }
 
-fn run_deferred_terminate(native_request_queued: &Cell<bool>, callback: impl FnOnce()) {
+// Check captures before RcBlock erases their auto-trait bounds.
+fn sendable_callback<F: Send + Sync>(callback: F) -> F {
+    callback
+}
+
+fn main_application() -> Retained<NSApplication> {
+    let mtm = MainThreadMarker::new().expect("termination callbacks run on the main thread");
+    NSApplication::sharedApplication(mtm)
+}
+
+fn run_deferred_terminate(native_request_queued: &AtomicBool, callback: impl FnOnce()) {
     if !catch_callback_unwind(callback) {
-        native_request_queued.set(false);
+        native_request_queued.store(false, Ordering::Release);
     }
 }
 
 fn run_deferred_finish(
-    pending_native: &Cell<bool>,
+    pending_native: &AtomicBool,
     callback: impl FnOnce(),
     cancel: impl FnOnce(),
 ) {
-    let was_pending = pending_native.get();
+    let was_pending = pending_native.load(Ordering::Acquire);
     if !catch_callback_unwind(callback) {
-        pending_native.set(false);
+        pending_native.store(false, Ordering::Release);
         if was_pending {
             // Release AppKit's pending decision so a later quit can retry.
             catch_callback_unwind(cancel);
@@ -421,12 +445,12 @@ mod tests {
 
     #[test]
     fn deferred_termination_block_panic_recovers_state_without_unwinding() {
-        let native_request_queued = Cell::new(true);
+        let native_request_queued = AtomicBool::new(true);
         let timer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_deferred_terminate(&native_request_queued, || panic!("injected timer panic"));
         }));
 
-        let pending_native = Cell::new(true);
+        let pending_native = AtomicBool::new(true);
         let cancelled_native = Cell::new(false);
         let finish = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_deferred_finish(
@@ -436,8 +460,8 @@ mod tests {
             );
         }));
         assert!(timer.is_ok() && finish.is_ok(), "deferred panic escaped");
-        assert!(!native_request_queued.get());
-        assert!(!pending_native.get());
+        assert!(!native_request_queued.load(Ordering::Acquire));
+        assert!(!pending_native.load(Ordering::Acquire));
         assert!(cancelled_native.get());
     }
 }
