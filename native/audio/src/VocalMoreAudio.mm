@@ -5,6 +5,7 @@
 #import <Foundation/Foundation.h>
 #import <CoreAudio/CoreAudio.h>
 #import <AudioToolbox/AudioToolbox.h>
+#import <objc/runtime.h>
 
 #include <algorithm>
 #include <atomic>
@@ -36,7 +37,8 @@ constexpr int32_t kMinimumSampleRate = 8000;
 constexpr int32_t kMaximumSampleRate = 384000;
 constexpr uint32_t kMaximumNativeBufferFrames = 65536;
 
-// The callback uses fixed stack arrays and preallocated destination storage.
+constexpr uint32_t kMaximumDownmixChannels = 4;
+
 // Match AudioRecorder._coherent_array_downmix without Python/NumPy ownership.
 void coherent_downmix(const float *const *source, uint32_t channels,
                       uint32_t frames, float *destination, double *scratch) noexcept {
@@ -44,7 +46,8 @@ void coherent_downmix(const float *const *source, uint32_t channels,
         std::memcpy(destination, source[0], frames * sizeof(float));
         return;
     }
-    double energy[3] = {}, correlation[3][3] = {};
+    double energy[kMaximumDownmixChannels] = {};
+    double correlation[kMaximumDownmixChannels][kMaximumDownmixChannels] = {};
     for (uint32_t c = 0; c < channels; ++c) {
         double *centered = scratch + c * frames;
         vDSP_vspdp(source[c], 1, centered, 1, frames);
@@ -76,7 +79,7 @@ void coherent_downmix(const float *const *source, uint32_t channels,
         for (uint32_t d = 0; d < channels; ++d) score += std::abs(correlation[c][d]);
         if (score > best) { best = score; reference = c; }
     }
-    double weights[3] = {};
+    double weights[kMaximumDownmixChannels] = {};
     uint32_t count = 0;
     for (uint32_t c = 0; c < channels; ++c) {
         if (anchor == channels || c == reference ||
@@ -256,10 +259,6 @@ int32_t run_abi_guarded(
     return -1;
 }
 
-struct RawSlot {
-    uint32_t frames = 0;
-};
-
 struct PCMSlot {
     uint32_t frames = 0;
     float rms = 0.0F;
@@ -357,90 +356,111 @@ private:
     std::atomic<bool> ended_{false};
 };
 
-class RawQueue final : public SPSCQueueBase<RawSlot, float> {
-public:
-    RawQueue(uint32_t blocks, uint32_t frames_per_slot, uint32_t channels = 1)
-        : SPSCQueueBase(blocks, frames_per_slot),
-          downmix_scratch_(channels > 1 ? 3 * static_cast<size_t>(frames_per_slot) : 0) {}
+constexpr size_t kRawRingByteBudget = 2 * 1024 * 1024;
 
+struct RawQueueBudget {
+    uint32_t frames;
+    uint32_t blocks;
+    uint32_t max_block_frames;
+};
+
+class RawQueue final {
+public:
+    enum class ReadState { Data, Timeout, End, DestinationTooSmall };
+
+    RawQueue(uint32_t blocks, uint32_t block_frames)
+        : RawQueue({blocks * block_frames, blocks, block_frames}, 1) {}
+
+    RawQueue(RawQueueBudget budget, uint32_t channels)
+        : frame_capacity_(budget.frames), max_block_frames_(budget.max_block_frames),
+          channels_(channels), lengths_(budget.blocks),
+          samples_(static_cast<size_t>(budget.frames) * channels) {}
+
+    uint32_t channels() const noexcept { return channels_; }
+    uint64_t dropped() const noexcept { return dropped_.load(std::memory_order_relaxed); }
+    void end() noexcept { ended_.store(true, std::memory_order_release); }
+
+#ifdef VM_AUDIO_PIPELINE_PROBE
+    size_t storage_bytes() const noexcept {
+        return sizeof(*this) + lengths_.capacity() * sizeof(uint32_t) + samples_.capacity() * sizeof(float);
+    }
+#endif
+
+    // Called only after the producer and consumer have stopped.
     void reset() noexcept {
-        SPSCQueueBase::reset();
+        written_.store(0, std::memory_order_relaxed);
+        consumed_.store(0, std::memory_order_relaxed);
+        read_frames_.store(0, std::memory_order_relaxed);
+        write_offset_ = 0;
+        dropped_.store(0, std::memory_order_relaxed);
+        ended_.store(false, std::memory_order_relaxed);
         accepted.store(0, std::memory_order_relaxed);
         rejected.store(0, std::memory_order_relaxed);
     }
 
-    void reject(uint32_t frames) noexcept {
+    bool reject(uint32_t frames) noexcept {
+        // Rejection is counted as a dropped callback even if it had no frames.
+        // discarded_frames is reserved for converted PCM, at the target rate.
         rejected.fetch_add(frames, std::memory_order_relaxed);
+        dropped_.fetch_add(1, std::memory_order_relaxed);
+        return false;
     }
 
     bool push(const float *source, uint32_t frames) noexcept {
-        if (source == nullptr || frames == 0) {
-            reject(frames);
-            return false;
-        }
-        if (frames > frames_per_slot_) {
-            record_drop();
-            reject(frames);
-            return false;
-        }
-        uint64_t position = 0;
-        RawSlot *slot = nullptr;
-        if (!reserve_write(position, slot)) {
-            record_drop();
-            reject(frames);
-            return false;
-        }
-        std::memcpy(samples(position), source, frames * sizeof(float));
-        slot->frames = frames;
-        // This method runs on AVAudioEngine's realtime render thread. Atomic
-        // publication is sufficient because the worker polls; do not enter
-        // libdispatch or perform a potentially locking wakeup here.
-        accepted.fetch_add(frames, std::memory_order_relaxed);
-        publish_write(position);
-        return true;
+        if (source == nullptr || frames == 0) return reject(frames);
+        return push_channels(&source, frames);
     }
 
-    bool push_channels(const float *const *source, uint32_t channels, uint32_t frames) noexcept {
-        if (source == nullptr || frames == 0 || channels == 0) {
-            reject(frames);
-            return false;
+    // The ingress guard is the sole producer. Publish complete callback lengths
+    // only after all planes have been copied.
+    bool push_channels(const float *const *source, uint32_t frames) noexcept {
+        const uint64_t position = written_.load(std::memory_order_relaxed);
+        if (frames > max_block_frames_ ||
+            frames + write_offset_ - read_frames_.load(std::memory_order_acquire) > frame_capacity_ ||
+            position - consumed_.load(std::memory_order_acquire) >= lengths_.size()) {
+            return reject(frames);
         }
-        if (frames > frames_per_slot_) {
-            record_drop();
-            reject(frames);
-            return false;
-        }
-        channels = std::min(channels, 3U);
-        for (uint32_t c = 0; c < channels; ++c) {
-            if (source[c] == nullptr) {
-                reject(frames);
-                return false;
+        const uint32_t offset = write_offset_ % frame_capacity_;
+        const uint32_t first = std::min(frames, frame_capacity_ - offset);
+        for (uint32_t c = 0; c < channels_; ++c) {
+            float *plane = samples_.data() + static_cast<size_t>(c) * frame_capacity_;
+            std::memcpy(plane + offset, source[c], first * sizeof(float));
+            if (first < frames) {
+                std::memcpy(plane, source[c] + first, (frames - first) * sizeof(float));
             }
         }
-        uint64_t position = 0;
-        RawSlot *slot = nullptr;
-        if (!reserve_write(position, slot)) {
-            record_drop();
-            reject(frames);
-            return false;
-        }
-        coherent_downmix(source, channels, frames, samples(position), downmix_scratch_.data());
-        slot->frames = frames;
+        lengths_[position % lengths_.size()] = frames;
+        write_offset_ += frames;
         accepted.fetch_add(frames, std::memory_order_relaxed);
-        publish_write(position);
+        written_.store(position + 1, std::memory_order_release);
         return true;
     }
 
     ReadState pop(float *destination, uint32_t capacity, uint32_t &frames) noexcept {
-        uint64_t position = 0;
-        RawSlot *slot = nullptr;
-        const ReadState state = try_read(position, slot);
-        if (state != ReadState::Data) {
-            return state;
+        return pop_channels(&destination, capacity, frames);
+    }
+
+    ReadState pop_channels(float *const *destination, uint32_t capacity, uint32_t &frames) noexcept {
+        const uint64_t position = consumed_.load(std::memory_order_relaxed);
+        const bool ended = ended_.load(std::memory_order_acquire);
+        if (position == written_.load(std::memory_order_acquire)) {
+            return ended ? ReadState::End : ReadState::Timeout;
         }
-        frames = std::min(slot->frames, capacity);
-        std::memcpy(destination, samples(position), frames * sizeof(float));
-        publish_read(position);
+        frames = lengths_[position % lengths_.size()];
+        if (frames > capacity) return ReadState::DestinationTooSmall;
+
+        const uint64_t read_frames = read_frames_.load(std::memory_order_relaxed);
+        const uint32_t offset = read_frames % frame_capacity_;
+        const uint32_t first = std::min(frames, frame_capacity_ - offset);
+        for (uint32_t c = 0; c < channels_; ++c) {
+            const float *plane = samples_.data() + static_cast<size_t>(c) * frame_capacity_;
+            std::memcpy(destination[c], plane + offset, first * sizeof(float));
+            if (first < frames) {
+                std::memcpy(destination[c] + first, plane, (frames - first) * sizeof(float));
+            }
+        }
+        read_frames_.store(read_frames + frames, std::memory_order_release);
+        consumed_.store(position + 1, std::memory_order_release);
         return ReadState::Data;
     }
 
@@ -448,8 +468,34 @@ public:
     std::atomic<uint64_t> rejected{0};
 
 private:
-    std::vector<double> downmix_scratch_;
+    const uint32_t frame_capacity_;
+    const uint32_t max_block_frames_;
+    const uint32_t channels_;
+    std::vector<uint32_t> lengths_;
+    std::vector<float> samples_;
+    alignas(128) std::atomic<uint64_t> written_{0};
+    uint64_t write_offset_ = 0;
+    alignas(128) std::atomic<uint64_t> consumed_{0};
+    std::atomic<uint64_t> read_frames_{0};
+    alignas(128) std::atomic<uint64_t> dropped_{0};
+    std::atomic<bool> ended_{false};
 };
+
+RawQueueBudget raw_queue_budget(double rate, uint32_t quantum, uint32_t channels) noexcept {
+    // Keep callback boundaries for coherent downmix. Reserve lengths for bursts
+    // of short callbacks as well as two seconds of nominal device audio.
+    const uint32_t blocks = static_cast<uint32_t>(
+        std::clamp(8.0 * rate / quantum, 256.0, 4096.0));
+    const uint32_t frame_limit =
+        (kRawRingByteBudget - sizeof(RawQueue) - blocks * sizeof(uint32_t)) / (channels * sizeof(float));
+    const uint32_t frames = static_cast<uint32_t>(
+        std::clamp(2.0 * rate, static_cast<double>(quantum), static_cast<double>(frame_limit)));
+    return {frames, blocks, std::min(frames, std::max(4096U, 4 * quantum))};
+}
+
+static_assert(std::atomic<uint64_t>::is_always_lock_free);
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
+static_assert(std::atomic<bool>::is_always_lock_free);
 
 struct RealtimeTapContext {
     RealtimeTapContext(RawQueue *requested_queue, uint64_t requested_start_time_ns)
@@ -460,6 +506,7 @@ struct RealtimeTapContext {
     std::atomic<uint64_t> first_tap_latency_ns{0};
     std::atomic<bool> accepting{false};
     std::atomic<uint32_t> callbacks_in_flight{0};
+    std::atomic<bool> tap_in_flight{false};
 };
 
 class RealtimeTapCallbackScope final {
@@ -486,6 +533,76 @@ public:
 private:
     RealtimeTapContext *context_;
 };
+
+struct TapInput {
+    uint32_t frames;
+    const AudioStreamBasicDescription *format;
+    const AudioBufferList *buffers;
+};
+
+// Resolve AVFoundation's read-only buffer accessors on the owner thread. The
+// tap calls the cached implementations using borrowed pointers, with no ObjC
+// dispatch or ARC traffic. The class checks keep the calls tied to the
+// concrete classes whose accessors were resolved.
+struct TapBufferAccess {
+    const Class buffer_class = [AVAudioPCMBuffer class];
+    const Class format_class = [AVAudioFormat class];
+    const SEL length_selector = @selector(frameLength);
+    const SEL format_selector = @selector(format);
+    const SEL list_selector = @selector(audioBufferList);
+    const SEL description_selector = @selector(streamDescription);
+    uint32_t (* const length)(id, SEL) =
+        reinterpret_cast<decltype(length)>(class_getMethodImplementation(buffer_class, length_selector));
+    const void *(* const format)(id, SEL) =
+        reinterpret_cast<decltype(format)>(class_getMethodImplementation(buffer_class, format_selector));
+    const AudioBufferList *(* const list)(id, SEL) =
+        reinterpret_cast<decltype(list)>(class_getMethodImplementation(buffer_class, list_selector));
+    const AudioStreamBasicDescription *(* const description)(id, SEL) =
+        reinterpret_cast<decltype(description)>(class_getMethodImplementation(format_class, description_selector));
+
+    TapInput read(AVAudioPCMBuffer *__unsafe_unretained buffer) const noexcept {
+        if (object_getClass(buffer) != buffer_class) return {};
+        const uint32_t frames = length(buffer, length_selector);
+        const void *buffer_format = format(buffer, format_selector);
+        if (object_getClass((__bridge id)buffer_format) != format_class) return {frames, nullptr, nullptr};
+        return {frames, description((__bridge id)buffer_format, description_selector),
+            list(buffer, list_selector)};
+    }
+};
+
+template <typename ReadInput>
+bool enqueue_tap_input(RealtimeTapContext &tap, ReadInput read) noexcept {
+    const bool reentered = tap.tap_in_flight.exchange(true, std::memory_order_acquire);
+    const TapInput input = read();
+    RawQueue &queue = *tap.queue;
+    if (reentered) return queue.reject(input.frames);
+    const auto *format = input.format;
+    const auto *buffers = input.buffers;
+    const uint32_t channels = queue.channels();
+    bool valid = input.frames > 0 && format != nullptr && buffers != nullptr &&
+        format->mFormatID == kAudioFormatLinearPCM &&
+        (format->mFormatFlags & kAudioFormatFlagIsFloat) != 0 &&
+        (format->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0 &&
+        (format->mFormatFlags & kAudioFormatFlagIsBigEndian) == kAudioFormatFlagsNativeEndian &&
+        format->mBitsPerChannel == 32 && format->mBytesPerFrame == sizeof(float) &&
+        format->mChannelsPerFrame >= channels && buffers->mNumberBuffers >= channels;
+    const float *planes[kMaximumDownmixChannels];
+    for (uint32_t c = 0; valid && c < channels; ++c) {
+        const auto &plane = buffers->mBuffers[c];
+        valid = plane.mNumberChannels == 1 && plane.mData != nullptr &&
+            plane.mDataByteSize / sizeof(float) >= input.frames;
+        planes[c] = static_cast<const float *>(plane.mData);
+    }
+    // Publish the first-tap timing before the worker can observe the samples.
+    if (valid && tap.first_tap_latency_ns.load(std::memory_order_relaxed) == 0) {
+        const uint64_t now = monotonic_now_ns();
+        tap.first_tap_latency_ns.store(
+            now > tap.start_time_ns ? now - tap.start_time_ns : 1, std::memory_order_release);
+    }
+    const bool accepted = valid ? queue.push_channels(planes, input.frames) : queue.reject(input.frames);
+    tap.tap_in_flight.store(false, std::memory_order_release);
+    return accepted;
+}
 
 bool close_raw_if_quiet(RawQueue *raw, const RealtimeTapContext *tap) noexcept {
     if (tap != nullptr && tap->callbacks_in_flight.load(std::memory_order_seq_cst) != 0) {
@@ -883,7 +1000,6 @@ struct vm_audio_stream {
     )
         : target_sample_rate(requested_sample_rate),
           block_frames(requested_block_frames),
-          queue_blocks(requested_queue_blocks),
           automatic_gain(requested_automatic_gain),
           gain(requested_gain),
           highpass_enabled(requested_highpass),
@@ -896,7 +1012,6 @@ struct vm_audio_stream {
 
     int32_t target_sample_rate;
     uint32_t block_frames;
-    uint32_t queue_blocks;
     bool automatic_gain;
     bool voice_processing = true;
     NSString *__strong input_device = nil;
@@ -1086,31 +1201,50 @@ void worker_main(vm_audio_stream *stream, uint32_t raw_capacity) noexcept {
                 bool conversion_failed = false;
                 float *const *input_channels = stream->converter_input.floatChannelData;
                 float *input = input_channels == nullptr ? nullptr : input_channels[0];
-                const double rate = stream->source_sample_rate.load(std::memory_order_relaxed);
                 const bool converting = stream->converter != nil;
                 if (input == nullptr) {
                     record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_CONVERTER_INPUT_UNAVAILABLE);
                     conversion_failed = true;
                 }
-                auto backoff = std::chrono::microseconds(1000);
+                const uint32_t channels = stream->raw_queue->channels();
+                const size_t plane_samples = channels > 1 ? static_cast<size_t>(channels) * raw_capacity : 0;
+                std::vector<float> raw_planes(plane_samples);
+                std::vector<double> downmix_scratch(plane_samples);
+                float *planes[kMaximumDownmixChannels] = {input};
+                if (channels > 1) {
+                    for (uint32_t c = 0; c < channels; ++c) {
+                        planes[c] = raw_planes.data() + static_cast<size_t>(c) * raw_capacity;
+                    }
+                }
+                constexpr auto fast_poll = std::chrono::microseconds(250);
+                constexpr auto idle_poll = std::chrono::microseconds(1000);
+                const auto startup_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+                auto backoff = fast_poll;
                 while (!conversion_failed && !stream->pcm_queue->aborted()) {
                     uint32_t frames = 0;
-                    const auto state = stream->raw_queue->pop(input, raw_capacity, frames);
+                    const auto state = stream->raw_queue->pop_channels(planes, raw_capacity, frames);
                     if (state == RawQueue::ReadState::End) break;
                     if (state == RawQueue::ReadState::Timeout) {
                         if (stream->pcm_queue->draining() &&
                             close_raw_if_quiet(stream->raw_queue.get(), stream->tap_context.get())) {
                             continue;
                         }
-                        std::this_thread::sleep_for(
-                            stream->first_pcm_latency_ns.load(std::memory_order_relaxed) == 0
-                                ? std::chrono::microseconds(1000) : backoff);
+                        std::this_thread::sleep_for(backoff);
+                        if (std::chrono::steady_clock::now() >= startup_deadline ||
+                            stream->first_pcm_latency_ns.load(std::memory_order_relaxed) != 0) {
+                            backoff = std::min(2 * backoff, idle_poll);
+                        }
                         continue;
                     }
-                    // Poll at a fraction of the most recent block's arrival
-                    // interval. Small buffers retain the original 1 ms poll.
-                    backoff = std::chrono::microseconds(std::clamp<int64_t>(
-                        static_cast<int64_t>(frames * 125000.0 / rate), 1000, 5000));
+                    if (state == RawQueue::ReadState::DestinationTooSmall) {
+                        record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_CONVERTER_INPUT_UNAVAILABLE);
+                        conversion_failed = true;
+                        continue;
+                    }
+                    backoff = fast_poll;
+                    if (channels > 1) {
+                        coherent_downmix(planes, channels, frames, input, downmix_scratch.data());
+                    }
                     if (!converting) {
                         consume_converted(stream, input, frames);
                         continue;
@@ -1219,30 +1353,18 @@ bool install_session_locked(
     // Allow the pause path to clean up any partially installed tap or worker.
     stream->started.store(true, std::memory_order_release);
     stream->tap_needs_removal = true;
+    const TapBufferAccess access;
     [input_node installTapOnBus:0
         bufferSize:stream->native_buffer_frames
         format:tap_format
-        block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
+        block:^(AVAudioPCMBuffer *__unsafe_unretained buffer, AVAudioTime *__unsafe_unretained when) {
             (void)when;
             RealtimeTapCallbackScope callback_scope(captured_context.get());
-            if (!callback_scope.accepting()) {
-                return;
+            // Closing admission intentionally ignores late callbacks, which
+            // must never dereference the possibly retired raw queue.
+            if (callback_scope.accepting()) {
+                enqueue_tap_input(*captured_context, [&] { return access.read(buffer); });
             }
-            const AVAudioFrameCount frames = buffer.frameLength;
-            float *const *channels = buffer.floatChannelData;
-            if (frames == 0 || channels == nullptr || channels[0] == nullptr) {
-                captured_context->queue->reject(frames);
-                return;
-            }
-            if (captured_context->first_tap_latency_ns.load(std::memory_order_relaxed) == 0) {
-                const uint64_t now = monotonic_now_ns();
-                const uint64_t latency = now > captured_context->start_time_ns
-                    ? now - captured_context->start_time_ns : 1;
-                uint64_t expected = 0;
-                captured_context->first_tap_latency_ns.compare_exchange_strong(
-                    expected, latency, std::memory_order_release, std::memory_order_relaxed);
-            }
-            captured_context->queue->push_channels(channels, capture_channels, frames);
         }];
     stream->worker = std::thread(worker_main, stream, stream->raw_capacity);
     [engine prepare];
@@ -1764,10 +1886,11 @@ int32_t vm_audio_prepare(
                                 static_cast<uint32_t>(std::llround(
                                     estimated_native_frames
                                 ));
-                            const uint32_t raw_capacity = std::max<uint32_t>(
-                                4096,
-                                native_buffer_frames * 4
-                            );
+                            stream->tap_channels =
+                                std::min(stream->capture_channels, hardware_format.channelCount);
+                            const auto budget = raw_queue_budget(
+                                source_rate, native_buffer_frames, stream->tap_channels);
+                            const uint32_t raw_capacity = budget.max_block_frames;
                             stream->native_buffer_frames = native_buffer_frames;
                             stream->raw_capacity = raw_capacity;
                             AVAudioFormat *source_format = [[AVAudioFormat alloc]
@@ -1798,10 +1921,7 @@ int32_t vm_audio_prepare(
                                 return -1;
                             }
 
-                            stream->tap_channels =
-                                std::min(stream->capture_channels, hardware_format.channelCount);
-                            stream->raw_queue = std::make_unique<RawQueue>(
-                                stream->queue_blocks, raw_capacity, stream->tap_channels);
+                            stream->raw_queue = std::make_unique<RawQueue>(budget, stream->tap_channels);
                             stream->converter = converter;
                             stream->converter_input = converter_input;
                             stream->converter_output = converter_output;

@@ -920,16 +920,38 @@ fn create_handle<'a>(
     })
 }
 
-#[cfg(target_endian = "little")]
-struct NativePcm(Vec<i16>);
+pub(crate) fn pcm_rms(samples: impl ExactSizeIterator<Item = i16>) -> f64 {
+    let frames = samples.len().max(1);
+    let energy = samples
+        .map(|sample| (f64::from(sample) / 32768.0).powi(2))
+        .sum::<f64>();
+    (energy / frames as f64).sqrt()
+}
 
-#[cfg(target_endian = "little")]
-impl AsRef<[u8]> for NativePcm {
-    fn as_ref(&self) -> &[u8] {
-        // SAFETY: i16 has no padding, and u8 permits the native PCM alignment.
-        // The buffer remains owned by Bytes and is immutable after handoff.
-        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), self.0.len() * 2) }
-    }
+fn native_pcm_chunks(samples: &[i16], read_rms: Option<f32>) -> impl Iterator<Item = Input> + '_ {
+    let complete_read_rms = read_rms
+        .filter(|rms| samples.len() <= crate::BLOCK_FRAMES && (0.0..=1.0).contains(rms))
+        .map(f64::from);
+    samples.chunks(crate::BLOCK_FRAMES).map(move |chunk| {
+        let rms = complete_read_rms.unwrap_or_else(|| pcm_rms(chunk.iter().copied()));
+        #[cfg(target_endian = "little")]
+        let bytes = {
+            // SAFETY: i16 has no padding, and its initialized bytes remain
+            // borrowed only until copied into the owned PCM chunk.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(chunk.as_ptr().cast(), std::mem::size_of_val(chunk))
+            };
+            Bytes::copy_from_slice(bytes)
+        };
+        #[cfg(target_endian = "big")]
+        let bytes = Bytes::from(
+            chunk
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        Input::Pcm(bytes, Some(rms))
+    })
 }
 
 fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> Result<bool> {
@@ -985,7 +1007,7 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
     let mut dsp_changed = false;
     let mut first_pcm = true;
     let capacity = device.map_or(crate::BLOCK_FRAMES, |d| d.block_frames as usize);
-    let mut pcm = vec![0i16; capacity];
+    let mut read_buf = vec![0i16; capacity];
     loop {
         if cancel.is_cancelled() {
             return Ok(false);
@@ -1019,12 +1041,12 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
             stopping = true;
         }
         let mut frames = 0u32;
-        let mut rms = 0.0f32;
+        let mut rms = f32::NAN;
         let code = unsafe {
             (symbols.read)(
                 handle.raw,
-                pcm.as_mut_ptr(),
-                pcm.len() as u32,
+                read_buf.as_mut_ptr(),
+                read_buf.len() as u32,
                 &mut frames,
                 &mut rms,
                 50,
@@ -1054,26 +1076,9 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
                     }
                     first_pcm = false;
                 }
-                #[cfg(target_endian = "little")]
-                let bytes = {
-                    pcm.truncate(frames);
-                    Bytes::from_owner(NativePcm(std::mem::replace(&mut pcm, vec![0; capacity])))
-                };
-                #[cfg(target_endian = "big")]
-                let bytes = Bytes::from(
-                    pcm[..frames]
-                        .iter()
-                        .flat_map(|sample| sample.to_le_bytes())
-                        .collect::<Vec<_>>(),
-                );
-                let rms = (symbols.enable_pcm_rms.is_some()
-                    && bytes.len() <= crate::BLOCK_BYTES
-                    && rms.is_finite()
-                    && (0.0..=1.0).contains(&rms))
-                .then_some(f64::from(rms));
-                for start in (0..bytes.len()).step_by(crate::BLOCK_BYTES) {
-                    let chunk = bytes.slice(start..(start + crate::BLOCK_BYTES).min(bytes.len()));
-                    if tx.blocking_send(Input::Pcm(chunk, rms)).is_err() {
+                let read_rms = symbols.enable_pcm_rms.is_some().then_some(rms);
+                for chunk in native_pcm_chunks(&read_buf[..frames], read_rms) {
+                    if tx.blocking_send(chunk).is_err() {
                         ensure!(cancel.is_cancelled(), "session closed");
                         return Ok(false);
                     }
@@ -1100,4 +1105,48 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
         "native audio reported {drops} dropped blocks and {faults} runtime faults"
     );
     Ok(warm_finished && !dsp_changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_pcm_chunks_attach_rms_and_copy_only_the_read_samples() {
+        let mut read_buf = [8192; crate::BLOCK_FRAMES * 2 + 1];
+        read_buf[crate::BLOCK_FRAMES..].fill(-4096);
+        let complete = native_pcm_chunks(&read_buf[..17], Some(0.5))
+            .next()
+            .unwrap();
+        let chunks: Vec<_> = native_pcm_chunks(&read_buf, Some(0.5)).collect();
+        let legacy = native_pcm_chunks(&read_buf[..17], None).next().unwrap();
+        let invalid = native_pcm_chunks(&read_buf[..17], Some(f32::NAN))
+            .next()
+            .unwrap();
+        read_buf.fill(0);
+
+        let check = |chunk, frames, sample: i16, rms| {
+            let Input::Pcm(bytes, measured_rms) = chunk else {
+                panic!("expected PCM");
+            };
+            assert_eq!(measured_rms, Some(rms));
+            assert_eq!(bytes.len(), frames * 2);
+            assert!(
+                bytes
+                    .chunks_exact(2)
+                    .all(|pair| pair == sample.to_le_bytes())
+            );
+        };
+        check(complete, 17, 8192, 0.5);
+        check(legacy, 17, 8192, 0.25);
+        check(invalid, 17, 8192, 0.25);
+        assert_eq!(chunks.len(), 3);
+        for (chunk, (frames, sample, rms)) in chunks.into_iter().zip([
+            (crate::BLOCK_FRAMES, 8192, 0.25),
+            (crate::BLOCK_FRAMES, -4096, 0.125),
+            (1, -4096, 0.125),
+        ]) {
+            check(chunk, frames, sample, rms);
+        }
+    }
 }

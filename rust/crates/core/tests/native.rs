@@ -956,7 +956,10 @@ async fn rms_uses_native_measurement_only_for_complete_reads() -> Result<()> {
         .await?
         .generation;
     until(&host, |h| {
-        h.status().pcm_bytes >= (BLOCK_BYTES * 2) as u64 && h.status().audio_rms == 0.125
+        let status = h.status();
+        status.pcm_bytes >= (BLOCK_BYTES * 2) as u64
+            && status.audio_rms == 0.125
+            && status.last_speech_at.is_some()
     })
     .await?;
     host.finish(generation)?;

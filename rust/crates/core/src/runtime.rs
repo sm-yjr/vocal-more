@@ -979,7 +979,7 @@ impl Session {
                         }
                     });
                 }
-                Event::Input(Some(Input::Pcm(pcm, native_rms))) => {
+                Event::Input(Some(Input::Pcm(pcm, measured_rms))) => {
                     audio_deadline = Instant::now() + SOURCE_START_TIMEOUT;
                     ensure!(
                         pcm.len() <= crate::BLOCK_BYTES && pcm.len().is_multiple_of(2),
@@ -987,14 +987,14 @@ impl Session {
                     );
                     self.input_high_watermark
                         .fetch_max(self.input_rx.len(), Ordering::Relaxed);
-                    let rms = native_rms.unwrap_or_else(|| {
-                        let energy = pcm
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|p| (i16::from_le_bytes(*p) as f64 / 32768.0).powi(2))
-                            .sum::<f64>();
-                        (energy / (pcm.len() / 2).max(1) as f64).sqrt()
+                    let rms = measured_rms.unwrap_or_else(|| {
+                        audio::pcm_rms(
+                            pcm.as_chunks::<2>()
+                                .0
+                                .iter()
+                                .copied()
+                                .map(i16::from_le_bytes),
+                        )
                     });
                     let observed_at = std::time::Instant::now();
                     let observed_elapsed = self.started_at.elapsed();

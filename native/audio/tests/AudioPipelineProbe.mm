@@ -105,6 +105,160 @@ void verify_dsp() {
     }
 }
 
+void verify_tap_validation() {
+    constexpr uint32_t frames = 8;
+    vm_audio_stream stream(16000, frames, 4, false, 1, false, 0, false);
+    stream.raw_queue = std::make_unique<RawQueue>(RawQueueBudget{32, 4, frames}, 2);
+    RealtimeTapContext tap(stream.raw_queue.get(), monotonic_now_ns());
+    const TapBufferAccess access;
+    const auto make_buffer = [&](AVAudioCommonFormat type, uint32_t channels, BOOL interleaved) {
+        AVAudioFormat *format = [[AVAudioFormat alloc] initWithCommonFormat:type
+            sampleRate:16000 channels:channels interleaved:interleaved];
+        assert(format != nil);
+        AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:frames];
+        assert(buffer != nil);
+        buffer.frameLength = frames;
+        return buffer;
+    };
+    [[clang::objc_precise_lifetime]] AVAudioPCMBuffer *valid_buffer = make_buffer(AVAudioPCMFormatFloat32, 2, NO);
+    const TapInput valid = access.read(valid_buffer);
+    assert(valid.frames == frames && valid.format != nullptr && valid.buffers != nullptr);
+    struct {
+        uint32_t count;
+        AudioBuffer planes[2];
+    } missing_channel{2, {valid.buffers->mBuffers[0], valid.buffers->mBuffers[1]}};
+    static_assert(offsetof(decltype(missing_channel), planes) == offsetof(AudioBufferList, mBuffers));
+    missing_channel.planes[1].mData = nullptr;
+
+    uint64_t rejected_frames = 0;
+    uint64_t dropped = 0;
+    const auto reject = [&](const TapInput &input) {
+        assert(!enqueue_tap_input(tap, [&] { return input; }));
+        rejected_frames += input.frames;
+        vm_audio_frame_stats_t stats{};
+        assert(vm_audio_frame_stats(&stream, &stats) == 0);
+        assert(stats.rejected_tap_frames == rejected_frames);
+        assert(stats.accepted_frames == 0 && stats.discarded_frames == 0);
+        assert(vm_audio_dropped_blocks(&stream) == ++dropped);
+        uint32_t read_frames = 0;
+        float destination[2][frames];
+        float *planes[] = {destination[0], destination[1]};
+        assert(stream.raw_queue->pop_channels(planes, frames, read_frames) == RawQueue::ReadState::Timeout);
+        assert(tap.first_tap_latency_ns.load() == 0);
+    };
+    const auto reject_buffer = [&](AVAudioPCMBuffer *buffer) {
+        [[clang::objc_precise_lifetime]] AVAudioPCMBuffer *owner = buffer;
+        reject(access.read(owner));
+    };
+    reject_buffer(nil);
+    reject_buffer(make_buffer(AVAudioPCMFormatFloat32, 2, YES));
+    reject_buffer(make_buffer(AVAudioPCMFormatInt32, 2, NO));
+    reject_buffer(make_buffer(AVAudioPCMFormatFloat32, 1, NO));
+    reject({frames, valid.format, nullptr});
+    reject({frames, valid.format, reinterpret_cast<const AudioBufferList *>(&missing_channel)});
+    reject({0, valid.format, valid.buffers});
+
+    // Hold the producer guard during a concurrent ingress. A rejected callback
+    // must neither publish data nor release the first producer's guard.
+    assert(!tap.tap_in_flight.exchange(true, std::memory_order_acquire));
+    std::thread reentered([&] { reject(valid); });
+    reentered.join();
+    assert(tap.tap_in_flight.load());
+    tap.tap_in_flight.store(false, std::memory_order_release);
+
+    assert(enqueue_tap_input(tap, [&] { return valid; }));
+    assert(tap.first_tap_latency_ns.load() > 0);
+    assert(stream.raw_queue->accepted.load() == frames);
+    assert(vm_audio_dropped_blocks(&stream) == dropped);
+}
+
+void verify_raw_ring_budget() {
+    for (const uint32_t rate : {48000U, 96000U}) {
+        for (const uint32_t configured_frames : {640U, 8192U}) {
+            const uint32_t quantum = configured_frames * rate / 16000;
+            for (uint32_t channels = 1; channels <= kMaximumDownmixChannels; ++channels) {
+                const auto budget = raw_queue_budget(rate, quantum, channels);
+                RawQueue ring(budget, channels);
+                assert(ring.storage_bytes() <= 2 * 1024 * 1024);
+                assert(budget.frames >= (channels == 4 && rate == 96000 ? 1.35 : 1.8) * rate);
+
+                std::vector<float> plane(quantum);
+                const float *planes[kMaximumDownmixChannels] = {
+                    plane.data(), plane.data(), plane.data(), plane.data()};
+                uint32_t remaining = budget.frames;
+                while (remaining > 0) {
+                    const uint32_t frames = std::min(remaining, quantum);
+                    assert(ring.push_channels(planes, frames));
+                    remaining -= frames;
+                }
+                assert(!ring.push_channels(planes, 1));
+                assert(ring.accepted.load() == budget.frames && ring.rejected.load() == 1);
+                assert(ring.dropped() == 1);
+            }
+        }
+    }
+}
+
+void verify_worker_downmix() {
+    constexpr uint32_t frames = 64;
+    for (const uint32_t channels : {2U, 4U}) {
+        vm_audio_stream stream(16000, frames, 4, false, 1, false, 0, false);
+        stream.raw_queue = std::make_unique<RawQueue>(RawQueueBudget{frames * 2 + 3, 8, frames}, channels);
+        AVAudioFormat *mono = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:16000 channels:1];
+        stream.converter_input = [[AVAudioPCMBuffer alloc] initWithPCMFormat:mono frameCapacity:frames];
+        AVAudioChannelLayout *layout = [[AVAudioChannelLayout alloc] initWithLayoutTag:
+            channels == 2 ? kAudioChannelLayoutTag_Stereo : kAudioChannelLayoutTag_Quadraphonic];
+        AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:16000 channelLayout:layout];
+        assert(format != nil);
+        [[clang::objc_precise_lifetime]] AVAudioPCMBuffer *buffer =
+            [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:frames];
+        buffer.frameLength = frames;
+        stream.source_sample_rate.store(16000);
+        RealtimeTapContext tap(stream.raw_queue.get(), monotonic_now_ns());
+        const TapBufferAccess access;
+        const TapInput input = access.read(buffer);
+        float *const *samples = buffer.floatChannelData;
+
+        // Advance both positions so the second test block straddles the end
+        // of the frame ring. The worker must still downmix one callback at a time.
+        for (uint32_t c = 0; c < channels; ++c) std::fill_n(samples[c], frames, 0.0F);
+        assert(enqueue_tap_input(tap, [&] { return input; }));
+        uint32_t read_frames = 0;
+        assert(stream.raw_queue->pop_channels(samples, frames, read_frames) == RawQueue::ReadState::Data);
+        assert(read_frames == frames);
+
+        int16_t expected[2][frames] = {};
+        for (uint32_t block = 0; block < 2; ++block) {
+            for (uint32_t f = 0; f < frames; ++f) {
+                const float waveform = (static_cast<int>(f % 8) - 3) / 16.0F;
+                double sum = 0;
+                for (uint32_t c = 0; c < channels; ++c) {
+                    // All channels have correlation +1 or -1. The scalar
+                    // reference aligns polarity to channel zero then averages.
+                    const int sign = block == 1 && c % 2 == 1 ? -1 : 1;
+                    samples[c][f] = sign * (waveform * (c + 1) / 8 + c / 128.0F);
+                    sum += sign * samples[c][f];
+                }
+                expected[block][f] = static_cast<int16_t>(static_cast<float>(sum / channels) * 32767.0F);
+            }
+            assert(enqueue_tap_input(tap, [&] { return input; }));
+        }
+        stream.raw_queue->end();
+        std::thread worker(worker_main, &stream, frames);
+        worker.join();
+        int16_t destination[frames];
+        float rms = 0;
+        for (const auto &block : expected) {
+            assert(vm_audio_read(&stream, destination, frames, &read_frames, &rms, 0, nullptr, 0) ==
+                VM_AUDIO_READ_DATA);
+            assert(read_frames == frames && std::equal(std::begin(block), std::end(block), destination));
+        }
+        assert(vm_audio_read(&stream, destination, frames, &read_frames, &rms, 0, nullptr, 0) ==
+            VM_AUDIO_READ_END);
+        assert(vm_audio_dropped_blocks(&stream) == 0 && vm_audio_runtime_fault_count(&stream) == 0);
+    }
+}
+
 void verify_same_rate_and_wake() {
     auto stream = std::make_unique<vm_audio_stream>(16000, 8, 4, false, 1, false, 0, false);
     stream->raw_queue = std::make_unique<RawQueue>(4, 8);
@@ -137,8 +291,13 @@ void verify_same_rate_and_wake() {
     assert(!stream->pcm_queue->has_stale_wakeup_for_test());
 
     const float source[] = {-0.25F, 0.25F, -0.25F, 0.25F, -0.25F};
-    assert(stream->raw_queue->push(source, 5));
-    assert(stream->raw_queue->push(source, 5));
+    AVAudioPCMBuffer *tap_buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:8];
+    tap_buffer.frameLength = std::size(source);
+    std::copy(std::begin(source), std::end(source), tap_buffer.floatChannelData[0]);
+    const TapBufferAccess access;
+    RealtimeTapContext tap(stream->raw_queue.get(), monotonic_now_ns());
+    assert(enqueue_tap_input(tap, [&] { return access.read(tap_buffer); }));
+    assert(enqueue_tap_input(tap, [&] { return access.read(tap_buffer); }));
     stream->raw_queue->end();
     worker_main(stream.get(), 8);
     auto current = std::unique_ptr<vm_audio_wake, decltype(&vm_audio_wake_destroy)>(
@@ -311,6 +470,9 @@ void verify_destroy_during_full_drain() {
 int main() {
     @autoreleasepool {
         verify_dsp();
+        verify_tap_validation();
+        verify_raw_ring_budget();
+        verify_worker_downmix();
         verify_same_rate_and_wake();
         verify_partial_cleanup_preserves_status();
         verify_running_converter_drain_transition();
