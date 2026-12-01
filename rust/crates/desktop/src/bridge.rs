@@ -834,6 +834,11 @@ impl BackendDriver {
         );
     }
 
+    #[doc(hidden)]
+    pub fn bulk_queue_is_full(&self) -> bool {
+        self.commands.is_full()
+    }
+
     pub fn send_control(&self, request: Request) {
         self.forward(
             &self.control_commands,

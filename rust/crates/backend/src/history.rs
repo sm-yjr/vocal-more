@@ -313,9 +313,9 @@ impl History {
         let mut dirty = !index.deleted.is_empty();
         index.recordings.retain_mut(|row| {
             let file = row["filename"].as_str().unwrap_or("");
-            if !row["id"]
+            if row["id"]
                 .as_str()
-                .is_some_and(|id| !index.deleted.contains(id))
+                .is_none_or(|id| index.deleted.contains(id))
                 || !safe_basename(file)
                 || !(file.ends_with(".wav") || file.ends_with(".flac"))
             {

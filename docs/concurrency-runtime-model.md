@@ -6,73 +6,82 @@ The goal is not to eliminate every background thread. The goal is to make thread
 
 ## Rust desktop boundaries
 
-`vocal-more-desktop` owns GPUI settings, the native AppKit capsule, menu and
-playback objects on the main thread. Callbacks admit intents through
-`CommandSink`; the UI event channel holds at most 1,024 events and the backend
-command channel holds at most 64 requests. Event handling yields after 128
-events so a ready queue cannot monopolize animation and platform timers.
-Requests with pending UI state use checked admission and reserve one of 1,088
-bounded completion/error slots. Queue rejection is returned before pending
-state is created; backend rejection retains its request ID even when the event
-channel is full. Untracked callback failures are coalesced with a rejection count.
+`vocal-more-desktop` owns GPUI Settings and the native AppKit capsule, menu
+and playback objects on the main thread. `CommandSink` admits callbacks to the
+1,024-event bulk UI queue, which feeds a 64-request bulk backend queue. The UI
+drain yields every 128 events. Checked requests reserve one of 1,088 completion
+or error slots and report rejection before the UI creates pending state. The
+backend preserves checked error IDs even if the event channel is full.
 
-One `vocal-more-backend-driver` OS thread owns `Application` and its Tokio
-runtime (two worker threads, at most four blocking workers). AppKit callbacks
-never await provider, storage or audio operations. The business backend retains
-ownership of PCM, native capture and mode sessions. Hotkey callbacks enqueue
-control requests; they revoke the UI delivery epoch before the main-thread hop.
-A bounded generation-to-epoch registry attaches original provenance to results,
-including snapshot recovery, rather than relabeling an old result on delivery.
+`ControlIntent` has separate priority queues of 64 UI events and 32 backend
+requests. The UI drain and driver select control work before bulk work. UI
+overflow retains the latest press, release or reconciliation, cancel, and lease
+end in separate slots. The admission lock flushes the surviving requests in ID
+order and stops at the first failed send. Draining the fallback waits for the
+preceding control queue to empty. Superseded controls and backend admission
+failures report rejection. Quit uses an independent atomic admission flag.
 
-Paste delivery has one active FIFO item across claim, asynchronous AX capture,
-prepare and guarded native insertion. Compatibility paste retains its 50 ms
-clipboard settling window as a scheduled main-thread transaction, not a sleep.
-The FIFO item stays active until the actual guarded post or rollback; later
-chunks cannot overwrite its payload while it is waiting. Cancellation clears queued work, and both
-the original epoch and generation are checked before insertion. An old AX
-callback cannot complete or replace a newer queue item. The AX worker owns
-retained accessibility references and applies bounded messaging timeouts.
+Quartz records monotonic physical `edge_ms` for press and release. The backend
+uses their difference to classify the 350 ms tap/hold boundary. Shortcut
+capture is a native 15-second lease. Escape, Settings close, app deactivation
+and expiry release the keyboard, and an end for an older lease cannot clear a
+newer one. Sleep and session lock clear held keys and capture, invalidate late
+tap callbacks, and admit a cancel that immediately revokes paste. Wake resumes
+the tap when the machine and session are active. Tap disable reconciles a held
+gesture through a distinct release intent that cancels before first PCM and
+finishes after it, without latching hands-free. Status refresh is independent
+of the 30-second tap recovery schedule. Fn suppression requires a healthy,
+enabled tap.
 
-Screen context uses a separate OS worker and one-slot queue. Each JPEG carries
-the start request ID, epoch and generation. The first image waits for the
-matching start response; frames from a previous request are discarded even if
-their epochs happen to match. This worker does not consume or transform PCM.
+The serial backend assigns each accepted generation. Cancel revokes the
+delivery epoch at admission, before the main-thread hop. A delayed start from a
+revoked epoch and a cancel older than a newer accepted session are ignored. A
+bounded generation-to-epoch registry preserves the accepted request's
+provenance on results, pending pastes and recovered snapshots. Missing
+provenance makes a delivery ineligible. Paste delivery owns one FIFO item
+across claim, asynchronous AX capture, prepare and guarded insertion. The active
+item retains the clipboard through the scheduled 50 ms compatibility delay and
+any rollback. Cancellation clears queued work. A late AX callback must match
+the original epoch, generation and waiting phase. AX capture has a 150 ms host
+deadline, including queue time, and caps per-attribute IPC at 40 ms. A timeout
+lets paste proceed without learning. A failed subrole check skips AXValue.
 
-Quit transfers at most 1,024 already admitted UI edits to the driver after its
-existing backend queue; it never waits for a free command slot. Unsaved edits
-that cannot enter the UI queue report a save failure. Quit closes admission, releases native
-platform ownership and waits asynchronously for the backend to shut down. The
-foreground executor remains available during that wait. Development automation
-uses isolated data and disables global hotkeys; a locked desktop is recorded as
-a barrier to real focus, hotkey and cross-application paste acceptance.
+One `vocal-more-backend-driver` thread owns the `Application` handle and its
+Tokio runtime with two worker threads and at most four blocking workers.
+The backend actor owns mode sessions and in-memory configuration. The ordered
+`ConfigWriter` writes YAML off the actor and returns revisioned receipts.
+Failed writes roll back to durable state, with later pending edits reapplied
+in order. Device enumeration and diagnostics export run on bounded background
+owners. Device replies carry revisions, and the bridge can forward control
+work while it awaits deferred replies. Observation projection runs off the
+actor. AX `project_bounded` anchors the edit around the pasted span and
+enforces input and work limits on repetitive text. The separate, one-slot
+screen worker tags JPEGs by start request, epoch and generation. Its first
+image waits for that start's acceptance. PCM stays with the audio backend.
 
-GPUI's final `on_app_quit` cleanup has a 200 ms framework deadline. Durable
-storage is therefore completed before final termination through the AppKit
-termination gate. The host waits for the driver's actual `finished` state,
-without a shorter fixed timeout that could truncate accepted saves. Quit has
-an independent atomic admission flag, so a full UI queue cannot discard the
-request or permit a late paste. Native resources close immediately, including
-failure notices in the capsule. AppKit termination is deferred outside a GPUI
-App borrow to prevent reentrant shutdown.
+An eligible hotkey press shows a reversible `starting` capsule before its
+backend reply. Acceptance binds the capsule to the generation. Cancellation,
+rejection or authoritative idle clears the provisional state. App Nap
+activity covers startup, recording, processing and delivery. State transitions
+update menu status independently of hotkey configuration. Settings opens from
+the cached snapshot and refreshes devices asynchronously. Incoming snapshots
+preserve dirty fields, prompt drafts and masked-key edits. Revisioned replies
+cannot roll back a newer draft. Mic stops from timers are scoped by
+`mic_take_id`, calibration epoch and phase, and capture and playback events
+are scoped to the accepted backend generation.
 
-Shutdown keeps a bounded failure summary for admitted durable writes and final
-cleanup, including an in-flight write whose response cannot enter the closed
-UI channel. The summary contains counts and a cleanup flag, never request
-values, credentials, prompts or raw provider errors. After the driver finishes,
-the host presents any failure through the existing four-second capsule notice
-before final termination. A finished driver alone does not mean every save
-succeeded.
-
-AX capture has a 150 ms host deadline, including time queued behind earlier AX
-work. Each attribute request uses the remaining budget, capped at 40 ms. If its
-callback is late or lost under queue pressure, the active paste proceeds without
-an edit-learning snapshot; the whole delivery lane remains serial. A subrole
-read failure cannot prove a field is non-secure, so it skips learning without
-reading AXValue. State transitions update only the menu status, rather than
-reconstructing menu entries and reconfiguring the listener. A scoped App Nap
-activity covers admitted hotkey startup, recording, processing, queued delivery
-and clipboard cleanup, and is released when these finish. A late callback must still match the
-original epoch/generation and the waiting phase, so it cannot prepare twice.
+The diagnostics `NSSavePanel` opens asynchronously on a later main-queue turn
+outside the GPUI App borrow. Duplicate requests coalesce while the panel is
+open, and confirmation admits export to the backend. Native deferred panel and
+termination callbacks contain panics. Quit closes admission and native
+resources, then hands off at most 1,024 accepted durable UI edits after the
+existing backend queue. AppKit waits asynchronously for the driver's actual
+finished state before final termination because GPUI's `on_app_quit` gives
+cleanup 200 ms. The driver retains a bounded summary of failed writes and
+cleanup, including replies lost after UI close. The host shows any failures
+through the four-second capsule notice before termination. Development
+automation isolates data and disables global hotkeys. Native focus, event-tap
+and cross-application paste acceptance require an active desktop session.
 
 The domains below describe the Python reference implementation, retained for
 regression comparison and Windows support.

@@ -1138,6 +1138,57 @@ pub fn key_definition(code: u16) -> Option<(&'static str, bool, u64)> {
     Some((name, false, 0))
 }
 
+/// Drives the native tap state machine with synthetic events and no active tap.
+#[doc(hidden)]
+pub struct HotkeyReplay(State);
+
+impl Default for HotkeyReplay {
+    fn default() -> Self {
+        let mut state = State::default();
+        state.configure(&Value::Null);
+        Self(state)
+    }
+}
+
+impl HotkeyReplay {
+    pub fn begin_capture(&mut self, now: Instant) -> u64 {
+        self.0.begin_capture(now)
+    }
+
+    pub fn end_capture(&mut self, lease_id: u64) {
+        self.0.end_capture(Some(lease_id));
+    }
+
+    pub fn expire_capture(&mut self, now: Instant) -> Option<u64> {
+        self.0.expire_capture(now)
+    }
+
+    pub fn key_down(&mut self, code: u16, now: Instant, edge_ms: u64) -> (bool, Option<u64>) {
+        let event = TapEvent {
+            kind: 10,
+            code,
+            ..TapEvent::default()
+        };
+        let outcome = self.0.event_at(event, now, edge_ms);
+        (outcome.consume, outcome.ended)
+    }
+
+    pub fn fn_edge(&mut self, down: bool, edge_ms: u64) -> Option<ControlIntent> {
+        self.0
+            .event_at(
+                TapEvent {
+                    kind: 12,
+                    code: 63,
+                    flags: if down { 0x800000 } else { 0 },
+                    ..TapEvent::default()
+                },
+                Instant::now(),
+                edge_ms,
+            )
+            .control
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
