@@ -2193,6 +2193,16 @@ impl Settings {
         let excluded = self.current_excluded_ids(cx);
         let english = self.english();
 
+        let mut known_excluded = Vec::new();
+        let mut custom_excluded = Vec::new();
+        for bundle_id in &excluded {
+            if let Some(name) = preset_label(bundle_id, english) {
+                known_excluded.push((bundle_id.clone(), name));
+            } else {
+                custom_excluded.push(bundle_id.clone());
+            }
+        }
+
         let mut excluded_chips = h_flex().w_full().min_w_0().gap_1p5().flex_wrap();
         if excluded.is_empty() {
             excluded_chips = excluded_chips.child(
@@ -2205,12 +2215,8 @@ impl Settings {
                     )),
             );
         } else {
-            for (index, bundle_id) in excluded.iter().enumerate() {
+            for (index, (bundle_id, name)) in known_excluded.iter().enumerate() {
                 let target = bundle_id.clone();
-                let display = match preset_label(bundle_id, english) {
-                    Some(name) => format!("{name} · {bundle_id}"),
-                    None => bundle_id.clone(),
-                };
                 excluded_chips = excluded_chips.child(
                     h_flex()
                         .items_center()
@@ -2222,7 +2228,7 @@ impl Settings {
                         .bg(cx.theme().secondary)
                         .border_1()
                         .border_color(cx.theme().border)
-                        .child(div().text_xs().child(display))
+                        .child(div().text_xs().child(*name))
                         .child(
                             Button::new(("dict-excluded-remove", index))
                                 .xsmall()
@@ -2236,6 +2242,19 @@ impl Settings {
                                 })),
                         ),
                 );
+            }
+            if !custom_excluded.is_empty() {
+                let count = custom_excluded.len();
+                let label = if english {
+                    if count == 1 {
+                        "1 custom app (manage in Advanced)".to_owned()
+                    } else {
+                        format!("{count} custom apps (manage in Advanced)")
+                    }
+                } else {
+                    format!("另含 {count} 个自定义应用（在下方高级中管理）")
+                };
+                excluded_chips = excluded_chips.child(badge(label, Tone::Neutral, cx));
             }
         }
 
@@ -2301,48 +2320,6 @@ impl Settings {
                             .child(self.text("常见敏感应用快捷切换", "Common sensitive apps")),
                     )
                     .child(presets_row),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_1p5()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border.opacity(0.65))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(cx.theme().muted_foreground)
-                            .child(self.text("手动编辑 Bundle ID", "Manual Bundle IDs")),
-                    )
-                    .when_some(
-                        self.controls.get("dictionary_learning.excluded_bundle_ids"),
-                        |col, control| {
-                            if let Control::Input(input) = control {
-                                col.child(
-                                    Input::new(input)
-                                        .id("dictionary_learning.excluded_bundle_ids")
-                                        .aria_label(self.text("隐私排除应用", "Excluded applications"))
-                                        .accessibility_id("dictionary_learning.excluded_bundle_ids")
-                                        .w_full(),
-                                )
-                            } else {
-                                col
-                            }
-                        },
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .whitespace_normal()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(self.text(
-                                "用逗号分隔多个 Bundle ID，失焦或按回车保存；与上方快捷开关实时同步。",
-                                "Comma-separated Bundle IDs, saved on blur or Enter; stays in sync with the presets above.",
-                            )),
-                    ),
             );
 
         let dict_path = self.snapshot["dictionary_path"]
@@ -2355,71 +2332,202 @@ impl Settings {
                     .unwrap_or("~/.vocal-more");
                 format!("{dir}/dictionary.yaml")
             });
+        let advanced_summary = if custom_excluded.is_empty() {
+            self.text("dictionary.yaml", "dictionary.yaml").to_owned()
+        } else if english {
+            format!("{} custom ID(s) · dictionary.yaml", custom_excluded.len())
+        } else {
+            format!("{} 个自定义 ID · dictionary.yaml", custom_excluded.len())
+        };
+        let custom_chips_for_drawer = custom_excluded.clone();
 
-        let file_card = card(cx)
-            .gap_2p5()
-            .child(
+        let advanced_drawer = self.disclosure(
+            "dictionary-advanced",
+            self.text(
+                "手动 Bundle ID 与本地词典文件",
+                "Manual Bundle IDs & Local Dictionary File",
+            ),
+            advanced_summary,
+            |this, cx| {
+                let mut custom_chips = h_flex().w_full().min_w_0().gap_1p5().flex_wrap();
+                for (index, bundle_id) in custom_chips_for_drawer.iter().enumerate() {
+                    let target = bundle_id.clone();
+                    custom_chips = custom_chips.child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .pl_2p5()
+                            .pr_1()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(cx.theme().group_box)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .child(bundle_id.clone()),
+                            )
+                            .child(
+                                Button::new(("dict-custom-excluded-remove", index))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::X)
+                                    .accessibility_label(
+                                        this.text("移出排除列表", "Remove excluded app"),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.toggle_excluded_bundle_id(&target, window, cx);
+                                    })),
+                            ),
+                    );
+                }
+
+                let bundle_anchor = this.scroll_anchor(
+                    "setting-row-dictionary_learning.excluded_bundle_ids",
+                    cx,
+                );
                 v_flex()
-                    .gap_0p5()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2p5()
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.text("本地词典文件", "Local Dictionary File")),
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(this.text("手动编辑 Bundle ID", "Manual Bundle IDs")),
+                            )
+                            .when(!custom_chips_for_drawer.is_empty(), |col| {
+                                col.child(custom_chips)
+                            })
+                            .when_some(
+                                this.controls.get("dictionary_learning.excluded_bundle_ids"),
+                                |col, control| {
+                                    if let Control::Input(input) = control {
+                                        col.child(
+                                            div()
+                                                .relative()
+                                                .w_full()
+                                                .when_some(bundle_anchor, |wrap, anchor| {
+                                                    wrap.child(anchor)
+                                                })
+                                                .child(
+                                                    Input::new(input)
+                                                        .id("dictionary_learning.excluded_bundle_ids")
+                                                        .aria_label(this.text(
+                                                            "隐私排除应用",
+                                                            "Excluded applications",
+                                                        ))
+                                                        .accessibility_id(
+                                                            "dictionary_learning.excluded_bundle_ids",
+                                                        )
+                                                        .w_full(),
+                                                ),
+                                        )
+                                    } else {
+                                        col
+                                    }
+                                },
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .whitespace_normal()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(this.text(
+                                        "用逗号分隔多个 Bundle ID，失焦或按回车保存；与上方快捷开关实时同步。",
+                                        "Comma-separated Bundle IDs, saved on blur or Enter; stays in sync with the presets above.",
+                                    )),
+                            ),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .whitespace_normal()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(self.text(
-                                "支持直接编辑 YAML 词典文件，保存后点击“重新加载词典”立即校验并生效。",
-                                "Edit dictionary.yaml directly in your editor, then click Reload to validate and apply changes.",
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .px_2p5()
-                    .py_1p5()
-                    .rounded(cx.theme().radius)
-                    .bg(cx.theme().secondary.opacity(0.6))
-                    .text_xs()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_color(cx.theme().muted_foreground)
-                    .whitespace_normal()
-                    .child(dict_path),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        Button::new("open-dictionary")
-                            .small()
-                            .icon(IconName::FolderOpen)
-                            .label(self.text("打开词典文件", "Open dictionary file"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.action("openDictFile", json!({}), cx);
-                            })),
+                            .w_full()
+                            .h(px(1.))
+                            .bg(cx.theme().border.opacity(0.65)),
                     )
                     .child(
-                        Button::new("reload-dictionary")
-                            .small()
-                            .icon(IconName::RefreshCw)
-                            .label(self.text("重新加载词典", "Reload dictionary"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.action("reloadDict", json!({}), cx);
-                            })),
-                    ),
-            );
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(this.text("本地词典文件", "Local Dictionary File")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .whitespace_normal()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(this.text(
+                                                "支持直接编辑 YAML 词典文件，保存后点击“重新加载词典”立即校验并生效。",
+                                                "Edit dictionary.yaml directly in your editor, then click Reload to validate and apply changes.",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(cx.theme().radius)
+                                    .bg(cx.theme().group_box.opacity(0.75))
+                                    .border_1()
+                                    .border_color(cx.theme().border.opacity(0.6))
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .whitespace_normal()
+                                    .child(dict_path),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .child(
+                                        Button::new("open-dictionary")
+                                            .small()
+                                            .icon(IconName::FolderOpen)
+                                            .label(
+                                                this.text("打开词典文件", "Open dictionary file"),
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.action("openDictFile", json!({}), cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("reload-dictionary")
+                                            .small()
+                                            .icon(IconName::RefreshCw)
+                                            .label(this.text("重新加载词典", "Reload dictionary"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.action("reloadDict", json!({}), cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+            },
+            cx,
+        );
 
         v_flex()
             .w_full()
             .min_w_0()
-            .gap_3()
+            .gap_3p5()
             .child(privacy_card)
-            .child(file_card)
+            .child(self.advanced_divider(cx))
+            .child(advanced_drawer)
     }
 }
 

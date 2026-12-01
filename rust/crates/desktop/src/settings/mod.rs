@@ -51,6 +51,14 @@ pub(super) enum Control {
     Slider(Entity<SliderState>),
     Toggle,
 }
+#[derive(Clone, Debug)]
+struct SearchTarget {
+    tab: Tab,
+    dict_sub_tab: Option<dictionary::DictionaryTab>,
+    disclosure: Option<&'static str>,
+    scroll_target: Option<SharedString>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MicState {
     Idle,
@@ -90,7 +98,9 @@ pub struct Settings {
     pub(super) mic: MicState,
     mic_meter: Entity<pages::MicMeterView>,
     calibration_meter: Entity<pages::MicMeterView>,
-    audio_diagnostics: SharedString,
+    pub(super) diagnostics_copied: bool,
+    diagnostics_copied_epoch: u64,
+    pub(super) pending_scroll_target: Option<SharedString>,
     pub(super) mic_error: Option<String>,
     pub(super) mic_playable: bool,
     pub(super) mic_playing: bool,
@@ -156,7 +166,9 @@ impl Settings {
             english_placeholders: snapshot["config"]["ui"]["language"] == "en",
             select_options: HashMap::new(),
             scenes: parse_scenes(&snapshot["config"]),
-            audio_diagnostics: format_audio_diagnostics(&snapshot["audio_input_status"]),
+            diagnostics_copied: false,
+            diagnostics_copied_epoch: 0,
+            pending_scroll_target: None,
             tab: initial_tab,
             nav_history: vec![initial_tab],
             nav_index: 0,
@@ -402,8 +414,9 @@ impl Settings {
                             .into_iter()
                             .find(|tab| this.matches_settings(*tab, &query))
                     {
+                        let target = this.resolve_search_target(tab, &query);
                         input.update(cx, |input, cx| input.set_value("", window, cx));
-                        this.switch_tab(tab, window, cx);
+                        this.navigate_to_target(target, window, cx);
                     }
                 }
                 _ => {}
@@ -581,18 +594,17 @@ impl Settings {
                 .iter()
                 .any(|option| option.value.as_ref() == current)
         {
-            options.insert(
-                0,
-                item(
-                    current.clone(),
-                    format!(
-                        "{} · {}",
-                        current,
-                        self.text("已保存 / 未列出", "Saved / unavailable")
-                    ),
-                    true,
-                ),
-            );
+            let fallback_label = if matches!(field.kind, Kind::Choice(_)) {
+                self.text("已保存配置（旧版）", "Saved setting (legacy)")
+                    .to_owned()
+            } else {
+                format!(
+                    "{} · {}",
+                    current,
+                    self.text("已保存 / 未列出", "Saved / unavailable")
+                )
+            };
+            options.insert(0, item(current, fallback_label, true));
         }
         options
     }
@@ -773,6 +785,267 @@ impl Settings {
         }
         issues
     }
+    pub(super) fn export_diagnostics(&mut self, cx: &mut Context<Self>) {
+        match self
+            .commands
+            .request_checked("platform_export_diagnostics", json!({}))
+        {
+            Ok(request) => {
+                self.pending.insert(request, "exportDiagnostics".to_owned());
+                self.error = None;
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn audio_diagnostic_rows(&self) -> Vec<(&'static str, String)> {
+        let input = &self.snapshot["audio_input_status"];
+        let english = self.english();
+        let mut rows = Vec::new();
+        for (key, zh, en, show_when_null) in [
+            ("device_name", "当前输入设备", "Active input", false),
+            ("phase", "采集状态", "Capture state", false),
+            ("capture_channels", "采集声道", "Capture channels", false),
+            ("processing_mode", "输入处理", "Input processing", false),
+            ("echo_cancellation", "回声消除", "Echo cancellation", false),
+            (
+                "gain_control",
+                "实际增益控制",
+                "Effective gain control",
+                false,
+            ),
+            (
+                "microphone_permission",
+                "麦克风权限",
+                "Microphone permission",
+                false,
+            ),
+            ("native_backend", "原生后端", "Native backend", false),
+            (
+                "active_microphone_mode",
+                "系统麦克风模式",
+                "System microphone mode",
+                false,
+            ),
+            (
+                "source_sample_rate_hz",
+                "源采样率",
+                "Source sample rate",
+                false,
+            ),
+            (
+                "output_sample_rate_hz",
+                "输出采样率",
+                "Output sample rate",
+                false,
+            ),
+            (
+                "queue_dropped_blocks",
+                "当前丢弃音频块",
+                "Current dropped blocks",
+                true,
+            ),
+            ("runtime_fault_count", "运行故障", "Runtime faults", true),
+        ] {
+            if show_when_null || !input[key].is_null() {
+                rows.push((
+                    self.text(zh, en),
+                    schema::format_diagnostic_value(key, &input[key], english),
+                ));
+            }
+        }
+        rows.push((
+            self.text("最近一次录音", "Latest recording"),
+            schema::format_last_session(&input["last_session"], &input["native_backend"], english),
+        ));
+        rows
+    }
+
+    pub(super) fn copy_audio_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let rows = self.audio_diagnostic_rows();
+        let text = rows
+            .into_iter()
+            .map(|(label, value)| format!("{label}: {value}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.diagnostics_copied = true;
+        self.diagnostics_copied_epoch += 1;
+        let epoch = self.diagnostics_copied_epoch;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.diagnostics_copied_epoch == epoch {
+                    this.diagnostics_copied = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn resolve_search_target(&self, tab: Tab, query: &str) -> SearchTarget {
+        let trimmed = query.trim().to_lowercase();
+        if trimmed.is_empty() {
+            return SearchTarget {
+                tab,
+                dict_sub_tab: None,
+                disclosure: None,
+                scroll_target: None,
+            };
+        }
+        let words: Vec<&str> = trimmed.split_whitespace().collect();
+        let en = self.english();
+        let matches_any = |text: &str| {
+            let lower = text.to_lowercase();
+            words.iter().all(|w| lower.contains(w))
+        };
+
+        // 1. Check exact field match first so we can jump straight to its disclosure & row.
+        if let Some(field) = schema::FIELDS.iter().find(|field| {
+            field.tab == tab
+                && words.iter().all(|w| {
+                    field.key.contains(w)
+                        || field.title(en).to_lowercase().contains(w)
+                        || field.zh.to_lowercase().contains(w)
+                        || field.en.to_lowercase().contains(w)
+                })
+        }) {
+            let disclosure = Self::disclosure_for_field(field.key);
+            let dict_sub_tab = if field.key == "dictionary_learning.excluded_bundle_ids" {
+                Some(dictionary::DictionaryTab::Privacy)
+            } else {
+                None
+            };
+            let scroll_target =
+                disclosure.map(|_| SharedString::from(format!("setting-row-{}", field.key)));
+            return SearchTarget {
+                tab,
+                dict_sub_tab,
+                disclosure,
+                scroll_target,
+            };
+        }
+
+        // 2. Check section titles so section-level matches always open their drawer.
+        if let Some((_, _, _, keys)) = schema::SECTIONS
+            .iter()
+            .find(|(owner, zh, title, _)| *owner == tab && (matches_any(zh) || matches_any(title)))
+            && let Some(disclosure) = keys.iter().find_map(|key| Self::disclosure_for_field(key))
+        {
+            return SearchTarget {
+                tab,
+                dict_sub_tab: if disclosure == "dictionary-advanced" {
+                    Some(dictionary::DictionaryTab::Privacy)
+                } else {
+                    None
+                },
+                disclosure: Some(disclosure),
+                scroll_target: Some(SharedString::from(format!("disclosure-{disclosure}"))),
+            };
+        }
+
+        // 3. Check non-field keywords per tab (aligned with matches_settings).
+        let (dict_sub_tab, disclosure, custom_scroll) = match tab {
+            Tab::General
+                if matches_any(
+                    "配置文件 维护 首次设置 config file maintenance proxy 代理 setup open 打开",
+                ) =>
+            {
+                (None, Some("general"), None)
+            }
+            Tab::Audio if matches_any("诊断 运行状态 丢块 diagnostics status") => {
+                (None, Some("audio-diagnostics"), None)
+            }
+            Tab::Audio if matches_any("dsp 信号处理 高通 增益 尾音 限幅 引擎") => {
+                (None, Some("audio"), None)
+            }
+            Tab::Recognition if matches_any("端点 规格 model studio endpoint specs token") => {
+                (None, Some("recognition"), None)
+            }
+            Tab::Polish if matches_any("提示词 prompt prompts custom 覆盖 自定义提示词") => {
+                (None, Some("polish"), None)
+            }
+            Tab::Polish if matches_any("微调 细节 语气 风格 结构化 fine-tune tone persona") => {
+                (None, Some("polish-style"), None)
+            }
+            Tab::Shortcuts if matches_any("双击 间隔 double-tap") => {
+                (None, Some("shortcuts"), None)
+            }
+            Tab::Dictionary if matches_any("bundle id yaml 词典文件 本地文件 file") => (
+                Some(dictionary::DictionaryTab::Privacy),
+                Some("dictionary-advanced"),
+                Some(SharedString::from(
+                    "setting-row-dictionary_learning.excluded_bundle_ids",
+                )),
+            ),
+            Tab::Dictionary if matches_any("隐私 排除 privacy excluded") => {
+                (Some(dictionary::DictionaryTab::Privacy), None, None)
+            }
+            Tab::Dictionary if matches_any("学习 审查 建议 learning review suggestions") => {
+                (Some(dictionary::DictionaryTab::Suggestions), None, None)
+            }
+            Tab::Dictionary if matches_any("自定义词条 词条 custom terms term") => {
+                (Some(dictionary::DictionaryTab::Terms), None, None)
+            }
+            _ => (None, None, None),
+        };
+        let scroll_target = custom_scroll.or_else(|| {
+            disclosure.map(|section| SharedString::from(format!("disclosure-{section}")))
+        });
+        SearchTarget {
+            tab,
+            dict_sub_tab,
+            disclosure,
+            scroll_target,
+        }
+    }
+
+    fn disclosure_for_field(key: &str) -> Option<&'static str> {
+        match key {
+            "native_fast_paste" | "restore_clipboard" | "network.proxy_url" => Some("general"),
+            "audio.capture_backend"
+            | "audio.gain_mode"
+            | "audio.gain"
+            | "audio.highpass_filter"
+            | "audio.highpass_freq"
+            | "audio.soft_limiter"
+            | "audio.waveform_ceiling_dbfs"
+            | "audio.tail_padding_ms" => Some("audio"),
+            "asr.realtime_url" => Some("recognition"),
+            "llm.polish_mode" | "llm.structured" | "llm.tone" | "llm.persona" => {
+                Some("polish-style")
+            }
+            "llm.model" | "llm.temperature" | "llm.enable_thinking" => Some("polish"),
+            "hotkey.double_tap_threshold" => Some("shortcuts"),
+            "dictionary_learning.excluded_bundle_ids" => Some("dictionary-advanced"),
+            _ => None,
+        }
+    }
+
+    fn navigate_to_target(
+        &mut self,
+        target: SearchTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_tab(target.tab, window, cx);
+        if let Some(sub_tab) = target.dict_sub_tab {
+            self.dict.sub_tab = sub_tab;
+        }
+        if let Some(section) = target.disclosure {
+            self.advanced_sections.insert(section, true);
+        }
+        if target.scroll_target.is_some() {
+            self.pending_scroll_target = target.scroll_target;
+        }
+        cx.notify();
+    }
+
     pub(super) fn action(&mut self, action: &str, params: Value, cx: &mut Context<Self>) -> u64 {
         let request = self.action_request(action, params);
         cx.notify();
@@ -1002,6 +1275,7 @@ impl Settings {
                 self.nav_index = self.nav_history.len() - 1;
             }
             self.tab = tab;
+            self.pending_scroll_target = None;
             self.page_scroll.set_offset(point(px(0.), px(0.)));
         }
         if tab == Tab::History {
@@ -1082,11 +1356,7 @@ impl Settings {
     }
 
     fn update_audio_status(&mut self, status: &Value) -> bool {
-        if !replace_value(&mut self.snapshot["audio_input_status"], status) {
-            return false;
-        }
-        self.audio_diagnostics = format_audio_diagnostics(status);
-        true
+        replace_value(&mut self.snapshot["audio_input_status"], status)
     }
 
     fn replace_snapshot(
@@ -1107,9 +1377,6 @@ impl Settings {
             self.snapshot["dictionary_learning_records"] != snapshot["dictionary_learning_records"];
         if self.config()["asr"]["scenes"] != snapshot["config"]["asr"]["scenes"] {
             self.scenes = parse_scenes(&snapshot["config"]);
-        }
-        if self.snapshot["audio_input_status"] != snapshot["audio_input_status"] {
-            self.audio_diagnostics = format_audio_diagnostics(&snapshot["audio_input_status"]);
         }
         self.snapshot = snapshot;
         if config_changed {
@@ -1767,14 +2034,6 @@ fn replace_value(target: &mut Value, value: &Value) -> bool {
 
 fn parse_scenes(config: &Value) -> vocal_more_backend::scenes::Scenes {
     serde_json::from_value(config["asr"]["scenes"].clone()).unwrap_or_default()
-}
-
-fn format_audio_diagnostics(status: &Value) -> SharedString {
-    if status.is_null() {
-        return "".into();
-    }
-    let json = serde_json::to_string_pretty(status).unwrap_or_default();
-    format!("```json\n{json}\n```").into()
 }
 
 fn normalize_snapshot(snapshot: &mut Value) -> UiPreferences {

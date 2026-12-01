@@ -200,7 +200,7 @@ pub const FIELDS: &[Field] = &[
         General,
         "网络代理",
         "Network proxy",
-        false,
+        true,
         Kind::Text,
         "留空为直连；支持 http://host:port 和 socks5://host:port。",
         "Leave blank for direct access; supports http://host:port and socks5://host:port."
@@ -499,7 +499,7 @@ pub const FIELDS: &[Field] = &[
         Polish,
         "输出类型",
         "Output type",
-        false,
+        true,
         Kind::Choice(&[
             ("dictation", "口述文本", "Dictation"),
             ("prompt", "提示词", "Prompt")
@@ -540,7 +540,7 @@ pub const FIELDS: &[Field] = &[
         Polish,
         "结构化输出",
         "Structured output",
-        false,
+        true,
         Kind::Toggle,
         "按语义组织段落与列表。",
         "Organize paragraphs and lists by meaning."
@@ -550,7 +550,7 @@ pub const FIELDS: &[Field] = &[
         Polish,
         "表达语气",
         "Tone",
-        false,
+        true,
         Kind::Choice(&[
             ("neutral", "自然", "Neutral"),
             ("gentle", "温和", "Gentle"),
@@ -564,7 +564,7 @@ pub const FIELDS: &[Field] = &[
         Polish,
         "写作风格",
         "Persona",
-        false,
+        true,
         Kind::Choice(&[
             ("default", "默认", "Default"),
             ("technical", "技术", "Technical"),
@@ -642,7 +642,7 @@ pub const FIELDS: &[Field] = &[
         Dictionary,
         "隐私排除应用",
         "Excluded applications",
-        false,
+        true,
         Kind::List,
         "同时跳过自动词典学习与光标上下文读取；用逗号分隔 Bundle ID，失焦或按回车保存。",
         "Skipped by both dictionary learning and cursor context; comma-separated bundle IDs, saves on blur or Enter."
@@ -660,43 +660,40 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
     (Tab::General, "更新", "Updates", &["update_channel"]),
     (
         Tab::General,
-        "听写与粘贴",
-        "Dictation & Paste",
+        "听写与输入",
+        "Dictation & Input",
+        &["default_mode", "auto_paste", "streaming_paste"],
+    ),
+    (
+        Tab::General,
+        "界面与图标",
+        "Interface & Icon",
+        &["ui.language", "ui.app_icon", "ui.icon_visibility"],
+    ),
+    (
+        Tab::General,
+        "高级粘贴、网络与维护",
+        "Advanced Paste, Network & Maintenance",
         &[
-            "default_mode",
-            "auto_paste",
             "native_fast_paste",
             "restore_clipboard",
-            "streaming_paste",
+            "network.proxy_url",
+            "ui.advanced_settings",
         ],
     ),
     (
-        Tab::General,
-        "应用图标",
-        "App Icon",
-        &["ui.app_icon", "ui.icon_visibility"],
-    ),
-    (
-        Tab::General,
-        "偏好与网络",
-        "Preferences & Network",
-        &["ui.language", "network.proxy_url", "ui.advanced_settings"],
+        Tab::Audio,
+        "输入设备",
+        "Input Device",
+        &["audio.input_device"],
     ),
     (
         Tab::Audio,
-        "输入与引擎",
-        "Input & Engine",
+        "采集引擎与信号处理（DSP）",
+        "Capture Engine & Signal Processing",
         &[
-            "audio.input_device",
             "audio.capture_backend",
             "audio.gain_mode",
-        ],
-    ),
-    (
-        Tab::Audio,
-        "信号处理（DSP）",
-        "Signal Processing (DSP)",
-        &[
             "audio.gain",
             "audio.highpass_filter",
             "audio.highpass_freq",
@@ -723,7 +720,7 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
     ),
     (
         Tab::Recognition,
-        "语音识别模型",
+        "语音识别",
         "Speech Recognition",
         &[
             "asr.model",
@@ -734,19 +731,22 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
     ),
     (
         Tab::Recognition,
-        "Model Studio 实时端点",
-        "Realtime Endpoint",
+        "高级端点与模型规格",
+        "Advanced Endpoint & Model Specs",
         &["asr.realtime_url"],
     ),
     (
         Tab::Polish,
-        "润色与输出风格",
-        "Polish & Output Style",
+        "润色风格",
+        "Polish Style",
+        &["enable_polish", "llm.output_language", "llm.level"],
+    ),
+    (
+        Tab::Polish,
+        "风格细节微调",
+        "Fine-Tune Style",
         &[
-            "enable_polish",
             "llm.polish_mode",
-            "llm.output_language",
-            "llm.level",
             "llm.structured",
             "llm.tone",
             "llm.persona",
@@ -754,8 +754,8 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
     ),
     (
         Tab::Polish,
-        "高级润色模型",
-        "Advanced Polish Model",
+        "高级润色模型与自定义提示词",
+        "Advanced Polish Model & Custom Prompts",
         &["llm.model", "llm.temperature", "llm.enable_thinking"],
     ),
     (
@@ -766,8 +766,8 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
     ),
     (
         Tab::Dictionary,
-        "自动学习",
-        "Automatic Learning",
+        "自动学习与隐私",
+        "Automatic Learning & Privacy",
         &[
             "dictionary_learning.enabled",
             "dictionary_learning.excluded_bundle_ids",
@@ -869,6 +869,317 @@ pub fn display_value(value: &Value) -> String {
             .collect::<Vec<_>>()
             .join(", "),
         _ => value.to_string(),
+    }
+}
+
+fn format_thousands(n: u64) -> String {
+    let raw = n.to_string();
+    let mut out = String::with_capacity(raw.len() + raw.len() / 3);
+    for (idx, ch) in raw.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+pub fn choice_label(key: &str, value: &str, english: bool) -> Option<&'static str> {
+    let field = FIELDS.iter().find(|field| field.key == key)?;
+    let Kind::Choice(options) = field.kind else {
+        return None;
+    };
+    options
+        .iter()
+        .find(|(candidate, _, _)| *candidate == value)
+        .map(|(_, zh, en)| if english { *en } else { *zh })
+}
+
+pub fn format_diagnostic_value(key: &str, value: &Value, english: bool) -> String {
+    let t = |zh: &'static str, en: &'static str| if english { en } else { zh };
+    if value.is_null() {
+        return "—".into();
+    }
+    match key {
+        "device_name" => value
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| t("未检测到设备", "No input detected").into()),
+        "phase" => match value.as_str() {
+            Some("starting") => t("启动中", "Starting").into(),
+            Some("active" | "recording" | "mic_test") => t("采集中", "Active").into(),
+            Some("failed") => t("采集异常", "Faulted").into(),
+            Some("planned" | "idle") => t("空闲就绪", "Idle").into(),
+            _ => t("未知状态", "Unknown").into(),
+        },
+        "capture_channels" => value
+            .as_u64()
+            .map(|count| format!("{count} {}", t("声道", "ch")))
+            .unwrap_or_else(|| "—".into()),
+        "processing_mode" => match value.as_str() {
+            Some("macos_voice_processing") => t("Apple 语音处理", "Apple Voice Processing").into(),
+            Some("vocal_more_array") => t("多麦克风阵列处理", "Array processing").into(),
+            Some("standard") => t("低延迟标准采集", "Standard low-latency").into(),
+            _ => t("标准采集", "Standard capture").into(),
+        },
+        "echo_cancellation" => match value.as_str() {
+            Some("active") => t("已启用", "Active").into(),
+            Some("ready") => t("就绪", "Ready").into(),
+            Some("unavailable" | "off") => t("未启用", "Off").into(),
+            _ => t("未知", "Unknown").into(),
+        },
+        "gain_control" => match value.as_str() {
+            Some("apple_agc") => t("Apple 自动增益", "Apple AGC").into(),
+            Some("software_fallback") => t("软件增益回退", "Software fallback").into(),
+            Some("software" | "manual_software" | "manual") => {
+                t("手动软件增益", "Manual software gain").into()
+            }
+            _ => t("自动适配", "Adaptive").into(),
+        },
+        "microphone_permission" => match value.as_str() {
+            Some("authorized" | "granted") => t("已授权", "Authorized").into(),
+            Some("not_determined") => t("尚未请求", "Not requested").into(),
+            Some("restricted") => t("系统受限", "Restricted").into(),
+            Some("denied") => t("已拒绝", "Denied").into(),
+            _ => t("尚未确认", "Unverified").into(),
+        },
+        "native_backend" => match value.as_str() {
+            Some("objective_cpp") => t("原生低延迟引擎", "Native low-latency engine").into(),
+            _ => t("原生采集引擎", "Native capture engine").into(),
+        },
+        "active_microphone_mode" => match value.as_str() {
+            Some("standard") => t("标准模式", "Standard").into(),
+            Some("voice_isolation") => t("语音突显", "Voice Isolation").into(),
+            Some("wide_spectrum") => t("宽谱模式", "Wide Spectrum").into(),
+            Some("unavailable") => t("不可用", "Unavailable").into(),
+            _ => t("系统默认", "System default").into(),
+        },
+        "source_sample_rate_hz" | "output_sample_rate_hz" => value
+            .as_f64()
+            .filter(|rate| rate.is_finite() && *rate > 0.)
+            .map(|rate| format!("{} Hz", format_thousands(rate.round() as u64)))
+            .unwrap_or_else(|| "—".into()),
+        "queue_dropped_blocks" | "runtime_fault_count" => value
+            .as_u64()
+            .map(|count| count.to_string())
+            .unwrap_or_else(|| "—".into()),
+        _ => match value {
+            Value::Bool(flag) => t(
+                if *flag { "已启用" } else { "未启用" },
+                if *flag { "Enabled" } else { "Disabled" },
+            )
+            .into(),
+            Value::Number(num) => num.to_string(),
+            Value::String(text) if !text.trim().is_empty() => text.clone(),
+            _ => "—".into(),
+        },
+    }
+}
+
+pub fn format_last_session(last: &Value, native_backend: &Value, english: bool) -> String {
+    let t = |zh: &'static str, en: &'static str| if english { en } else { zh };
+    if !last.is_object() {
+        return t("暂无最近录音诊断", "No recent session diagnostics").into();
+    }
+    let mut parts = Vec::new();
+    match last["start_verified"].as_bool() {
+        Some(true) => parts.push(t("启动已验证", "Start verified").to_owned()),
+        Some(false) => parts.push(t("启动未验证", "Start unverified").to_owned()),
+        None => {}
+    }
+    if let Some(dropped) = last["queue_dropped_blocks"].as_u64() {
+        parts.push(format!("{dropped} {}", t("丢块", "dropped blocks")));
+    }
+    if !native_backend.is_null() {
+        parts.push(format_diagnostic_value(
+            "native_backend",
+            native_backend,
+            english,
+        ));
+    }
+    if parts.is_empty() {
+        t("暂无最近录音诊断", "No recent session diagnostics").into()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+pub fn format_model_spec_value(key: &str, value: &Value, english: bool) -> String {
+    let t = |zh: &'static str, en: &'static str| if english { en } else { zh };
+    if value.is_null() {
+        return "—".into();
+    }
+    match key {
+        "transport" => match value.as_str() {
+            Some("realtime_ws") => t("实时 WebSocket", "Realtime WebSocket").into(),
+            Some("short_file") => t("短音频文件识别", "Short-audio file transcription").into(),
+            Some("omni_offline") => {
+                t("多模态离线文件识别", "Multimodal offline transcription").into()
+            }
+            Some("file" | "http" | "rest") => t("文件转写", "File transcription").into(),
+            _ => t("自定义传输", "Custom transport").into(),
+        },
+        "pipeline" => match value.as_str() {
+            Some("hybrid_asr") => t("双轨混合（输入法专精）", "Hybrid (input-method)").into(),
+            Some("native_asr") => t("原生直出（跳过二阶段润色）", "Native direct").into(),
+            Some("cascade" | "two_stage" | "asr_llm") => {
+                t("识别 + 二阶段润色", "ASR + second-stage polish").into()
+            }
+            Some("inline_generation") => t("多模态模型内润色", "Inline multimodal polish").into(),
+            _ => t("标准识别", "Standard ASR").into(),
+        },
+        "supports_super_hotwords"
+        | "supports_native_disfluency_removal"
+        | "supports_screen_context"
+        | "handles_inline_polish"
+        | "supports_instant_hotwords" => match value.as_bool() {
+            Some(true) => t("支持", "Supported").into(),
+            Some(false) => t("不支持", "Not supported").into(),
+            None => "—".into(),
+        },
+        "language_count" | "chinese_dialect_count" => value
+            .as_u64()
+            .map(|count| {
+                if english {
+                    count.to_string()
+                } else {
+                    format!("{count} 种")
+                }
+            })
+            .unwrap_or_else(|| "—".into()),
+        "max_input_tokens" => value
+            .as_u64()
+            .map(|tokens| format!("{} tokens", format_thousands(tokens)))
+            .unwrap_or_else(|| "—".into()),
+        "max_audio_seconds" | "rollover_audio_seconds" => value
+            .as_u64()
+            .map(|secs| {
+                if english {
+                    format!("{secs} s")
+                } else {
+                    format!("{secs} 秒")
+                }
+            })
+            .unwrap_or_else(|| "—".into()),
+        _ => match value {
+            Value::Bool(flag) => t(
+                if *flag { "支持" } else { "不支持" },
+                if *flag { "Supported" } else { "Not supported" },
+            )
+            .into(),
+            Value::Number(num) => num.to_string(),
+            Value::String(text) if !text.trim().is_empty() => text.clone(),
+            _ => "—".into(),
+        },
+    }
+}
+
+pub fn format_calibration_value(key: &str, value: &Value, english: bool) -> String {
+    let t = |zh: &'static str, en: &'static str| if english { en } else { zh };
+    match key {
+        "audio.gain_mode" => value
+            .as_str()
+            .and_then(|raw| choice_label(key, raw, english))
+            .unwrap_or_else(|| t("手动软件增益", "Manual software gain"))
+            .into(),
+        "audio.gain" => {
+            if let Some(linear) = value.as_f64().filter(|v| v.is_finite() && *v > 0.) {
+                let db = (20. * linear.log10()).round();
+                format!("{db:+.0} dB ({linear:.1}×)")
+            } else {
+                "—".into()
+            }
+        }
+        "audio.highpass_freq" => value
+            .as_f64()
+            .map(|freq| format!("{freq:.0} Hz"))
+            .unwrap_or_else(|| "—".into()),
+        "audio.waveform_ceiling_dbfs" => value
+            .as_f64()
+            .map(|db| format!("{db:.0} dBFS"))
+            .unwrap_or_else(|| "—".into()),
+        "audio.highpass_filter" | "audio.soft_limiter" => match value.as_bool() {
+            Some(true) => t("开启", "On").into(),
+            Some(false) => t("关闭", "Off").into(),
+            None => "—".into(),
+        },
+        _ => match value {
+            Value::Bool(flag) => t(
+                if *flag { "开启" } else { "关闭" },
+                if *flag { "On" } else { "Off" },
+            )
+            .into(),
+            Value::String(raw) => choice_label(key, raw, english)
+                .map(str::to_owned)
+                .unwrap_or_else(|| raw.clone()),
+            _ => display_value(value),
+        },
+    }
+}
+
+pub fn format_model_check_status(
+    status: &str,
+    latency_ms: Option<u64>,
+    error: Option<&str>,
+    english: bool,
+) -> String {
+    let t = |zh: &'static str, en: &'static str| if english { en } else { zh };
+    let latency = latency_ms.map(|ms| format!("{ms} ms"));
+    if status == "ok" {
+        return match latency {
+            Some(ms) => format!("{} · {ms}", t("可用", "Available")),
+            None => t("可用", "Available").into(),
+        };
+    }
+    let reason = error
+        .map(str::trim)
+        .filter(|msg| !msg.is_empty())
+        .map(|msg| {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("timeout") || lower.contains("timed out") {
+                t("连接超时", "Connection timed out")
+            } else if lower.contains("401")
+                || lower.contains("unauthorized")
+                || lower.contains("invalid api")
+                || lower.contains("invalid_api_key")
+                || lower.contains("authentication")
+            {
+                t("API Key 无效或未授权", "Invalid or unauthorized API key")
+            } else if lower.contains("403")
+                || lower.contains("forbidden")
+                || lower.contains("accessdenied")
+                || lower.contains("access denied")
+            {
+                t("无访问权限", "Access denied")
+            } else if lower.contains("429")
+                || lower.contains("rate")
+                || lower.contains("quota")
+                || lower.contains("throttl")
+            {
+                t("请求受限或额度不足", "Rate limited or quota reached")
+            } else if lower.contains("404")
+                || lower.contains("not found")
+                || lower.contains("not exist")
+                || lower.contains("unsupported model")
+            {
+                t("模型不可用", "Model unavailable")
+            } else if lower.contains("proxy") {
+                t("代理连接失败", "Proxy connection failed")
+            } else if lower.contains("dns")
+                || lower.contains("connect")
+                || lower.contains("network")
+                || lower.contains("tls")
+            {
+                t("网络连接失败", "Network connection failed")
+            } else {
+                t("连接异常", "Connection error")
+            }
+        })
+        .unwrap_or_else(|| t("不可用", "Unavailable"));
+    match latency {
+        Some(ms) => format!("{reason} · {ms}"),
+        None => reason.into(),
     }
 }
 pub fn valid_proxy(value: &str) -> bool {
@@ -993,6 +1304,157 @@ mod tests {
         assert!(!valid_endpoint(
             "wss://maas.aliyuncs.com.evil.example/api-ws/v1/realtime"
         ));
+    }
+    #[test]
+    fn localized_formatters_hide_raw_enums_and_json_literals() {
+        // Diagnostics: real backend values including `authorized`, `planned`, `objective_cpp`, and null vs 0
+        assert_eq!(
+            format_diagnostic_value("microphone_permission", &json!("authorized"), false),
+            "已授权"
+        );
+        assert_eq!(
+            format_diagnostic_value("microphone_permission", &json!("authorized"), true),
+            "Authorized"
+        );
+        assert_eq!(
+            format_diagnostic_value("native_backend", &json!("objective_cpp"), false),
+            "原生低延迟引擎"
+        );
+        assert_eq!(
+            format_diagnostic_value("phase", &json!("planned"), true),
+            "Idle"
+        );
+        assert_eq!(
+            format_diagnostic_value("processing_mode", &json!("macos_voice_processing"), false),
+            "Apple 语音处理"
+        );
+        assert_eq!(
+            format_diagnostic_value("gain_control", &json!("apple_agc"), true),
+            "Apple AGC"
+        );
+        assert_eq!(
+            format_diagnostic_value("source_sample_rate_hz", &json!(48000.0), true),
+            "48,000 Hz"
+        );
+        assert_eq!(
+            format_diagnostic_value("queue_dropped_blocks", &Value::Null, true),
+            "—"
+        );
+        assert_eq!(
+            format_diagnostic_value("queue_dropped_blocks", &json!(0), true),
+            "0"
+        );
+
+        // Idle snapshot last_session with nonzero drop count
+        let last = json!({"start_verified": true, "queue_dropped_blocks": 3});
+        assert_eq!(
+            format_last_session(&last, &json!("objective_cpp"), false),
+            "启动已验证 · 3 丢块 · 原生低延迟引擎"
+        );
+        assert_eq!(
+            format_last_session(&last, &json!("objective_cpp"), true),
+            "Start verified · 3 dropped blocks · Native low-latency engine"
+        );
+        assert_eq!(
+            format_last_session(&Value::Null, &json!("objective_cpp"), true),
+            "No recent session diagnostics"
+        );
+
+        // Model specs: no raw transport/pipeline/boolean strings across all shipped catalog values
+        assert_eq!(
+            format_model_spec_value("transport", &json!("realtime_ws"), false),
+            "实时 WebSocket"
+        );
+        assert_eq!(
+            format_model_spec_value("transport", &json!("short_file"), true),
+            "Short-audio file transcription"
+        );
+        assert_eq!(
+            format_model_spec_value("transport", &json!("omni_offline"), false),
+            "多模态离线文件识别"
+        );
+        assert_eq!(
+            format_model_spec_value("pipeline", &json!("hybrid_asr"), false),
+            "双轨混合（输入法专精）"
+        );
+        assert_eq!(
+            format_model_spec_value("pipeline", &json!("cascade"), true),
+            "ASR + second-stage polish"
+        );
+        assert_eq!(
+            format_model_spec_value("pipeline", &json!("inline_generation"), false),
+            "多模态模型内润色"
+        );
+        assert_eq!(
+            format_model_spec_value("supports_super_hotwords", &json!(true), false),
+            "支持"
+        );
+        assert_eq!(
+            format_model_spec_value("supports_super_hotwords", &json!(false), true),
+            "Not supported"
+        );
+        assert_eq!(
+            format_model_spec_value("max_input_tokens", &json!(12000), true),
+            "12,000 tokens"
+        );
+        assert_eq!(
+            format_model_spec_value("rollover_audio_seconds", &json!(60), false),
+            "60 秒"
+        );
+
+        // Calibration values: human units instead of raw JSON primitives
+        assert_eq!(
+            format_calibration_value("audio.gain_mode", &json!("manual"), false),
+            "手动软件增益"
+        );
+        assert_eq!(
+            format_calibration_value("audio.gain", &json!(10.0), false),
+            "+20 dB (10.0×)"
+        );
+        assert_eq!(
+            format_calibration_value("audio.highpass_filter", &json!(true), true),
+            "On"
+        );
+        assert_eq!(
+            format_calibration_value("audio.highpass_freq", &json!(220), false),
+            "220 Hz"
+        );
+        assert_eq!(
+            format_calibration_value("audio.waveform_ceiling_dbfs", &json!(-12), true),
+            "-12 dBFS"
+        );
+
+        // Model check status: localized, no empty error suffix on success, timeouts beat `model` word
+        assert_eq!(
+            format_model_check_status("ok", Some(128), Some(""), false),
+            "可用 · 128 ms"
+        );
+        assert_eq!(
+            format_model_check_status("ok", Some(128), None, true),
+            "Available · 128 ms"
+        );
+        assert_eq!(
+            format_model_check_status(
+                "error",
+                Some(240),
+                Some("ASR provider error: InvalidApiKey (401)"),
+                false
+            ),
+            "API Key 无效或未授权 · 240 ms"
+        );
+        assert_eq!(
+            format_model_check_status("error", None, Some("Model check timed out"), true),
+            "Connection timed out"
+        );
+        assert_eq!(
+            format_model_check_status(
+                "error",
+                Some(5000),
+                Some("Model check connection or response timed out"),
+                false
+            ),
+            "连接超时 · 5000 ms"
+        );
     }
     /// Extract actual persisted keys from the existing TypeScript form model,
     /// then verify that every key is mapped to a native control or composite.

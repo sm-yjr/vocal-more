@@ -293,70 +293,116 @@ pub fn brand_mark() -> Div {
         )
 }
 
-/// Collapsible disclosure card header button (controls visibility of advanced panels).
+/// Subtle visual separator dividing primary everyday settings from secondary advanced drawers.
+pub fn advanced_section_divider(label: impl Into<SharedString>, cx: &App) -> Div {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap_3()
+        .pt_1()
+        .child(div().flex_1().h(px(1.)).bg(cx.theme().border.opacity(0.65)))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(cx.theme().muted_foreground)
+                .child(label.into()),
+        )
+        .child(div().flex_1().h(px(1.)).bg(cx.theme().border.opacity(0.65)))
+}
+
+/// Visually recessed secondary container for collapsible advanced settings drawers.
+pub fn recessed_disclosure_card(cx: &App) -> Div {
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .px_3p5()
+        .py_2p5()
+        .bg(cx.theme().secondary.opacity(0.42))
+        .border_1()
+        .border_color(cx.theme().border.opacity(0.72))
+        .rounded(px(11.))
+}
+
+/// Lightweight subheading inside an expanded advanced disclosure drawer.
+pub fn disclosure_subheading(title: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_size(px(11.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(cx.theme().muted_foreground)
+        .child(title.into())
+}
+
+/// Compact collapsible disclosure header button with chevron, title, and live summary.
 pub fn disclosure_header(
     id: impl Into<ElementId>,
     title: impl Into<SharedString>,
-    tag: impl Into<SharedString>,
     summary: impl Into<SharedString>,
     expanded: bool,
+    narrow: bool,
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> Div {
     let title = title.into();
+    let summary = summary.into();
     let chevron = if expanded {
         IconName::ChevronDown
     } else {
         IconName::ChevronRight
     };
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .gap_1()
-        .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div().flex_1().min_w_0().child(
-                        Button::new(id)
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .accessibility_label(title.clone())
-                            .on_click(on_toggle)
+    div().w_full().min_w_0().child(
+        Button::new(id)
+            .small()
+            .ghost()
+            .w_full()
+            .h_auto()
+            .px_1()
+            .py_1()
+            .accessibility_label(title.clone())
+            .on_click(on_toggle)
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .when(narrow, |row| row.flex_col().items_start().gap_1())
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
                             .child(
-                                h_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .items_center()
-                                    .justify_start()
-                                    .gap_2()
-                                    .child(Icon::new(chevron).small())
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(title),
-                                    ),
+                                Icon::new(chevron)
+                                    .small()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cx.theme().foreground)
+                                    .child(title),
                             ),
-                    ),
-                )
-                .child(div().flex_shrink_0().child(badge(tag, Tone::Neutral, cx))),
-        )
-        .child(
-            div()
-                .px_2()
-                .text_xs()
-                .whitespace_normal()
-                .text_color(cx.theme().muted_foreground)
-                .child(summary.into()),
-        )
+                    )
+                    .when(!summary.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .min_w_0()
+                                .when(narrow, |note| note.w_full().pl(px(20.)))
+                                .when(!narrow, |note| note.flex_1().text_right())
+                                .text_size(px(11.5))
+                                .whitespace_normal()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(summary),
+                        )
+                    }),
+            ),
+    )
 }
 
 pub fn number(value: &Value) -> f64 {

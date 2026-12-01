@@ -147,15 +147,16 @@ mod macos {
                         // synthetic key event through the real UI event route.
                         if matches!(
                             request.method.as_str(),
-                            "begin_hotkey_capture"
-                                | "end_hotkey_capture"
-                                | "platform_check_updates"
+                            "begin_hotkey_capture" | "end_hotkey_capture"
                         ) {
                             continue;
                         }
-                        // The acceptance harness has no Sparkle controller. Acknowledge
-                        // the host route without sending this intent to Application.
-                        if request.method == "platform_check_updates" {
+                        // The acceptance harness has no Sparkle / NSSavePanel controller.
+                        // Acknowledge the host routes without sending them to Application.
+                        if matches!(
+                            request.method.as_str(),
+                            "platform_check_updates" | "platform_export_diagnostics"
+                        ) {
                             self.sink.emit(
                                 "rpc_response",
                                 json!({
@@ -749,24 +750,234 @@ mod macos {
         let mut gates = vec![];
         this.click("general")?;
         this.ensure_toggle("ui.advanced_settings", false)?;
+        // Global switch remains visible in collapsed mode while General's advanced items are hidden.
+        this.scroll_to("ui.advanced_settings")?;
+        ensure!(this.find("ui.advanced_settings")?.visible());
+        for hidden_key in [
+            "native_fast_paste",
+            "restore_clipboard",
+            "network.proxy_url",
+        ] {
+            ensure!(
+                this.window(|window, _| window.try_find(hidden_key).is_none())?,
+                "advanced general control {hidden_key} remained visible while collapsed"
+            );
+        }
+        this.scroll_to("disclosure-general")?;
+        this.click("disclosure-general")?;
+        ensure!(
+            this.window(|window, _| window.try_find("network.proxy_url").is_some())?,
+            "clicking disclosure-general did not expand network.proxy_url"
+        );
+
         this.click("audio")?;
         let gain_id = this.control_id("audio.gain")?;
-        ensure!(
-            this.window(|window, _| window.try_find(gain_id.clone()).is_none())?,
-            "advanced audio control remained visible while disclosure was collapsed"
-        );
+        let backend_id = this.control_id("audio.capture_backend")?;
+        let gain_mode_id = this.control_id("audio.gain_mode")?;
+        for id in [backend_id.clone(), gain_mode_id.clone(), gain_id.clone()] {
+            ensure!(
+                this.window(|window, _| window.try_find(id.clone()).is_none())?,
+                "advanced audio control remained visible while disclosure was collapsed"
+            );
+        }
         this.scroll_to("disclosure-audio")?;
+        this.shot("narrow-advanced-collapsed-audio")?;
         this.click("disclosure-audio")?;
         ensure!(
-            this.window(|window, _| window.try_find(gain_id.clone()).is_some())?,
-            "clicking disclosure header did not expand advanced audio controls"
+            this.window(|window, _| window.try_find(backend_id.clone()).is_some())?
+                && this.window(|window, _| window.try_find(gain_mode_id.clone()).is_some())?
+                && this.window(|window, _| window.try_find(gain_id.clone()).is_some())?,
+            "clicking disclosure-audio did not expand engine and DSP controls"
         );
+        this.shot("narrow-advanced-expanded-audio")?;
+
+        // Audio diagnostics: no raw JSON markdown element; localized rows + copy/export actions.
+        this.scroll_to("disclosure-audio-diagnostics")?;
+        this.click("disclosure-audio-diagnostics")?;
+        ensure!(
+            this.window(|window, _| window.try_find("audio-diagnostics").is_none())?,
+            "raw JSON audio-diagnostics markdown element must not be rendered"
+        );
+        this.scroll_to("copy-audio-diagnostics")?;
+        ensure!(this.find("copy-audio-diagnostics")?.visible());
+        this.scroll_to("export-diagnostics")?;
+        let export_mark = this.intents.len();
+        this.click("export-diagnostics")?;
+        this.pump()?;
+        ensure!(
+            this.intents[export_mark..]
+                .iter()
+                .any(|(method, _)| method == "platform_export_diagnostics"),
+            "export-diagnostics did not emit platform_export_diagnostics"
+        );
+
+        // Recognition: realtime endpoint hidden by default, expands on click.
+        this.click("recognition")?;
+        ensure!(
+            this.window(|window, _| window.try_find("asr.realtime_url").is_none())?,
+            "asr.realtime_url remained visible while disclosure-recognition was collapsed"
+        );
+        this.scroll_to("disclosure-recognition")?;
+        this.click("disclosure-recognition")?;
+        ensure!(
+            this.window(|window, _| window.try_find("asr.realtime_url").is_some())?,
+            "clicking disclosure-recognition did not expand asr.realtime_url"
+        );
+
+        // Polish: fine-tune style and advanced model hidden; preset works while both collapsed.
+        this.click("polish")?;
+        this.ensure_toggle("enable_polish", true)?;
+        let tone_id = this.control_id("llm.tone")?;
+        let llm_model_id = this.control_id("llm.model")?;
+        ensure!(
+            this.window(|window, _| window.try_find(tone_id.clone()).is_none())?
+                && this.window(|window, _| window.try_find(llm_model_id.clone()).is_none())?,
+            "advanced polish controls remained visible while disclosures were collapsed"
+        );
+        let original_output_lang = saved_value(this, "llm.output_language")?;
+        this.scroll_to("polish-style-technical")?;
+        this.click("polish-style-technical")?;
+        this.settle()?;
+        ensure!(saved_value(this, "llm.polish_mode")? == "dictation");
+        ensure!(saved_value(this, "llm.level")? == "balanced");
+        ensure!(saved_value(this, "llm.structured")? == true);
+        ensure!(saved_value(this, "llm.tone")? == "direct");
+        ensure!(saved_value(this, "llm.persona")? == "technical");
+        ensure!(saved_value(this, "llm.output_language")? == original_output_lang);
+        this.scroll_to("disclosure-polish-style")?;
+        this.click("disclosure-polish-style")?;
+        ensure!(
+            this.window(|window, _| window.try_find(tone_id.clone()).is_some())?,
+            "clicking disclosure-polish-style did not expand fine-tune style controls"
+        );
+        this.scroll_to("disclosure-polish")?;
+        this.click("disclosure-polish")?;
+        ensure!(
+            this.window(|window, _| window.try_find(llm_model_id.clone()).is_some())?,
+            "clicking disclosure-polish did not expand advanced model controls"
+        );
+
+        // Dictionary Privacy: raw Bundle ID input and YAML file actions hidden in advanced drawer.
+        this.click("dictionary")?;
+        this.click("dict-tab-privacy")?;
+        ensure!(
+            this.window(|window, _| {
+                window
+                    .try_find("dictionary_learning.excluded_bundle_ids")
+                    .is_none()
+            })?,
+            "excluded_bundle_ids remained visible while disclosure-dictionary-advanced was collapsed"
+        );
+        this.scroll_to("disclosure-dictionary-advanced")?;
+        this.click("disclosure-dictionary-advanced")?;
+        ensure!(
+            this.window(|window, _| {
+                window
+                    .try_find("dictionary_learning.excluded_bundle_ids")
+                    .is_some()
+            })?,
+            "clicking disclosure-dictionary-advanced did not expand manual Bundle ID controls"
+        );
+
+        // Global off -> search opens one drawer (Enter, sidebar click across subtab, same-tab) -> on -> off.
+        this.click("general")?;
+        this.ensure_toggle("ui.advanced_settings", true)?;
+        this.ensure_toggle("ui.advanced_settings", false)?;
+        ensure!(
+            this.window(|window, _| window.try_find("network.proxy_url").is_none())?,
+            "turning off ui.advanced_settings did not clear local section overrides"
+        );
+
+        // 1) Cross-tab Enter search from Engine -> General proxy (visible in viewport before manual scroll)
+        this.click("engine")?;
+        this.click("settings-sidebar-search")?;
+        this.window(|window, cx| {
+            window.input("proxy", cx);
+            window.press("enter", cx);
+        })?;
+        this.pump()?;
+        this.pump()?;
+        let proxy_el = this.find("network.proxy_url")?;
+        let viewport = this.find("settings-page")?.bounds();
+        ensure!(
+            proxy_el.visible() && viewport.contains(&proxy_el.bounds().center()),
+            "search Enter for proxy did not auto-expand and scroll network.proxy_url into 640x480 viewport"
+        );
+
+        // 2) Cross-subtab sidebar click: from Dictionary Terms -> search Bundle ID -> click dictionary
+        this.click("dictionary")?;
+        this.click("dict-tab-terms")?;
+        this.click("settings-sidebar-search")?;
+        this.window(|window, cx| window.input("Bundle ID", cx))?;
+        this.pump()?;
+        this.click("dictionary")?;
+        this.pump()?;
+        this.pump()?;
+        let excluded_el = this.find("dictionary_learning.excluded_bundle_ids")?;
+        let viewport = this.find("settings-page")?.bounds();
+        ensure!(
+            excluded_el.visible() && viewport.contains(&excluded_el.bounds().center()),
+            "sidebar click search for Bundle ID did not switch to Privacy, expand drawer, and scroll into viewport"
+        );
+
+        // 3) Same-tab Enter search on Recognition -> endpoint
+        this.click("recognition")?;
+        ensure!(this.window(|window, _| window.try_find("asr.realtime_url").is_none())?);
+        this.click("settings-sidebar-search")?;
+        this.window(|window, cx| {
+            window.input("endpoint", cx);
+            window.press("enter", cx);
+        })?;
+        this.pump()?;
+        this.pump()?;
+        let endpoint_el = this.find("asr.realtime_url")?;
+        let viewport = this.find("settings-page")?.bounds();
+        ensure!(
+            endpoint_el.visible() && viewport.contains(&endpoint_el.bounds().center()),
+            "same-tab search Enter for endpoint did not auto-expand and scroll asr.realtime_url into viewport"
+        );
+
+        // 4) Search "custom prompts" opens Polish advanced drawer; "custom terms" switches Dictionary back to Terms.
+        this.click("settings-sidebar-search")?;
+        this.window(|window, cx| {
+            window.input("custom prompts", cx);
+            window.press("enter", cx);
+        })?;
+        this.pump()?;
+        this.pump()?;
+        ensure!(
+            this.window(|window, _| window.try_find("custom-prompt-enabled").is_some())?,
+            "search for custom prompts did not expand disclosure-polish"
+        );
+        this.click("settings-sidebar-search")?;
+        this.window(|window, cx| {
+            window.input("custom terms", cx);
+            window.press("enter", cx);
+        })?;
+        this.pump()?;
+        ensure!(
+            this.window(|window, _| window.try_find("dictionary-term").is_some())?,
+            "search for custom terms did not switch Dictionary back to Terms subtab"
+        );
+
+        // 5) Engine -> Audio diagnostics shortcut opens Audio and expands diagnostics drawer.
+        this.click("engine")?;
+        this.scroll_to("home-goto-audio-diagnostics")?;
+        this.click("home-goto-audio-diagnostics")?;
+        this.pump()?;
+        this.pump()?;
+        ensure!(
+            this.window(|window, _| window.try_find("copy-audio-diagnostics").is_some())?,
+            "Engine -> Audio diagnostics button did not open expanded diagnostics drawer"
+        );
+
+        // Restore global expanded mode for subsequent field/dependency checks.
         this.click("general")?;
         this.ensure_toggle("ui.advanced_settings", true)?;
         this.click("audio")?;
         this.scroll_to(gain_id.clone())?;
         ensure!(this.find(gain_id)?.role() == Some(gpui_kit::Role::Slider));
-        gates.push(json!({"dependency":"ui.advanced_settings","pointer_off_hides_advanced_control":true,"per_section_disclosure_toggle":true,"pointer_on_restores_native_control":true}));
+        gates.push(json!({"dependency":"ui.advanced_settings","pointer_off_hides_advanced_control":true,"per_section_disclosure_toggle":true,"search_auto_expands_and_scrolls":true,"pointer_on_restores_native_control":true}));
 
         this.click("appearance")?;
         this.scroll_to("ui.capsule_position--custom")?;
@@ -1438,6 +1649,7 @@ mod macos {
 
     fn controls_and_history(this: &mut Harness) -> Result<()> {
         this.click("general")?;
+        this.ensure_toggle("ui.advanced_settings", true)?;
         this.top()?;
         let proxy = "http://127.0.0.1:49152";
         // Focus by itself leaves durable state alone. A blur saves the draft
@@ -1753,6 +1965,7 @@ mod macos {
         // Closing while an editor still owns focus must report an unadmitted
         // draft. The failure message names the field without exposing its value.
         this.click("general")?;
+        this.ensure_toggle("ui.advanced_settings", true)?;
         let previous_proxy =
             this.call("snapshot", json!({}))?["config"]["network"]["proxy_url"].clone();
         this.top()?;
@@ -2124,6 +2337,7 @@ mod macos {
         );
 
         // 6. Privacy & File segment: draft merge with preset toggle + strict YAML reload.
+        this.set("ui.advanced_settings", json!(true))?;
         this.top()?;
         this.click("dict-tab-privacy")?;
         this.scroll_to("dictionary_learning.excluded_bundle_ids")?;
