@@ -45,6 +45,36 @@ async fn history_retention_restart_delete_and_late_retry_do_not_resurrect_audio(
 }
 
 #[tokio::test]
+#[ignore = "Wave 3 target"]
+async fn repro_wave3_recovery_ignores_completed_sidecar_and_post_claim_paste_loses_prefix()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = RecordingStore::open(dir.path()).await?;
+    let mut writer = store.create(1, "qwen3.5-omni-plus-realtime").await?;
+    writer.append(&[1, 0, 2, 0]).await?;
+    let transcript = "Recovered dictation transcript";
+    let completed = writer.finish("completed", transcript.into(), None).await?;
+    let persisted = store.get(completed.id).await?;
+    assert_eq!(persisted.status, "completed");
+    assert_eq!(persisted.transcript, transcript);
+    drop(store);
+    assert!(!dir.path().join("history.json").exists());
+
+    // The public startup entry point calls History::open_recovered.
+    let history = History::open_directory(dir.path()).await?;
+    let id = completed.id.to_string();
+    let row = history.get(&id).expect("missing recovered history row");
+    assert!(history.path(&id).is_some());
+    history.close().await?;
+    assert_eq!(
+        (&row["status"], &row["transcript"]),
+        (&json!("success"), &json!(transcript)),
+        "recovery discarded the completed sidecar status or transcript"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn interrupted_core_commit_is_recovered_as_retryable_without_publishing_raw_text()
 -> Result<()> {
     let dir = tempfile::tempdir()?;

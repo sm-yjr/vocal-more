@@ -777,6 +777,108 @@ async fn failed_commit(history_failure: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Wave 1 target: enabled in Task 6"]
+async fn repro_wave1_actor_stall_flips_short_tap_into_hold_and_delays_cancel() -> Result<()> {
+    use vocal_more_core::{audio::NativeAudio, diagnostics::monotonic_ms};
+
+    let temp = tempfile::tempdir()?;
+    let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core");
+    let source = temp.path().join("slow_devices.c");
+    let library = temp.path().join("slow_devices.dylib");
+    // Reuse the device-free ABI fixture, adding a delay only after startup.
+    std::fs::write(
+        &source,
+        r#"
+#include <errno.h>
+#define vm_audio_list_devices fixture_list_devices
+#include "native_fixture.c"
+#undef vm_audio_list_devices
+
+int32_t vm_audio_list_devices(char *buffer, size_t capacity) {
+    if (vm_test_enumerations() != 0) {
+        struct timespec remaining = {0, 400000000};
+        while (nanosleep(&remaining, &remaining) != 0) {
+            if (errno != EINTR) return -1;
+        }
+    }
+    return fixture_list_devices(buffer, capacity);
+}
+"#,
+    )?;
+    let output = std::process::Command::new("cc")
+        .args(["-dynamiclib", "-pthread", "-I"])
+        .arg(core.join("tests"))
+        .arg("-I")
+        .arg(core.join("../../../native/audio/include"))
+        .arg(source)
+        .arg("-o")
+        .arg(&library)
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "slow-device fixture compile failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let fixture = Fixture::new().await?;
+    let mut options = Options::new(temp.path().join("data"));
+    options.endpoints = Endpoints::loopback(&fixture.http, &fixture.ws)?;
+    options.environment_key = Some("synthetic-secret-must-never-leave-process".into());
+    options.allow_test_sources = true;
+    options.native = Some(NativeAudio::load(&library)?);
+    let app = Application::open(options).await?;
+    app.call("set_mode", json!({"mode":"realtime_long"}))
+        .await?;
+    app.call(
+        "set_config",
+        json!({"key":"asr.model","value":"qwen-audio-3.1-asr-flash-message"}),
+    )
+    .await?;
+    let press_ms = monotonic_ms();
+    app.call(
+        "hotkey_pressed",
+        json!({"source":{"kind":"stream"},"edge_ms":press_ms}),
+    )
+    .await?;
+    let before = app.call("status", json!({})).await?;
+    assert_eq!(before["current_mode"], "realtime_long");
+    assert!(matches!(
+        before["state"].as_str(),
+        Some("starting" | "recording")
+    ));
+
+    // Enqueue refresh first, then send the release while the baseline actor
+    // is occupied. The edge interval is independent of timer scheduling.
+    let (devices, after) = timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            biased;
+            app.call("refresh_devices", json!({})),
+            async {
+                sleep(Duration::from_millis(200)).await;
+                app.call("hotkey_released", json!({"edge_ms":press_ms + 200}))
+                    .await?;
+                app.call("status", json!({})).await
+            }
+        )
+    })
+    .await?;
+    assert_eq!(devices?[0]["name"], "fixture mic");
+    let after = after?;
+    app.call("cancel", json!({})).await?;
+    app.close().await?;
+
+    assert!(
+        after["latched"] == true
+            && matches!(after["state"].as_str(), Some("starting" | "recording")),
+        "200 ms physical tap should stay latched after a 400 ms actor stall; latched={}, state={}",
+        after["latched"],
+        after["state"]
+    );
+    Ok(())
+}
+
 /// Offline latency control: generated PCM, loopback provider, disposable history.
 /// Prints only elapsed milliseconds; no provider text, settings or credentials.
 #[tokio::test]

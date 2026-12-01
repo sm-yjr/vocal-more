@@ -114,6 +114,36 @@ fn wait_checkpoint(data: &Path) -> Result<()> {
 }
 
 #[test]
+#[ignore = "Wave 1 target: enabled in Task 4/5"]
+fn repro_wave1_saturated_queue_drops_hotkey_release_and_capture_end() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let host = Host::start(data.path())?;
+    host.fill_ui();
+
+    let controls = ["hotkey_released", "cancel", "end_hotkey_capture"]
+        .map(|method| (method, host.sink.request(method, json!({}))));
+    let delivered: HashSet<_> = std::iter::from_fn(|| host.events.try_recv().ok())
+        .filter_map(|event| match event {
+            UiEvent::Request(request) => Some(request.id),
+            UiEvent::Backend { .. } => None,
+        })
+        .collect();
+    let missing: Vec<_> = controls
+        .into_iter()
+        .filter(|&(_, id)| !delivered.contains(&id))
+        .collect();
+    let overflow = host.sink.take_overflow();
+    host.driver.close();
+    host.await_clean_finish()?;
+
+    assert!(
+        missing.is_empty() && overflow.is_none(),
+        "saturated UI queue lost control requests {missing:?}; overflow={overflow:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn checked_ui_rejections_are_direct_and_untracked_callbacks_coalesce() -> Result<()> {
     let data = tempfile::tempdir()?;
     let host = Host::start(data.path())?;

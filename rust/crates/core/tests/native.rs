@@ -93,6 +93,125 @@ fn fixture_with_flags(dir: &Path, flags: &[&str]) -> Result<(NativeAudio, Gate)>
     Ok((native, gate))
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "Wave 2 target"]
+async fn repro_wave2_native_pause_drops_tail_when_pcm_ring_full() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("pause_probe.mm");
+    let binary = temp.path().join("pause_probe");
+    let native = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../native/audio");
+    // As in native/audio/tests/AudioPipelineProbe.mm, include the real audio
+    // implementation so the probe can feed the worker without an input tap.
+    std::fs::write(
+        &source,
+        r#"
+#include "VocalMoreAudio.mm"
+#include <cassert>
+#include <cstdio>
+
+int main() {
+    @autoreleasepool {
+        constexpr uint32_t slots = 32;
+        constexpr uint32_t frames_per_block = 640;
+        vm_audio_stream stream(16000, frames_per_block, slots, false, 1, false, 0, false);
+        stream.raw_queue = std::make_unique<RawQueue>(slots, frames_per_block);
+        AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:16000 channels:1];
+        stream.converter_input = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:frames_per_block];
+        assert(stream.converter_input.floatChannelData != nullptr);
+        stream.source_sample_rate.store(16000);
+
+        // Withhold reads until pause returns. Thirty-two whole blocks fill
+        // the PCM ring, and one partial block remains for the worker's flush.
+        const std::vector<float> prefix(frames_per_block, 0.25F);
+        for (uint32_t block = 0; block < slots; ++block) {
+            consume_converted(&stream, prefix.data(), frames_per_block);
+        }
+        assert(vm_audio_dropped_blocks(&stream) == 0);
+        const std::vector<float> tail(frames_per_block / 2, -0.25F);
+        assert(stream.raw_queue->push(tail.data(), frames_per_block / 2));
+        stream.started.store(true);
+        stream.worker = std::thread(worker_main, &stream, frames_per_block);
+
+        char error[256] = {};
+        assert(vm_audio_pause(&stream, error, sizeof(error)) == 0);
+        assert(vm_audio_runtime_fault_count(&stream) == 0);
+        int16_t destination[frames_per_block] = {};
+        uint32_t total_frames = 0;
+        for (uint32_t block = 0; block <= slots + 1; ++block) {
+            uint32_t frames = 0;
+            float rms = 0;
+            const auto state = vm_audio_read(&stream, destination, frames_per_block,
+                &frames, &rms, 50, error, sizeof(error));
+            if (state == VM_AUDIO_READ_END) {
+                std::printf("%u frames, %llu dropped blocks\n", total_frames,
+                    static_cast<unsigned long long>(vm_audio_dropped_blocks(&stream)));
+                return 0;
+            }
+            assert(state == VM_AUDIO_READ_DATA);
+            total_frames += frames;
+        }
+        return 1;
+    }
+}
+"#,
+    )?;
+    let output = Command::new("xcrun")
+        .args([
+            "--sdk",
+            "macosx",
+            "clang++",
+            "-std=c++20",
+            "-fobjc-arc",
+            "-fblocks",
+            "-I",
+        ])
+        .arg(native.join("src"))
+        .arg("-I")
+        .arg(native.join("include"))
+        .arg(source)
+        .args([
+            "-framework",
+            "Foundation",
+            "-framework",
+            "AVFoundation",
+            "-framework",
+            "Accelerate",
+            "-framework",
+            "CoreAudio",
+            "-framework",
+            "AudioToolbox",
+            "-o",
+        ])
+        .arg(&binary)
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "native pause probe compile failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new(binary)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    ensure!(
+        output.status.success(),
+        "native pause probe did not drain to EOF: {} {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected_frames = 32 * vocal_more_core::BLOCK_FRAMES + vocal_more_core::BLOCK_FRAMES / 2;
+    assert_eq!(
+        String::from_utf8(output.stdout)?.trim(),
+        format!("{expected_frames} frames, 0 dropped blocks"),
+        "pause must preserve the partial PCM tail behind a full ring"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn prepared_graph_is_silent_and_reuse_resets_audio_and_invalidates_changed_routes()
 -> Result<()> {
