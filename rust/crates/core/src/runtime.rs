@@ -34,7 +34,7 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(120);
 const SOURCE_START_TIMEOUT: Duration = Duration::from_secs(3);
 const STOP_DRAIN_BUDGET: Duration = Duration::from_millis(500);
-const EXTERNAL_FINISH_SEND_BUDGET: Duration = Duration::from_millis(500);
+const EXTERNAL_QUEUE_SEND_BUDGET: Duration = Duration::from_millis(500);
 const EXTERNAL_FINISH_BUDGET: Duration = Duration::from_secs(1);
 const ASR_CANCELLATION_GRACE: Duration = Duration::from_millis(500);
 const ARCHIVE_STALL_NOTICE: Duration = Duration::from_secs(5);
@@ -121,13 +121,9 @@ pub(crate) enum Input {
         rms: Option<f64>,
         produced_at: Instant,
     },
-    Finish {
-        discontinuity: bool,
-    },
-    Fault {
-        error: String,
-        discontinuity: bool,
-    },
+    Discontinuity,
+    Finish,
+    Fault(String),
 }
 pub const MAX_SCREEN_JPEG_BYTES: usize = 190 * 1024;
 
@@ -698,9 +694,7 @@ impl Host {
         active.stop.cancel();
         active.wake.signal();
         if let Some(slot) = stream_finish {
-            slot.send(Input::Finish {
-                discontinuity: false,
-            });
+            slot.send(Input::Finish);
         }
         active.finishing = true;
         Ok(())
@@ -896,9 +890,7 @@ impl Session {
                         archive_error = Some(error.to_string());
                     }
                 }
-                Input::Finish { discontinuity } | Input::Fault { discontinuity, .. } => {
-                    self.mark_discontinuity(discontinuity);
-                }
+                Input::Discontinuity => self.mark_discontinuity(),
                 _ => {}
             }
         }
@@ -1154,7 +1146,8 @@ impl Session {
                             "cloud model audio context limit reached; audio saved; split into shorter sessions"
                         ))
                     } else if matches!(self.source, Source::Wav { .. }) {
-                        self.send_replay_pcm(network_tx, pcm).await
+                        self.send_replay_pcm(network_tx, pcm, recover_network_failure)
+                            .await
                     } else {
                         network_tx
                             .try_send(NetworkInput::Pcm(pcm))
@@ -1197,8 +1190,8 @@ impl Session {
                         let _ = network_tx.try_send(NetworkInput::Context(context));
                     }
                 }
-                Event::Input(Some(Input::Finish { discontinuity })) => {
-                    self.mark_discontinuity(discontinuity);
+                Event::Input(Some(Input::Discontinuity)) => self.mark_discontinuity(),
+                Event::Input(Some(Input::Finish)) => {
                     if network.is_some() && network_error.is_none() {
                         ensure!(
                             self.observed_pcm_bytes >= 3_200,
@@ -1207,23 +1200,15 @@ impl Session {
                     }
                     return network_error.map_or(Ok(()), Err);
                 }
-                Event::Input(Some(Input::Fault {
-                    error,
-                    discontinuity,
-                })) => {
-                    self.mark_discontinuity(discontinuity);
-                    bail!(error);
-                }
+                Event::Input(Some(Input::Fault(error))) => bail!(error),
                 Event::Input(None) => bail!("audio source closed without finish"),
                 Event::Image(None) | Event::Context(None) => {}
             }
         }
     }
 
-    fn mark_discontinuity(&self, discontinuity: bool) {
-        if discontinuity {
-            self.state.send_modify(|s| s.audio_discontinuity = true);
-        }
+    fn mark_discontinuity(&self) {
+        self.state.send_modify(|s| s.audio_discontinuity = true);
     }
 
     async fn complete_network(
@@ -1236,7 +1221,7 @@ impl Session {
         external: bool,
     ) -> Result<String> {
         let send_budget = if external {
-            EXTERNAL_FINISH_SEND_BUDGET
+            EXTERNAL_QUEUE_SEND_BUDGET
         } else {
             SEND_TIMEOUT
         };
@@ -1318,7 +1303,12 @@ impl Session {
         self.archive.close();
     }
 
-    async fn send_replay_pcm(&mut self, tx: &mpsc::Sender<NetworkInput>, pcm: Bytes) -> Result<()> {
+    async fn send_replay_pcm(
+        &mut self,
+        tx: &mpsc::Sender<NetworkInput>,
+        pcm: Bytes,
+        external: bool,
+    ) -> Result<()> {
         let mut archive_failure = self.archive.subscribe_failure();
         tokio::select! {
             biased;
@@ -1327,6 +1317,9 @@ impl Session {
                 bail!("{}", error.as_ref().unwrap())
             },
             _ = stop_deadline(&self.stop, &self.stop_admitted_at) => bail!("audio drain deadline exceeded"),
+            _ = tokio::time::sleep(EXTERNAL_QUEUE_SEND_BUDGET), if external => {
+                bail!("ASR replay PCM send deadline exceeded")
+            },
             result = tx.send(NetworkInput::Pcm(pcm)) => result.context("ASR closed; recording stopped with recoverable audio"),
         }
     }

@@ -188,6 +188,11 @@ int32_t vm_audio_resume(vm_audio_stream *s, char *error, size_t size) {
         s->runtime_faults++;
         return -1;
     }
+    if (s->mode == 25 && !s->cold_start) {
+        s->discontinuities = VM_AUDIO_DISCONTINUITY_CONFIG_CHANGE;
+        s->stopped = 1;
+        return -1;
+    }
 #endif
 #ifdef VM_TEST_MILESTONE3
     vm_audio_wake_destroy(s->wake);
@@ -217,6 +222,9 @@ int32_t vm_audio_finish_drain(vm_audio_stream *s, int32_t keep_warm, uint32_t *f
     const bool drained = s->draining && s->end_read && s->keep_warm == keep_warm;
     if (keep_warm && !drained) abort();
     if (s->mode == 3 && drained) block_until_released();
+#ifdef VM_TEST_ROUTE_CHANGE
+    if (s->mode == 27 && drained) block_until_released();
+#endif
     if (!drained) atomic_fetch_add(&checked_aborts, 1);
     if (s->mode == 16 && !drained) {
         // ABI-2 drain versions predating checked abort refused before END.
@@ -245,6 +253,12 @@ int32_t vm_audio_frame_stats(const vm_audio_stream *s, vm_audio_frame_stats_t *o
         .accepted_frames = s->drained_frames,
         .drained_frames = s->drained_frames,
     };
+#ifdef VM_TEST_ROUTE_CHANGE
+    // Mode 25 admitted a block before resume failed. Mode 26 fills a
+    // fixed native backlog once, before the owner starts reading it.
+    if (s->mode == 25 && s->stopped) out->accepted_frames = s->frames;
+    if (s->mode == 26) out->accepted_frames = 128 * s->frames;
+#endif
     return 0;
 }
 #endif
@@ -262,7 +276,17 @@ int32_t vm_audio_stop(vm_audio_stream *s, char *error, size_t size) {
 }
 int32_t vm_audio_read(vm_audio_stream *s, int16_t *dst, uint32_t capacity,
     uint32_t *frames, float *rms, uint32_t timeout, char *error, size_t size) {
-    check(s); if (s->stopped) return 2;
+    check(s);
+#ifdef VM_TEST_ROUTE_CHANGE
+    if (s->mode == 25 && s->stopped && s->drained_frames == 0) {
+        *frames = capacity;
+        *rms = 0.01f;
+        for (uint32_t i = 0; i < capacity; ++i) dst[i] = 1000 + i;
+        s->drained_frames += capacity;
+        return VM_AUDIO_READ_DATA;
+    }
+#endif
+    if (s->stopped) return 2;
     atomic_fetch_add(&reads, 1);
     if (capacity != s->frames) abort();
 #ifdef VM_TEST_WARM
@@ -279,7 +303,8 @@ int32_t vm_audio_read(vm_audio_stream *s, int16_t *dst, uint32_t capacity,
     }
 #endif
 #ifdef VM_TEST_ROUTE_CHANGE
-    if ((s->mode == 20 || s->mode == 24) && s->draining && s->tail_read < 2) {
+    if ((s->mode == 20 || s->mode == 24 || s->mode == 27) &&
+        s->draining && s->tail_read < 2) {
         *frames = s->tail_read++ == 0 ? capacity : 321;
         *rms = 0.01f;
         for (uint32_t i = 0; i < *frames; ++i) dst[i] = 1000 * s->tail_read + i;
@@ -302,8 +327,8 @@ int32_t vm_audio_read(vm_audio_stream *s, int16_t *dst, uint32_t capacity,
     if (s->mode == 10 && s->blocks > 0) return VM_AUDIO_READ_ERROR;
 #endif
 #ifdef VM_TEST_ROUTE_CHANGE
-    if (s->mode == 20 && s->blocks == 1) {
-        block_until_released();
+    if ((s->mode == 20 || s->mode == 27) && s->blocks == 1) {
+        if (s->mode == 20) block_until_released();
         s->discontinuities |= VM_AUDIO_DISCONTINUITY_CONFIG_CHANGE;
         return VM_AUDIO_READ_TIMEOUT;
     }
@@ -319,6 +344,10 @@ int32_t vm_audio_read(vm_audio_stream *s, int16_t *dst, uint32_t capacity,
             block_until_released();
             return VM_AUDIO_READ_TIMEOUT;
         }
+    }
+    if (s->mode == 26) {
+        usleep(40000);
+        if (s->blocks >= 128) return VM_AUDIO_READ_TIMEOUT;
     }
 #endif
 #ifdef VM_TEST_MILESTONE3

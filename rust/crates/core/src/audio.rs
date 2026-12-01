@@ -190,6 +190,38 @@ struct NativeFrameStats {
     rejected_tap_frames: u64,
 }
 
+impl NativeFrameStats {
+    fn has_pcm(self) -> bool {
+        self.accepted_frames != 0 || self.drained_frames != 0
+    }
+}
+
+struct NativePcmClock {
+    last_stats: NativeFrameStats,
+    produced_at: Instant,
+}
+
+impl NativePcmClock {
+    fn sample(&mut self, wake: &SessionWake, stats: Option<NativeFrameStats>, read_data: bool) {
+        let advanced = if let Some(stats) = stats {
+            // Accepted frames count tap production. Drained frames track reads
+            // and only serve as a fallback when tap counters are unavailable.
+            let advanced = stats.accepted_frames > self.last_stats.accepted_frames
+                || (stats.accepted_frames == 0
+                    && self.last_stats.accepted_frames == 0
+                    && stats.drained_frames > self.last_stats.drained_frames);
+            self.last_stats = stats;
+            advanced
+        } else {
+            read_data && self.last_stats.accepted_frames == 0
+        };
+        if advanced {
+            self.produced_at = Instant::now();
+            wake.record_pcm_at(self.produced_at);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct WakeApi {
     create: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
@@ -632,6 +664,14 @@ impl NativeSymbols {
         self.diagnostics.lock().unwrap().warm_prepared = Some(warm);
     }
 
+    fn read_frame_stats(&self, raw: *mut c_void) -> Option<NativeFrameStats> {
+        self.frame_stats.and_then(|read| {
+            let mut stats = NativeFrameStats::default();
+            // SAFETY: the live handle belongs to this native owner.
+            (unsafe { read(raw, &mut stats) } == 0).then_some(stats)
+        })
+    }
+
     fn snapshot(&self, raw: *mut c_void) -> NativeObservation {
         // SAFETY: the native owner calls this while the handle is alive.
         unsafe {
@@ -642,10 +682,7 @@ impl NativeSymbols {
                 agc: self.agc.map(|read| read(raw)),
                 first_tap: self.first_tap.map(|read| read(raw)),
                 first_pcm: self.first_pcm.map(|read| read(raw)),
-                frame_stats: self.frame_stats.and_then(|read| {
-                    let mut stats = NativeFrameStats::default();
-                    (read(raw, &mut stats) == 0).then_some(stats)
-                }),
+                frame_stats: self.read_frame_stats(raw),
             }
         }
     }
@@ -797,10 +834,7 @@ pub(crate) fn spawn(
                 .spawn(move || {
                     let result = replay(&path, paced, &tx, &stop, &cancel, &runtime);
                     if let Err(error) = result {
-                        let _ = tx.blocking_send(Input::Fault {
-                            error: error.to_string(),
-                            discontinuity: false,
-                        });
+                        let _ = tx.blocking_send(Input::Fault(error.to_string()));
                     }
                 })?;
         }
@@ -885,10 +919,7 @@ fn replay(
             });
         }
     }
-    tx.blocking_send(Input::Finish {
-        discontinuity: false,
-    })
-    .context("session closed")?;
+    tx.blocking_send(Input::Finish).context("session closed")?;
     Ok(())
 }
 
@@ -1001,12 +1032,7 @@ enum CaptureEnd {
     RetryRoute,
 }
 
-fn capture(
-    handle: &mut Handle<'_>,
-    request: &worker::Capture,
-    resume: bool,
-    discontinuity: &mut bool,
-) -> Result<CaptureEnd> {
+fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> Result<CaptureEnd> {
     let worker::Capture {
         dsp,
         device,
@@ -1033,26 +1059,47 @@ fn capture(
     };
     let started = std::time::Instant::now();
     let code = unsafe { start(handle.raw, error.as_mut_ptr(), error.len()) };
-    if code != 0
-        && (handle.take_discontinuity()
-            || symbols.fault_code.is_some_and(|read| unsafe {
-                VM_AUDIO_ROUTE_FAULT_CODES.contains(&read(handle.raw))
-            }))
-    {
-        return Ok(CaptureEnd::RetryRoute);
+    let mut discontinuity_reported = false;
+    let mut report_discontinuity = |observed| {
+        if observed && !discontinuity_reported {
+            discontinuity_reported = true;
+            let _ = tx.blocking_send(Input::Discontinuity);
+        }
+    };
+    let failed_start = code != 0;
+    let initial_stats = symbols.read_frame_stats(handle.raw);
+    if failed_start {
+        ensure!(
+            handle.take_discontinuity()
+                || symbols.fault_code.is_some_and(|read| unsafe {
+                    VM_AUDIO_ROUTE_FAULT_CODES.contains(&read(handle.raw))
+                }),
+            "native audio start failed; check microphone permission and default input"
+        );
+        if initial_stats.is_some_and(NativeFrameStats::has_pcm) {
+            report_discontinuity(true);
+            // The failed resume stops the tap and converter. Read the queued
+            // prefix through END before closing the handle or reporting failure.
+        } else if initial_stats.is_some() || symbols.frame_stats.is_none() {
+            return Ok(CaptureEnd::RetryRoute);
+        } else {
+            report_discontinuity(true);
+            bail!("native audio start failed during a route change; frame counters unavailable");
+        }
     }
-    ensure!(
-        code == 0,
-        "native audio start failed; check microphone permission and default input"
-    );
     if cancel.is_cancelled() {
         return Ok(CaptureEnd::Closed);
     }
     ensure!(
-        Instant::now() < request.startup_deadline,
+        failed_start || Instant::now() < request.startup_deadline,
         "audio source startup deadline exceeded"
     );
     wake.attach(handle);
+    let mut clock = NativePcmClock {
+        last_stats: NativeFrameStats::default(),
+        produced_at: started.into(),
+    };
+    clock.sample(wake, initial_stats, false);
     let active = ActiveDiagnostics {
         voice_processing: device.is_none_or(|d| d.voice_processing),
         automatic_gain: dsp.automatic_gain,
@@ -1065,16 +1112,16 @@ fn capture(
         active: Some(active),
         observation: Some(observation),
     });
-    if tx.blocking_send(Input::Ready).is_err() {
+    if !failed_start && tx.blocking_send(Input::Ready).is_err() {
         ensure!(cancel.is_cancelled(), "session closed");
         return Ok(CaptureEnd::Closed);
     }
-    let mut stopping = false;
+    let mut stopping = failed_start;
     let two_phase = symbols.begin_drain.zip(symbols.finish_drain);
     let mut drain = None;
     let mut dsp_changed = false;
     let mut first_pcm = true;
-    let mut route_changed = false;
+    let mut route_changed = failed_start;
     let capacity = device.map_or(crate::BLOCK_FRAMES, |d| d.block_frames as usize);
     let mut read_buf = vec![0i16; capacity];
     loop {
@@ -1082,7 +1129,7 @@ fn capture(
             return Ok(CaptureEnd::Closed);
         }
         route_changed |= handle.take_discontinuity();
-        *discontinuity = route_changed && !first_pcm;
+        report_discontinuity(route_changed && (!first_pcm || clock.last_stats.has_pcm()));
         if let Some(dsp) = symbols.controls.lock().unwrap().dsp.take()
             && let Some(update) = symbols.set_dsp
         {
@@ -1125,9 +1172,9 @@ fn capture(
                 error.len(),
             )
         };
-        let produced_at = Instant::now();
+        clock.sample(wake, symbols.read_frame_stats(handle.raw), code == 1);
         route_changed |= handle.take_discontinuity();
-        *discontinuity = route_changed && !first_pcm;
+        report_discontinuity(route_changed && (!first_pcm || clock.last_stats.has_pcm()));
         match code {
             0 => continue,
             1 => {
@@ -1139,7 +1186,6 @@ fn capture(
                 if cancel.is_cancelled() {
                     return Ok(CaptureEnd::Closed);
                 }
-                wake.record_pcm_at(produced_at);
                 if first_pcm {
                     crate::diagnostics::record(
                         crate::diagnostics::Stage::NativeSample,
@@ -1150,10 +1196,10 @@ fn capture(
                         current.observation = Some(observation);
                     }
                     first_pcm = false;
-                    *discontinuity = route_changed;
+                    report_discontinuity(route_changed);
                 }
                 let read_rms = symbols.enable_pcm_rms.is_some().then_some(rms);
-                for chunk in native_pcm_chunks(&read_buf[..frames], read_rms, produced_at) {
+                for chunk in native_pcm_chunks(&read_buf[..frames], read_rms, clock.produced_at) {
                     if tx.blocking_send(chunk).is_err() {
                         ensure!(cancel.is_cancelled(), "session closed");
                         return Ok(CaptureEnd::Closed);
@@ -1161,12 +1207,21 @@ fn capture(
                 }
             }
             2 => break,
+            _ if failed_start => break,
             _ => bail!("native audio read failed"),
         }
     }
+    ensure!(
+        !failed_start,
+        "native audio start failed after admitting PCM during a route change"
+    );
     // The wake can overtake PCM already in the native ring. Only retry if
     // draining the invalidated graph proves there was no PCM to preserve.
     if route_changed && first_pcm && !stop.is_cancelled() {
+        ensure!(
+            !clock.last_stats.has_pcm(),
+            "native audio route changed after admitting frames without readable PCM"
+        );
         return Ok(CaptureEnd::RetryRoute);
     }
     let warm_finished = if let Some((finish, keep_warm)) = drain {
@@ -1180,7 +1235,7 @@ fn capture(
         false
     };
     route_changed |= handle.take_discontinuity();
-    *discontinuity = route_changed && !first_pcm;
+    report_discontinuity(route_changed && (!first_pcm || clock.last_stats.has_pcm()));
     let drops = unsafe { (symbols.dropped)(handle.raw) };
     let faults = unsafe { (symbols.faults)(handle.raw) };
     ensure!(

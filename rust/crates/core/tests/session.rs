@@ -508,6 +508,67 @@ async fn external_finish_with_a_full_queue_seals_before_the_provider_deadline() 
 }
 
 #[tokio::test]
+async fn external_pcm_backpressure_does_not_prevent_wav_replay_from_sealing() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let sample_count = AUDIO_QUEUE_BLOCKS * BLOCK_BYTES + 123;
+    let samples = (0..sample_count)
+        .map(|i| (i as i16).wrapping_mul(137))
+        .collect::<Vec<_>>();
+    let replay = temp.path().join("source.wav");
+    write_wav(&replay, &samples, 16_000)?;
+    let store = RecordingStore::open(temp.path().join("recordings")).await?;
+    let mut host = Host::new(store.clone(), None, None);
+    let (runner_lifetime, mut runner_dropped) = tokio::sync::oneshot::channel::<()>();
+    let asr = ExternalAsr {
+        model: "blocked-replay-fixture".into(),
+        audio_limit_bytes: None,
+        run: Box::new(move |input, _, _| {
+            Box::pin(async move {
+                let _keep_alive = (input, runner_lifetime);
+                std::future::pending::<Result<String>>().await
+            })
+        }),
+    };
+    host.start_external(
+        Source::Wav {
+            path: replay,
+            paced: false,
+        },
+        asr,
+    )
+    .await?;
+    let mut status = host.subscribe().context("session status")?;
+    let expected_bytes = (2 * sample_count) as u64;
+    let sealed = timeout(
+        PERSISTENCE_TIMEOUT,
+        status.wait_for(|s| s.sealed_pcm_bytes == expected_bytes),
+    )
+    .await??
+    .clone();
+    assert_eq!(sealed.phase, Phase::Finishing);
+    assert_eq!(sealed.asr_queue_high_watermark, AUDIO_QUEUE_BLOCKS);
+    assert!(matches!(
+        runner_dropped.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    let done = wait_terminal(&host, Duration::from_secs(2)).await?;
+    assert_eq!(done.phase, Phase::Failed);
+    assert!(done.error.unwrap().contains("ASR replay PCM send deadline"));
+    let record = done.recording.context("sealed replay")?;
+    let actual = hound::WavReader::open(store.directory().join(&record.filename))?
+        .into_samples::<i16>()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(actual, samples);
+    assert!(
+        timeout(Duration::from_secs(1), runner_dropped)
+            .await?
+            .is_err()
+    );
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn external_runner_that_accepts_finish_but_hangs_is_aborted() -> Result<()> {
     stalled_external_finish(true).await
 }

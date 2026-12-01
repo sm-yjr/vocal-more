@@ -209,7 +209,6 @@ fn run(
             Command::Capture(request) => {
                 // The lease remains owned until capture AND teardown finish.
                 // A caller timing out only cancels; it never destroys our handle.
-                let mut discontinuity = false;
                 let result = (|| -> Result<()> {
                     if request.cancel.is_cancelled() {
                         return Ok(());
@@ -252,8 +251,7 @@ fn run(
                     let reusable = {
                         let mut retried = false;
                         loop {
-                            let captured =
-                                capture(&mut handle, &request, reused, &mut discontinuity);
+                            let captured = capture(&mut handle, &request, reused);
                             handle.session_success =
                                 Some(captured.is_ok() && !request.wake.deadline_exceeded());
                             match captured? {
@@ -335,13 +333,10 @@ fn run(
                 drop(request.lease);
                 match result {
                     Ok(()) => {
-                        let _ = request.tx.blocking_send(Input::Finish { discontinuity });
+                        let _ = request.tx.blocking_send(Input::Finish);
                     }
                     Err(error) => {
-                        let _ = request.tx.blocking_send(Input::Fault {
-                            error: error.to_string(),
-                            discontinuity,
-                        });
+                        let _ = request.tx.blocking_send(Input::Fault(error.to_string()));
                     }
                 }
             }
