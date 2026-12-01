@@ -1139,28 +1139,37 @@ pub fn key_definition(code: u16) -> Option<(&'static str, bool, u64)> {
 }
 
 /// Drives the native tap state machine with synthetic events and no active tap.
+#[cfg(any(test, feature = "perf-test"))]
 #[doc(hidden)]
-pub struct HotkeyReplay(State);
+pub struct HotkeyReplay(State, crate::host::CaptureRequests);
 
+#[cfg(any(test, feature = "perf-test"))]
 impl Default for HotkeyReplay {
     fn default() -> Self {
         let mut state = State::default();
         state.configure(&Value::Null);
-        Self(state)
+        Self(state, crate::host::CaptureRequests::default())
     }
 }
 
+#[cfg(any(test, feature = "perf-test"))]
 impl HotkeyReplay {
     pub fn begin_capture(&mut self, now: Instant) -> u64 {
         self.0.begin_capture(now)
     }
 
-    pub fn end_capture(&mut self, lease_id: u64) {
-        self.0.end_capture(Some(lease_id));
+    pub fn begin_capture_request(
+        &mut self,
+        request: &crate::bridge::Request,
+        now: Instant,
+    ) -> Option<u64> {
+        self.1
+            .allows_begin(request.id)
+            .then(|| self.begin_capture(now))
     }
 
-    pub fn expire_capture(&mut self, now: Instant) -> Option<u64> {
-        self.0.expire_capture(now)
+    pub fn end_capture_request(&mut self, request: &crate::bridge::Request) {
+        self.0.end_capture(self.1.end(request));
     }
 
     pub fn key_down(&mut self, code: u16, now: Instant, edge_ms: u64) -> (bool, Option<u64>) {

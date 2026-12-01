@@ -288,6 +288,9 @@ pub enum Progress {
     Pending,
     Finished(Option<Value>),
 }
+#[cfg(feature = "perf-test")]
+pub(crate) type ProjectionHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 pub struct Observation {
     pub id: String,
     original: Value,
@@ -309,6 +312,8 @@ pub struct Observation {
     ime: OnceLock<(bool, bool)>,
     post_deadline: f64,
     deadline: f64,
+    #[cfg(feature = "perf-test")]
+    before_projection: Option<ProjectionHook>,
 }
 impl Observation {
     pub fn prepare(id: String, original: Value, paste: &Value, now: f64) -> Option<Self> {
@@ -344,7 +349,14 @@ impl Observation {
             ime: OnceLock::new(),
             post_deadline: now + 1.0,
             deadline: now + BASE_WINDOW_SECS + 1.0,
+            #[cfg(feature = "perf-test")]
+            before_projection: None,
         })
+    }
+    #[cfg(feature = "perf-test")]
+    pub(crate) fn with_projection_hook(mut self, hook: Option<ProjectionHook>) -> Self {
+        self.before_projection = hook;
+        self
     }
     pub fn target_id(&self) -> &str {
         string(&self.original, "target_id")
@@ -444,6 +456,10 @@ impl Observation {
         span: Range<usize>,
         now: f64,
     ) -> Option<bool> {
+        #[cfg(feature = "perf-test")]
+        if let Some(hook) = &self.before_projection {
+            hook();
+        }
         let ProjectionOutcome::Projected(text) =
             project_bounded(baseline, current, Some(span.clone()), MAX_PROJECTION_OPS)
         else {

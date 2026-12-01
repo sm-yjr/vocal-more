@@ -4,6 +4,7 @@ mod accessibility;
 pub use accessibility::AX_CAPTURE_BUDGET;
 mod ffi;
 mod hotkeys;
+#[cfg(any(test, feature = "perf-test"))]
 #[doc(hidden)]
 pub use hotkeys::HotkeyReplay;
 mod menu;

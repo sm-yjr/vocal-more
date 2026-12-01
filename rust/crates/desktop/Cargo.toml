@@ -16,7 +16,7 @@ name = "vocal-more-native-termination-acceptance"
 path = "src/platform/tests/termination_harness.rs"
 
 [features]
-perf-test = []
+perf-test = ["vocal-more-backend/perf-test"]
 ui-test = ["gpui-kit/test-support"]
 
 [[test]]
@@ -30,6 +30,10 @@ required-features = ["ui-test"]
 name = "host_lifecycle"
 harness = false
 required-features = ["ui-test"]
+
+[[test]]
+name = "wave1_control_plane_gate"
+required-features = ["perf-test"]
 
 [dependencies]
 anyhow.workspace = true

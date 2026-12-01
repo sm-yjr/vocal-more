@@ -58,6 +58,19 @@ pub struct Request {
     // Requests have one owner: cloning an accepted ID could duplicate both
     // backend actions and the error slot protected by this reservation.
     permit: Option<RequestPermit>,
+    #[cfg(feature = "perf-test")]
+    driver_timing: Option<oneshot::Sender<(Instant, Instant)>>,
+}
+
+#[cfg(feature = "perf-test")]
+impl Request {
+    /// Returns the actual forward and dequeue timestamps for this request.
+    #[doc(hidden)]
+    pub fn observe_driver_dequeue(&mut self) -> oneshot::Receiver<(Instant, Instant)> {
+        let (send, receive) = oneshot::channel();
+        self.driver_timing = Some(send);
+        receive
+    }
 }
 
 #[derive(Debug)]
@@ -225,6 +238,31 @@ pub enum ControlEvent {
 pub struct UiReceivers {
     pub events: async_channel::Receiver<UiEvent>,
     pub controls: async_channel::Receiver<ControlEvent>,
+}
+
+#[doc(hidden)]
+pub enum UiInput {
+    Control(Request),
+    Bulk(UiEvent),
+}
+
+impl UiReceivers {
+    pub(crate) async fn next(&self) -> Result<UiInput, async_channel::RecvError> {
+        tokio::select! {
+            biased;
+            control = self.controls.recv() => {
+                let ControlEvent::Intent(_, request) = control?;
+                Ok(UiInput::Control(request))
+            }
+            event = self.events.recv() => event.map(UiInput::Bulk),
+        }
+    }
+
+    #[cfg(feature = "perf-test")]
+    #[doc(hidden)]
+    pub async fn next_for_test(&self) -> Result<UiInput, async_channel::RecvError> {
+        self.next().await
+    }
 }
 
 type QueuedControl = (ControlIntent, Request);
@@ -489,6 +527,8 @@ impl CommandSink {
             method: method.into(),
             params,
             permit: None,
+            #[cfg(feature = "perf-test")]
+            driver_timing: None,
         };
         if closing {
             return Err(RequestError {
@@ -834,6 +874,7 @@ impl BackendDriver {
         );
     }
 
+    #[cfg(any(test, feature = "perf-test"))]
     #[doc(hidden)]
     pub fn bulk_queue_is_full(&self) -> bool {
         self.commands.is_full()
@@ -1065,7 +1106,16 @@ fn run_driver(
                 DriverInput::Completed(Err(error)) => { fatal = Some(error.into()); break; }
                 DriverInput::Request(Err(_)) => break,
                 DriverInput::Request(Ok(request)) => {
-                    diagnostics::record(diagnostics::Stage::MainToBackend, request.forwarded_at.elapsed());
+                    let dequeued_at = Instant::now();
+                    diagnostics::record(diagnostics::Stage::MainToBackend, dequeued_at.duration_since(request.forwarded_at));
+                    #[cfg(feature = "perf-test")]
+                    let request = {
+                        let mut request = request;
+                        if let Some(timing) = request.driver_timing.take() {
+                            let _ = timing.send((request.forwarded_at, dequeued_at));
+                        }
+                        request
+                    };
                     if !Application::has_background_reply(&request.method, &request.params) {
                         (request, None)
                     } else if background.len() >= BACKGROUND_REPLY_CAPACITY {
@@ -1339,6 +1389,8 @@ mod tests {
             method: "cancel".into(),
             params: json!({}),
             permit: None,
+            #[cfg(feature = "perf-test")]
+            driver_timing: None,
         };
         let start = sink.request("start_mic_test", json!({"source":{"kind":"stream"}}));
         // Wait for initialized without consuming the start queued beside it.
@@ -1494,6 +1546,8 @@ mod tests {
             forwarded_at: Instant::now(),
             epoch: 0,
             permit: None,
+            #[cfg(feature = "perf-test")]
+            driver_timing: None,
         };
         bulk_tx.try_send(make_request(1, "status"))?;
         events_tx.send(json!({"method":"final_result"}))?;

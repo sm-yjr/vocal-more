@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Main-thread presentation and platform policy. Business state stays in the
 //! backend; stale screen frames and paste work never cross session boundaries.
+#[cfg(any(test, feature = "ui-test"))]
+use crate::bridge::ControlEvent;
+#[cfg(feature = "ui-test")]
+use crate::bridge::UiReceivers;
 use crate::{
-    bridge::{
-        BackendDriver, CommandSink, ControlEvent, Request, UiEvent, UiReceivers, durable_request,
-    },
+    bridge::{BackendDriver, CommandSink, Request, UiEvent, UiInput, durable_request},
     capsule::Capsule,
     delivery::{Delivery, PasteLane},
     options::DesktopOptions,
@@ -295,6 +297,26 @@ impl ScreenWorker {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct CaptureRequests {
+    last_unscoped_end: u64,
+}
+
+impl CaptureRequests {
+    pub(crate) fn end(&mut self, request: &Request) -> Option<u64> {
+        let lease_id = request.params["lease_id"].as_u64().filter(|id| *id != 0);
+        if lease_id.is_none() {
+            // A priority end can overtake an earlier bulk begin.
+            self.last_unscoped_end = self.last_unscoped_end.max(request.id);
+        }
+        lease_id
+    }
+
+    pub(crate) fn allows_begin(&self, request_id: u64) -> bool {
+        request_id > self.last_unscoped_end
+    }
+}
+
 pub struct DesktopHost {
     driver: BackendDriver,
     events: async_channel::Receiver<UiEvent>,
@@ -309,7 +331,7 @@ pub struct DesktopHost {
     no_hotkeys: bool,
     show_settings_on_start: bool,
     pending: HashMap<u64, Pending>,
-    capture_end_request: u64,
+    capture_requests: CaptureRequests,
     pastes: HashMap<String, PasteWork>,
     deliveries: PasteLane,
     native_delivery: Option<Delivery>,
@@ -356,7 +378,7 @@ impl DesktopHost {
             no_hotkeys,
             show_settings_on_start: show_settings,
             pending: HashMap::new(),
-            capture_end_request: 0,
+            capture_requests: CaptureRequests::default(),
             pastes: HashMap::new(),
             deliveries: PasteLane::default(),
             native_delivery: None,
@@ -384,12 +406,12 @@ impl DesktopHost {
             quit_after_ms,
             capsule_fixtures: _,
         } = options;
-        let (driver, commands, UiReceivers { events, controls }) = BackendDriver::start(backend)?;
+        let (driver, commands, ui) = BackendDriver::start(backend)?;
         let (wake, wake_rx) = async_channel::bounded(1);
         let this = Self::new(
             driver,
             commands,
-            events.clone(),
+            ui.events.clone(),
             wake,
             no_hotkeys,
             show_settings,
@@ -405,23 +427,20 @@ impl DesktopHost {
                                 break 'drain;
                             }
                         }
-                        if events.is_empty()
+                        if ui.events.is_empty()
                             && let Some(event) = audio_level.take()
                             && host.update(cx, |host, cx| host.event(event, true, cx)).is_err()
                         {
                             break 'drain;
                         }
 
-                        tokio::select! {
-                            biased;
-                            control = controls.recv() => {
-                                let Ok(ControlEvent::Intent(_, request)) = control else { break 'drain };
+                        match ui.next().await {
+                            Ok(UiInput::Control(request)) => {
                                 if host.update(cx, |host, cx| host.control(request, cx)).is_err() {
                                     break 'drain;
                                 }
                             }
-                            event = events.recv() => {
-                                let Ok(event) = event else { break 'drain };
+                            Ok(UiInput::Bulk(event)) => {
                                 if matches!(&event, UiEvent::Backend { method, .. } if method == "audio_level") {
                                     audio_level = Some(event);
                                 } else if host.update(cx, |host, cx| {
@@ -432,6 +451,7 @@ impl DesktopHost {
                                     break 'drain;
                                 }
                             }
+                            Err(_) => break 'drain,
                         }
                     }
                     if let Some(event) = audio_level.take()
@@ -677,11 +697,7 @@ impl DesktopHost {
             return;
         }
         if request.method == "end_hotkey_capture" {
-            let lease_id = request.params["lease_id"].as_u64().filter(|id| *id != 0);
-            if lease_id.is_none() {
-                // A priority end can overtake an earlier bulk begin.
-                self.capture_end_request = self.capture_end_request.max(request.id);
-            }
+            let lease_id = self.capture_requests.end(&request);
             if let Some(platform) = &mut self.platform {
                 platform.end_hotkey_capture(lease_id);
             }
@@ -694,7 +710,9 @@ impl DesktopHost {
             return;
         }
         if request.method == "begin_hotkey_capture" {
-            let lease_id = if request.id > self.capture_end_request && self.settings.is_some() {
+            let lease_id = if self.capture_requests.allows_begin(request.id)
+                && self.settings.is_some()
+            {
                 let lease_id = self
                     .platform
                     .as_mut()
@@ -2292,6 +2310,35 @@ mod tests {
     use super::*;
     use crate::bridge::ControlIntent;
     use vocal_more_backend::{application::Options, dictionary::Dictionary};
+
+    #[tokio::test]
+    async fn priority_capture_end_invalidates_older_bulk_begin() -> Result<()> {
+        use crate::platform::HotkeyReplay;
+        let data = tempfile::tempdir()?;
+        let (_driver, commands, ui) = BackendDriver::start(Options::new(data.path().into()))?;
+        let mut replay = HotkeyReplay::default();
+        let now = Instant::now();
+        replay.begin_capture(now);
+        commands.request_checked("begin_hotkey_capture", json!({}))?;
+        let end = commands.send_control(ControlIntent::EndHotkeyCapture { lease_id: 0 });
+        let UiInput::Control(request) = ui.next().await? else {
+            anyhow::bail!("bulk begin overtook lease end");
+        };
+        assert_eq!(request.id, end);
+        replay.end_capture_request(&request);
+        assert!(!replay.key_down(0, now, 1).0);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let UiInput::Bulk(UiEvent::Request(request)) =
+                tokio::time::timeout_at(deadline, ui.next()).await??
+            {
+                assert_eq!(request.method, "begin_hotkey_capture");
+                assert!(replay.begin_capture_request(&request, now).is_none());
+                break;
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn hotkey_press_shows_reversible_starting_capsule_before_backend_reply() -> Result<()> {

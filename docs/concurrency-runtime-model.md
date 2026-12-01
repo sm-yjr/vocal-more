@@ -14,7 +14,9 @@ or error slots and report rejection before the UI creates pending state. The
 backend preserves checked error IDs even if the event channel is full.
 
 `ControlIntent` has separate priority queues of 64 UI events and 32 backend
-requests. The UI drain and driver select control work before bulk work. UI
+requests. The UI drain and driver select control work before bulk work when
+choosing their next item. A driver send awaiting space in the shared UI event
+queue can delay its next selection until the UI drains. UI
 overflow retains the latest press, release or reconciliation, cancel, and lease
 end in separate slots. The admission lock flushes the surviving requests in ID
 order and stops at the first failed send. Draining the fallback waits for the
@@ -52,8 +54,10 @@ The backend actor owns mode sessions and in-memory configuration. The ordered
 `ConfigWriter` writes YAML off the actor and returns revisioned receipts.
 Failed writes roll back to durable state, with later pending edits reapplied
 in order. Device enumeration and diagnostics export run on bounded background
-owners. Device replies carry revisions, and the bridge can forward control
-work while it awaits deferred replies. Observation projection runs off the
+owners. The direct `list_devices` RPC returns the device list.
+`devices_changed` notifications and snapshots carry the device revision.
+The bridge can forward control work while it awaits deferred replies.
+Observation projection runs off the
 actor. AX `project_bounded` anchors the edit around the pasted span and
 enforces input and work limits on repetitive text. The separate, one-slot
 screen worker tags JPEGs by start request, epoch and generation. Its first
@@ -65,8 +69,9 @@ rejection or authoritative idle clears the provisional state. App Nap
 activity covers startup, recording, processing and delivery. State transitions
 update menu status independently of hotkey configuration. Settings opens from
 the cached snapshot and refreshes devices asynchronously. Incoming snapshots
-preserve dirty fields, prompt drafts and masked-key edits. Revisioned replies
-cannot roll back a newer draft. Mic stops from timers are scoped by
+preserve dirty fields, prompt drafts and masked-key edits. Settings compares
+the local `edit_rev` recorded per request ID with the latest local edit before
+applying a rollback. Mic stops from timers are scoped by
 `mic_take_id`, calibration epoch and phase, and capture and playback events
 are scoped to the accepted backend generation.
 

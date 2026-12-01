@@ -51,6 +51,8 @@ pub struct Options {
     pub import_from: Option<PathBuf>,
     config_write_hook: Option<ConfigWriteHook>,
     observation_write_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(feature = "perf-test")]
+    observation_projection_hook: Option<crate::observation::ProjectionHook>,
     #[cfg(test)]
     diagnostics_publish_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -65,6 +67,8 @@ impl Options {
             import_from: None,
             config_write_hook: None,
             observation_write_hook: None,
+            #[cfg(feature = "perf-test")]
+            observation_projection_hook: None,
             #[cfg(test)]
             diagnostics_publish_hook: None,
         }
@@ -80,6 +84,16 @@ impl Options {
     pub fn set_observation_write_hook_for_test(&mut self, hook: impl Fn() + Send + Sync + 'static) {
         assert!(self.allow_test_sources);
         self.observation_write_hook = Some(Arc::new(hook));
+    }
+
+    #[cfg(feature = "perf-test")]
+    #[doc(hidden)]
+    pub fn set_observation_projection_hook_for_test(
+        &mut self,
+        hook: impl Fn() + Send + Sync + 'static,
+    ) {
+        assert!(self.allow_test_sources);
+        self.observation_projection_hook = Some(Arc::new(hook));
     }
 }
 #[derive(Clone)]
@@ -1690,14 +1704,19 @@ impl State {
                     &paste,
                     self.started_at.elapsed().as_secs_f64(),
                 )
-                .map(|observation| ObservationTarget {
-                    id: id.clone(),
-                    target_id: observation.target_id().into(),
-                    bundle_id: observation.app_bundle_id().into(),
-                    deadline: observation.deadline_at(),
-                    projection: Arc::new(Mutex::new(ObservationProjection::Active(Box::new(
-                        observation,
-                    )))),
+                .map(|observation| {
+                    #[cfg(feature = "perf-test")]
+                    let observation = observation
+                        .with_projection_hook(self.options.observation_projection_hook.clone());
+                    ObservationTarget {
+                        id: id.clone(),
+                        target_id: observation.target_id().into(),
+                        bundle_id: observation.app_bundle_id().into(),
+                        deadline: observation.deadline_at(),
+                        projection: Arc::new(Mutex::new(ObservationProjection::Active(Box::new(
+                            observation,
+                        )))),
+                    }
                 });
                 if self.observation.is_some() {
                     self.observation_poll_inflight = false;
