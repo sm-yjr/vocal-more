@@ -18,17 +18,17 @@ async fn wave2_gate_first_pcm_publication_p99_under_250ms_disk_stall() -> Result
     for latency in &mut samples {
         host.delay_archive_writes_for_test(stall, Duration::ZERO);
         let start = host.start(StartRequest::default()).await?;
-        assert_eq!(start.phase, Phase::Starting);
         let mut state = host.subscribe().context("session status")?;
         let submitted_at = Instant::now();
         host.append(start.generation, Bytes::from_static(&[0, 64, 0, 64]))?;
         let first = timeout(
             Duration::from_secs(1),
-            state.wait_for(|s| s.phase == Phase::Recording),
+            state.wait_for(|s| s.startup_timing_ms.first_pcm_ms.is_some()),
         )
         .await??
         .clone();
         *latency = submitted_at.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(first.phase, Phase::Recording);
         assert_eq!(first.audio_rms, 0.5);
         assert!(first.startup_timing_ms.first_pcm_ms.is_some());
         assert_eq!(first.observed_pcm_bytes, 4);

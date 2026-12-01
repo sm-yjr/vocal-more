@@ -1061,6 +1061,9 @@ impl Session {
         let mut ready = matches!(self.source, Source::Stream);
         let start_deadline = self.started_at + SOURCE_START_TIMEOUT;
         let mut audio_deadline = start_deadline;
+        if ready {
+            self.state.send_modify(|s| s.phase = Phase::Recording);
+        }
         let mut archive_failure = self.archive.subscribe_failure();
         loop {
             enum Event {
