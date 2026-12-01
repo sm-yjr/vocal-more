@@ -15,7 +15,8 @@ use crate::{
 use anyhow::{Context as _, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Context, Entity, Global, MenuItem, WeakEntity, WindowId,
+    ActivityGuard, AnyWindowHandle, App, AppContext, Context, Entity, Global, MenuItem, WeakEntity,
+    WindowId,
 };
 use objc2::MainThreadMarker;
 use serde_json::{Value, json};
@@ -46,29 +47,80 @@ fn dispatch_ui_pair(
     dispatch(next, true);
 }
 
-/// Request completion and session presentation have different epochs when
-/// several toggles are admitted before the first starting event reaches AppKit.
-fn complete_hotkey_marker(
-    marker: &mut Option<(u64, u64, Instant)>,
-    response: &Value,
-    failed: bool,
-) -> bool {
-    let matching = matches!(
-        response["method"].as_str(),
-        Some("hotkey_pressed" | "toggle_recording")
-    ) && marker.is_some_and(|(id, epoch, _)| {
-        response["request_id"].as_u64() == Some(id) && response["_ui_epoch"].as_u64() == Some(epoch)
-    });
-    // A finish response is {ok:true} without a new generation. It must release
-    // this admission's marker even when earlier session events have old epochs.
-    let terminal = failed
-        || response["result"]["ignored"] == true
-        || response["result"]["generation"].as_u64().is_none();
-    if matching && terminal {
-        marker.take();
-        true
+#[derive(Clone, Copy)]
+struct ProvisionalStart {
+    request_id: u64,
+    epoch: u64,
+    admitted_at: Instant,
+}
+
+impl ProvisionalStart {
+    fn for_request(request: &Request, state: &Value, commands: &CommandSink) -> Option<Self> {
+        (state == "idle"
+            && matches!(
+                request.method.as_str(),
+                "hotkey_pressed" | "toggle_recording"
+            )
+            && commands.can_start_in_epoch(request.epoch))
+        .then_some(Self {
+            request_id: request.id,
+            epoch: request.epoch,
+            admitted_at: request.admitted_at,
+        })
+    }
+
+    fn cancelled_by(self, epoch: u64) -> bool {
+        self.epoch <= epoch
+    }
+
+    fn ended_by(self, response: &Value, failed: bool) -> bool {
+        matches!(response["method"].as_str(), Some("hotkey_pressed" | "toggle_recording"))
+            && response["request_id"].as_u64() == Some(self.request_id)
+            && response["_ui_epoch"].as_u64() == Some(self.epoch)
+            // A second toggle can finish a session without starting a generation.
+            && (failed
+                || response["result"]["ignored"] == true
+                || response["result"]["generation"].as_u64().is_none())
+    }
+}
+
+/// Returns whether a current authoritative start needs a new presentation.
+fn starting_presentation(
+    provisional: &mut Option<ProvisionalStart>,
+    commands: &CommandSink,
+    event: &Value,
+) -> Option<bool> {
+    let epoch = event["_ui_epoch"].as_u64()?;
+    if !commands.can_start_in_epoch(epoch) {
+        return None;
+    }
+    if provisional.is_some_and(|start| start.epoch == epoch) {
+        provisional.take();
+        Some(false)
     } else {
-        false
+        Some(true)
+    }
+}
+
+fn take_provisional_start(provisional: &mut Option<ProvisionalStart>, request_id: u64) -> bool {
+    provisional
+        .take_if(|start| start.request_id == request_id)
+        .is_some()
+}
+
+fn dictation_activity_needed(state: &Value, provisional: &Option<ProvisionalStart>) -> bool {
+    provisional.is_some() || state != "idle"
+}
+
+fn sync_activity(
+    activity: &mut Option<ActivityGuard>,
+    active: bool,
+    acquire: impl FnOnce() -> ActivityGuard,
+) {
+    if active {
+        activity.get_or_insert_with(acquire);
+    } else {
+        activity.take();
     }
 }
 
@@ -258,6 +310,7 @@ pub struct DesktopHost {
     termination: platform::TerminationGate,
     settings: Option<(AnyWindowHandle, Entity<Settings>)>,
     snapshot: Value,
+    learning_snapshot_revision: u64,
     no_hotkeys: bool,
     show_settings_on_start: bool,
     pending: HashMap<u64, Pending>,
@@ -265,8 +318,8 @@ pub struct DesktopHost {
     pastes: HashMap<String, PasteWork>,
     deliveries: PasteLane,
     native_delivery: Option<Delivery>,
-    activity: Option<gpui_kit::ActivityGuard>,
-    hotkey_start: Option<(u64, u64, Instant)>,
+    activity: Option<ActivityGuard>,
+    provisional_start: Option<ProvisionalStart>,
     last_text: String,
     prompt_hint: String,
     cursor_context: Option<CursorContextSession>,
@@ -306,6 +359,7 @@ impl DesktopHost {
                 termination,
                 settings: None,
                 snapshot: json!({}),
+                learning_snapshot_revision: 0,
                 no_hotkeys,
                 show_settings_on_start: show_settings,
                 pending: HashMap::new(),
@@ -314,7 +368,7 @@ impl DesktopHost {
                 deliveries: PasteLane::default(),
                 native_delivery: None,
                 activity: None,
-                hotkey_start: None,
+                provisional_start: None,
                 last_text: String::new(),
                 prompt_hint: String::new(),
                 cursor_context: None,
@@ -540,24 +594,17 @@ impl DesktopHost {
                 vocal_more_core::diagnostics::Stage::HotkeyToMain,
                 request.admitted_at.elapsed(),
             );
-            if self.snapshot["state"] == "idle"
-                && self.commands.can_start_in_epoch(request.epoch)
-                && matches!(
-                    request.method.as_str(),
-                    "hotkey_pressed" | "toggle_recording"
-                )
-                && self.hotkey_start.is_none()
+            if self.provisional_start.is_none()
+                && let Some(start) =
+                    ProvisionalStart::for_request(&request, &self.snapshot["state"], &self.commands)
             {
-                self.hotkey_start = Some((request.id, request.epoch, request.admitted_at));
-                // The nonactivating accessory app is often entirely occluded.
-                // Acquire activity as soon as this user intent reaches AppKit,
-                // keeping timers/network responsive through result delivery.
-                if self.activity.is_none() {
-                    self.activity = Some(
-                        cx.background_executor()
-                            .prevent_app_nap("Vocal More dictation"),
-                    );
-                }
+                self.show_reversible_starting_capsule(
+                    start.request_id,
+                    start.epoch,
+                    start.admitted_at,
+                );
+                // Keep the occluded accessory app responsive through startup and delivery.
+                self.update_activity(cx);
             }
         }
         if request.method == "platform_event" {
@@ -575,12 +622,13 @@ impl DesktopHost {
         ) {
             let tab = request.params["tab"].as_str().unwrap_or("").to_owned();
             let open_calibration = request.params["open_calibration"] == true;
-            self.send("refresh_devices", json!({}), None);
-            self.send(
-                "snapshot",
-                json!({}),
-                Some(Pending::SnapshotForSettings(tab, open_calibration)),
-            );
+            let (open_now, refresh) = settings_open_plan(&self.snapshot, &tab, open_calibration);
+            if open_now {
+                self.open_settings(&tab, open_calibration, cx);
+            }
+            for (method, pending) in refresh {
+                self.send(method, json!({}), pending);
+            }
             return;
         }
         if request.method == "platform_apply_audio_preset" {
@@ -730,12 +778,6 @@ impl DesktopHost {
         }
         if request.method == "cancel" && !self.commands.cancel_is_stale(request.epoch) {
             if self
-                .hotkey_start
-                .is_some_and(|(_, epoch, _)| epoch <= request.epoch)
-            {
-                self.hotkey_start = None;
-            }
-            if self
                 .cursor_context
                 .as_ref()
                 .is_some_and(|ctx| ctx.epoch <= request.epoch)
@@ -751,9 +793,18 @@ impl DesktopHost {
             }
             self.pastes.clear();
             self.deliveries.clear();
-            if let Some(capsule) = &mut self.capsule {
-                capsule.hide();
+            match self.provisional_start {
+                Some(start) if start.cancelled_by(request.epoch) => {
+                    self.rollback_reversible_capsule(start.request_id, None);
+                }
+                None => {
+                    if let Some(capsule) = &mut self.capsule {
+                        capsule.hide();
+                    }
+                }
+                _ => {}
             }
+            self.update_activity(cx);
         }
         if priority {
             self.driver.send_control(request);
@@ -777,6 +828,11 @@ impl DesktopHost {
         };
         match method {
             "initialized" => {
+                guard_learning_snapshot(
+                    &mut self.learning_snapshot_revision,
+                    &self.snapshot,
+                    &mut params,
+                );
                 self.snapshot = params.clone();
                 self.last_text = params["last_result"]["text"].as_str().unwrap_or("").into();
                 self.commands.update_session(
@@ -806,12 +862,30 @@ impl DesktopHost {
                     self.open_settings("", false, cx);
                 }
             }
-            "rpc_response" => self.response(&params, cx),
+            "rpc_response" => {
+                if params["method"] == "snapshot" {
+                    // Both the cold-open gate and the live Settings view
+                    // receive the same guarded records.
+                    guard_learning_snapshot(
+                        &mut self.learning_snapshot_revision,
+                        &self.snapshot,
+                        &mut params["result"],
+                    );
+                }
+                self.response(&params, cx);
+            }
             "rpc_error" => {
-                if complete_hotkey_marker(&mut self.hotkey_start, &params, true) {
+                let id = params["request_id"].as_u64().unwrap_or(0);
+                if self
+                    .provisional_start
+                    .is_some_and(|start| start.ended_by(&params, true))
+                {
+                    self.rollback_reversible_capsule(
+                        id,
+                        Some(params["message"].as_str().unwrap_or("Operation failed")),
+                    );
                     self.update_activity(cx);
                 }
-                let id = params["request_id"].as_u64().unwrap_or(0);
                 if let Some(Pending::Claim(delivery) | Pending::Prepare(delivery)) =
                     self.pending.remove(&id)
                 {
@@ -852,28 +926,34 @@ impl DesktopHost {
                 }
             }
             "state_changed" => {
-                merge(&mut self.snapshot, &params);
                 let state = params["state"].as_str().unwrap_or("idle");
+                if state != "idle"
+                    && params["microphone_test"] != true
+                    && params["_ui_epoch"]
+                        .as_u64()
+                        .is_some_and(|epoch| !self.commands.can_start_in_epoch(epoch))
+                {
+                    // Cancel revokes the epoch at admission. A queued active
+                    // phase cannot restore the UI or take another activity token.
+                    return;
+                }
+                let show_starting = if state == "starting" && params["microphone_test"] != true {
+                    let Some(show) =
+                        starting_presentation(&mut self.provisional_start, &self.commands, &params)
+                    else {
+                        return;
+                    };
+                    show
+                } else {
+                    false
+                };
+                merge(&mut self.snapshot, &params);
                 self.commands
                     .update_session(state, params["generation"].as_u64().unwrap_or(0));
                 if params["microphone_test"] != true && self.event_epoch(&params) {
                     if state == "starting" {
-                        let mode = if params["current_mode"] == "realtime_long" {
-                            "handsFree"
-                        } else {
-                            "pushToTalk"
-                        };
-                        let hotkey_start = self.hotkey_start.take();
-                        let prompt_enabled = self.prompt_enabled();
-                        self.initialize_capsule();
-                        if let Some(capsule) = &mut self.capsule {
-                            capsule.show(mode, prompt_enabled, &self.prompt_hint);
-                            if let Some((_, _, start)) = hotkey_start {
-                                vocal_more_core::diagnostics::record(
-                                    vocal_more_core::diagnostics::Stage::CapsuleShow,
-                                    start.elapsed(),
-                                );
-                            }
+                        if show_starting || self.capsule.is_none() {
+                            self.show_starting_capsule(params["current_mode"] == "realtime_long");
                         }
                     } else if state == "idle" {
                         if self.screen.as_ref().is_some_and(|screen| {
@@ -888,7 +968,8 @@ impl DesktopHost {
                         }) {
                             self.cursor_context = None;
                         }
-                        if let Some(capsule) = &mut self.capsule
+                        if self.provisional_start.is_none()
+                            && let Some(capsule) = &mut self.capsule
                             && !capsule.is_failure()
                         {
                             capsule.update_state("hidden");
@@ -1079,6 +1160,11 @@ impl DesktopHost {
             }
             "dictionary_changed" => self.snapshot["dictionary"] = params.clone(),
             "dictionary_learning_changed" => {
+                if !accept_learning_revision(&mut self.learning_snapshot_revision, &params) {
+                    return;
+                }
+                self.snapshot["learning_snapshot_revision"] =
+                    params["learning_snapshot_revision"].clone();
                 self.snapshot["dictionary"] = params["dictionary"].clone();
                 self.snapshot["dictionary_learning_records"] = params["records"].clone();
             }
@@ -1171,7 +1257,12 @@ impl DesktopHost {
                     self.notify(&error.to_string());
                 }
             }
-            "resync" => {
+            "resync" | "snapshot" => {
+                guard_learning_snapshot(
+                    &mut self.learning_snapshot_revision,
+                    &self.snapshot,
+                    &mut params,
+                );
                 self.snapshot = params.clone();
                 if let Some(text) = recovered_text(&params, self.commands.paste_epoch()) {
                     self.last_text = text.to_owned();
@@ -1218,6 +1309,10 @@ impl DesktopHost {
                 self.notify(message);
             }
             "backend_disconnected" => {
+                if let Some(start) = self.provisional_start {
+                    self.rollback_reversible_capsule(start.request_id, None);
+                    self.update_activity(cx);
+                }
                 if let Some(capsule) = &mut self.capsule {
                     capsule.hide();
                 }
@@ -1328,7 +1423,11 @@ impl DesktopHost {
                 self.complete_delivery(&delivery);
             }
             None => {
-                if complete_hotkey_marker(&mut self.hotkey_start, response, false) {
+                if self
+                    .provisional_start
+                    .is_some_and(|start| start.ended_by(response, false))
+                {
+                    self.rollback_reversible_capsule(id, None);
                     self.update_activity(cx);
                 }
                 if response["method"] == "snapshot" {
@@ -1654,8 +1753,7 @@ impl DesktopHost {
         }
     }
     fn update_activity(&mut self, cx: &Context<Self>) {
-        let active = self.hotkey_start.is_some()
-            || self.snapshot["state"] != "idle"
+        let active = dictation_activity_needed(&self.snapshot["state"], &self.provisional_start)
             || self.native_delivery.is_some()
             || self.deliveries.has_work()
             || !self.pastes.is_empty()
@@ -1663,15 +1761,60 @@ impl DesktopHost {
                 .platform
                 .as_ref()
                 .is_some_and(Platform::paste_is_pending);
-        if active && self.activity.is_none() {
-            self.activity = Some(
-                cx.background_executor()
-                    .prevent_app_nap("Vocal More dictation"),
-            );
-        } else if !active {
-            self.activity.take();
+        sync_activity(&mut self.activity, active, || {
+            cx.background_executor()
+                .prevent_app_nap("Vocal More dictation")
+        });
+    }
+    fn show_starting_capsule(&mut self, hands_free: bool) -> bool {
+        let mode = if hands_free {
+            "handsFree"
+        } else {
+            "pushToTalk"
+        };
+        let prompt_enabled = self.prompt_enabled();
+        self.initialize_capsule();
+        if let Some(capsule) = &mut self.capsule {
+            capsule.show_starting(mode, prompt_enabled, &self.prompt_hint);
+            true
+        } else {
+            false
         }
     }
+
+    fn show_reversible_starting_capsule(
+        &mut self,
+        request_id: u64,
+        epoch: u64,
+        admitted_at: Instant,
+    ) {
+        self.provisional_start = Some(ProvisionalStart {
+            request_id,
+            epoch,
+            admitted_at,
+        });
+        if self.show_starting_capsule(self.snapshot["config"]["default_mode"] == "realtime_long") {
+            vocal_more_core::diagnostics::record(
+                vocal_more_core::diagnostics::Stage::CapsuleShow,
+                admitted_at.elapsed(),
+            );
+        }
+    }
+
+    fn rollback_reversible_capsule(&mut self, request_id: u64, error: Option<&str>) {
+        if !take_provisional_start(&mut self.provisional_start, request_id)
+            || self.capsule.as_ref().is_some_and(Capsule::is_failure)
+        {
+            return;
+        }
+        if let Some(error) = error {
+            self.show_capsule_failure(error);
+            let _ = self.wake.try_send(());
+        } else if let Some(capsule) = &mut self.capsule {
+            capsule.close();
+        }
+    }
+
     fn initialize_capsule(&mut self) {
         if self.capsule.is_some() {
             return;
@@ -1990,6 +2133,32 @@ fn settings_handles(method: &str) -> bool {
     )
 }
 
+fn settings_open_plan(
+    snapshot: &Value,
+    tab: &str,
+    open_calibration: bool,
+) -> (bool, [(&'static str, Option<Pending>); 2]) {
+    let cached = snapshot["config"].is_object();
+    let pending = (!cached).then(|| Pending::SnapshotForSettings(tab.to_owned(), open_calibration));
+    (cached, [("refresh_devices", None), ("snapshot", pending)])
+}
+
+fn accept_learning_revision(revision: &mut u64, payload: &Value) -> bool {
+    let incoming = payload["learning_snapshot_revision"].as_u64().unwrap_or(0);
+    if incoming < *revision {
+        return false;
+    }
+    *revision = incoming;
+    true
+}
+
+fn guard_learning_snapshot(revision: &mut u64, cached: &Value, payload: &mut Value) {
+    if !accept_learning_revision(revision, payload) {
+        payload["dictionary_learning_records"] = cached["dictionary_learning_records"].clone();
+        payload["learning_snapshot_revision"] = json!(*revision);
+    }
+}
+
 fn language(snapshot: &Value) -> &str {
     snapshot["config"]["ui"]["language"]
         .as_str()
@@ -2015,7 +2184,157 @@ fn merge(target: &mut Value, source: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::ControlIntent;
     use vocal_more_backend::{application::Options, dictionary::Dictionary};
+
+    #[test]
+    fn hotkey_press_shows_reversible_starting_capsule_before_backend_reply() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let (_driver, commands, ui) = BackendDriver::start(Options::new(data.path().into()))?;
+        for intent in [
+            ControlIntent::HotkeyPressed {
+                edge_ms: 1,
+                admitted_at: Instant::now(),
+            },
+            ControlIntent::ToggleRecording {
+                edge_ms: 2,
+                admitted_at: Instant::now(),
+            },
+        ] {
+            commands.send_control(intent);
+            let ControlEvent::Intent(_, request) = ui.controls.try_recv()?;
+            let start = ProvisionalStart::for_request(&request, &json!("idle"), &commands)
+                .expect("show starting on admission");
+            assert_eq!(start.request_id, request.id);
+            assert_eq!(start.admitted_at, request.admitted_at);
+            let mut provisional = Some(start);
+            let event = json!({"state":"starting","_ui_epoch":request.epoch,"generation":1});
+            assert_eq!(
+                starting_presentation(&mut provisional, &commands, &event),
+                Some(false)
+            );
+            assert!(
+                provisional.is_none(),
+                "matching start should take ownership without showing again"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_during_reversible_starting_hides_capsule_and_ignores_late_start() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let (_driver, commands, ui) = BackendDriver::start(Options::new(data.path().into()))?;
+        commands.send_control(ControlIntent::HotkeyPressed {
+            edge_ms: 1,
+            admitted_at: Instant::now(),
+        });
+        let ControlEvent::Intent(_, request) = ui.controls.try_recv()?;
+        let mut provisional = ProvisionalStart::for_request(&request, &json!("idle"), &commands);
+        commands.send_control(ControlIntent::Cancel {
+            edge_ms: 2,
+            admitted_at: Instant::now(),
+        });
+        let ControlEvent::Intent(_, cancel) = ui.controls.try_recv()?;
+        assert!(provisional.is_some_and(|start| start.cancelled_by(cancel.epoch)));
+        assert!(take_provisional_start(&mut provisional, request.id));
+        assert_eq!(
+            starting_presentation(
+                &mut provisional,
+                &commands,
+                &json!({"state":"starting","_ui_epoch":request.epoch,"generation":1})
+            ),
+            None
+        );
+        assert!(provisional.is_none());
+        commands.send_control(ControlIntent::ToggleRecording {
+            edge_ms: 3,
+            admitted_at: Instant::now(),
+        });
+        let ControlEvent::Intent(_, restart) = ui.controls.try_recv()?;
+        let mut provisional = ProvisionalStart::for_request(&restart, &json!("idle"), &commands);
+        let late_start = json!({"state":"starting","_ui_epoch":request.epoch,"generation":1});
+        assert_eq!(
+            starting_presentation(&mut provisional, &commands, &late_start),
+            None
+        );
+        assert!(provisional.is_some_and(|start| start.request_id == restart.id));
+        Ok(())
+    }
+
+    #[test]
+    fn ignored_or_failed_start_rolls_back_reversible_starting_capsule() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        for (result, failed) in [(json!({"ignored":true}), false), (Value::Null, true)] {
+            let mut provisional = Some(ProvisionalStart {
+                request_id: 7,
+                epoch: 3,
+                admitted_at: Instant::now(),
+            });
+            let response =
+                json!({"request_id":7,"_ui_epoch":3,"method":"hotkey_pressed","result":result});
+            let released = Arc::new(AtomicBool::new(false));
+            let on_drop = released.clone();
+            let idle = json!("idle");
+            let mut guard = None;
+            sync_activity(
+                &mut guard,
+                dictation_activity_needed(&idle, &provisional),
+                || ActivityGuard::new(move || on_drop.store(true, Ordering::Relaxed)),
+            );
+            assert!(guard.is_some());
+            assert!(provisional.is_some_and(|start| start.ended_by(&response, failed)));
+            assert!(take_provisional_start(&mut provisional, 7));
+            sync_activity(
+                &mut guard,
+                dictation_activity_needed(&idle, &provisional),
+                || panic!("rolled-back start reacquired activity"),
+            );
+            assert!(released.load(Ordering::Relaxed));
+            assert!(guard.is_none());
+        }
+    }
+
+    #[test]
+    fn show_settings_opens_from_cached_snapshot_without_waiting_for_refresh_devices() {
+        let (open_now, refresh) = settings_open_plan(&json!({"config":{}}), "dictionary", true);
+        assert!(open_now);
+        assert!(matches!(
+            refresh,
+            [("refresh_devices", None), ("snapshot", None)]
+        ));
+        let (open_now, refresh) = settings_open_plan(&json!({}), "dictionary", true);
+        assert!(!open_now);
+        assert!(matches!(
+            refresh,
+            [("refresh_devices", None), ("snapshot", Some(Pending::SnapshotForSettings(tab, true)))]
+                if tab == "dictionary"
+        ));
+    }
+
+    #[test]
+    fn delayed_snapshot_cannot_restore_learning_records_after_newer_clear_event() {
+        let mut revision = 1;
+        let mut cached = json!({"dictionary_learning_records":[{"id":"cleared"}]});
+        let clear = json!({"learning_snapshot_revision":2,"records":[]});
+        assert!(accept_learning_revision(&mut revision, &clear));
+        cached["dictionary_learning_records"] = clear["records"].clone();
+
+        let mut delayed = json!({"learning_snapshot_revision":1,
+            "dictionary_learning_records":[{"id":"cleared"}],"devices":[{"id":"new"}]});
+        guard_learning_snapshot(&mut revision, &cached, &mut delayed);
+        assert_eq!(delayed["dictionary_learning_records"], json!([]));
+        assert_eq!(delayed["learning_snapshot_revision"], 2);
+        assert_eq!(delayed["devices"], json!([{"id":"new"}]));
+        assert!(!accept_learning_revision(
+            &mut revision,
+            &json!({"learning_snapshot_revision":1,"records":[{"id":"cleared"}]})
+        ));
+    }
 
     #[test]
     fn quit_after_flushing_audio_preserves_the_already_dequeued_durable_edit() -> Result<()> {
@@ -2201,53 +2520,58 @@ mod tests {
     }
     #[test]
     fn rapid_second_toggle_finish_releases_its_activity_marker() {
-        // Both intents see the cached idle state, so the second owns the marker.
-        let mut marker = Some((2, 2, Instant::now()));
-        assert!(!complete_hotkey_marker(
-            &mut marker,
+        let marker = ProvisionalStart {
+            request_id: 2,
+            epoch: 2,
+            admitted_at: Instant::now(),
+        };
+        assert!(!marker.ended_by(
             &json!({"request_id":1,"_ui_epoch":1,"method":"toggle_recording",
                 "result":{"ok":true,"generation":8}}),
             false,
         ));
-        // The second intent finishes the first session. Its response is neither
-        // ignored nor a new generation, and state events still carry epoch 1.
-        assert!(complete_hotkey_marker(
-            &mut marker,
+        // A finish has no new generation, even if session events carry an older epoch.
+        assert!(marker.ended_by(
             &json!({"request_id":2,"_ui_epoch":2,"method":"toggle_recording",
                 "result":{"ok":true}}),
             false,
         ));
-        assert!(marker.is_none());
     }
+
     #[test]
     fn successful_start_keeps_marker_until_capsule_presentation() {
-        let mut marker = Some((2, 2, Instant::now()));
-        assert!(!complete_hotkey_marker(
-            &mut marker,
+        let marker = ProvisionalStart {
+            request_id: 2,
+            epoch: 2,
+            admitted_at: Instant::now(),
+        };
+        assert!(!marker.ended_by(
             &json!({"request_id":2,"_ui_epoch":2,"method":"hotkey_pressed",
                 "result":{"ok":true,"generation":8}}),
             false,
         ));
-        assert!(marker.is_some());
     }
+
     #[test]
     fn foreign_or_failed_hotkey_responses_preserve_request_ownership() {
-        let mut marker = Some((2, 2, Instant::now()));
+        let marker = ProvisionalStart {
+            request_id: 2,
+            epoch: 2,
+            admitted_at: Instant::now(),
+        };
         for response in [
             json!({"request_id":1,"_ui_epoch":2,"method":"hotkey_pressed"}),
             json!({"request_id":2,"_ui_epoch":1,"method":"hotkey_pressed"}),
             json!({"request_id":2,"_ui_epoch":2,"method":"set_config"}),
         ] {
-            assert!(!complete_hotkey_marker(&mut marker, &response, true));
-            assert!(marker.is_some());
+            assert!(!marker.ended_by(&response, true));
         }
-        assert!(complete_hotkey_marker(
-            &mut marker,
+        assert!(marker.ended_by(
             &json!({"request_id":2,"_ui_epoch":2,"method":"hotkey_pressed"}),
             true,
         ));
-        assert!(marker.is_none());
     }
+
     #[test]
     fn ax_snapshot_after_deadline_is_rejected_even_with_matching_session() {
         let work = PasteWork {

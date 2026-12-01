@@ -354,13 +354,12 @@ impl Renderer {
             } else {
                 ""
             }));
-        self.thinking_label.setStringValue(&NSString::from_str(
-            if self.state == State::ConnectionError {
-                &self.connection_title
-            } else {
-                translation(&self.language, &self.stage)
-            },
-        ));
+        self.thinking_label
+            .setStringValue(&NSString::from_str(match self.state {
+                State::ConnectionError => &self.connection_title,
+                State::Starting => translation(&self.language, "starting"),
+                _ => translation(&self.language, &self.stage),
+            }));
     }
     fn set_state(&mut self, state: State) {
         if self.state == state {
@@ -370,7 +369,7 @@ impl Renderer {
         let _transaction = NoLayerActions::begin();
         self.surface
             .setAlphaValue(if state == State::Hidden { 0.0 } else { 1.0 });
-        if matches!(state, State::Hidden | State::Recording | State::Processing) {
+        if state != State::ConnectionError {
             self.streaming_text.clear();
             self.expanded = false;
             self.animation.progress = 0.0;
@@ -752,22 +751,28 @@ impl Capsule {
         );
     }
     pub fn show(&mut self, mode: &str, prompt_mode: bool, hint: &str) {
+        self.present(State::Recording, mode, prompt_mode, hint);
+    }
+    pub fn show_starting(&mut self, mode: &str, prompt_mode: bool, hint: &str) {
+        self.present(State::Starting, mode, prompt_mode, hint);
+    }
+    fn present(&mut self, state: State, mode: &str, prompt_mode: bool, hint: &str) {
         self.connection_notice = None;
         self.failure_deadline = None;
         self.hide_deadline = None;
         self.pending_cancel.set(false);
         self.latest_transcript.clear();
         self.prompt_hint = hint.into();
-        self.state = State::Recording;
+        self.state = state;
         self.renderer.mode = display_mode(mode, prompt_mode);
         self.renderer.set_notice_tone(NoticeTone::Default);
         self.renderer.set_timer("");
         self.recording_started = None;
         self.last_timer_second = 0;
         self.resize(false, "");
-        let ptt = is_push_to_talk(&self.renderer.mode);
-        self.panel.setIgnoresMouseEvents(ptt);
-        self.panel.setMovableByWindowBackground(!ptt);
+        let interactive = state == State::Recording && !is_push_to_talk(&self.renderer.mode);
+        self.panel.setIgnoresMouseEvents(!interactive);
+        self.panel.setMovableByWindowBackground(interactive);
         if let Some(screen) = self.active_screen() {
             let f = screen.frame();
             let v = screen.visibleFrame();
@@ -786,23 +791,33 @@ impl Capsule {
         }
         self.renderer.update_labels();
         self.renderer.relayout();
-        self.renderer.set_state(State::Recording);
-        if is_prompt(&self.renderer.mode) {
-            let initial = if hint.is_empty() {
-                local_prompt_hint("", &self.renderer.language)
-            } else {
-                hint.into()
-            };
-            self.update_prompt_hint(&initial);
+        self.renderer.set_state(state);
+        if state == State::Recording {
+            self.show_initial_prompt_hint();
         }
         self.panel.orderFront(None);
         self.latest_audio_level = 0.0;
         self.progress_active = false;
         self.last_animation_tick = Instant::now();
     }
+    fn show_initial_prompt_hint(&mut self) {
+        if is_prompt(&self.renderer.mode) {
+            let hint = if self.prompt_hint.is_empty() {
+                local_prompt_hint("", &self.renderer.language)
+            } else {
+                self.prompt_hint.clone()
+            };
+            self.update_prompt_hint(&hint);
+        }
+    }
     /// Switch an already-visible recording capsule to hands-free presentation
     /// without restarting the elapsed timer or wiping partial transcript text.
     pub fn latch_hands_free(&mut self, prompt_mode: bool, hint: &str) {
+        if self.state == State::Starting {
+            self.renderer.mode = display_mode("handsFree", prompt_mode);
+            self.prompt_hint = hint.into();
+            return;
+        }
         if self.state != State::Recording {
             self.show("handsFree", prompt_mode, hint);
             return;
@@ -859,6 +874,10 @@ impl Capsule {
             "hidden" => State::Hidden,
             _ => return,
         };
+        if next == State::Recording && self.recording_started.is_none() {
+            self.recording_started = Some(Instant::now());
+            self.last_timer_second = 0;
+        }
         if self.failure_deadline.is_some() || self.connection_notice.is_some() {
             if next != State::Hidden {
                 self.state = next;
@@ -869,10 +888,6 @@ impl Capsule {
             self.hide();
             return;
         }
-        if next == State::Recording && self.recording_started.is_none() {
-            self.recording_started = Some(Instant::now());
-            self.last_timer_second = 0;
-        }
         if self.state == State::Hidden || self.state == next {
             return;
         }
@@ -881,6 +896,7 @@ impl Capsule {
             self.recording_started = None;
             self.renderer.set_timer("");
         }
+        let was_starting = self.state == State::Starting;
         self.state = next;
         self.renderer.set_state(next);
         self.last_animation_tick = Instant::now();
@@ -889,6 +905,11 @@ impl Capsule {
             self.progress_active = true;
             self.panel.setIgnoresMouseEvents(true);
             self.panel.setMovableByWindowBackground(false);
+        } else if was_starting {
+            let ptt = is_push_to_talk(&self.renderer.mode);
+            self.panel.setIgnoresMouseEvents(ptt);
+            self.panel.setMovableByWindowBackground(!ptt);
+            self.show_initial_prompt_hint();
         }
     }
     pub fn set_language(&mut self, language: &str) {
@@ -946,7 +967,7 @@ impl Capsule {
         }
         if self.connection_notice.is_some()
             || self.failure_deadline.is_some()
-            || self.state == State::Hidden
+            || matches!(self.state, State::Hidden | State::Starting)
         {
             return;
         }
@@ -1033,9 +1054,10 @@ impl Capsule {
                 let text = self.latest_transcript.clone();
                 self.update_streaming_text(&text);
             }
-            self.panel.setIgnoresMouseEvents(
-                self.state != State::Recording || is_push_to_talk(&self.renderer.mode),
-            );
+            let interactive =
+                self.state == State::Recording && !is_push_to_talk(&self.renderer.mode);
+            self.panel.setIgnoresMouseEvents(!interactive);
+            self.panel.setMovableByWindowBackground(interactive);
             self.progress_active = self.state == State::Processing;
             self.latest_audio_level = 0.0;
             self.last_animation_tick = Instant::now();
@@ -1189,6 +1211,7 @@ impl Capsule {
         } else {
             match self.state {
                 State::Hidden => "hidden",
+                State::Starting => "starting",
                 State::Recording => "recording",
                 State::Processing => "processing",
                 State::ConnectionError => "connection_error",

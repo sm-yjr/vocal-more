@@ -840,7 +840,8 @@ impl State {
             "dictionary_path":self.dictionary_path,
             "recordings":self.history.list(),"recording_storage":self.history.storage_summary(),
             "audio_input_status":self.input_status(),"environment_checks":self.environment(),"backend_data_dir":self.options.data_dir,
-            "pending_pastes":self.pending_pastes.values().collect::<Vec<_>>(),"last_result":self.last_result}),
+            "pending_pastes":self.pending_pastes.values().collect::<Vec<_>>(),"last_result":self.last_result,
+            "learning_snapshot_revision":self.learning_snapshot_revision}),
         )
     }
     fn defer_learning_read(&mut self, method: &str, reply: Reply) {
@@ -2126,7 +2127,8 @@ impl State {
             json!({"id":id,"source":source,"status":job.as_ref().map(|j|j.status.clone()),
             "term":job.as_ref().and_then(|j|j.result.as_ref()).map(|d|d.term.clone()),
             "aliases":job.as_ref().and_then(|j|j.result.as_ref()).map(|d|d.aliases.clone()),
-            "records":records,"dictionary":self.dictionary.entries.as_ref()}),
+            "records":records,"dictionary":self.dictionary.entries.as_ref(),
+            "learning_snapshot_revision":self.learning_snapshot_revision}),
         );
     }
     async fn start_learning(&mut self) -> Result<()> {
@@ -2547,7 +2549,8 @@ impl State {
                         "dictionary_learning_changed",
                         json!({"id":null,"source":"observation",
                         "status":null,"term":null,"aliases":null,"records":records,
-                        "dictionary":self.dictionary.entries.as_ref()}),
+                        "dictionary":self.dictionary.entries.as_ref(),
+                        "learning_snapshot_revision":revision}),
                     );
                 }
             }

@@ -1146,6 +1146,10 @@ async fn observation_projection_rejects_stale_reads_and_enqueues_correction() ->
     let stored = event(&mut events, "dictionary_learning_changed").await?;
     assert_eq!(stored["source"], "observation");
     assert_eq!(stored["records"][0]["observation_id"], observation_id);
+    let revision = stored["learning_snapshot_revision"]
+        .as_u64()
+        .context("observation event missing learning revision")?;
+    assert!(revision > 0);
     app.close().await
 }
 
@@ -1180,8 +1184,14 @@ async fn learning_reads_wait_for_observation_storage_without_delaying_cancel() -
         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
     ));
     release.send(())?;
+    let snapshot = snapshot.await??;
+    assert!(
+        snapshot["learning_snapshot_revision"]
+            .as_u64()
+            .is_some_and(|revision| revision > 0)
+    );
     assert_eq!(
-        snapshot.await??["dictionary_learning_records"][0]["observation_id"],
+        snapshot["dictionary_learning_records"][0]["observation_id"],
         id
     );
     assert_eq!(records.await??[0]["observation_id"], id);
@@ -1229,6 +1239,7 @@ async fn delayed_observation_records_cannot_restore_cleared_history() -> Result<
     let (entered, release) = gate_observation_write(&mut options);
     let app = Application::open(options).await?;
     let mut events = app.subscribe();
+    let initial = app.call("initialize", json!({})).await?;
     let (id, edited) = prepare_observation(&app, &mut events).await?;
     app.call(
         "finish_observation",
@@ -1236,6 +1247,7 @@ async fn delayed_observation_records_cannot_restore_cleared_history() -> Result<
     )
     .await?;
     timeout(Duration::from_secs(2), entered.notified()).await?;
+    let snapshot = app.submit("snapshot", json!({})).await?;
     let clear = app
         .submit("clear_dictionary_learning_history", json!({}))
         .await?;
@@ -1252,6 +1264,22 @@ async fn delayed_observation_records_cannot_restore_cleared_history() -> Result<
     barrier.await??;
     let cleared = event(&mut events, "dictionary_learning_changed").await?;
     assert_eq!(cleared["source"], "clear");
+    assert_eq!(initial["learning_snapshot_revision"], 0);
+    let snapshot = snapshot.await??;
+    assert!(
+        snapshot["dictionary_learning_records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|record| record["id"] == old_id)
+    );
+    let previous_revision = snapshot["learning_snapshot_revision"]
+        .as_u64()
+        .context("deferred snapshot missing learning revision")?;
+    let cleared_revision = cleared["learning_snapshot_revision"]
+        .as_u64()
+        .context("clear event missing learning revision")?;
+    assert!(cleared_revision > previous_revision);
     assert!(
         cleared["records"]
             .as_array()

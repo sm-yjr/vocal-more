@@ -106,6 +106,7 @@ impl Frame {
 #[serde(rename_all = "snake_case")]
 pub enum State {
     Hidden,
+    Starting,
     Recording,
     Processing,
     ConnectionError,
@@ -179,6 +180,7 @@ pub fn preferred_height(measured_text_height: f64, line_height: f64) -> f64 {
 pub fn translation<'a>(language: &str, key: &'a str) -> &'a str {
     match (language, key) {
         ("zh", "prompt") => "提示词",
+        ("zh", "starting") => "正在启动…",
         ("zh", "transcribing") => "识别中",
         ("zh", "polishing") => "润色中",
         ("zh", "understanding") => "理解中",
@@ -187,6 +189,7 @@ pub fn translation<'a>(language: &str, key: &'a str) -> &'a str {
         ("zh", "failure") => "听写失败",
         ("zh", "polish_warning") => "润色未完成 · 保留原文",
         (_, "prompt") => "Prompt",
+        (_, "starting") => "Starting…",
         (_, "transcribing") => "Transcribing",
         (_, "polishing") => "Polishing",
         (_, "understanding") => "Understanding",
@@ -212,6 +215,7 @@ pub fn layout(input: LayoutInput<'_>) -> Layout {
         bar_heights,
     } = input;
     let recording = state == State::Recording;
+    let starting = state == State::Starting;
     let processing = state == State::Processing;
     let connection = state == State::ConnectionError;
     let label_visible = recording && is_prompt(mode);
@@ -255,6 +259,9 @@ pub fn layout(input: LayoutInput<'_>) -> Layout {
             .max(184.0)
             .max(thinking_width + 8.0 + 48.0 + 24.0);
     }
+    if starting {
+        compact_width = thinking_width + 24.0;
+    }
     if label_visible {
         compact_width = compact_width.max(
             label_width
@@ -294,7 +301,7 @@ pub fn layout(input: LayoutInput<'_>) -> Layout {
     let group_x = (surface_width - group_width) / 2.0;
     let bars_x = group_x + label_width + label_gap;
     let timer_x = bars_x + bars_width + timer_gap;
-    let processing_width = thinking_width + if connection { 0.0 } else { 8.0 + 48.0 };
+    let processing_width = thinking_width + if processing { 8.0 + 48.0 } else { 0.0 };
     let processing_x = (surface_width - processing_width) / 2.0;
     // Larger 26x26pt hit-friendly targets while remaining centered inside the 36pt pill.
     Layout {
@@ -336,7 +343,7 @@ pub fn layout(input: LayoutInput<'_>) -> Layout {
         finish_visible: buttons_visible && !connection,
         recording_label_visible: label_visible,
         timer_visible,
-        thinking_label_visible: processing || connection,
+        thinking_label_visible: starting || processing || connection,
         progress_visible: processing,
         streaming_visible: expanded,
         waveform_visible: recording,
@@ -414,6 +421,27 @@ impl Animation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn starting_shows_a_label_without_recording_controls() {
+        let l = layout(LayoutInput {
+            width: COMPACT_WIDTH,
+            height: COMPACT_HEIGHT,
+            mode: "handsFree",
+            state: State::Starting,
+            expanded: false,
+            label_width: 0.0,
+            timer_width: 28.0,
+            thinking_width: 112.0,
+            progress: 0.0,
+            bar_heights: &[2.0; BAR_COUNT],
+        });
+        assert_eq!(translation("en", "starting"), "Starting…");
+        assert_eq!(translation("zh", "starting"), "正在启动…");
+        assert!(l.thinking_label_visible);
+        assert!(l.thinking_label.x >= 0.0 && l.thinking_label.max_x() <= l.surface.width);
+        assert!(!l.waveform_visible && !l.timer_visible && !l.finish_visible);
+    }
+
     #[test]
     fn all_recording_modes_keep_controls_labels_and_bars_inside_surface() {
         let heights = [2.0; BAR_COUNT];
