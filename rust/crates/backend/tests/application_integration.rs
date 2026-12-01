@@ -373,6 +373,95 @@ async fn broken_realtime_falls_back_without_losing_audio_and_retry_is_independen
 }
 
 #[tokio::test]
+async fn archive_overflow_reports_failed_history_without_fallback_or_paste() -> Result<()> {
+    use tokio_util::sync::CancellationToken;
+    use vocal_more_core::BLOCK_BYTES;
+
+    const PREFIX_BYTES: usize = 3 * BLOCK_BYTES;
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let release = CancellationToken::new();
+    let _release_on_drop = release.clone().drop_guard();
+    let mut options = fixture.options(temp.path())?;
+    options.stall_first_archive_write_for_test(PREFIX_BYTES as u32, release.clone());
+    let app = Application::open(options).await?;
+    app.call("set_config", json!({"key":"auto_paste","value":true}))
+        .await?;
+    app.call(
+        "set_asr_model",
+        json!({"model":"qwen3-asr-flash-realtime-2026-02-10"}),
+    )
+    .await?;
+    let mut events = app.subscribe();
+    let started = app
+        .call("start", json!({"source":{"kind":"stream"}}))
+        .await?;
+    let id = started["recording_id"].as_str().context("recording ID")?;
+    for _ in 0..4 {
+        app.call(
+            "append",
+            json!({"generation":started["generation"],"pcm_base64":STANDARD.encode([7; BLOCK_BYTES])}),
+        )
+        .await?;
+    }
+    let archive_error = timeout(Duration::from_secs(3), async {
+        loop {
+            let core = app.call("status", json!({})).await?["core"].clone();
+            if let Some(error) = core["archive_error"].as_str() {
+                assert_eq!(core["phase"], "finishing");
+                assert_eq!(core["observed_pcm_bytes"], 4 * BLOCK_BYTES);
+                assert_eq!(core["sealed_pcm_bytes"], 0);
+                return Ok::<_, anyhow::Error>(error.to_owned());
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await??;
+    assert!(archive_error.contains("archive byte budget exhausted"));
+    release.cancel();
+
+    let failure = timeout(Duration::from_secs(5), async {
+        loop {
+            let message = events.recv().await?;
+            match message["method"].as_str() {
+                Some("final_result" | "paste_requested") => {
+                    anyhow::bail!("truncated recording was delivered: {message}")
+                }
+                Some("error") => return Ok(message["params"].clone()),
+                _ => {}
+            }
+        }
+    })
+    .await??;
+    assert_eq!(failure["recording_id"], id);
+    assert_eq!(failure["message"], archive_error);
+    idle(&app).await?;
+    app.call("flush_recording_saves", json!({})).await?;
+    let core = app.call("status", json!({})).await?["core"].clone();
+    assert_eq!(core["phase"], "failed");
+    assert_eq!(core["sealed_pcm_bytes"], PREFIX_BYTES);
+    assert_eq!(core["archive_error"], archive_error);
+    let recordings = temp.path().join("recordings");
+    let index: Value =
+        serde_json::from_slice(&tokio::fs::read(recordings.join("history.json")).await?)?;
+    let row = &index["recordings"][0];
+    assert_eq!(row["id"], id);
+    assert_eq!(row["status"], "failed");
+    assert_eq!(row["error"], archive_error);
+    assert!(row["transcript"].is_null());
+    let wav = tokio::fs::read(recordings.join(format!("{id}.wav"))).await?;
+    assert_eq!(&wav[44..], &[7; PREFIX_BYTES]);
+
+    app.call("shutdown", json!({})).await?;
+    while let Ok(message) = events.try_recv() {
+        assert_ne!(message["method"], "final_result");
+        assert_ne!(message["method"], "paste_requested");
+    }
+    assert!(fixture.requests.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancel_stalled_processing_keeps_commands_responsive_and_discards_paste() -> Result<()> {
     let fixture = Fixture::new().await?;
     fixture.stall.store(true, Ordering::Relaxed);
@@ -1950,18 +2039,19 @@ async fn fixture_session_emits_ordered_content_free_trace() -> Result<()> {
         .spawn()?;
     let mut stdin = child.stdin.take().context("missing fixture stdin")?;
     let mut lines = BufReader::new(child.stderr.take().context("missing fixture stderr")?).lines();
-    let required = [
-        "device_enum",
-        "config_write",
-        "accepted_generation",
-        "first_pcm",
-        "last_pcm",
-        "wav_sealed",
-        "provider_final",
-        "result_durable",
-        "ax_projection",
+    let required: &[&[&str]] = &[
+        &["device_enum"],
+        &["config_write"],
+        &["accepted_generation"],
+        &["first_pcm"],
+        &["last_pcm"],
+        // Provider finalization and the durable WAV seal run concurrently.
+        &["wav_sealed", "provider_final"],
+        &["result_durable"],
+        &["ax_projection"],
     ];
     let mut index = 0;
+    let mut remaining = required[index].to_vec();
     let mut last = 0;
     timeout(Duration::from_secs(10), async {
         while let Some(line) = lines.next_line().await? {
@@ -1993,9 +2083,12 @@ async fn fixture_session_emits_ordered_content_free_trace() -> Result<()> {
                 .parse()?;
             assert!(timestamp >= last, "{line}");
             last = timestamp;
-            if required.get(index) == Some(&fields[0]) {
+            remaining.retain(|stage| *stage != fields[0]);
+            if remaining.is_empty() && index < required.len() {
                 index += 1;
-                if index == required.len() {
+                if let Some(stages) = required.get(index) {
+                    remaining.extend_from_slice(stages);
+                } else {
                     stdin.write_all(b"trace received\n").await?;
                 }
             }
@@ -2003,13 +2096,8 @@ async fn fixture_session_emits_ordered_content_free_trace() -> Result<()> {
         Ok::<_, anyhow::Error>(())
     })
     .await
-    .with_context(|| format!("waiting for fixture trace after {index} stages"))??;
-    assert_eq!(
-        index,
-        required.len(),
-        "missing trace stage {:?}",
-        required.get(index)
-    );
+    .with_context(|| format!("waiting for trace stages {remaining:?}"))??;
+    assert_eq!(index, required.len(), "missing trace stages {remaining:?}");
     assert!(child.wait().await?.success());
     Ok(())
 }

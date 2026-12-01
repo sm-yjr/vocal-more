@@ -96,6 +96,8 @@ pub struct Status {
     pub last_speech_at: Option<std::time::Instant>,
     pub usage: serde_json::Value,
     pub error: Option<String>,
+    /// Capture or sealing failed, making the audio unsuitable for automatic fallback.
+    pub archive_error: Option<String>,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -308,7 +310,7 @@ struct Active {
     input_high_watermark: Arc<AtomicUsize>,
     asr_ready: Arc<AtomicBool>,
     state: watch::Receiver<Status>,
-    task: JoinHandle<()>,
+    task: JoinHandle<Result<()>>,
     finishing: bool,
 }
 
@@ -376,6 +378,18 @@ impl Host {
     }
     pub fn subscribe_commits(&self) -> broadcast::Receiver<CommitOutcome> {
         self.commit_failures.subscribe()
+    }
+
+    #[doc(hidden)]
+    pub fn stall_first_archive_write_for_test(
+        &mut self,
+        byte_budget: u32,
+        release: CancellationToken,
+    ) {
+        self.archive_options = ArchiveOptions {
+            byte_budget,
+            before_first_write: Some(Box::pin(release.cancelled_owned())),
+        };
     }
 
     async fn drain_commits(&mut self, all: bool) {
@@ -469,11 +483,13 @@ impl Host {
             );
             ensure!(!native.busy(), "native cleanup is still in flight");
         }
-        if let Some(active) = self.active.take() {
-            active
+        if let Some(active) = self.active.take()
+            && let Err(error) = active
                 .task
                 .await
-                .context("previous session worker failed")?;
+                .context("previous session worker failed")?
+        {
+            self.durable_errors.push(error.to_string());
         }
         self.drain_commits(false).await;
         self.next_generation = self
@@ -714,7 +730,10 @@ impl Host {
             .await
             .context("shutdown deadline exceeded; recording cleanup is still pending")?;
         self.active = None;
-        result.context("session worker failed during shutdown")
+        if let Err(error) = result.context("session worker failed during shutdown")? {
+            self.durable_errors.push(error.to_string());
+        }
+        Ok(())
     }
 }
 
@@ -745,7 +764,7 @@ struct Session {
 }
 
 impl Session {
-    async fn run(mut self) {
+    async fn run(mut self) -> Result<()> {
         let source_cancel = self.cancel.child_token();
         let network_cancel = self.cancel.child_token();
         let (network_tx, network_rx) = mpsc::channel(crate::AUDIO_QUEUE_BLOCKS);
@@ -836,6 +855,7 @@ impl Session {
             s.phase = Phase::Finishing;
             if let Some(error) = &archive_error {
                 s.error = Some(error.clone());
+                s.archive_error = Some(error.clone());
             }
         });
         let mut archive_failure = self.archive.subscribe_failure();
@@ -849,7 +869,10 @@ impl Session {
                     result = &mut join => break result,
                     Ok(error) = archive_failure.wait_for(|error| error.is_some()), if archive_error.is_none() => {
                         archive_error = error.clone();
-                        self.state.send_modify(|s| s.error.clone_from(&archive_error));
+                        self.state.send_modify(|s| {
+                            s.error.clone_from(&archive_error);
+                            s.archive_error.clone_from(&archive_error);
+                        });
                     }
                     _ = tokio::time::sleep_until(finish_notice_at), if !notice => {
                         self.state.send_modify(|s| {
@@ -876,20 +899,22 @@ impl Session {
         let writer = match seal {
             Ok(writer) => writer,
             Err(error) => {
+                let message = match archive_error {
+                    Some(archive) if archive != error.to_string() => {
+                        format!("{archive}; {error:#}")
+                    }
+                    _ => format!("{error:#}"),
+                };
                 self.state.send_modify(|s| {
                     s.phase = Phase::Failed;
-                    s.error = Some(match archive_error {
-                        Some(archive) if archive != error.to_string() => {
-                            format!("{archive}; {error:#}")
-                        }
-                        _ => format!("{error:#}"),
-                    });
+                    s.error = Some(message.clone());
+                    s.archive_error = Some(message.clone());
                 });
-                return;
+                bail!(message);
             }
         };
-        let (phase, status, text, error) = if let Some(error) = archive_error {
-            (Phase::Failed, "failed", String::new(), Some(error))
+        let (phase, status, text, error) = if let Some(error) = &archive_error {
+            (Phase::Failed, "failed", String::new(), Some(error.clone()))
         } else if cancelled {
             (Phase::Cancelled, "cancelled", String::new(), None)
         } else {
@@ -936,7 +961,9 @@ impl Session {
             s.pcm_bytes = pcm_bytes;
             s.transcript = text;
             s.error = error;
+            s.archive_error = archive_error;
         });
+        Ok(())
     }
 
     async fn drive(
@@ -1393,6 +1420,7 @@ mod tests {
             assert_eq!(failed.phase, Phase::Finishing);
             let error = failed.error.unwrap();
             assert!(error.contains("archive byte budget exhausted (8 bytes)"));
+            assert_eq!(failed.archive_error.as_deref(), Some(error.as_str()));
             assert_eq!(failed.observed_pcm_bytes, 10);
             assert_eq!(failed.archived_pcm_bytes, 0);
             assert_eq!(failed.sealed_pcm_bytes, 0);
@@ -1410,6 +1438,7 @@ mod tests {
             let done = wait_terminal(&host, Duration::from_secs(3)).await?;
             assert_eq!(done.phase, Phase::Failed);
             assert_eq!(done.error.as_deref(), Some(error.as_str()));
+            assert_eq!(done.archive_error.as_deref(), Some(error.as_str()));
             assert_eq!(done.observed_pcm_bytes, 10);
             assert_eq!(done.archived_pcm_bytes, 8);
             assert_eq!(done.sealed_pcm_bytes, 8);
@@ -1421,6 +1450,40 @@ mod tests {
             assert_eq!(&wave[44..], &[1, 0, 2, 0, 3, 0, 4, 0]);
         }
         host.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_seal_failure_even_after_starting_another_session() -> Result<()> {
+        for start_another_session in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let mut host = Host::new(RecordingStore::open(dir.path()).await?, None, None);
+            let start = host.start(StartRequest::default()).await?;
+            let id = start.recording_id.unwrap();
+            // Replacing a directory with the final WAV fails on both attempts.
+            tokio::fs::create_dir(dir.path().join(format!("{id}.wav"))).await?;
+            host.append(start.generation, Bytes::from_static(&[1, 0, 2, 0]))?;
+            host.finish(start.generation)?;
+            let failed = wait_terminal(&host, Duration::from_secs(5)).await?;
+            assert_eq!(failed.phase, Phase::Failed);
+            assert!(failed.recording.is_none());
+            let archive_error = failed.archive_error.context("missing archive failure")?;
+            assert!(
+                archive_error.contains("recording seal failed"),
+                "{archive_error}"
+            );
+            assert!(dir.path().join(format!("{id}.wav.part")).is_file());
+            if start_another_session {
+                let next = host.start(StartRequest::default()).await?;
+                host.finish(next.generation)?;
+                let done = wait_terminal(&host, Duration::from_secs(5)).await?;
+                assert_eq!(done.phase, Phase::Completed);
+            }
+            assert_eq!(
+                host.shutdown().await.unwrap_err().to_string(),
+                archive_error
+            );
+        }
         Ok(())
     }
 

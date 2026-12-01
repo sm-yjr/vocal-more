@@ -55,6 +55,7 @@ pub struct Options {
     config_sync_hook: Option<crate::persistence::DirectorySyncHook>,
     observation_write_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     history_write_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    archive_stall: Option<(u32, CancellationToken)>,
     #[cfg(feature = "perf-test")]
     observation_projection_hook: Option<crate::observation::ProjectionHook>,
     #[cfg(test)]
@@ -73,6 +74,7 @@ impl Options {
             config_sync_hook: None,
             observation_write_hook: None,
             history_write_hook: None,
+            archive_stall: None,
             #[cfg(feature = "perf-test")]
             observation_projection_hook: None,
             #[cfg(test)]
@@ -105,6 +107,16 @@ impl Options {
     pub fn set_history_write_hook_for_test(&mut self, hook: impl Fn() + Send + Sync + 'static) {
         assert!(self.allow_test_sources);
         self.history_write_hook = Some(Arc::new(hook));
+    }
+
+    #[doc(hidden)]
+    pub fn stall_first_archive_write_for_test(
+        &mut self,
+        byte_budget: u32,
+        release: CancellationToken,
+    ) {
+        assert!(self.allow_test_sources);
+        self.archive_stall = Some((byte_budget, release));
     }
 
     #[cfg(feature = "perf-test")]
@@ -227,6 +239,12 @@ enum Internal {
     },
     BackgroundError(anyhow::Error),
 }
+
+enum DictationOutcome {
+    Workflow(Result<Outcome>),
+    ArchiveFailed(String),
+}
+
 struct Active {
     generation: u64,
     core_generation: u64,
@@ -516,9 +534,13 @@ impl Application {
         let device_jobs = device_owner(&blocking_jobs, internal.clone(), shutdown.clone())?;
         let diagnostics_jobs = blocking_owner(&mut tasks, &blocking_jobs, &internal, &shutdown, 8);
         let observation_jobs = blocking_owner(&mut tasks, &blocking_jobs, &internal, &shutdown, 8);
+        let mut host = Host::new(store, options.native.clone(), None);
+        if let Some((byte_budget, release)) = options.archive_stall.take() {
+            host.stall_first_archive_write_for_test(byte_budget, release);
+        }
         let mut state = State {
             cached_devices: json!([]),
-            host: Host::new(store, options.native.clone(), None),
+            host,
             preview: Host::new(preview_store, options.native.clone(), None),
             mode: config.config.get("default_mode").as_str().unwrap().into(),
             config,
@@ -2546,7 +2568,7 @@ impl State {
     fn finish_result(
         &mut self,
         generation: u64,
-        result: Result<Outcome>,
+        outcome: DictationOutcome,
         local_record: Option<&vocal_more_core::recording::Recording>,
     ) {
         let Some(active) = self.active.as_ref().filter(|a| a.generation == generation) else {
@@ -2556,10 +2578,9 @@ impl State {
         let provider = active.provider.clone();
         let mode = active.mode.clone();
         let language = provider.config.get("asr.language").as_str().unwrap();
-        let result = if active.cancel.is_cancelled() {
-            None
-        } else {
-            Some(result)
+        let result = match outcome {
+            DictationOutcome::ArchiveFailed(message) => Some(Err(anyhow::anyhow!(message))),
+            DictationOutcome::Workflow(result) => (!active.cancel.is_cancelled()).then_some(result),
         };
         let finish_at = active.finish_at;
         // The actor owns delivery. No persistence callback can re-enter this
@@ -2626,6 +2647,14 @@ impl State {
                     }
                 }
                 result => {
+                    let message = match result {
+                        Some(Err(error)) => {
+                            let message = error.to_string();
+                            self.emit("error",json!({"message":message,"generation":generation,"recording_id":id}));
+                            message
+                        }
+                        _ => "Recording cancelled".into(),
+                    };
                     if let Some(record) = local_record {
                         self.history.queue_registration(
                             record,
@@ -2635,14 +2664,6 @@ impl State {
                             Some(generation),
                         )?;
                     }
-                    let message = match result {
-                        Some(Err(error)) => {
-                            let message = error.to_string();
-                            self.emit("error",json!({"message":message,"generation":generation,"recording_id":id}));
-                            message
-                        }
-                        _ => "Recording cancelled".into(),
-                    };
                     self.history
                         .queue_update(recording, "failed", None, Some(&message), None)?;
                 }
@@ -2702,7 +2723,9 @@ impl State {
                     return Err(error);
                 }
             }
-            Internal::Finished(generation, result) => self.finish_result(generation, result, None),
+            Internal::Finished(generation, result) => {
+                self.finish_result(generation, DictationOutcome::Workflow(result), None)
+            }
             Internal::Stage(generation, stage) => {
                 if self
                     .active
@@ -3054,6 +3077,7 @@ impl State {
                 && provider.config.get("llm.polish_mode") != "prompt"
                 && provider.model_info()["handles_inline_polish"] != true;
             let stream = if !cancelled
+                && status.archive_error.is_none()
                 && stream_enabled
                 && status.pcm_bytes >= 3200
                 && status.raw_transcript.starts_with(&active.streamed)
@@ -3154,15 +3178,27 @@ impl State {
             self.idle();
             return Ok(());
         }
-        let Some(record) = status.recording.clone() else {
-            if let Some(id) = status.recording_id {
-                self.pending_commits.remove(&(false, status.generation, id));
-            }
+        if status.recording.is_none()
+            && let Some(id) = status.recording_id
+        {
+            self.pending_commits.remove(&(false, status.generation, id));
+        }
+        if let Some(error) = status.archive_error {
             self.finish_result(
                 generation,
-                Err(anyhow::anyhow!(status.error.unwrap_or_else(|| {
-                    "Recording audio could not be sealed".into()
-                }))),
+                DictationOutcome::ArchiveFailed(error),
+                status.recording.as_deref(),
+            );
+            return Ok(());
+        }
+        let Some(record) = status.recording.clone() else {
+            self.finish_result(
+                generation,
+                DictationOutcome::Workflow(Err(anyhow::anyhow!(
+                    status
+                        .error
+                        .unwrap_or_else(|| { "Recording audio could not be sealed".into() })
+                ))),
                 None,
             );
             return Ok(());
@@ -3179,12 +3215,20 @@ impl State {
                 None,
             )
             .await;
-            self.finish_result(generation, result, Some(&record));
+            self.finish_result(
+                generation,
+                DictationOutcome::Workflow(result),
+                Some(&record),
+            );
             return Ok(());
         }
         if cancelled || status.phase == Phase::Cancelled || status.pcm_bytes == 0 {
             let message = status.error.unwrap_or_else(|| "No audio captured".into());
-            self.finish_result(generation, Err(anyhow::anyhow!(message)), Some(&record));
+            self.finish_result(
+                generation,
+                DictationOutcome::Workflow(Err(anyhow::anyhow!(message))),
+                Some(&record),
+            );
             return Ok(());
         }
         self.history.queue_registration(

@@ -165,12 +165,13 @@ impl RecordingStore {
             pending_pcm: Vec::new(),
             flushed_pcm_bytes: 0,
             initialized: false,
-            sealing: false,
-            sealed: false,
+            seal_state: SealState::Open,
             record,
             partial,
             #[cfg(test)]
             fail_next_pcm_flush: false,
+            #[cfg(test)]
+            fail_next_wav_directory_sync: false,
         })
     }
 
@@ -448,15 +449,14 @@ impl RecordingStore {
 
 pub(crate) struct ArchiveOptions {
     pub(crate) byte_budget: u32,
-    #[cfg(test)]
-    pub(crate) before_first_write: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>,
+    pub(crate) before_first_write:
+        Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send + Sync>>>,
 }
 
 impl Default for ArchiveOptions {
     fn default() -> Self {
         Self {
             byte_budget: ARCHIVE_BYTE_BUDGET,
-            #[cfg(test)]
             before_first_write: None,
         }
     }
@@ -485,10 +485,8 @@ impl ArchiveWriter {
         let failure = watch::Sender::new(None);
         let worker_failure = failure.clone();
         let worker = tokio::spawn(async move {
-            #[cfg(test)]
             let mut before_first_write = options.before_first_write;
             while let Some((pcm, _permit)) = queue.recv().await {
-                #[cfg(test)]
                 if let Some(stall) = before_first_write.take() {
                     stall.await;
                 }
@@ -585,18 +583,27 @@ impl ArchiveWriter {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SealState {
+    Open,
+    Sealing,
+    Renamed,
+    Durable,
+}
+
 pub struct RecordingWriter {
     store: RecordingStore,
     writer: Option<File>,
     pending_pcm: Vec<u8>,
     flushed_pcm_bytes: u64,
     initialized: bool,
-    sealing: bool,
-    sealed: bool,
+    seal_state: SealState,
     record: Recording,
     partial: PathBuf,
     #[cfg(test)]
     fail_next_pcm_flush: bool,
+    #[cfg(test)]
+    fail_next_wav_directory_sync: bool,
 }
 
 impl RecordingWriter {
@@ -630,11 +637,14 @@ impl RecordingWriter {
     }
 
     pub(crate) fn sealed_record(&self) -> Option<Recording> {
-        self.sealed.then(|| self.record.clone())
+        (self.seal_state == SealState::Durable).then(|| self.record.clone())
     }
 
     pub async fn append(&mut self, mut pcm: &[u8]) -> Result<()> {
-        ensure!(!self.sealing, "recording audio sealing has already started");
+        ensure!(
+            self.seal_state == SealState::Open,
+            "recording audio sealing has already started"
+        );
         ensure!(
             pcm.len().is_multiple_of(2),
             "PCM16 input must contain complete samples"
@@ -683,26 +693,40 @@ impl RecordingWriter {
 
     /// Seal accepted audio while the provider finalizes its response.
     pub async fn seal_audio(&mut self) -> Result<()> {
-        if self.sealed {
+        if self.seal_state == SealState::Durable {
             return Ok(());
         }
         let started = std::time::Instant::now();
         let _timing = crate::diagnostics::Timing::new("core_seal");
-        self.sealing = true;
-        self.ensure_open().await?;
-        self.flush_pcm().await?;
-        let file = self.writer.as_mut().unwrap();
-        let pcm_bytes = self.flushed_pcm_bytes;
-        file.seek(std::io::SeekFrom::Start(0)).await?;
-        file.write_all(&wav_header(pcm_bytes)?).await?;
-        file.flush().await?;
-        file.sync_all().await?;
-        let filename = format!("{}.wav", self.record.id);
-        fs::rename(&self.partial, self.store.0.dir.join(&filename)).await?;
-        self.writer.take();
-        self.record.pcm_bytes = pcm_bytes;
-        self.record.filename = filename;
-        self.sealed = true;
+        if self.seal_state != SealState::Renamed {
+            self.seal_state = SealState::Sealing;
+            self.ensure_open().await?;
+            self.flush_pcm().await?;
+            let file = self.writer.as_mut().unwrap();
+            let pcm_bytes = self.flushed_pcm_bytes;
+            file.seek(std::io::SeekFrom::Start(0)).await?;
+            file.write_all(&wav_header(pcm_bytes)?).await?;
+            file.flush().await?;
+            file.sync_all().await?;
+            let filename = format!("{}.wav", self.record.id);
+            fs::rename(&self.partial, self.store.0.dir.join(&filename)).await?;
+            self.writer.take();
+            self.record.pcm_bytes = pcm_bytes;
+            self.record.filename = filename;
+            self.seal_state = SealState::Renamed;
+        }
+        // Once renamed, a failed directory sync leaves the final WAV intact.
+        // A retry resumes here and makes that same rename durable.
+        async {
+            #[cfg(test)]
+            if std::mem::take(&mut self.fail_next_wav_directory_sync) {
+                bail!("injected WAV directory sync failure");
+            }
+            self.store.sync_directory().await
+        }
+        .await
+        .context("recording WAV was renamed, but parent directory sync failed")?;
+        self.seal_state = SealState::Durable;
         crate::diagnostics::record(crate::diagnostics::Stage::WavSealed, started.elapsed());
         Ok(())
     }
@@ -818,6 +842,28 @@ mod tests {
         assert_eq!(&wav[..44], &wav_header(pcm.len() as u64)?);
         assert_eq!(&wav[44..], pcm);
         assert_eq!(writer.sealed_record().unwrap().pcm_bytes, pcm.len() as u64);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn seal_retries_directory_sync_on_the_already_renamed_wav() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = RecordingStore::open(temp.path()).await?;
+        let mut writer = store.create(1, "test").await?;
+        writer.append(&[1, 0, 2, 0]).await?;
+        writer.fail_next_wav_directory_sync = true;
+        let error = writer.seal_audio().await.unwrap_err();
+        assert!(error.to_string().contains("parent directory sync failed"));
+        assert!(writer.sealed_record().is_none());
+        assert!(!writer.partial.exists());
+        let final_path = temp.path().join(format!("{}.wav", writer.id()));
+        let wav = fs::read(&final_path).await?;
+        assert_eq!(&wav[..44], &wav_header(4)?);
+        assert_eq!(&wav[44..], &[1, 0, 2, 0]);
+
+        writer.seal_audio().await?;
+        assert_eq!(writer.sealed_record().unwrap().pcm_bytes, 4);
+        assert_eq!(fs::read(final_path).await?, wav);
         Ok(())
     }
 
