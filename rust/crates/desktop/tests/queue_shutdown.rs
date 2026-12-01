@@ -17,6 +17,7 @@ use vocal_more_desktop::bridge::{
 };
 
 const DEADLINE: Duration = Duration::from_secs(20);
+const CHECKPOINT_TERM: &str = "queue checkpoint";
 
 struct Host {
     driver: BackendDriver,
@@ -76,6 +77,9 @@ impl Host {
             }
         }
     }
+    fn admit_checkpoint(&self) -> Result<Request> {
+        self.admit("add_dict_entry", json!({"term":CHECKPOINT_TERM}), false)
+    }
     fn fill_ui(&self) {
         for _ in 0..UI_QUEUE_CAPACITY {
             self.sink.emit("test_filler", json!({}));
@@ -105,32 +109,27 @@ impl Host {
     }
 }
 
-/// The durable write proves the driver reached a response blocked by the full
-/// UI queue. Its 64 backend slots can now be filled deterministically.
+/// Park the driver at a blocked reply before filling its queues. The
+/// dictionary write uses a synchronous driver reply while config saves allow
+/// the driver to continue receiving requests.
 fn wait_checkpoint(data: &Path) -> Result<()> {
     let deadline = Instant::now() + DEADLINE;
-    loop {
-        if ConfigRepository::open(&data.join("config.yaml"))?
-            .config
-            .get("ui.language")
-            == "en"
-        {
-            return Ok(());
-        }
+    while !Dictionary::open(&data.join("dictionary.yaml"))?
+        .entries
+        .iter()
+        .any(|entry| entry.term == CHECKPOINT_TERM)
+    {
         ensure!(Instant::now() < deadline, "checkpoint did not persist");
         thread::sleep(Duration::from_millis(1));
     }
+    Ok(())
 }
 
 #[test]
 fn repro_wave1_saturated_queue_drops_hotkey_release_and_capture_end() -> Result<()> {
     let data = tempfile::tempdir()?;
     let host = Host::start(data.path())?;
-    let checkpoint = host.admit(
-        "set_config",
-        json!({"key":"ui.language","value":"en"}),
-        false,
-    )?;
+    let checkpoint = host.admit_checkpoint()?;
     let checkpoint_id = checkpoint.id;
     let bulk = (0..COMMAND_QUEUE_CAPACITY)
         .map(|_| host.admit("status", json!({}), false))
@@ -199,15 +198,7 @@ fn repro_wave1_saturated_queue_drops_hotkey_release_and_capture_end() -> Result<
             _ => {}
         }
     }
-    // The checkpoint's durable receipt may race the controls. The queued
-    // status command still waits for both the checkpoint and the controls.
-    assert_eq!(completed.pop(), Some(first_bulk));
-    let checkpoint = completed
-        .iter()
-        .position(|&id| id == checkpoint_id)
-        .unwrap();
-    completed.remove(checkpoint);
-    assert_eq!(completed, [release, cancel]);
+    assert_eq!(completed, [checkpoint_id, release, cancel, first_bulk]);
     host.driver.close();
     host.await_clean_finish()?;
     Ok(())
@@ -276,21 +267,10 @@ fn saturated_ui_control_queue_preserves_fallback_requests_for_dispatch() -> Resu
 fn saturated_backend_control_queue_reports_rejection() -> Result<()> {
     let data = tempfile::tempdir()?;
     let host = Host::start(data.path())?;
-    // Use a synchronous driver reply to park the receiver before filling the
-    // control queue. Config fsync can now overlap admitted controls.
-    let term = "control queue checkpoint";
-    let checkpoint = host.admit("add_dict_entry", json!({"term":term}), false)?;
+    let checkpoint = host.admit_checkpoint()?;
     host.fill_ui();
     host.driver.send(checkpoint);
-    let deadline = Instant::now() + DEADLINE;
-    while !Dictionary::open(&data.path().join("dictionary.yaml"))?
-        .entries
-        .iter()
-        .any(|entry| entry.term == term)
-    {
-        ensure!(Instant::now() < deadline, "checkpoint did not persist");
-        thread::sleep(Duration::from_millis(1));
-    }
+    wait_checkpoint(data.path())?;
 
     let mut queued = Vec::new();
     for _ in 0..CONTROL_EVENT_CAPACITY {
@@ -391,11 +371,7 @@ fn checked_request_budget_is_bounded_and_released_when_requests_are_consumed() -
 fn full_backend_and_ui_queues_retain_every_checked_rejection_id() -> Result<()> {
     let data = tempfile::tempdir()?;
     let host = Host::start(data.path())?;
-    let checkpoint = host.admit(
-        "set_config",
-        json!({"key":"ui.language","value":"en"}),
-        false,
-    )?;
+    let checkpoint = host.admit_checkpoint()?;
     let pending = (0..COMMAND_QUEUE_CAPACITY)
         .map(|_| host.admit("status", json!({}), true))
         .collect::<Result<Vec<_>>>()?;
@@ -440,11 +416,7 @@ fn full_backend_and_ui_queues_retain_every_checked_rejection_id() -> Result<()> 
 fn quit_handoff_preserves_ui_edits_after_a_full_backend_queue_in_order() -> Result<()> {
     let data = tempfile::tempdir()?;
     let host = Host::start(data.path())?;
-    let checkpoint = host.admit(
-        "set_config",
-        json!({"key":"ui.language","value":"en"}),
-        false,
-    )?;
+    let checkpoint = host.admit_checkpoint()?;
     let backend = (0..COMMAND_QUEUE_CAPACITY)
         .map(|_| {
             host.admit(
@@ -534,11 +506,7 @@ fn shutdown_reports_config_write_failures_and_continues_both_durable_queues() ->
     let host = Host::start(data.path())?;
     assert!(!host.driver.finished());
     assert_eq!(host.driver.shutdown_failures(), ShutdownFailures::default());
-    let checkpoint = host.admit(
-        "set_config",
-        json!({"key":"ui.language","value":"en"}),
-        false,
-    )?;
+    let checkpoint = host.admit_checkpoint()?;
     let mut backend = vec![
         host.admit(
             "set_config",
@@ -617,6 +585,7 @@ fn shutdown_reports_config_write_failures_and_continues_both_durable_queues() ->
             .map(|entry| entry.term.as_str())
             .collect::<Vec<_>>(),
         [
+            CHECKPOINT_TERM,
             "backend saved after failure",
             "UI saved after failure",
             "final accepted edit saved"

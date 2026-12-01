@@ -145,12 +145,15 @@ impl Fixture {
         }));
         Ok(fixture)
     }
-    async fn app(&self, path: &Path) -> Result<Application> {
+    fn options(&self, path: &Path) -> Result<Options> {
         let mut options = Options::new(path.into());
         options.endpoints = Endpoints::loopback(&self.http, &self.ws)?;
         options.allow_test_sources = true;
         options.environment_key = Some("synthetic-secret-must-never-leave-process".into());
-        Application::open(options).await
+        Ok(options)
+    }
+    async fn app(&self, path: &Path) -> Result<Application> {
+        Application::open(self.options(path)?).await
     }
 }
 async fn event(events: &mut broadcast::Receiver<Value>, method: &str) -> Result<Value> {
@@ -922,6 +925,45 @@ async fn hotkey_reconcile_released_does_not_latch_hands_free() -> Result<()> {
 }
 
 #[tokio::test]
+async fn immediate_release_with_long_physical_interval_finishes_as_hold() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let dir = tempfile::tempdir()?;
+    let app = fixture.app(dir.path()).await?;
+    app.call("set_mode", json!({"mode":"realtime_long"}))
+        .await?;
+    let mut events = app.subscribe();
+    let started_at = std::time::Instant::now();
+    let press = app
+        .submit(
+            "hotkey_pressed",
+            json!({"source":{"kind":"stream"},"edge_ms":1_000}),
+        )
+        .await?;
+    let release = app
+        .submit("hotkey_released", json!({"edge_ms":1_400}))
+        .await?;
+    assert!(started_at.elapsed() < Duration::from_millis(20));
+    timeout(Duration::from_millis(250), async {
+        press.await??;
+        release.await??;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    let status = app.call("status", json!({})).await?;
+    assert_eq!(status["latched"], false);
+    assert!(matches!(
+        status["state"].as_str(),
+        Some("processing" | "idle")
+    ));
+    loop {
+        if event(&mut events, "state_changed").await?["state"] == "processing" {
+            break;
+        }
+    }
+    app.close().await
+}
+
+#[tokio::test]
 async fn config_writer_preserves_monotonic_revision_order_under_rapid_edits() -> Result<()> {
     use vocal_more_backend::config::ConfigRepository;
 
@@ -1034,19 +1076,17 @@ async fn configuration_io_error_reaches_the_caller_and_close() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn observation_projection_rejects_stale_reads_and_enqueues_correction() -> Result<()> {
-    let fixture = Fixture::new().await?;
-    let temp = tempfile::tempdir()?;
-    let app = fixture.app(temp.path()).await?;
-    let mut events = app.subscribe();
+async fn prepare_observation(
+    app: &Application,
+    events: &mut broadcast::Receiver<Value>,
+) -> Result<(Value, Value)> {
     app.call(
         "set_config",
         json!({"key":"dictionary_learning.enabled","value":true}),
     )
     .await?;
-    audio(&app).await?;
-    let paste = event(&mut events, "paste_requested").await?;
+    audio(app).await?;
+    let paste = event(events, "paste_requested").await?;
     let token = &paste["token"];
     app.call("claim_paste", json!({"token":token})).await?;
     let snapshot = |value: &str| {
@@ -1063,7 +1103,7 @@ async fn observation_projection_rejects_stale_reads_and_enqueues_correction() ->
         .await?;
     let observation_id = &prepared["observation_id"];
     assert!(observation_id.is_string());
-    let poll = event(&mut events, "observation_poll").await?;
+    let poll = event(events, "observation_poll").await?;
     assert_eq!(poll["observation_id"], *observation_id);
     let stale = app
         .call(
@@ -1084,20 +1124,155 @@ async fn observation_projection_rejects_stale_reads_and_enqueues_correction() ->
         }),
     )
     .await?;
+    Ok((observation_id.clone(), snapshot(&edited)))
+}
+
+#[tokio::test]
+async fn observation_projection_rejects_stale_reads_and_enqueues_correction() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let app = fixture.app(temp.path()).await?;
+    let mut events = app.subscribe();
+    let (observation_id, edited) = prepare_observation(&app, &mut events).await?;
     app.call(
         "finish_observation",
-        json!({
-            "observation_id":observation_id,"focused":snapshot(&edited)
-        }),
+        json!({"observation_id":observation_id,"focused":edited}),
     )
     .await?;
     assert_eq!(
         event(&mut events, "observation_ended").await?["observation_id"],
-        *observation_id
+        observation_id
     );
     let stored = event(&mut events, "dictionary_learning_changed").await?;
     assert_eq!(stored["source"], "observation");
-    assert_eq!(stored["records"][0]["observation_id"], *observation_id);
+    assert_eq!(stored["records"][0]["observation_id"], observation_id);
+    app.close().await
+}
+
+#[tokio::test]
+async fn learning_reads_wait_for_observation_storage_without_delaying_cancel() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let mut options = fixture.options(temp.path())?;
+    let (entered, release) = gate_observation_write(&mut options);
+    let app = Application::open(options).await?;
+    let mut events = app.subscribe();
+    let (id, edited) = prepare_observation(&app, &mut events).await?;
+    app.call(
+        "finish_observation",
+        json!({"observation_id":id,"focused":edited}),
+    )
+    .await?;
+    timeout(Duration::from_secs(2), entered.notified()).await?;
+
+    let mut snapshot = app.submit("snapshot", json!({})).await?;
+    let mut records = app.submit("get_dictionary_learning", json!({})).await?;
+    let cancel = app.submit("cancel", json!({})).await?;
+    timeout(Duration::from_millis(500), cancel)
+        .await
+        .context("cancel waited for the SQLite writer")???;
+    assert!(matches!(
+        snapshot.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        records.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    release.send(())?;
+    assert_eq!(
+        snapshot.await??["dictionary_learning_records"][0]["observation_id"],
+        id
+    );
+    assert_eq!(records.await??[0]["observation_id"], id);
+    app.close().await
+}
+
+fn gate_observation_write(options: &mut Options) -> (Arc<Notify>, std::sync::mpsc::Sender<()>) {
+    let entered = Arc::new(Notify::new());
+    let started = entered.clone();
+    let (release, gate) = std::sync::mpsc::channel();
+    let gate = Mutex::new(gate);
+    options.set_observation_write_hook_for_test(move || {
+        started.notify_one();
+        let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(4));
+    });
+    (entered, release)
+}
+
+#[tokio::test]
+async fn delayed_observation_records_cannot_restore_cleared_history() -> Result<()> {
+    use vocal_more_backend::{learning, learning_store::LearningStore};
+
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("dictionary-learning.sqlite3");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs_f64();
+    let old_id = {
+        let mut store = LearningStore::open(&path, now)?;
+        let evidence = learning::evidence(&json!({"raw_text":"github","pasted_text":"github",
+            "baseline_text":"github","edited_text":"GitHub","app_name":"Editor"}))?;
+        let mut jobs = store.enqueue(&learning::split(&evidence, "cleared-observation"), now)?;
+        let job = jobs.pop().context("missing history fixture")?;
+        store.finish(
+            &job.id,
+            "ignored",
+            &learning::Decision::ignore("fixture"),
+            None,
+            now,
+        )?;
+        job.id
+    };
+    let mut options = fixture.options(temp.path())?;
+    let (entered, release) = gate_observation_write(&mut options);
+    let app = Application::open(options).await?;
+    let mut events = app.subscribe();
+    let (id, edited) = prepare_observation(&app, &mut events).await?;
+    app.call(
+        "finish_observation",
+        json!({"observation_id":id,"focused":edited}),
+    )
+    .await?;
+    timeout(Duration::from_secs(2), entered.notified()).await?;
+    let clear = app
+        .submit("clear_dictionary_learning_history", json!({}))
+        .await?;
+    let mut barrier = app.submit("status", json!({})).await?;
+    // Clear waits on the same FIFO worker and holds the actor until its fresh
+    // records are published. The preceding observation still owns the older view.
+    assert!(
+        timeout(Duration::from_millis(80), &mut barrier)
+            .await
+            .is_err()
+    );
+    release.send(())?;
+    assert_eq!(clear.await??["cleared"], 1);
+    barrier.await??;
+    let cleared = event(&mut events, "dictionary_learning_changed").await?;
+    assert_eq!(cleared["source"], "clear");
+    assert!(
+        cleared["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|record| record["id"] != old_id)
+    );
+    // Automatic processing can only publish after the observation receipt is handled.
+    loop {
+        let change = event(&mut events, "dictionary_learning_changed").await?;
+        assert!(
+            change["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|record| record["id"] != old_id)
+        );
+        if change["source"] == "automatic" {
+            break;
+        }
+    }
     app.close().await
 }
 

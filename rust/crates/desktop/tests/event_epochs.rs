@@ -12,7 +12,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use vocal_more_backend::{application::Options, provider::Endpoints};
+use vocal_more_backend::{application::Options, config::ConfigRepository, provider::Endpoints};
 use vocal_more_desktop::bridge::{
     BackendDriver, CommandSink, ControlEvent, Request, UiEvent, UiReceivers,
 };
@@ -204,6 +204,91 @@ fn provider_fixture() -> Result<ProviderFixture> {
         Ok(())
     });
     Ok((endpoints, ready, release, task))
+}
+
+#[test]
+fn paste_claim_and_later_edits_pass_a_gated_config_write() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let (endpoints, ready, release_provider, provider) = provider_fixture()?;
+    let mut options = Options::new(data.path().into());
+    options.allow_test_sources = true;
+    options.endpoints = endpoints;
+    let (entered, writing) = mpsc::channel();
+    let (release_write, gate) = mpsc::channel();
+    let gate = std::sync::Mutex::new(gate);
+    let (written, revisions) = mpsc::channel();
+    options.set_config_write_hook_for_test(move |revision| {
+        written.send(revision).unwrap();
+        if revision == 3 {
+            entered.send(()).unwrap();
+            gate.lock().unwrap().recv_timeout(DEADLINE * 2).unwrap();
+        }
+    });
+    let mut host = Host::start(options)?;
+    host.call(
+        "set_config",
+        json!({"key":"asr.model","value":"qwen3.5-omni-plus"}),
+    )?;
+    host.call("set_config", json!({"key":"enable_polish","value":false}))?;
+    let start = host.call("start", json!({"source":{"kind":"stream"}}))?;
+    for _ in 0..5 {
+        host.call(
+            "append",
+            json!({"generation":start["generation"],"pcm_base64":STANDARD.encode(vec![1;1280])}),
+        )?;
+    }
+    host.call("finish", json!({}))?;
+    ready.recv_timeout(DEADLINE)?;
+    release_provider.send(())?;
+    let paste = host.event("paste_requested", |_| true)?;
+    provider.join().unwrap()?;
+
+    let mut saves = Vec::new();
+    saves.push(host.sink.request(
+        "set_config",
+        json!({"key":"ui.capsule_custom_x","value":0.1}),
+    ));
+    host.event("config_changed", |params| {
+        params["config"]["ui"]["capsule_custom_x"] == 0.1
+    })?;
+    writing.recv_timeout(DEADLINE)?;
+    saves.push(host.sink.request(
+        "sync_form_state",
+        json!({"state":{"ui":{"capsule_custom_x":0.2}}}),
+    ));
+    saves.push(host.sink.request(
+        "set_config",
+        json!({"key":"ui.capsule_custom_x","value":0.3}),
+    ));
+    let claim = host.call("claim_paste", json!({"token":paste["token"]}))?;
+    assert_eq!(claim["token"], paste["token"]);
+    assert_eq!(claim["text"], "old queued transcription");
+    host.call("stop", json!({}))?;
+    assert_eq!(
+        host.call("get_config", json!({}))?["ui"]["capsule_custom_x"],
+        0.3
+    );
+    let path = data.path().join("config.yaml");
+    assert!(
+        ConfigRepository::open(&path)?
+            .config
+            .get("ui.capsule_custom_x")
+            .is_null()
+    );
+
+    release_write.send(())?;
+    for save in saves {
+        host.response(save)?;
+    }
+    host.close()?;
+    assert_eq!(revisions.try_iter().collect::<Vec<_>>(), [1, 2, 3, 5]);
+    assert_eq!(
+        ConfigRepository::open(&path)?
+            .config
+            .get("ui.capsule_custom_x"),
+        &json!(0.3)
+    );
+    Ok(())
 }
 
 #[test]

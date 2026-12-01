@@ -9,6 +9,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Instant;
+use tokio::{sync::oneshot, task::JoinSet};
 use vocal_more_backend::application::{Application, CloseFailure, Options};
 use vocal_more_core::diagnostics;
 
@@ -980,27 +981,47 @@ impl SessionEpochs {
 enum DriverInput {
     Request(Result<Request, async_channel::RecvError>),
     Event(Result<Value, tokio::sync::broadcast::error::RecvError>),
-    Completed(Request, Result<Value>),
+    Completed(Result<BackgroundReply, tokio::task::JoinError>),
+    Resync(Result<Value>),
 }
 
-struct BackgroundReply {
-    request: Request,
-    receipt: tokio::sync::oneshot::Receiver<Result<Value>>,
-    _span: diagnostics::Span,
+const BACKGROUND_REPLY_CAPACITY: usize = COMMAND_QUEUE_CAPACITY;
+type BackgroundReply = (Request, Result<Value>);
+
+#[derive(Default)]
+struct BackgroundReplies {
+    durable: JoinSet<BackgroundReply>,
+    transient: JoinSet<BackgroundReply>,
+    resync: Option<oneshot::Receiver<Result<Value>>>,
+}
+
+impl BackgroundReplies {
+    fn len(&self) -> usize {
+        self.durable.len() + self.transient.len()
+    }
 }
 
 async fn next_driver_input(
     control_commands: &async_channel::Receiver<Request>,
     commands: &async_channel::Receiver<Request>,
     events: &mut tokio::sync::broadcast::Receiver<Value>,
+    background: &mut BackgroundReplies,
+    receive_events: bool,
 ) -> DriverInput {
+    let receive_events = receive_events && background.resync.is_none();
     tokio::select! {
         biased;
         request = control_commands.recv() => DriverInput::Request(request),
         bulk = async {
             tokio::select! {
                 request = commands.recv() => DriverInput::Request(request),
-                event = events.recv() => DriverInput::Event(event),
+                event = events.recv(), if receive_events => DriverInput::Event(event),
+                Some(reply) = background.durable.join_next(), if !background.durable.is_empty() => DriverInput::Completed(reply),
+                Some(reply) = background.transient.join_next(), if !background.transient.is_empty() => DriverInput::Completed(reply),
+                result = async { background.resync.as_mut().unwrap().await }, if background.resync.is_some() => {
+                    background.resync = None;
+                    DriverInput::Resync(result.context("backend stopped before resync").and_then(|result| result))
+                }
             }
         } => bulk,
     }
@@ -1027,42 +1048,38 @@ fn run_driver(
         epochs.annotate(&mut snapshot);
         let _=sink.events.send(UiEvent::Backend { queued_at: std::time::Instant::now(), method: "initialized".into(), params: snapshot }).await;
         let mut fatal = None;
-        let mut background: Option<BackgroundReply> = None;
+        let mut background = BackgroundReplies::default();
         loop {
             if sink.shared.closing.load(Ordering::Acquire) {
                 break;
             }
-            let input = if let Some(pending) = &mut background {
-                // Keep the bulk queue ordered while the application owns its
-                // background work. Control retains its independent lane.
-                tokio::select! {
-                    biased;
-                    result = &mut pending.receipt => {
-                        let pending = background.take().unwrap();
-                        DriverInput::Completed(pending.request, result.context("backend stopped before replying").and_then(|result| result))
-                    },
-                    request = control_commands.recv() => DriverInput::Request(request),
-                    event = events.recv(), if !sink.events.is_full() => DriverInput::Event(event),
-                }
-            } else {
-                next_driver_input(&control_commands, &commands, &mut events).await
-            };
+            let receive_events = !sink.events.is_full() || background.len() == 0;
+            let input = next_driver_input(&control_commands, &commands, &mut events, &mut background, receive_events).await;
             let (request, completed) = match input {
-                DriverInput::Completed(request, result) => (request, Some(result)),
+                DriverInput::Completed(Ok((request, result))) => (request, Some(result)),
+                DriverInput::Completed(Err(error)) => { fatal = Some(error.into()); break; }
                 DriverInput::Request(Err(_)) => break,
                 DriverInput::Request(Ok(request)) => {
                     diagnostics::record(diagnostics::Stage::MainToBackend, request.forwarded_at.elapsed());
-                    if Application::has_background_reply(&request.method, &request.params) && background.is_none() {
+                    if !Application::has_background_reply(&request.method, &request.params) {
+                        (request, None)
+                    } else if background.len() >= BACKGROUND_REPLY_CAPACITY {
+                        (request, Some(Err(anyhow::anyhow!("Backend background reply queue is full"))))
+                    } else {
                         let span = diagnostics::Span::new(diagnostics::Stage::BackendRequest);
+                        // Submit on the driver to preserve bulk admission
+                        // order. Only waiting for the reply runs concurrently.
                         match app.submit(&request.method, request.params.clone()).await {
                             Ok(receipt) => {
-                                background = Some(BackgroundReply { request, receipt, _span: span });
+                                let replies = if durable_request(&request) { &mut background.durable } else { &mut background.transient };
+                                replies.spawn(async move {
+                                    let _span = span;
+                                    (request, receipt.await.context("backend stopped before replying").and_then(|result| result))
+                                });
                                 continue;
                             }
                             Err(error) => (request, Some(Err(error))),
                         }
-                    } else {
-                        (request, None)
                     }
                 }
                 DriverInput::Event(event) => {
@@ -1076,17 +1093,26 @@ fn run_driver(
                             }
                         },
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            // Still run the durable shutdown drain below.
-                            let mut params = match app.call("snapshot",json!({})).await {
-                                Ok(params) => params,
+                            match app.submit("snapshot", json!({})).await {
+                                Ok(receipt) => background.resync = Some(receipt),
                                 Err(error) => { fatal = Some(error); break; }
-                            };
-                            epochs.annotate(&mut params);
-                            UiEvent::Backend { queued_at: Instant::now(), method:"resync".into(), params }
+                            }
+                            continue;
                         }
                         Err(_) => break,
                     };
                     if sink.events.send(event).await.is_err() && !sink.shared.closing.load(Ordering::Acquire) { break; }
+                    continue;
+                }
+                DriverInput::Resync(result) => {
+                    let mut params = match result {
+                        Ok(params) => params,
+                        Err(error) => { fatal = Some(error); break; }
+                    };
+                    epochs.annotate(&mut params);
+                    if sink.events.send(UiEvent::Backend { queued_at: Instant::now(), method:"resync".into(), params }).await.is_err() {
+                        break;
+                    }
                     continue;
                 }
             };
@@ -1143,11 +1169,13 @@ fn run_driver(
         if app.call("cancel", json!({})).await.is_err() {
             failures.cleanup_failed = true;
         }
-        if let Some(pending) = background
-            && durable_request(&pending.request)
-            && !matches!(pending.receipt.await, Ok(Ok(_)))
-        {
-            failures.record_durable_failure();
+        background.transient.abort_all();
+        while let Some(result) = background.durable.join_next().await {
+            match result {
+                Ok((_, Ok(_))) => {}
+                Ok((_, Err(_))) => failures.record_durable_failure(),
+                Err(_) => failures.cleanup_failed = true,
+            }
         }
         while let Ok(request) = commands.try_recv() {
             if durable_request(&request) && app.call(&request.method, request.params).await.is_err() {
@@ -1465,12 +1493,14 @@ mod tests {
         bulk_tx.try_send(make_request(1, "status"))?;
         events_tx.send(json!({"method":"final_result"}))?;
         control_tx.try_send(make_request(2, "hotkey_released"))?;
+        let mut background = BackgroundReplies::default();
         assert!(matches!(
-            next_driver_input(&controls, &commands, &mut events).await,
+            next_driver_input(&controls, &commands, &mut events, &mut background, true).await,
             DriverInput::Request(Ok(request)) if request.id == 2
         ));
         for id in 3..131 {
-            match next_driver_input(&controls, &commands, &mut events).await {
+            match next_driver_input(&controls, &commands, &mut events, &mut background, true).await
+            {
                 DriverInput::Request(Ok(_)) => bulk_tx.try_send(make_request(id, "status"))?,
                 DriverInput::Event(Ok(event)) => {
                     assert_eq!(event["method"], "final_result");

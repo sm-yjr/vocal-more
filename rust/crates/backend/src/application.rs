@@ -25,10 +25,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    sync::{broadcast, mpsc, oneshot, watch},
+    sync::{Semaphore, broadcast, mpsc, oneshot, watch},
     task::{AbortHandle, JoinSet},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 use vocal_more_core::{
     audio::{DeviceOptions, Dsp, NativeAudio, Source},
@@ -47,6 +47,9 @@ pub struct Options {
     pub allow_test_sources: bool,
     pub import_from: Option<PathBuf>,
     config_write_hook: Option<ConfigWriteHook>,
+    observation_write_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    diagnostics_publish_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 impl Options {
     pub fn new(data_dir: PathBuf) -> Self {
@@ -58,6 +61,9 @@ impl Options {
             allow_test_sources: false,
             import_from: None,
             config_write_hook: None,
+            observation_write_hook: None,
+            #[cfg(test)]
+            diagnostics_publish_hook: None,
         }
     }
 
@@ -65,6 +71,12 @@ impl Options {
     pub fn set_config_write_hook_for_test(&mut self, hook: impl Fn(u64) + Send + Sync + 'static) {
         assert!(self.allow_test_sources);
         self.config_write_hook = Some(Arc::new(hook));
+    }
+
+    #[doc(hidden)]
+    pub fn set_observation_write_hook_for_test(&mut self, hook: impl Fn() + Send + Sync + 'static) {
+        assert!(self.allow_test_sources);
+        self.observation_write_hook = Some(Arc::new(hook));
     }
 }
 #[derive(Clone)]
@@ -210,6 +222,8 @@ struct State {
     dictionary: DictionarySnapshot,
     dictionary_path: PathBuf,
     learning: LearningWorker,
+    learning_reads: Arc<Semaphore>,
+    learning_snapshot_revision: u64,
     host: Host,
     preview: Host,
     _preview_dir: tempfile::TempDir,
@@ -226,6 +240,7 @@ struct State {
     events: broadcast::Sender<Value>,
     internal: mpsc::Sender<Internal>,
     tasks: JoinSet<()>,
+    blocking_jobs: TaskTracker,
     shutdown: CancellationToken,
     retry: Option<(String, CancellationToken)>,
     compacting: bool,
@@ -242,8 +257,6 @@ struct State {
     paste_blocked: bool,
     observation: Option<ObservationTarget>,
     observation_writes: usize,
-    observation_write_seq: u64,
-    observation_completed_seq: u64,
     observation_poll_inflight: bool,
     observation_poll_seq: u64,
     observation_timer: Option<AbortHandle>,
@@ -305,11 +318,13 @@ fn enumerate_devices(native: Option<NativeAudio>) -> Result<Value> {
 
 fn blocking_owner(
     tasks: &mut JoinSet<()>,
+    blocking: &TaskTracker,
     internal: &mpsc::Sender<Internal>,
     shutdown: &CancellationToken,
     capacity: usize,
 ) -> mpsc::Sender<BlockingJob> {
     let (sender, mut jobs) = mpsc::channel::<BlockingJob>(capacity);
+    let blocking = blocking.clone();
     let internal = internal.clone();
     let shutdown = shutdown.clone();
     tasks.spawn(async move {
@@ -320,7 +335,11 @@ fn blocking_owner(
                 job = jobs.recv() => job,
             };
             let Some(job) = job else { break };
-            let completion = match tokio::task::spawn_blocking(job).await {
+            let stopped = shutdown.clone();
+            // Keep the blocking join handle owned until the operation returns.
+            let running =
+                blocking.spawn_blocking(move || if stopped.is_cancelled() { None } else { job() });
+            let completion = match running.await {
                 Ok(completion) => completion,
                 Err(error) => Some(Internal::BackgroundError(error.into())),
             };
@@ -390,10 +409,11 @@ impl Application {
         let config_writer =
             ConfigWriter::with_hook(config.path.clone(), options.config_write_hook.take());
         let mut tasks = JoinSet::new();
+        let blocking_jobs = TaskTracker::new();
         let shutdown = CancellationToken::new();
-        let device_jobs = blocking_owner(&mut tasks, &internal, &shutdown, 16);
-        let diagnostics_jobs = blocking_owner(&mut tasks, &internal, &shutdown, 8);
-        let observation_jobs = blocking_owner(&mut tasks, &internal, &shutdown, 8);
+        let device_jobs = blocking_owner(&mut tasks, &blocking_jobs, &internal, &shutdown, 16);
+        let diagnostics_jobs = blocking_owner(&mut tasks, &blocking_jobs, &internal, &shutdown, 8);
+        let observation_jobs = blocking_owner(&mut tasks, &blocking_jobs, &internal, &shutdown, 8);
         let mut state = State {
             cached_devices,
             host: Host::new(store, options.native.clone(), None),
@@ -410,6 +430,8 @@ impl Application {
             dictionary,
             dictionary_path,
             learning,
+            learning_reads: Arc::new(Semaphore::new(16)),
+            learning_snapshot_revision: 0,
             options,
             _preview_dir: preview_dir,
             preview_path: None,
@@ -424,6 +446,7 @@ impl Application {
             events: events.clone(),
             internal,
             tasks,
+            blocking_jobs,
             shutdown,
             retry: None,
             compacting: false,
@@ -440,8 +463,6 @@ impl Application {
             paste_blocked: false,
             observation: None,
             observation_writes: 0,
-            observation_write_seq: 0,
-            observation_completed_seq: 0,
             observation_poll_inflight: false,
             observation_poll_seq: 0,
             observation_timer: None,
@@ -519,6 +540,9 @@ impl Application {
                         | "export_diagnostics"
                         | "poll_observation"
                         | "finish_observation"
+                        | "initialize"
+                        | "snapshot"
+                        | "get_dictionary_learning"
                 )
         })
     }
@@ -777,11 +801,6 @@ impl State {
         self.dictionary = snapshot;
         result
     }
-    async fn learning_records(&self) -> Result<Value> {
-        self.learning
-            .call(|store, _| Self::learning_records_on_worker(store))
-            .await
-    }
     fn learning_records_on_worker(store: &LearningStore) -> Result<Value> {
         let jobs = store.list_for_ui(100)?;
         let mut metadata =
@@ -813,16 +832,57 @@ impl State {
         }
         Ok(json!(out))
     }
-    async fn snapshot(&self) -> Result<Value> {
+    fn snapshot(&self) -> Result<Value> {
         Ok(
             json!({"version":crate::PRODUCT_VERSION,"runtime":"rust","state":self.state,"current_mode":self.mode,"generation":self.generation,
             "config":self.public_config(),"api_key_set":self.key_present(),"asr_models":CONTRACT["asr_models"],"llm_models":CONTRACT["llm_models"],
             "polish_prompt_presets":CONTRACT["prompt_presets"],"devices":self.devices()?,"dictionary":self.dictionary.entries.as_ref(),
             "dictionary_path":self.dictionary_path,
-            "dictionary_learning_records":self.learning_records().await?,"recordings":self.history.list(),"recording_storage":self.history.storage_summary(),
+            "recordings":self.history.list(),"recording_storage":self.history.storage_summary(),
             "audio_input_status":self.input_status(),"environment_checks":self.environment(),"backend_data_dir":self.options.data_dir,
             "pending_pastes":self.pending_pastes.values().collect::<Vec<_>>(),"last_result":self.last_result}),
         )
+    }
+    fn defer_learning_read(&mut self, method: &str, reply: Reply) {
+        let read = (|| {
+            let permit = self
+                .learning_reads
+                .clone()
+                .try_acquire_owned()
+                .context("learning read queue is full")?;
+            let snapshot = if method == "get_dictionary_learning" {
+                None
+            } else {
+                Some(self.snapshot()?)
+            };
+            let records = self.learning.submit(move |store, _| {
+                let _permit = permit;
+                Self::learning_records_on_worker(store)
+            })?;
+            Ok((snapshot, records))
+        })();
+        match read {
+            Ok((snapshot, records)) => {
+                self.tasks.spawn(async move {
+                    let result = records
+                        .await
+                        .context("learning worker stopped")
+                        .and_then(|result| result)
+                        .map(|records| {
+                            if let Some(mut snapshot) = snapshot {
+                                snapshot["dictionary_learning_records"] = records;
+                                snapshot
+                            } else {
+                                records
+                            }
+                        });
+                    let _ = reply.send(result);
+                });
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error));
+            }
+        }
     }
     fn active_host(&mut self) -> &mut Host {
         if self.active.as_ref().is_some_and(|a| a.microphone_test) {
@@ -1183,6 +1243,9 @@ impl State {
             method if is_config_edit(method) => {
                 self.save_config(method, &params, reply);
             }
+            "initialize" | "snapshot" | "get_dictionary_learning" => {
+                self.defer_learning_read(method, reply);
+            }
             "list_devices" | "refresh_devices" => {
                 let Ok(slot) = self.device_jobs.try_reserve() else {
                     let _ = reply.send(Err(anyhow::anyhow!(
@@ -1215,12 +1278,25 @@ impl State {
                     "uptime_seconds":self.started_at.elapsed().as_secs(),"environment":self.environment(),
                     "storage":self.history.storage_summary(),"audio_input_status":self.input_status(),"asr_model":self.config.config.get("asr.model"),
                     "llm_model":self.config.config.get("llm.model"),"learning_enabled":self.config.config.get("dictionary_learning.enabled")});
+                #[cfg(test)]
+                let before_publish = self.options.diagnostics_publish_hook.clone();
+                let shutdown = self.shutdown.clone();
                 slot.send(Box::new(move || {
                     let result = (|| {
-                        crate::persistence::atomic_write(
+                        let prepared = crate::persistence::prepare_atomic_write_limited(
                             &path,
                             &serde_json::to_vec_pretty(&data)?,
+                            crate::persistence::MAX_DOCUMENT_BYTES,
                         )?;
+                        #[cfg(test)]
+                        if let Some(hook) = before_publish {
+                            hook();
+                        }
+                        ensure!(
+                            !shutdown.is_cancelled(),
+                            "diagnostics export cancelled during shutdown"
+                        );
+                        prepared.commit()?;
                         Ok(json!({"ok":true}))
                     })();
                     let _ = reply.send(result);
@@ -1356,7 +1432,6 @@ impl State {
 
     async fn dispatch(&mut self, method: &str, params: Value) -> Result<Value> {
         match method {
-            "initialize" | "snapshot" => self.snapshot().await,
             "status" => Ok(
                 json!({"state":self.state,"generation":self.generation,"latched":self.latched,"current_mode":self.mode,"history_compacting":self.compacting,
                 "core":if self.active.as_ref().is_some_and(|a|a.microphone_test){self.preview.status()}else{self.host.status()}}),
@@ -1780,7 +1855,6 @@ impl State {
                 self.start_model_check();
                 Ok(json!({"ok":true}))
             }
-            "get_dictionary_learning" => self.learning_records().await,
             "submit_correction" => {
                 let evidence = learning::evidence(params.get("evidence").unwrap_or(&params))?;
                 ensure!(
@@ -2033,7 +2107,8 @@ impl State {
                 .iter()
                 .any(|id| id == &evidence["app_bundle_id"])
     }
-    async fn learning_changed(&self, id: Option<&str>, source: &str) {
+    async fn learning_changed(&mut self, id: Option<&str>, source: &str) {
+        self.learning_snapshot_revision += 1;
         let job_id = id.map(str::to_owned);
         let (job, records) = self
             .learning
@@ -2084,6 +2159,7 @@ impl State {
             }
             return Ok(());
         };
+        self.learning_snapshot_revision += 1;
         let excluded = !self.learning_allowed(&job.evidence);
         self.learning_busy = true;
         self.learning_renamed_terms.clear();
@@ -2091,6 +2167,7 @@ impl State {
         let provider = self.provider("");
         let native = self.options.native.clone();
         let cancel = self.shutdown.child_token();
+        let blocking_jobs = self.blocking_jobs.clone();
         self.tasks.spawn(async move {
             let decision = if let Some(decision) = prefiltered {
                 Ok(decision)
@@ -2102,20 +2179,27 @@ impl State {
                 provider.classify_correction(&job.evidence, &cancel).await
             };
             let result = match decision {
-                Ok(decision) if decision.action == "add" && job.apply_origin != "review" => {
-                    tokio::task::spawn_blocking(move || {
-                        let term = decision.term.trim();
-                        let matches = decision
-                            .aliases
-                            .iter()
-                            .map(|alias| alias.trim())
-                            .filter(|alias| learning::same_identity(alias, term, native.as_ref()))
-                            .map(str::to_owned)
-                            .collect();
-                        (decision, matches)
-                    })
-                    .await
-                    .map_err(Into::into)
+                Ok(decision)
+                    if !cancel.is_cancelled()
+                        && decision.action == "add"
+                        && job.apply_origin != "review" =>
+                {
+                    blocking_jobs
+                        .spawn_blocking(move || {
+                            let term = decision.term.trim();
+                            let matches = decision
+                                .aliases
+                                .iter()
+                                .map(|alias| alias.trim())
+                                .filter(|alias| {
+                                    learning::same_identity(alias, term, native.as_ref())
+                                })
+                                .map(str::to_owned)
+                                .collect();
+                            (decision, matches)
+                        })
+                        .await
+                        .map_err(Into::into)
                 }
                 result => result.map(|decision| (decision, HashSet::new())),
             };
@@ -2454,12 +2538,11 @@ impl State {
                 };
                 completion.report(result)?;
             }
-            Internal::ObservationStored(seq, result) => {
+            Internal::ObservationStored(revision, result) => {
                 self.observation_writes -= 1;
                 self.schedule_learning(Duration::ZERO);
                 let records = result?;
-                if seq > self.observation_completed_seq {
-                    self.observation_completed_seq = seq;
+                if revision == self.learning_snapshot_revision {
                     self.emit(
                         "dictionary_learning_changed",
                         json!({"id":null,"source":"observation",
@@ -2805,18 +2888,34 @@ impl State {
         let core = self.host.shutdown().await;
         let preview = self.preview.shutdown().await;
         let config = self.config_writer.flush().await;
-        if tokio::time::timeout(Duration::from_secs(2), async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut blocking_timed_out = false;
+        if tokio::time::timeout_at(deadline, async {
             while self.tasks.join_next().await.is_some() {}
         })
         .await
         .is_err()
         {
-            self.tasks.abort_all();
-            while self.tasks.join_next().await.is_some() {}
+            blocking_timed_out = !self.blocking_jobs.is_empty();
+            self.tasks.shutdown().await;
         }
+        // Blocking jobs keep their tracker tokens even if their async owners
+        // were aborted. After the owners stop, no more jobs can be registered.
+        self.blocking_jobs.close();
+        let blocking = if blocking_timed_out
+            || tokio::time::timeout_at(deadline, self.blocking_jobs.wait())
+                .await
+                .is_err()
+        {
+            Err(anyhow::anyhow!(
+                "blocking jobs did not finish before the shutdown deadline"
+            ))
+        } else {
+            Ok(())
+        };
         let history = self.history.close().await;
         let learning = self.learning.close().await;
-        let mut failures = [core, preview, history, learning]
+        let mut failures = [core, preview, history, learning, blocking]
             .into_iter()
             .filter_map(Result::err)
             .map(|error| error.to_string())
@@ -2946,13 +3045,17 @@ impl State {
             self.observation_writes < 16,
             "observation storage queue is full"
         );
+        let before_write = self.options.observation_write_hook.clone();
         let receipt = self.learning.submit(move |store, _| {
+            if let Some(hook) = before_write {
+                hook();
+            }
             store.enqueue(&correction.candidates, now())?;
             Ok(Self::learning_records_on_worker(store).unwrap_or(json!([])))
         })?;
         self.observation_writes += 1;
-        self.observation_write_seq += 1;
-        let seq = self.observation_write_seq;
+        self.learning_snapshot_revision += 1;
+        let revision = self.learning_snapshot_revision;
         let internal = self.internal.clone();
         self.tasks.spawn(async move {
             let result = receipt
@@ -2960,7 +3063,7 @@ impl State {
                 .context("learning worker stopped")
                 .and_then(|result| result);
             let _ = internal
-                .send(Internal::ObservationStored(seq, result))
+                .send(Internal::ObservationStored(revision, result))
                 .await;
         });
         Ok(())
@@ -3011,6 +3114,47 @@ fn ui_method(action: &str) -> Result<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_reports_stalled_diagnostics_and_prevents_late_publication() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("diagnostics.json");
+        std::fs::write(&path, b"existing diagnostics")?;
+        let mut options = Options::new(dir.path().into());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let preparing = entered.clone();
+        let (release, gate) = std::sync::mpsc::channel();
+        let gate = Mutex::new(gate);
+        options.diagnostics_publish_hook = Some(Arc::new(move || {
+            preparing.notify_one();
+            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(8));
+        }));
+        let app = Application::open(options).await?;
+        let export = app
+            .submit("export_diagnostics", json!({"path":path}))
+            .await?;
+        tokio::time::timeout(Duration::from_secs(2), entered.notified()).await?;
+
+        let closing = app.close();
+        tokio::pin!(closing);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut closing)
+                .await
+                .is_err()
+        );
+        let close_result = tokio::time::timeout(Duration::from_secs(5), closing).await?;
+        release.send(())?;
+        let export_result = tokio::time::timeout(Duration::from_secs(2), export).await??;
+        assert!(
+            close_result
+                .unwrap_err()
+                .to_string()
+                .contains("shutdown deadline")
+        );
+        assert!(export_result.unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(std::fs::read(path)?, b"existing diagnostics");
+        Ok(())
+    }
 
     #[test]
     fn initial_and_appended_screen_frames_enforce_the_same_base64_and_jpeg_limits() -> Result<()> {
