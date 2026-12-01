@@ -219,7 +219,6 @@ pub enum ControlEvent {
     // Keep the correlated request, including its admission epoch, legacy RPC
     // params and any reserved error slot, across the main-thread hop.
     Intent(ControlIntent, Request),
-    CheckFallback,
 }
 
 pub struct UiReceivers {
@@ -294,9 +293,7 @@ impl ControlFallback {
             match events.try_send(ControlEvent::Intent(intent, request)) {
                 Ok(()) => flags[slot].store(false, Ordering::Release),
                 Err(error) => {
-                    let ControlEvent::Intent(intent, request) = error.into_inner() else {
-                        unreachable!();
-                    };
+                    let ControlEvent::Intent(intent, request) = error.into_inner();
                     requests[slot] = Some((intent, request));
                     return false;
                 }
@@ -514,14 +511,9 @@ impl CommandSink {
             Err(error) => error,
         };
         let full = error.is_full();
-        let ControlEvent::Intent(intent, request) = error.into_inner() else {
-            unreachable!()
-        };
+        let ControlEvent::Intent(intent, request) = error.into_inner();
         let rejected = if full {
-            let rejected = fallback.retain(intent, request);
-            // A consumer may have emptied the channel since try_send failed.
-            // Either this marker wakes it or the full channel already will.
-            let _ = self.control_events.try_send(ControlEvent::CheckFallback);
+            let rejected = self.retain_control_fallback(intent, request);
             match rejected {
                 Some(older) if older.id != id => {
                     self.retain_error(RequestError {
@@ -548,9 +540,16 @@ impl CommandSink {
         }
     }
 
+    fn retain_control_fallback(&self, intent: ControlIntent, request: Request) -> Option<Request> {
+        let fallback = &self.shared.control_fallback;
+        let rejected = fallback.retain(intent, request);
+        // The consumer may have freed a slot or parked since the failed send.
+        let _ = fallback.flush(&self.control_events);
+        rejected
+    }
+
     /// Retained controls follow the queued controls, even if the queue was
-    /// refilled while it was being drained. Wake markers carry no authority
-    /// to dispatch a fallback early.
+    /// refilled while it was being drained.
     pub fn take_control_fallback(&self) -> impl Iterator<Item = (ControlIntent, Request)> {
         let mut requests =
             if self.shared.control_fallback.pending() && self.control_events.is_empty() {
@@ -1153,9 +1152,7 @@ mod tests {
         let intent =
             ControlIntent::from_rpc(&cancel.method, &cancel.params, cancel.admitted_at).unwrap();
         sink.enqueue_control(intent, cancel)?;
-        let ControlEvent::Intent(_, cancel) = ui.controls.try_recv()? else {
-            unreachable!();
-        };
+        let ControlEvent::Intent(_, cancel) = ui.controls.try_recv()?;
         driver.send_control(cancel);
         assert_eq!(terminal(cancel_id)["result"]["ignored"], true);
 
@@ -1192,6 +1189,36 @@ mod tests {
     }
 
     #[test]
+    fn overflow_release_itself_wakes_the_consumer_when_a_slot_opens() -> Result<()> {
+        let (control_events, controls) = async_channel::bounded(1);
+        let sink = CommandSink {
+            control_events,
+            ..sink()
+        };
+        sink.request("toggle_recording", json!({}));
+        let filler = controls.try_recv()?;
+        let id = sink.request_checked("hotkey_released", json!({"edge_ms":42}))?;
+        let release = controls.try_recv()?;
+        sink.control_events.try_send(filler)?;
+        let overflow = sink.control_events.try_send(release).unwrap_err();
+        assert!(overflow.is_full());
+        // Simulate the consumer freeing space after the failed send.
+        controls.try_recv()?;
+        let ControlEvent::Intent(intent, request) = overflow.into_inner();
+        let _order = sink.shared.control_admission.lock().unwrap();
+        assert!(sink.retain_control_fallback(intent, request).is_none());
+        let ControlEvent::Intent(ControlIntent::HotkeyReleased { edge_ms: 42, .. }, request) =
+            controls.try_recv()?
+        else {
+            panic!("the freed slot must contain the retained release");
+        };
+        assert_eq!(request.id, id);
+        assert!(request.permit.is_some());
+        assert!(!sink.shared.control_fallback.pending());
+        Ok(())
+    }
+
+    #[test]
     fn overflow_release_is_delivered_before_a_later_press_under_continuous_refill() -> Result<()> {
         let data = tempfile::tempdir()?;
         let (_driver, sink, ui) = BackendDriver::start(Options::new(data.path().into()))?;
@@ -1209,9 +1236,7 @@ mod tests {
 
         let mut delivered = Vec::new();
         for _ in 0..CONTROL_EVENT_CAPACITY + 2 {
-            let ControlEvent::Intent(_, request) = ui.controls.try_recv()? else {
-                panic!("expected an intent in the full control queue");
-            };
+            let ControlEvent::Intent(_, request) = ui.controls.try_recv()?;
             delivered.push(request.id);
             let _ = sink.request_checked("toggle_recording", json!({}));
             assert_eq!(ui.controls.len(), CONTROL_EVENT_CAPACITY);
@@ -1239,9 +1264,7 @@ mod tests {
         }
         assert_eq!(ui.controls.len(), 1);
         assert_eq!(sink.take_control_fallback().count(), 0);
-        let ControlEvent::Intent(_, request) = ui.controls.try_recv()? else {
-            panic!("paired press was not delivered");
-        };
+        let ControlEvent::Intent(_, request) = ui.controls.try_recv()?;
         assert_eq!(request.id, press);
         let fallback: Vec<_> = sink.take_control_fallback().collect();
         assert_eq!(fallback.len(), 1);
@@ -1434,9 +1457,7 @@ mod tests {
                 _ => unreachable!(),
             })
             .collect();
-        let ControlEvent::Intent(_, cancel) = controls.try_recv().unwrap() else {
-            panic!("missing priority cancel");
-        };
+        let ControlEvent::Intent(_, cancel) = controls.try_recv().unwrap();
         assert_eq!(admitted, [0, 2]);
         assert_eq!(cancel.epoch, 1);
         assert_eq!(sink.paste_epoch(), 2);

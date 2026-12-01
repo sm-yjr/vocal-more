@@ -83,9 +83,7 @@ impl Host {
         assert_eq!(self.events.len(), UI_QUEUE_CAPACITY);
     }
     fn take_control(&self, id: u64) -> Result<(ControlIntent, Request)> {
-        let ControlEvent::Intent(intent, request) = self.controls.try_recv()? else {
-            bail!("expected the queued control");
-        };
+        let ControlEvent::Intent(intent, request) = self.controls.try_recv()?;
         ensure!(request.id == id, "unexpected queued control request");
         Ok((intent, request))
     }

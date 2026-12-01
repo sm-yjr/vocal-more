@@ -346,10 +346,8 @@ impl DesktopHost {
                         tokio::select! {
                             biased;
                             control = controls.recv() => {
-                                let Ok(control) = control else { break 'drain };
-                                // A wake marker just makes us check the lane again.
-                                if let ControlEvent::Intent(_, request) = control
-                                    && host.update(cx, |host, cx| host.control(request, cx)).is_err() {
+                                let Ok(ControlEvent::Intent(_, request)) = control else { break 'drain };
+                                if host.update(cx, |host, cx| host.control(request, cx)).is_err() {
                                     break 'drain;
                                 }
                             }
