@@ -756,6 +756,14 @@ impl Capsule {
     pub fn show_starting(&mut self, mode: &str, prompt_mode: bool, hint: &str) {
         self.present(State::Starting, mode, prompt_mode, hint);
     }
+    /// Keep the panel ordered in place while adopting the backend's mode.
+    pub(crate) fn adopt_starting_mode(&mut self, mode: &str, prompt_mode: bool) -> bool {
+        if self.state != State::Starting {
+            return false;
+        }
+        self.renderer.mode = display_mode(mode, prompt_mode);
+        true
+    }
     fn present(&mut self, state: State, mode: &str, prompt_mode: bool, hint: &str) {
         self.connection_notice = None;
         self.failure_deadline = None;
@@ -813,8 +821,7 @@ impl Capsule {
     /// Switch an already-visible recording capsule to hands-free presentation
     /// without restarting the elapsed timer or wiping partial transcript text.
     pub fn latch_hands_free(&mut self, prompt_mode: bool, hint: &str) {
-        if self.state == State::Starting {
-            self.renderer.mode = display_mode("handsFree", prompt_mode);
+        if self.adopt_starting_mode("handsFree", prompt_mode) {
             self.prompt_hint = hint.into();
             return;
         }
@@ -1196,6 +1203,10 @@ impl Capsule {
     }
     pub fn is_visible(&self) -> bool {
         self.panel.isVisible()
+    }
+    #[cfg(feature = "ui-test")]
+    pub(crate) fn recording_presentation(&self) -> (&str, bool) {
+        (&self.renderer.mode, !self.renderer.finish_button.isHidden())
     }
     pub fn is_failure(&self) -> bool {
         self.failure_deadline.is_some()

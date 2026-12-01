@@ -26,6 +26,11 @@ test = false
 harness = false
 required-features = ["ui-test"]
 
+[[test]]
+name = "host_lifecycle"
+harness = false
+required-features = ["ui-test"]
+
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true

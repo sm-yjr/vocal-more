@@ -835,13 +835,14 @@ impl State {
     fn snapshot(&self) -> Result<Value> {
         Ok(
             json!({"version":crate::PRODUCT_VERSION,"runtime":"rust","state":self.state,"current_mode":self.mode,"generation":self.generation,
+            "latched":self.latched,"microphone_test":self.active.as_ref().is_some_and(|active|active.microphone_test),
             "config":self.public_config(),"api_key_set":self.key_present(),"asr_models":CONTRACT["asr_models"],"llm_models":CONTRACT["llm_models"],
             "polish_prompt_presets":CONTRACT["prompt_presets"],"devices":self.devices()?,"dictionary":self.dictionary.entries.as_ref(),
             "dictionary_path":self.dictionary_path,
             "recordings":self.history.list(),"recording_storage":self.history.storage_summary(),
             "audio_input_status":self.input_status(),"environment_checks":self.environment(),"backend_data_dir":self.options.data_dir,
             "pending_pastes":self.pending_pastes.values().collect::<Vec<_>>(),"last_result":self.last_result,
-            "learning_snapshot_revision":self.learning_snapshot_revision}),
+            "learning_snapshot_revision":self.learning_snapshot_revision,"devices_revision":self.device_applied}),
         )
     }
     fn defer_learning_read(&mut self, method: &str, reply: Reply) {
@@ -1059,7 +1060,10 @@ impl State {
                 }
             }
         });
-        Ok(json!({"ok":true,"generation":generation,"recording_id":core.recording_id}))
+        Ok(
+            json!({"ok":true,"state":self.state,"current_mode":self.mode,
+            "generation":generation,"recording_id":core.recording_id}),
+        )
     }
     fn excluded_bundle_ids(&self) -> Vec<String> {
         self.config
@@ -2498,7 +2502,8 @@ impl State {
                     self.device_applied = seq;
                     self.cached_devices = devices.clone();
                     self.prepare_audio();
-                    self.emit("devices_changed",json!({"devices":devices,"selected_device":self.config.config.get("audio.input_device"),"audio_input_status":self.input_status()}));
+                    self.emit("devices_changed",json!({"devices":devices,"selected_device":self.config.config.get("audio.input_device"),
+                        "audio_input_status":self.input_status(),"devices_revision":self.device_applied}));
                 }
                 let _ = reply.send(result);
             }

@@ -838,6 +838,8 @@ int32_t vm_audio_list_devices(char *buffer, size_t capacity) {
         json!({"key":"asr.model","value":"qwen-audio-3.1-asr-flash-message"}),
     )
     .await?;
+    let old_snapshot = app.call("snapshot", json!({})).await?;
+    let mut events = app.subscribe();
     app.call(
         "hotkey_pressed",
         json!({"source":{"kind":"stream"},"edge_ms":1_000}),
@@ -876,6 +878,14 @@ int32_t vm_audio_list_devices(char *buffer, size_t capacity) {
         after["state"]
     );
     assert_eq!(devices.await?[0]["name"], "fixture mic");
+    let refreshed = event(&mut events, "devices_changed").await?;
+    let revision = refreshed["devices_revision"]
+        .as_u64()
+        .context("device enumeration event missing revision")?;
+    assert!(revision > old_snapshot["devices_revision"].as_u64().unwrap());
+    let new_snapshot = app.call("snapshot", json!({})).await?;
+    assert_eq!(new_snapshot["devices_revision"], revision);
+    assert_eq!(new_snapshot["devices"], refreshed["devices"]);
     app.close().await?;
     Ok(())
 }
