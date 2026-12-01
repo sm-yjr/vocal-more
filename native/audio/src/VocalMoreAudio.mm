@@ -939,6 +939,7 @@ struct LowVoiceDynamics {
         float env = envelope;
         for (uint32_t index = 0; index < frames; ++index) {
             float sample = samples[index];
+            if (!std::isfinite(sample)) sample = 0.0F;
             const float level = std::abs(sample);
             const float coeff = level > env ? attack : release;
             env = coeff * env + (1.0F - coeff) * level;

@@ -146,6 +146,13 @@ def test_native_audio_library_builds_and_uses_accelerate_dsp(tmp_path):
         assert library.vm_audio_test_process(hot_source, 2, gain, False, hot_pcm, ctypes.byref(rms)) == 0
         assert list(hot_pcm) == [32767, -32767]
 
+    corrupt_source = (ctypes.c_float * 6)(0.25, float("inf"), float("nan"), 0.25, -0.25, 0.5)
+    recovered_pcm = (ctypes.c_int16 * 6)()
+    assert library.vm_audio_test_process(
+        corrupt_source, len(corrupt_source), 1.0, True, recovered_pcm, ctypes.byref(rms)
+    ) == 0
+    assert list(recovered_pcm) == [8191, 0, 0, 8191, -8191, 16383]
+
     # 4th-order Butterworth high-pass filter (-24 dB/oct): strongly attenuates
     # 60 Hz HVAC hum while preserving 800 Hz speech energy.
     library.vm_audio_test_highpass.argtypes = [

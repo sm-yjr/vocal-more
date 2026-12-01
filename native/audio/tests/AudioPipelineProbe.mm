@@ -4,6 +4,7 @@
 #include "../src/VocalMoreAudio.mm"
 
 #include <cassert>
+#include <limits>
 
 @interface ProbeInputNode : NSObject
 @property(nonatomic) BOOL failRemoval;
@@ -140,6 +141,7 @@ void verify_dsp_snapshot_under_concurrent_updates() {
     auto first_block_loaded = dispatch_semaphore_create(0);
     auto writer_ready = dispatch_semaphore_create(0);
     auto start_updates = dispatch_semaphore_create(0);
+    auto updates_active = dispatch_semaphore_create(0);
     stream.observe_dsp_for_test = [&](const DspSnapshot &dsp) {
         const bool profile_a = dsp.gain == 1.0F && !dsp.highpass_enabled &&
             dsp.highpass_frequency == 80.0F && !dsp.soft_limiter;
@@ -151,6 +153,10 @@ void verify_dsp_snapshot_under_concurrent_updates() {
             // Publish B after the first block loads A, before either DSP stage.
             dispatch_semaphore_signal(first_block_loaded);
             dispatch_semaphore_wait(writer_ready, DISPATCH_TIME_FOREVER);
+        } else if (observed == 3) {
+            // Require a writer update while the first stress block is in flight.
+            dispatch_semaphore_signal(start_updates);
+            dispatch_semaphore_wait(updates_active, DISPATCH_TIME_FOREVER);
         }
     };
     BiquadSection first, second;
@@ -181,10 +187,12 @@ void verify_dsp_snapshot_under_concurrent_updates() {
         vm_audio_set_dsp(&stream, 8.0F, true, 320.0F, true);
         dispatch_semaphore_signal(writer_ready);
         dispatch_semaphore_wait(start_updates, DISPATCH_TIME_FOREVER);
-        uint32_t updates = 0;
+        vm_audio_set_dsp(&stream, 1.0F, false, 80.0F, false);
+        dispatch_semaphore_signal(updates_active);
+        uint32_t updates = 1;
         do {
-            vm_audio_set_dsp(&stream, 1.0F, false, 80.0F, false);
             vm_audio_set_dsp(&stream, 8.0F, true, 320.0F, true);
+            vm_audio_set_dsp(&stream, 1.0F, false, 80.0F, false);
             updates += 2;
         } while (updates < blocks || !reader_done.load(std::memory_order_acquire));
     });
@@ -192,7 +200,6 @@ void verify_dsp_snapshot_under_concurrent_updates() {
     assert(observed == 1 && !profile_b);
     process_block();
     assert(observed == 2 && profile_b);
-    dispatch_semaphore_signal(start_updates);
     for (uint32_t i = 0; i < blocks; ++i) process_block();
     reader_done.store(true, std::memory_order_release);
     writer.join();
@@ -217,6 +224,37 @@ void verify_unity_gain_limiter() {
         const auto expected = static_cast<int16_t>(32767.0F * reference_dynamics(input[i], envelope, 16000.0F));
         assert(std::abs(limited[i] - expected) <= 1);
         assert(std::abs(limited[i]) < 32767);
+    }
+
+    constexpr uint32_t block_frames = std::size(input);
+    for (const float gain : {1.0F, 1.0000005F}) {
+        vm_audio_stream stream(16000, block_frames, 4, false, gain, false, 0.0F, true);
+        std::copy_n(input, block_frames, stream.pending.data());
+        publish_pending(&stream, block_frames);
+        int16_t pcm[block_frames];
+        uint32_t frames = 0;
+        float rms = 0.0F;
+        assert(vm_audio_read(&stream, pcm, block_frames, &frames, &rms, 0, nullptr, 0) == VM_AUDIO_READ_DATA);
+        assert(frames == block_frames && std::equal(pcm, pcm + frames, limited));
+    }
+}
+
+void verify_nonfinite_limiter_input() {
+    constexpr uint32_t block_frames = 3;
+    constexpr float input[] = {
+        0.25F, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN(),
+        0.25F, -0.25F, 0.5F,
+    };
+    constexpr int16_t expected[] = {8191, 0, 0, 8191, -8191, 16383};
+    vm_audio_stream stream(16000, block_frames, 4, false, 1.0F, false, 0.0F, true);
+    for (uint32_t offset = 0; offset < std::size(input); offset += block_frames) {
+        consume_converted(&stream, input + offset, block_frames);
+        assert(std::isfinite(stream.dynamics.envelope));
+        int16_t pcm[block_frames];
+        uint32_t frames = 0;
+        float rms = 0.0F;
+        assert(vm_audio_read(&stream, pcm, block_frames, &frames, &rms, 0, nullptr, 0) == VM_AUDIO_READ_DATA);
+        assert(frames == block_frames && std::equal(pcm, pcm + frames, expected + offset));
     }
 }
 
@@ -764,6 +802,7 @@ int main() {
         verify_dsp();
         verify_dsp_snapshot_under_concurrent_updates();
         verify_unity_gain_limiter();
+        verify_nonfinite_limiter_input();
         verify_resampled_whisper_drain();
         verify_tap_validation();
         verify_tap_subclass_dispatch();
