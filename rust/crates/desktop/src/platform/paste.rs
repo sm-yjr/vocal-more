@@ -29,7 +29,9 @@ const TARGET_BUDGET: Duration = Duration::from_millis(40);
 // Pasteboard.h defines kPasteboardClipboard as a CFSTR, not a symbol.
 const GENERAL_PASTEBOARD: &str = "com.apple.pasteboard.clipboard";
 const PASTEBOARD_MODIFIED: u32 = 1 << 0;
+const FLAVOR_SYSTEM_TRANSLATED: u32 = 1 << 8;
 const FLAVOR_PROMISED: u32 = 1 << 9;
+const BAD_PASTEBOARD_FLAVOR_ERR: i32 = -25133;
 
 pub(crate) type PasteTarget = TargetBinding<ffi::Owned>;
 
@@ -340,7 +342,7 @@ fn preflight_native_clipboard(
         // list, before reading bytes from any item.
         for slot in 0..flavor_count {
             let flavor = unsafe { ffi::CFArrayGetValueAtIndex(flavors, slot) };
-            verify_eager_flavor(native_flavor_flags(board, id, flavor, deadline))?;
+            verify_eager_flavor(native_flavor_flags(board, id, flavor, deadline, false))?;
         }
         let types: Option<Retained<NSArray<NSString>>> = unsafe { msg_send![&*item, types] };
         let types = types.context("Could not enumerate Cocoa clipboard types")?;
@@ -350,6 +352,7 @@ fn preflight_native_clipboard(
                 id,
                 Retained::as_ptr(&ty).cast(),
                 deadline,
+                true,
             ))?;
         }
     }
@@ -366,6 +369,7 @@ fn native_flavor_flags(
     id: ffi::MutRef,
     flavor: ffi::Ref,
     deadline: Instant,
+    allow_cocoa_alias: bool,
 ) -> Result<u32> {
     ensure!(
         Instant::now() < deadline,
@@ -378,6 +382,9 @@ fn native_flavor_flags(
     );
     let mut flags = 0;
     let status = unsafe { ffi::PasteboardGetItemFlavorFlags(board, id, flavor, &mut flags) };
+    if allow_cocoa_alias && status == BAD_PASTEBOARD_FLAVOR_ERR {
+        return Ok(0);
+    }
     ensure!(
         status == 0,
         "Could not verify native clipboard flavor flags"
@@ -386,8 +393,14 @@ fn native_flavor_flags(
 }
 
 fn verify_eager_flavor(flags: Result<u32>) -> Result<()> {
+    let flags = flags?;
+    // macOS Translation Services attaches kPasteboardFlavorSystemTranslated |
+    // kPasteboardFlavorPromised to automatic format conversions (e.g. UTF-16
+    // or converted image formats) of eager items; only reject genuine
+    // app-supplied promises.
+    let app_promised = flags & FLAVOR_PROMISED != 0 && flags & FLAVOR_SYSTEM_TRANSLATED == 0;
     ensure!(
-        flags? & FLAVOR_PROMISED == 0,
+        !app_promised,
         "The clipboard contains a promised representation"
     );
     Ok(())
@@ -965,6 +978,7 @@ mod tests {
 
     #[test]
     fn promised_flavor_in_any_item_aborts_before_the_first_data_read() {
+        assert!(verify_eager_flavor(Ok(FLAVOR_SYSTEM_TRANSLATED | FLAVOR_PROMISED)).is_ok());
         for flags in [
             vec![Ok(0), Ok(FLAVOR_PROMISED | 8)],
             vec![Ok(0), Err(anyhow::anyhow!("flavor status unavailable"))],
