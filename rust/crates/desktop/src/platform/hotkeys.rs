@@ -630,24 +630,23 @@ impl Hotkeys {
             self.guard.restore();
         }
     }
-    pub(super) fn start(&mut self) {
+    pub(super) fn start(&mut self) -> std::io::Result<()> {
         if self.disabled || self.state.lock().unwrap().suspended {
-            return;
+            return Ok(());
         }
         if self.worker.as_ref().is_some_and(|t| !t.is_finished()) {
-            return;
+            return Ok(());
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
         let state = self.state.clone();
         let commands = self.commands.clone();
-        let (ready, receiver) = mpsc::sync_channel(1);
         let (exit, exited) = mpsc::channel();
         let running = self.running.clone();
         let lifecycle_epoch = self.lifecycle_epoch.clone();
         let publish_lock = self.publish_lock.clone();
-        self.worker = thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("vocal-more-event-tap".into())
             .spawn(move || {
                 let _exit = exit;
@@ -670,7 +669,7 @@ impl Hotkeys {
                             (&mut *context as *mut TapContext).cast(),
                         ))
                     }) else {
-                        let _ = ready.send(false);
+                        invalidate_status(&context.commands, false);
                         return;
                     };
                     let Some(source) = (unsafe {
@@ -680,7 +679,7 @@ impl Hotkeys {
                             0,
                         ))
                     }) else {
-                        let _ = ready.send(false);
+                        invalidate_status(&context.commands, false);
                         return;
                     };
                     let run_loop = unsafe { ffi::CFRunLoopGetCurrent() };
@@ -701,7 +700,6 @@ impl Hotkeys {
                         }
                         !s.stopping
                     };
-                    let _ = ready.send(started);
                     if started {
                         invalidate_status(&context.commands, false);
                         if running.load(Ordering::Acquire) {
@@ -729,11 +727,10 @@ impl Hotkeys {
                     }
                     invalidate_status(&context.commands, false);
                 })
-            })
-            .ok();
+            })?;
+        self.worker = Some(worker);
         self.exited = Some(exited);
-        let _ = receiver.recv_timeout(Duration::from_millis(300));
-        self.sync_guard();
+        Ok(())
     }
     pub fn configure(&mut self, config: &Value) {
         self.reconcile_transition(|state| {
@@ -869,7 +866,12 @@ impl Hotkeys {
     }
     pub fn tick(&mut self) {
         self.expire_capture(Instant::now());
-        self.start();
+        if let Err(error) = self.start() {
+            self.commands.emit(
+                "platform_error",
+                json!({"message":format!("Could not start the hotkey listener: {error}")}),
+            );
+        }
         self.enable_live_tap();
         // If TCC or a system disable made filtering unavailable, release the
         // standalone Fn preference. Reacquire it after the listener recovers.
@@ -1048,6 +1050,19 @@ fn tis() -> Option<(
         ))
     }
 }
+fn valid_saved_fn(value: Option<isize>, explicit: Option<bool>) -> Option<(i32, bool)> {
+    let value = value.filter(|value| (0..4).contains(value))?;
+    Some((value as i32, explicit?))
+}
+
+#[test]
+fn fn_restore_requires_a_valid_saved_value_and_explicitness() {
+    assert_eq!(valid_saved_fn(None, Some(false)), None);
+    assert_eq!(valid_saved_fn(Some(255), Some(false)), None);
+    assert_eq!(valid_saved_fn(Some(1), None), None);
+    assert_eq!(valid_saved_fn(Some(0), Some(false)), Some((0, false)));
+}
+
 impl FnGuard {
     fn recovery() -> Option<(i32, bool)> {
         if !truth(&copy_pref(RECOVERY[0], PREF_DOMAIN)?)? {
@@ -1055,7 +1070,7 @@ impl FnGuard {
         }
         let value = integer(&copy_pref(RECOVERY[1], PREF_DOMAIN)?)?;
         let explicit = truth(&copy_pref(RECOVERY[2], PREF_DOMAIN)?)?;
-        (0..4).contains(&value).then_some((value as i32, explicit))
+        valid_saved_fn(Some(value), Some(explicit))
     }
     fn suppress(&mut self) -> bool {
         if self.suppressed {
@@ -1071,9 +1086,14 @@ impl FnGuard {
                 if !(0..4).contains(&effective) {
                     return false;
                 }
-                let saved = copy_pref("AppleFnUsageType", "com.apple.HIToolbox")
-                    .and_then(|v| integer(&v))
+                let original_pref = copy_pref("AppleFnUsageType", "com.apple.HIToolbox");
+                let saved = original_pref
+                    .as_ref()
+                    .and_then(integer)
                     .filter(|v| (0..4).contains(v));
+                if original_pref.is_some() && saved.is_none() {
+                    return false;
+                }
                 set_pref(
                     RECOVERY[1],
                     Retained::as_ptr(&number(saved.unwrap_or(effective as isize))).cast(),
@@ -1571,7 +1591,7 @@ mod tests {
     fn initially_inactive_session_keeps_the_listener_suspended() {
         let (_listener, sink, _ui, _driver, _directory) = listener_fixture(&json!({}));
         let mut listener = Hotkeys::new(sink, &json!({}), false, true);
-        listener.start();
+        listener.start().unwrap();
         let started = listener.worker.is_some();
         // Keep the rest of the fixture independent of TCC and user preferences.
         listener.disabled = true;

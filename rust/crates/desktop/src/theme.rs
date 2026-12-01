@@ -18,6 +18,20 @@ pub struct UiPreferences {
 }
 
 impl UiPreferences {
+    pub(crate) fn appearance_changed(&self, previous: Option<&Self>) -> bool {
+        previous.is_none_or(|previous| {
+            (
+                self.color_scheme,
+                self.interface_material,
+                self.reduce_motion,
+            ) != (
+                previous.color_scheme,
+                previous.interface_material,
+                previous.reduce_motion,
+            )
+        })
+    }
+
     pub fn from_config(config: &Value) -> Self {
         let ui = &config["ui"];
         let choice = |key: &str, alternatives: &[&'static str], default| {

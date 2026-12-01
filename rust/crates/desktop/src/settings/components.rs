@@ -647,6 +647,53 @@ pub fn readable_unix_timestamp(seconds: f64, now: std::time::SystemTime, english
 
 pub(super) const PAGE_SIZE: usize = 30;
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct ListPage(usize);
+
+impl ListPage {
+    pub fn range(self, total: usize) -> std::ops::Range<usize> {
+        let last_page = total.saturating_sub(1) / PAGE_SIZE;
+        let start = self.0.min(last_page) * PAGE_SIZE;
+        start..(start + PAGE_SIZE).min(total)
+    }
+
+    pub fn reset(&mut self) {
+        self.0 = 0;
+    }
+
+    pub fn step(&mut self, start: usize, forward: bool) {
+        let current = start / PAGE_SIZE;
+        self.0 = if forward {
+            current + 1
+        } else {
+            current.saturating_sub(1)
+        };
+    }
+}
+
+#[cfg(test)]
+mod list_page_tests {
+    use super::{ListPage, PAGE_SIZE};
+
+    #[test]
+    fn list_page_keeps_mounts_bounded_and_clamps_after_removal() {
+        let mut page = ListPage::default();
+        let mut count = 0;
+        for i in 0..10_000_usize.div_ceil(PAGE_SIZE) {
+            let range = page.range(10_000);
+            assert_eq!(range.start, i * PAGE_SIZE);
+            assert!(range.len() <= PAGE_SIZE);
+            count += range.len();
+            page.step(range.start, true);
+        }
+        assert_eq!(count, 10_000);
+        assert_eq!(page.range(31), 30..31);
+        page.step(30, false);
+        assert_eq!(page.range(31), 0..30);
+        assert_eq!(page.range(0), 0..0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::literal_markdown;

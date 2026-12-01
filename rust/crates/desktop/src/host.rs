@@ -13,7 +13,10 @@ use crate::{
     capsule::Capsule,
     delivery::{Delivery, FinalPasteFence, PasteLane, TargetBinding, ordered_pending_pastes},
     options::DesktopOptions,
-    platform::{self, Platform},
+    platform::{
+        self, Platform,
+        screen::{CapturedFrame, ScreenFingerprint, ScreenSource},
+    },
     settings::{self, Settings},
     theme::{self, UiPreferences},
 };
@@ -204,7 +207,8 @@ struct ScreenSession {
     request: u64,
     epoch: u64,
     generation: Option<u64>,
-    initial: Option<String>,
+    pending_frame: Option<(CapturedFrame, ScreenSource)>,
+    dedup: ScreenDedup,
     started: Instant,
     last_capture: Instant,
 }
@@ -223,7 +227,8 @@ impl ScreenSession {
             request: request.id,
             epoch: request.epoch,
             generation: None,
-            initial: None,
+            pending_frame: None,
+            dedup: ScreenDedup::default(),
             started: now,
             last_capture: now,
         });
@@ -249,90 +254,99 @@ impl ScreenSession {
             && matches!(state, "starting" | "recording"))
         .then(|| self.last_capture + Duration::from_secs(2))
     }
-    fn matches_frame(&self, frame: &Value) -> bool {
-        frame["request"].as_u64() == Some(self.request)
-            && frame["epoch"].as_u64() == Some(self.epoch)
+    fn matches_frame(&self, job: &ScreenJob) -> bool {
+        job.request == self.request
+            && job.epoch == self.epoch
+            && (job.initial || job.generation == self.generation)
     }
-    fn take_initial(&mut self) -> Option<(u64, String)> {
+    fn take_pending_frame(&mut self) -> Option<(u64, (CapturedFrame, ScreenSource))> {
         let generation = self.generation?;
-        self.initial.take().map(|jpeg| (generation, jpeg))
+        self.pending_frame.take().map(|frame| (generation, frame))
     }
 }
+
+#[derive(Default)]
+struct ScreenDedup(Option<ScreenFingerprint>);
+
+impl ScreenDedup {
+    fn confirm(&mut self, fingerprint: Option<ScreenFingerprint>, accepted: bool) {
+        if accepted {
+            self.0 = fingerprint;
+        }
+    }
+}
+
 struct ScreenFlight {
     request: u64,
     serial: u64,
     submitted: Instant,
 }
+
+#[derive(Debug)]
 struct ScreenJob {
     serial: u64,
     request: u64,
     epoch: u64,
     generation: Option<u64>,
     initial: bool,
+    previous: Option<ScreenFingerprint>,
 }
-#[derive(Default)]
-struct ScreenDedup {
-    request: Option<u64>,
-    last_fingerprint: Option<[u8; platform::screen::FINGERPRINT_LEN]>,
-}
-impl ScreenDedup {
-    fn previous(&mut self, request: u64) -> Option<&[u8; platform::screen::FINGERPRINT_LEN]> {
-        if self.request != Some(request) {
-            self.request = Some(request);
-            self.last_fingerprint = None;
-        }
-        self.last_fingerprint.as_ref()
-    }
 
-    fn deliver(
-        &mut self,
-        fingerprint: Option<[u8; platform::screen::FINGERPRINT_LEN]>,
-        handoff: impl FnOnce() -> bool,
-    ) {
-        if handoff() {
-            self.last_fingerprint = fingerprint;
-        }
-    }
+#[derive(Debug)]
+struct ScreenReply {
+    job: ScreenJob,
+    frame: Result<Option<(CapturedFrame, ScreenSource)>>,
 }
+
+fn screen_reply_slot() -> (
+    async_channel::Sender<ScreenReply>,
+    async_channel::Receiver<ScreenReply>,
+) {
+    async_channel::bounded(1)
+}
+
+struct ScreenReceipt {
+    id: u64,
+    request: u64,
+    epoch: u64,
+    fingerprint: Option<ScreenFingerprint>,
+}
+
 struct ScreenWorker {
-    sender: std::sync::mpsc::SyncSender<ScreenJob>,
+    jobs: async_channel::Sender<ScreenJob>,
+    replies: async_channel::Receiver<ScreenReply>,
 }
+
 impl ScreenWorker {
-    fn new(commands: CommandSink) -> Self {
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<ScreenJob>(1);
+    fn new(wake: async_channel::Sender<()>) -> Result<Self> {
+        let (jobs, receiver) = async_channel::bounded::<ScreenJob>(1);
+        let (latest, replies) = screen_reply_slot();
         std::thread::Builder::new()
             .name("vocal-more-screen-context".into())
             .spawn(move || {
-                let mut dedup = ScreenDedup::default();
-                while let Ok(job) = receiver.recv() {
-                    let previous = dedup.previous(job.request);
-                    let result = platform::screen::capture_changed_screen(job.initial, previous);
-                    let mut params = json!({
-                        "serial": job.serial, "request": job.request, "epoch": job.epoch,
-                        "generation": job.generation, "initial": job.initial,
-                    });
-                    match result {
-                        Ok(Some(frame)) => {
-                            params["jpeg_base64"] = Value::String(STANDARD.encode(frame.jpeg));
-                            dedup.deliver(frame.fingerprint, || {
-                                commands.emit("screen_frame", params)
-                            });
-                        }
-                        Ok(None) => {
-                            commands.emit("screen_frame", params);
-                        }
-                        Err(error) => {
-                            params["error"] = Value::String(error.to_string());
-                            commands.emit("screen_frame", params);
-                        }
+                while let Ok(job) = receiver.recv_blocking() {
+                    if receiver.is_closed() {
+                        break;
                     }
+                    let frame =
+                        platform::screen::capture_context_frame(job.initial, job.previous.as_ref());
+                    if latest.force_send(ScreenReply { job, frame }).is_err() {
+                        break;
+                    }
+                    let _ = wake.try_send(());
                 }
             })
-            .expect("screen worker creation failed");
-        Self { sender }
+            .context("could not start the screen context worker")?;
+        Ok(Self { jobs, replies })
     }
-    fn submit(&self, job: ScreenJob) -> bool {
-        self.sender.try_send(job).is_ok()
+}
+
+impl Drop for ScreenWorker {
+    fn drop(&mut self) {
+        self.jobs.close();
+        self.replies.close();
+        // Discard queued work without waiting for a native callback.
+        let _ = self.replies.try_recv();
     }
 }
 
@@ -363,6 +377,7 @@ pub struct DesktopHost {
     capsule: Option<Capsule>,
     platform: Option<Platform>,
     dock_menu_english: Option<bool>,
+    applied_ui_preferences: Option<UiPreferences>,
     termination: platform::TerminationGate,
     settings: Option<(AnyWindowHandle, Entity<Settings>)>,
     snapshot: Value,
@@ -387,8 +402,8 @@ pub struct DesktopHost {
     screen: Option<ScreenSession>,
     screen_worker: Option<ScreenWorker>,
     screen_serial: u64,
-    // A frame dropped by a full UI queue must not block capture forever.
     screen_inflight: Option<ScreenFlight>,
+    screen_receipt: Option<ScreenReceipt>,
     wake: async_channel::Sender<()>,
     closing: bool,
     shutdown_failed_requests: usize,
@@ -417,6 +432,7 @@ impl DesktopHost {
             capsule: None,
             platform: None,
             dock_menu_english: None,
+            applied_ui_preferences: None,
             termination,
             settings: None,
             snapshot: json!({}),
@@ -442,6 +458,7 @@ impl DesktopHost {
             screen_worker: None,
             screen_serial: 0,
             screen_inflight: None,
+            screen_receipt: None,
             wake,
             closing: false,
             shutdown_failed_requests: 0,
@@ -459,7 +476,7 @@ impl DesktopHost {
             quit_after_ms,
             capsule_fixtures: _,
         } = options;
-        let (driver, commands, ui) = BackendDriver::start(backend)?;
+        let (driver, commands, ui) = BackendDriver::start_desktop(backend)?;
         let (wake, wake_rx) = async_channel::bounded(1);
         let this = Self::new(
             driver,
@@ -590,6 +607,7 @@ impl DesktopHost {
                 }
                 if host.snapshot["config"].is_object() {
                     host.open_settings("", false, cx);
+                    host.send("snapshot", json!({}), None);
                 } else {
                     host.show_settings_on_start = true;
                 }
@@ -937,6 +955,7 @@ impl DesktopHost {
                 let _ = self.wake.try_send(());
                 if self.show_settings_on_start {
                     self.open_settings("", false, cx);
+                    self.send("snapshot", json!({}), None);
                 }
             }
             "rpc_response" => {
@@ -947,6 +966,7 @@ impl DesktopHost {
             }
             "rpc_error" => {
                 let id = params["request_id"].as_u64().unwrap_or(0);
+                self.complete_screen_receipt(id, false);
                 self.session_paste_target
                     .take_if(|target| target.request == id && target.generation.is_none());
                 if self
@@ -1024,16 +1044,18 @@ impl DesktopHost {
                 if current(&self.snapshot, &params)
                     && self.event_epoch(&params)
                     && let Some(capsule) = &mut self.capsule
+                    && capsule.queue_audio_level(params["waveform_level"].as_f64().unwrap_or(0.))
                 {
-                    capsule.update_audio_level(params["waveform_level"].as_f64().unwrap_or(0.));
+                    let _ = self.wake.try_send(());
                 }
             }
             "partial_result" => {
                 if current(&self.snapshot, &params)
                     && self.event_epoch(&params)
                     && let Some(capsule) = &mut self.capsule
+                    && capsule.queue_streaming_text(params["text"].as_str().unwrap_or(""))
                 {
-                    capsule.update_streaming_text(params["text"].as_str().unwrap_or(""));
+                    let _ = self.wake.try_send(());
                 }
             }
             "processing_stage" => {
@@ -1048,8 +1070,10 @@ impl DesktopHost {
             "prompt_hint" => {
                 if current(&self.snapshot, &params) && self.event_epoch(&params) {
                     self.prompt_hint = params["hint"].as_str().unwrap_or("").into();
-                    if let Some(capsule) = &mut self.capsule {
-                        capsule.update_prompt_hint(&self.prompt_hint);
+                    if let Some(capsule) = &mut self.capsule
+                        && capsule.queue_prompt_hint(&self.prompt_hint)
+                    {
+                        let _ = self.wake.try_send(());
                     }
                 }
             }
@@ -1126,7 +1150,6 @@ impl DesktopHost {
                     let _ = platform.end_observation(id);
                 }
             }
-            "screen_frame" => self.screen_frame(&mut params),
             "platform_system_sleep" => {
                 if let Some(platform) = &mut self.platform {
                     platform.invalidate_status(false);
@@ -1139,6 +1162,11 @@ impl DesktopHost {
                     let _ = self.wake.try_send(());
                 }
             }
+            "platform_error" => self.notify(
+                params["message"]
+                    .as_str()
+                    .unwrap_or("Platform operation failed"),
+            ),
             "platform_status_invalidated" => {
                 if let Some(platform) = &mut self.platform {
                     platform.invalidate_status(params["refresh_permissions"] == true);
@@ -1532,6 +1560,7 @@ impl DesktopHost {
     fn response(&mut self, response: &Value, cx: &mut Context<Self>) {
         let id = response["request_id"].as_u64().unwrap_or(0);
         let result = &response["result"];
+        self.complete_screen_receipt(id, result["accepted"] == true);
         if let Some(target) = &mut self.session_paste_target
             && target.request == id
             && result["recording_id"].is_string()
@@ -1653,7 +1682,7 @@ impl DesktopHost {
                 self.cursor_context = None;
             }
         }
-        self.send_initial_frame();
+        self.send_pending_screen_frame();
         self.send_cursor_context();
     }
     fn reconcile_start_reply(&mut self, response: &Value, cx: &mut Context<Self>) {
@@ -1881,6 +1910,14 @@ impl DesktopHost {
         let Some(screen) = &self.screen else {
             return;
         };
+        if screen.pending_frame.is_some()
+            || self
+                .screen_receipt
+                .as_ref()
+                .is_some_and(|receipt| receipt.request == screen.request)
+        {
+            return;
+        }
         if self.screen_inflight.as_ref().is_some_and(|flight| {
             flight.request == screen.request && flight.submitted.elapsed() < Duration::from_secs(10)
         }) {
@@ -1888,16 +1925,29 @@ impl DesktopHost {
         }
         self.screen_serial += 1;
         let serial = self.screen_serial;
-        let worker = self
-            .screen_worker
-            .get_or_insert_with(|| ScreenWorker::new(self.commands.clone()));
-        if worker.submit(ScreenJob {
+        let job = ScreenJob {
             serial,
             request: screen.request,
             epoch: screen.epoch,
             generation: screen.generation,
             initial,
-        }) {
+            previous: screen.dedup.0,
+        };
+        if self.screen_worker.is_none() {
+            match ScreenWorker::new(self.wake.clone()) {
+                Ok(worker) => self.screen_worker = Some(worker),
+                Err(error) => {
+                    self.screen = None;
+                    self.notify(&error.to_string());
+                    return;
+                }
+            }
+        }
+        if self
+            .screen_worker
+            .as_ref()
+            .is_some_and(|worker| worker.jobs.force_send(job).is_ok())
+        {
             self.screen_inflight = Some(ScreenFlight {
                 request: screen.request,
                 serial,
@@ -1905,68 +1955,86 @@ impl DesktopHost {
             });
         }
     }
-    fn screen_frame(&mut self, params: &mut Value) {
-        if params["serial"].as_u64() != self.screen_inflight.as_ref().map(|flight| flight.serial) {
+
+    fn poll_screen_frame(&mut self) {
+        let Some(ScreenReply { job, frame }) = self
+            .screen_worker
+            .as_ref()
+            .and_then(|worker| worker.replies.try_recv().ok())
+        else {
+            return;
+        };
+        if self.screen_inflight.as_ref().map(|flight| flight.serial) != Some(job.serial) {
             return;
         }
         self.screen_inflight = None;
-        let Some(screen) = &mut self.screen else {
+        let Some(screen) = self.screen.as_mut().filter(|screen| {
+            screen.matches_frame(&job) && screen.epoch == self.commands.paste_epoch()
+        }) else {
             return;
         };
-        if !screen.matches_frame(params) {
-            if screen.initial.is_none() {
-                self.capture_screen(true);
+        match frame {
+            Ok(Some(frame)) => {
+                screen.pending_frame = Some(frame);
+                self.send_pending_screen_frame();
             }
-            return;
-        }
-        if self.commands.paste_epoch() != screen.epoch {
-            return;
-        }
-        if let Some(error) = params["error"].as_str() {
-            let message = error.to_owned();
-            self.screen = None;
-            self.notify(&message);
-            return;
-        }
-        let Value::String(jpeg) = params["jpeg_base64"].take() else {
-            return; // The worker found an unchanged frame.
-        };
-        if params["initial"] == true {
-            screen.initial = Some(jpeg);
-            self.send_initial_frame();
-        } else if params["generation"].as_u64() == screen.generation {
-            let generation = screen.generation;
-            self.append_screen_frame(generation, jpeg);
+            Ok(None) => {}
+            Err(error) if job.initial => {
+                self.screen = None;
+                self.notify(&error.to_string());
+            }
+            Err(_) => {} // A periodic failure can recover at the next capture.
         }
     }
-    fn send_initial_frame(&mut self) {
+
+    fn send_pending_screen_frame(&mut self) {
         let Some(screen) = &mut self.screen else {
             return;
         };
-        if screen.epoch != self.commands.paste_epoch() {
+        if screen.epoch != self.commands.paste_epoch() || self.screen_receipt.is_some() {
             return;
         }
-        let Some((generation, jpeg)) = screen.take_initial() else {
+        let Some((generation, (frame, source))) = screen.take_pending_frame() else {
             return;
         };
-        self.append_screen_frame(Some(generation), jpeg);
+        let params = json!({"generation":generation, "jpeg_base64":STANDARD.encode(frame.jpeg)});
+        if let Some(id) = self.driver.try_send_screen_frame(screen.epoch, params) {
+            self.screen_receipt = Some(ScreenReceipt {
+                id,
+                request: screen.request,
+                epoch: screen.epoch,
+                fingerprint: frame.fingerprint.map(|luma| (source, luma)),
+            });
+        }
     }
-    fn append_screen_frame(&mut self, generation: Option<u64>, jpeg: String) {
-        let mut params = json!({"generation":generation});
-        params["jpeg_base64"] = Value::String(jpeg);
-        self.send("append_screen_frame", params, None);
+
+    fn complete_screen_receipt(&mut self, id: u64, accepted: bool) {
+        let Some(receipt) = self.screen_receipt.take_if(|receipt| receipt.id == id) else {
+            return;
+        };
+        if let Some(screen) = self.screen.as_mut().filter(|screen| {
+            screen.request == receipt.request
+                && screen.epoch == receipt.epoch
+                && screen.epoch == self.commands.paste_epoch()
+        }) {
+            screen.dedup.confirm(receipt.fingerprint, accepted);
+        }
+        self.send_pending_screen_frame();
     }
     fn apply_ui_preferences(&mut self, cx: &mut Context<Self>) {
         let prefs = UiPreferences::from_config(&self.snapshot["config"]);
-        let applied_to_window = self.settings.as_ref().is_some_and(|(window, _)| {
-            window
-                .update(cx, |_, window, cx| {
-                    theme::apply_appearance(&prefs, Some(window), cx)
-                })
-                .is_ok()
-        });
-        if !applied_to_window {
-            theme::apply_appearance(&prefs, None, cx);
+        let previous = self.applied_ui_preferences.as_ref();
+        if prefs.appearance_changed(previous) {
+            let applied_to_window = self.settings.as_ref().is_some_and(|(window, _)| {
+                window
+                    .update(cx, |_, window, cx| {
+                        theme::apply_appearance(&prefs, Some(window), cx)
+                    })
+                    .is_ok()
+            });
+            if !applied_to_window {
+                theme::apply_appearance(&prefs, None, cx);
+            }
         }
         if let Some(platform) = &mut self.platform {
             let english = language(&self.snapshot) == "en";
@@ -1982,9 +2050,14 @@ impl DesktopHost {
                 ]);
                 self.dock_menu_english = Some(english);
             }
+            // Platform caches successful icon changes and retries a rejected
+            // dock activation policy on the next authoritative snapshot.
             platform.apply_icon_visibility(prefs.icon_visibility, cx);
-            platform.apply_app_icon(prefs.app_icon);
+            if previous.is_none_or(|old| old.app_icon != prefs.app_icon) {
+                platform.apply_app_icon(prefs.app_icon);
+            }
         }
+        self.applied_ui_preferences = Some(prefs);
     }
 
     fn open_settings(&mut self, tab: &str, open_calibration: bool, cx: &mut Context<Self>) {
@@ -2256,6 +2329,7 @@ impl DesktopHost {
         {
             self.finish_native_delivery(delivery, result);
         }
+        self.poll_screen_frame();
         self.next_delivery();
         self.update_activity(cx);
         if let Some(platform) = &mut self.platform {
@@ -3235,7 +3309,8 @@ mod tests {
             request: 102,
             epoch: 3,
             generation: None,
-            initial: None,
+            pending_frame: None,
+            dedup: ScreenDedup::default(),
             started: now,
             last_capture: now,
         }
@@ -3260,43 +3335,93 @@ mod tests {
     }
 
     #[test]
-    fn failed_first_frame_handoff_leaves_fingerprint_unset() {
+    fn screen_fingerprint_advances_only_on_an_accepted_receipt() {
         let mut dedup = ScreenDedup::default();
-        assert_eq!(dedup.previous(1), None);
-        dedup.deliver(Some([7; platform::screen::FINGERPRINT_LEN]), || false);
-        assert_eq!(dedup.previous(1), None);
-        dedup.deliver(Some([7; platform::screen::FINGERPRINT_LEN]), || true);
-        assert_eq!(
-            dedup.previous(1),
-            Some(&[7; platform::screen::FINGERPRINT_LEN])
+        let submitted = (
+            ScreenSource::Window(1),
+            [7; platform::screen::FINGERPRINT_LEN],
         );
+        // A dropped handoff never even produces a receipt.
+        assert_eq!(dedup.0, None);
+        dedup.confirm(Some(submitted), false);
+        assert_eq!(dedup.0, None);
+        dedup.confirm(Some(submitted), true);
+        dedup.confirm(
+            Some((
+                ScreenSource::Window(2),
+                [11; platform::screen::FINGERPRINT_LEN],
+            )),
+            false,
+        );
+        assert_eq!(dedup.0, Some(submitted));
+        assert_eq!(screen().dedup.0, None);
+    }
+
+    fn screen_job(serial: u64, request: u64, epoch: u64) -> ScreenJob {
+        ScreenJob {
+            serial,
+            request,
+            epoch,
+            generation: None,
+            initial: true,
+            previous: None,
+        }
     }
 
     #[test]
-    fn identical_screen_is_fresh_after_a_new_start() {
-        let mut dedup = ScreenDedup::default();
-        let fingerprint = [7; platform::screen::FINGERPRINT_LEN];
-        assert_eq!(dedup.previous(1), None);
-        dedup.deliver(Some(fingerprint), || true);
-        assert_eq!(dedup.previous(1), Some(&fingerprint));
-        assert_eq!(dedup.previous(2), None);
+    fn screen_reply_slot_retains_only_the_latest_bounded_frame() {
+        let (latest, replies) = screen_reply_slot();
+        for serial in 1..=100 {
+            let dropped = latest
+                .force_send(ScreenReply {
+                    job: screen_job(serial, 102, 3),
+                    frame: Ok(Some((
+                        CapturedFrame {
+                            jpeg: vec![serial as u8; platform::MAX_JPEG_BYTES],
+                            fingerprint: None,
+                        },
+                        ScreenSource::Window(1),
+                    ))),
+                })
+                .unwrap();
+            assert_eq!(
+                dropped.map(|reply| reply.job.serial),
+                (serial > 1).then_some(serial - 1)
+            );
+            assert_eq!(replies.len(), 1);
+        }
+        let reply = replies.try_recv().unwrap();
+        assert_eq!(reply.job.serial, 100);
+        assert_eq!(
+            reply.frame.unwrap().unwrap().0.jpeg.len(),
+            platform::MAX_JPEG_BYTES
+        );
+        assert!(replies.is_empty());
     }
 
     #[test]
     fn old_initial_frame_cannot_attach_to_new_start_even_with_equal_epoch() {
         let session = screen();
-        assert!(!session.matches_frame(&json!({"request":101,"epoch":3,"generation":null})));
-        assert!(session.matches_frame(&json!({"request":102,"epoch":3,"generation":null})));
-        assert!(!session.matches_frame(&json!({"request":102,"epoch":1,"generation":null})));
+        assert!(!session.matches_frame(&screen_job(1, 101, 3)));
+        assert!(session.matches_frame(&screen_job(2, 102, 3)));
+        assert!(!session.matches_frame(&screen_job(3, 102, 1)));
     }
     #[test]
     fn first_image_is_retained_until_start_generation_is_known_and_consumed_once() {
         let mut session = screen();
-        session.initial = Some("fixture-jpeg".into());
-        assert_eq!(session.take_initial(), None);
+        session.pending_frame = Some((
+            CapturedFrame {
+                jpeg: b"fixture-jpeg".to_vec(),
+                fingerprint: None,
+            },
+            ScreenSource::Window(1),
+        ));
+        assert!(session.take_pending_frame().is_none());
         session.generation = Some(8);
-        assert_eq!(session.take_initial(), Some((8, "fixture-jpeg".into())));
-        assert_eq!(session.take_initial(), None);
+        let (generation, (frame, _)) = session.take_pending_frame().unwrap();
+        assert_eq!(generation, 8);
+        assert_eq!(frame.jpeg, b"fixture-jpeg");
+        assert!(session.take_pending_frame().is_none());
     }
     #[test]
     fn resync_recovers_dropped_final_text_only_from_the_current_session() {

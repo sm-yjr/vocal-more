@@ -275,6 +275,46 @@ impl Drop for SystemLifecycleObserver {
     }
 }
 
+fn hotkey_config_changed(previous: &Value, config: &Value) -> bool {
+    [
+        "active_hotkeys",
+        "double_cmd",
+        "double_tap_threshold",
+        "custom_keys",
+        "custom_key",
+    ]
+    .into_iter()
+    .any(|key| previous["hotkey"][key] != config["hotkey"][key])
+}
+
+#[test]
+fn config_dispatch_watches_only_affected_subsystems() {
+    fn effects(before: &Value, after: &Value) -> (bool, bool, bool) {
+        (
+            crate::theme::UiPreferences::from_config(after)
+                .appearance_changed(Some(&crate::theme::UiPreferences::from_config(before))),
+            menu::menu_structure_fields(&json!({"config": before}))
+                != menu::menu_structure_fields(&json!({"config": after})),
+            hotkey_config_changed(before, after),
+        )
+    }
+    let before = json!({});
+    let unrelated = json!({
+        "asr":{"model":"different"}, "audio":{"gain":8.0},
+        "llm":{"prompt_overrides":{"tone":{"prompt":"changed"}}},
+        "auto_paste":false, "dictionary_learning":{"enabled":false},
+    });
+    assert_eq!(effects(&before, &unrelated), (false, false, false));
+    assert_eq!(
+        effects(&before, &json!({"ui":{"color_scheme":"dark"}})),
+        (true, false, false)
+    );
+    assert_eq!(
+        effects(&before, &json!({"hotkey":{"active_hotkeys":["fn"]}})),
+        (false, true, true)
+    );
+}
+
 pub struct Platform {
     _main_thread: MainThreadMarker,
     commands: CommandSink,
@@ -317,7 +357,12 @@ impl Platform {
             &hotkeys,
             wake_recovery.wake_pending.clone(),
         );
-        hotkeys.lock().unwrap().start();
+        if let Err(error) = hotkeys.lock().unwrap().start() {
+            commands.emit(
+                "platform_error",
+                json!({"message":format!("Could not start the hotkey listener: {error}")}),
+            );
+        }
         let menu = menu::Menu::new(mtm, commands.clone(), !no_hotkeys);
         let playback = playback::Playback::new(commands.clone());
         let updater = updater::Updater::new(mtm, config);
@@ -333,7 +378,7 @@ impl Platform {
             updater,
             applied_app_icon: None,
             applied_icon_visibility: None,
-            config: config.clone(),
+            config: json!({"hotkey":config["hotkey"],"update_channel":config["update_channel"],"ui":{"language":config["ui"]["language"]}}),
             status_poll: StatusPoll::new(Instant::now()),
             last_status: None,
             status_dirty: true,
@@ -397,12 +442,19 @@ impl Platform {
         self.applied_icon_visibility = Some(visibility.into());
     }
     pub fn update_config(&mut self, config: &Value) {
-        self.config = config.clone();
-        if let Some(hotkeys) = &mut self.hotkeys {
+        let hotkeys_changed = hotkey_config_changed(&self.config, config);
+        let channel_changed = self.config["update_channel"] != config["update_channel"];
+        if hotkeys_changed && let Some(hotkeys) = &mut self.hotkeys {
             hotkeys.lock().unwrap().configure(config);
+            self.invalidate_status(false);
         }
-        self.updater.update(config);
-        self.invalidate_status(false);
+        if channel_changed {
+            self.updater.update(config);
+            self.invalidate_status(false);
+        }
+        self.config["hotkey"] = config["hotkey"].clone();
+        self.config["update_channel"] = config["update_channel"].clone();
+        self.config["ui"]["language"] = config["ui"]["language"].clone();
     }
     pub fn update_menu(&mut self, snapshot: &Value) {
         self.menu.update(snapshot);
@@ -418,7 +470,8 @@ impl Platform {
         self.clipboard.set_fixture_recipient(on_read);
     }
     pub(crate) fn set_paste_wake(&mut self, wake: async_channel::Sender<()>) {
-        self.clipboard.set_wake(wake);
+        self.clipboard.set_wake(wake.clone());
+        self.playback.set_wake(wake);
     }
     pub fn paste_is_delivering(&self) -> bool {
         self.clipboard.is_delivering()
@@ -529,9 +582,12 @@ impl Platform {
         if self.closed {
             bail!("平台读取服务已关闭");
         }
-        Ok(self
-            .accessibility
-            .get_or_insert_with(|| accessibility::AccessibilityWorker::new(self.commands.clone())))
+        if self.accessibility.is_none() {
+            self.accessibility = Some(accessibility::AccessibilityWorker::new(
+                self.commands.clone(),
+            )?);
+        }
+        Ok(self.accessibility.as_ref().unwrap())
     }
     pub(crate) fn invalidate_ax_leases(&self) {
         if let Some(worker) = &self.accessibility {
@@ -715,7 +771,6 @@ impl Platform {
                 .then_some(ENVIRONMENT_REFRESH_RETRY),
             capture,
             self.clipboard.next_tick_delay(),
-            self.playback.next_tick_delay(),
             idle.then(|| self.updater.next_tick_delay()).flatten(),
         ]
         .into_iter()
@@ -832,12 +887,23 @@ pub fn open_file(path: &str) -> Result<()> {
     if !Path::new(path).is_file() {
         bail!("文件不存在");
     }
-    // Preserve the established text-editor routing, including filenames that
-    // contain shell syntax: pass arguments directly without invoking a shell.
-    std::process::Command::new("/usr/bin/open")
-        .args(["-t", path])
-        .spawn()
-        .context("无法打开文件")?;
+    unsafe {
+        let file = objc2_foundation::NSURL::fileURLWithPath(&ns(path));
+        let workspace = NSWorkspace::sharedWorkspace();
+        let editor: Option<Retained<objc2_foundation::NSURL>> =
+            msg_send![&*workspace, URLForApplicationToOpenContentType: ffi::UTTypePlainText];
+        if let Some(editor) = editor {
+            // Match the established text-editor routing for YAML and logs.
+            workspace.openURLs_withApplicationAtURL_configuration_completionHandler(
+                &NSArray::from_slice(&[&*file]),
+                &editor,
+                &objc2_app_kit::NSWorkspaceOpenConfiguration::configuration(),
+                None,
+            );
+        } else if !workspace.openURL(&file) {
+            bail!("无法打开文件");
+        }
+    }
     Ok(())
 }
 fn request_accessibility_permission() {

@@ -15,10 +15,12 @@ use crate::bridge::{CommandSink, ControlIntent, config_revision, preserve_snapsh
 use crate::theme::{self, UiPreferences};
 use gpui_kit::component::{
     IndexPath,
+    button::Button,
     input::{InputEvent, InputState, TextareaState},
     select::{SelectEvent, SelectItem, SelectState},
     slider::{SliderEvent, SliderState},
 };
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use schema::{Field, Kind, Tab, get, put};
 use serde_json::{Value, json};
@@ -88,7 +90,7 @@ pub struct Settings {
     nav_index: usize,
     page_scroll: ScrollHandle,
     sidebar_search: Entity<InputState>,
-    shortcut_filter: Entity<InputState>,
+    shortcut_filter: Option<Entity<InputState>>,
     pub(super) controls: HashMap<&'static str, Control>,
     pub(super) prompts: HashMap<&'static str, Entity<TextareaState>>,
     edit_rev: u64,
@@ -97,10 +99,10 @@ pub struct Settings {
     dirty_api_key: Option<u64>,
     scene_editor: Option<scenes::Editor>,
     pub(super) prompt_category: &'static str,
-    pub(super) term: Entity<InputState>,
-    pub(super) aliases: Entity<InputState>,
+    pub(super) term: Option<Entity<InputState>>,
+    pub(super) aliases: Option<Entity<InputState>>,
     dict: dictionary::State,
-    pub(super) filter: Entity<InputState>,
+    pub(super) filter: Option<Entity<InputState>>,
     pub(super) capture: shortcut::Capture,
     capture_begin_request: Option<u64>,
     capture_lease_id: Option<u64>,
@@ -137,7 +139,7 @@ pub struct Settings {
     pub(super) onboarding_step: usize,
     pub(super) history_filter: &'static str,
     history: pages::HistoryCache,
-    history_limit: usize,
+    history_page: components::ListPage,
     pub(super) expanded_meetings: HashSet<String>,
     pending: HashMap<u64, String>,
     config_draft_submissions: HashMap<ConfigDraft, u64>,
@@ -221,7 +223,7 @@ impl Settings {
             nav_index: 0,
             page_scroll: ScrollHandle::new(),
             sidebar_search: cx.new(|cx| InputState::new(window, cx)),
-            shortcut_filter: cx.new(|cx| InputState::new(window, cx)),
+            shortcut_filter: None,
             narrow: false,
             focus_recording: snapshot["focus_recording_id"].as_str().map(str::to_owned),
             snapshot,
@@ -234,10 +236,10 @@ impl Settings {
             dirty_api_key: None,
             scene_editor: None,
             prompt_category: "output_type",
-            term: cx.new(|cx| InputState::new(window, cx)),
-            aliases: cx.new(|cx| InputState::new(window, cx)),
-            dict: dictionary::State::new(window, cx),
-            filter: cx.new(|cx| InputState::new(window, cx)),
+            term: None,
+            aliases: None,
+            dict: dictionary::State::default(),
+            filter: None,
             capture: Default::default(),
             capture_begin_request: None,
             capture_lease_id: None,
@@ -270,7 +272,7 @@ impl Settings {
             onboarding_step: 0,
             history_filter: "all",
             history: Default::default(),
-            history_limit: components::PAGE_SIZE,
+            history_page: Default::default(),
             expanded_meetings: HashSet::new(),
             pending: HashMap::new(),
             config_draft_submissions: HashMap::new(),
@@ -278,8 +280,125 @@ impl Settings {
             rejected_action: None,
             closed: false,
         };
-        for field in schema::FIELDS {
-            let value = get(this.config(), field.key);
+        cx.subscribe_in(
+            &this.sidebar_search,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => {
+                    let query = input.read(cx).value().to_string();
+                    if !query.trim().is_empty()
+                        && let Some(tab) = Tab::ALL
+                            .into_iter()
+                            .find(|tab| this.matches_settings(*tab, &query))
+                    {
+                        let target = this.resolve_search_target(tab, &query);
+                        input.update(cx, |input, cx| input.set_value("", window, cx));
+                        this.navigate_to_target(target, window, cx);
+                    }
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        this.ensure_visible_controls(window, cx);
+        this.sync_placeholders(window, cx);
+        this.configure_meters(cx);
+        this.refresh_history(true);
+        this.rebuild_dictionary_index();
+        this.refresh_dictionary_suggestions();
+        if initial_tab == Tab::History {
+            this.action_request("getRecordings", json!({}));
+        }
+        if this.snapshot["open_calibration"] == true && !this.audio_busy() {
+            this.calibration.open = true;
+        }
+        theme::apply_appearance(&this.preferences, Some(window), cx);
+        cx.observe_window_appearance(window, |this, window, cx| {
+            if this.preferences.color_scheme == "auto" {
+                gpui_kit::component::Theme::sync_system_appearance(Some(window), cx);
+            }
+        })
+        .detach();
+        this
+    }
+    fn ensure_visible_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if get(self.config(), "ui.onboarding_completed") == &json!(true) {
+            self.ensure_tab_controls(self.tab, window, cx);
+        } else {
+            self.ensure_fields(
+                |field| matches!(field.key, "api_key" | "audio.input_device"),
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn ensure_tab_controls(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_fields(|field| field.tab == tab, window, cx);
+        if tab == Tab::Polish && self.prompts.is_empty() {
+            self.ensure_prompt_controls(window, cx);
+        }
+        match tab {
+            Tab::History if self.filter.is_none() => {
+                let filter = cx.new(|cx| InputState::new(window, cx));
+                cx.subscribe(&filter, |this, input, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let query = input.read(cx).value().to_lowercase();
+                        if this.history.query != query {
+                            this.history.query = query;
+                            this.history_page.reset();
+                            this.refresh_history(false);
+                            cx.notify();
+                        }
+                    }
+                })
+                .detach();
+                self.filter = Some(filter);
+            }
+            Tab::Shortcuts if self.shortcut_filter.is_none() => {
+                let filter = cx.new(|cx| InputState::new(window, cx));
+                cx.subscribe(&filter, |_, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                })
+                .detach();
+                self.shortcut_filter = Some(filter);
+            }
+            Tab::Dictionary if self.term.is_none() => {
+                let mut create = || {
+                    let input = cx.new(|cx| InputState::new(window, cx));
+                    cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+                        match event {
+                            InputEvent::Change => cx.notify(),
+                            InputEvent::PressEnter { .. } => this.submit_quick_add_term(window, cx),
+                            _ => {}
+                        }
+                    })
+                    .detach();
+                    input
+                };
+                self.term = Some(create());
+                self.aliases = Some(create());
+                self.dict.ensure_search(window, cx);
+                self.refresh_dictionary_terms();
+            }
+            _ => {}
+        }
+    }
+
+    fn ensure_fields(
+        &mut self,
+        keys: impl Fn(&schema::Field) -> bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for field in schema::FIELDS.iter().filter(|field| keys(field)) {
+            if self.controls.contains_key(field.key) {
+                continue;
+            }
+            let value = get(self.config(), field.key);
             let control = match field.kind {
                 Kind::Toggle => Control::Toggle,
                 Kind::Text | Kind::Secret | Kind::List => {
@@ -290,7 +409,7 @@ impl Settings {
                             .default_value(initial)
                             .masked(matches!(field.kind, Kind::Secret))
                             .placeholder(if matches!(field.kind, Kind::Secret) {
-                                if get(this.config(), "_api_key_set") == true {
+                                if get(self.config(), "_api_key_set") == true {
                                     "••••••••"
                                 } else {
                                     "sk-…"
@@ -330,11 +449,11 @@ impl Settings {
                     Control::Input(input)
                 }
                 Kind::Choice(_) | Kind::Model | Kind::Device => {
-                    let items = this.options(*field);
+                    let items = self.options(*field);
                     let selected = items
                         .iter()
                         .position(|item| item.value.as_ref() == schema::display_value(value));
-                    this.select_options.insert(field.key, items.clone());
+                    self.select_options.insert(field.key, items.clone());
                     let select = cx.new(|cx| {
                         SelectState::new(
                             items,
@@ -409,10 +528,13 @@ impl Settings {
                     Control::Slider(slider)
                 }
             };
-            this.controls.insert(field.key, control);
+            self.controls.insert(field.key, control);
         }
+    }
+
+    fn ensure_prompt_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for &(category, _, _) in schema::PROMPT_CATEGORIES {
-            let text = this.prompt_text(category);
+            let text = self.prompt_text(category);
             let input = cx.new(|cx| TextareaState::new(window, cx).default_value(text));
             cx.subscribe_in(
                 &input,
@@ -432,87 +554,10 @@ impl Settings {
                 },
             )
             .detach();
-            this.prompts.insert(category, input);
+            self.prompts.insert(category, input);
         }
-        cx.subscribe_in(
-            &this.term,
-            window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => cx.notify(),
-                InputEvent::PressEnter { .. } => this.submit_quick_add_term(window, cx),
-                _ => {}
-            },
-        )
-        .detach();
-        cx.subscribe_in(
-            &this.aliases,
-            window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => cx.notify(),
-                InputEvent::PressEnter { .. } => this.submit_quick_add_term(window, cx),
-                _ => {}
-            },
-        )
-        .detach();
-        cx.subscribe(&this.filter, |this, input, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                let query = input.read(cx).value().to_lowercase();
-                if this.history.query != query {
-                    this.history.query = query;
-                    this.history_limit = components::PAGE_SIZE;
-                    this.refresh_history(false);
-                    cx.notify();
-                }
-            }
-        })
-        .detach();
-        cx.subscribe(&this.shortcut_filter, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        })
-        .detach();
-        cx.subscribe_in(
-            &this.sidebar_search,
-            window,
-            |this, input, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => cx.notify(),
-                InputEvent::PressEnter { .. } => {
-                    let query = input.read(cx).value().to_string();
-                    if !query.trim().is_empty()
-                        && let Some(tab) = Tab::ALL
-                            .into_iter()
-                            .find(|tab| this.matches_settings(*tab, &query))
-                    {
-                        let target = this.resolve_search_target(tab, &query);
-                        input.update(cx, |input, cx| input.set_value("", window, cx));
-                        this.navigate_to_target(target, window, cx);
-                    }
-                }
-                _ => {}
-            },
-        )
-        .detach();
-        this.sync_placeholders(window, cx);
-        this.configure_meters(cx);
-        this.refresh_history(true);
-        this.refresh_dictionary_terms();
-        this.refresh_dictionary_suggestions();
-        if initial_tab == Tab::History {
-            this.action_request("getRecordings", json!({}));
-        }
-        if this.snapshot["open_calibration"] == true && !this.audio_busy() {
-            this.calibration.open = true;
-        }
-        theme::apply_appearance(&this.preferences, Some(window), cx);
-        cx.observe_window_appearance(window, |this, window, cx| {
-            if this.preferences.color_scheme == "auto" {
-                gpui_kit::component::Theme::sync_system_appearance(Some(window), cx);
-            }
-        })
-        .detach();
-        this
     }
+
     pub(super) fn config(&self) -> &Value {
         &self.snapshot["config"]
     }
@@ -1286,23 +1331,33 @@ impl Settings {
     fn sync_placeholders(&self, window: &mut Window, cx: &mut Context<Self>) {
         for (input, zh, en) in [
             (
-                &self.term,
+                self.term.as_ref(),
                 "标准词条（如 Vocal More）",
                 "Standard term (e.g. Vocal More)",
             ),
             (
-                &self.aliases,
+                self.aliases.as_ref(),
                 "误识别别名，逗号分隔（选填）",
                 "Aliases, comma-separated (optional)",
             ),
-            (&self.filter, "搜索录音文本", "Search recording text"),
-            (&self.sidebar_search, "搜索设置", "Search Settings"),
-            (&self.shortcut_filter, "筛选快捷键…", "Filter Shortcuts…"),
+            (
+                self.filter.as_ref(),
+                "搜索录音文本",
+                "Search recording text",
+            ),
+            (Some(&self.sidebar_search), "搜索设置", "Search Settings"),
+            (
+                self.shortcut_filter.as_ref(),
+                "筛选快捷键…",
+                "Filter Shortcuts…",
+            ),
         ] {
-            let placeholder = self.text(zh, en);
-            input.update(cx, |input, cx| {
-                input.set_placeholder(placeholder, window, cx)
-            });
+            if let Some(input) = input {
+                let placeholder = self.text(zh, en);
+                input.update(cx, |input, cx| {
+                    input.set_placeholder(placeholder, window, cx)
+                });
+            }
         }
         self.dict.sync_placeholders(self.english(), window, cx);
     }
@@ -1310,7 +1365,10 @@ impl Settings {
         // GPUI's set_value suppresses InputEvent::Change for programmatic edits.
         for field in schema::FIELDS {
             let value = get(self.config(), field.key);
-            match &self.controls[field.key] {
+            let Some(control) = self.controls.get(field.key) else {
+                continue;
+            };
+            match control {
                 Control::Input(input) => {
                     if self.input_is_dirty(field.key) || field.key == "api_key" && !self.show_key {
                         continue;
@@ -1364,7 +1422,9 @@ impl Settings {
             self.sync_placeholders(window, cx);
         }
         for &(category, _, _) in schema::PROMPT_CATEGORIES {
-            let input = &self.prompts[category];
+            let Some(input) = self.prompts.get(category) else {
+                continue;
+            };
             if !self.dirty_prompts.contains_key(category) {
                 let text = self.prompt_text(category);
                 if input.read(cx).value().as_ref() != text {
@@ -1455,6 +1515,8 @@ impl Settings {
                 self.nav_index = self.nav_history.len() - 1;
             }
             self.tab = tab;
+            self.ensure_visible_controls(window, cx);
+            self.sync_placeholders(window, cx);
             self.pending_scroll_target = None;
             self.page_scroll.set_offset(point(px(0.), px(0.)));
         }
@@ -1491,16 +1553,7 @@ impl Settings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let previous = &self.preferences;
-        if (
-            prefs.color_scheme,
-            prefs.interface_material,
-            prefs.reduce_motion,
-        ) != (
-            previous.color_scheme,
-            previous.interface_material,
-            previous.reduce_motion,
-        ) {
+        if prefs.appearance_changed(Some(&self.preferences)) {
             theme::apply_appearance(&prefs, Some(window), cx);
         }
         self.preferences = prefs;
@@ -1520,19 +1573,52 @@ impl Settings {
         }
     }
 
+    pub(super) fn list_navigation(
+        &self,
+        range: std::ops::Range<usize>,
+        total: usize,
+        next: &'static str,
+        previous: &'static str,
+        step: fn(&mut Self, usize, bool),
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let start = range.start;
+        gpui_kit::component::h_flex()
+            .gap_2()
+            .when(start > 0, |nav| {
+                nav.child(
+                    Button::new(previous)
+                        .label(self.text("上一页", "Previous page"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            step(this, start, false);
+                            this.page_scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(range.end < total, |nav| {
+                nav.child(
+                    Button::new(next)
+                        .label(self.text("下一页", "Next page"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            step(this, start, true);
+                            this.page_scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+
     fn refresh_history(&mut self, recordings_changed: bool) {
         let recordings = self.snapshot["recordings"]
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
         if recordings_changed {
-            self.history.update_billing(recordings);
+            self.history.rebuild(recordings);
         }
-        self.history.update_indices(
-            recordings,
-            self.history_filter,
-            self.focus_recording.as_deref(),
-        );
+        self.history
+            .update_indices(self.history_filter, self.focus_recording.as_deref());
     }
 
     fn update_audio_status(&mut self, status: &Value) -> bool {
@@ -1572,8 +1658,7 @@ impl Settings {
             self.refresh_history(true);
         }
         if dictionary_changed {
-            self.refresh_dictionary_terms();
-            self.refresh_dictionary_preview();
+            self.rebuild_dictionary_index();
         }
         if suggestion_records_changed {
             self.refresh_dictionary_suggestions();
@@ -1930,8 +2015,7 @@ impl Settings {
                 };
                 let entries_changed = replace_value(&mut self.snapshot["dictionary"], entries);
                 if entries_changed {
-                    self.refresh_dictionary_terms();
-                    self.refresh_dictionary_preview();
+                    self.rebuild_dictionary_index();
                 }
                 let previous_count = self.pending_learning_count();
                 if records_changed {
@@ -2216,6 +2300,7 @@ impl Settings {
                 }
                 if self.focus_recording.as_deref() != params["recording_id"].as_str() {
                     self.focus_recording = params["recording_id"].as_str().map(str::to_owned);
+                    self.history_page.reset();
                     self.refresh_history(false);
                     changed |= self.tab == Tab::History;
                 }
@@ -2439,6 +2524,22 @@ mod tests {
     use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
     use vocal_more_backend::{application::Options, config::ConfigRepository};
 
+    fn visit_controls(
+        app: &mut HeadlessAppContext,
+        window: gpui_kit::AnyWindowHandle,
+        settings: &gpui_kit::Entity<super::Settings>,
+        tabs: &[super::Tab],
+    ) -> anyhow::Result<()> {
+        app.update_window(window, |_, window, cx| {
+            settings.update(cx, |settings, cx| {
+                for &tab in tabs {
+                    settings.ensure_tab_controls(tab, window, cx);
+                }
+            });
+        })?;
+        Ok(())
+    }
+
     fn bridge_event<T>(
         ui: &crate::bridge::UiReceivers,
         mut matching: impl FnMut(UiEvent) -> Option<T>,
@@ -2475,6 +2576,7 @@ mod tests {
         let rollback = config(3, "", false);
         let newer = config(4, "http://localhost:8001", false);
         let (window, settings) = app.update(|cx| super::open(stale.clone(), sink, cx))?;
+        visit_controls(&mut app, window, &settings, &[super::Tab::General])?;
         let proxy = app.update(|cx| {
             let Control::Input(proxy) = &settings.read(cx).controls["network.proxy_url"] else {
                 panic!("expected proxy editor");
@@ -2570,6 +2672,7 @@ mod tests {
             app.update(gpui_kit::init);
             app.update(theme::install)?;
             let (window, settings) = app.update(|cx| super::open(initial, sink, cx))?;
+            visit_controls(&mut app, window, &settings, &[super::Tab::Polish])?;
             let prompt_request = |key| {
                 bridge_event(&ui, |event| match event {
                     UiEvent::Request(request) if request.method == "set_config" => {
@@ -2672,6 +2775,17 @@ mod tests {
             "llm":{"prompt_overrides":{"output_type":{"enabled":true,"prompt":"Saved prompt"}}}
         },"api_key_set":true});
         let (window, settings) = app.update(|cx| super::open(snapshot.clone(), sink, cx))?;
+        visit_controls(
+            &mut app,
+            window,
+            &settings,
+            &[
+                super::Tab::Engine,
+                super::Tab::General,
+                super::Tab::Recognition,
+                super::Tab::Polish,
+            ],
+        )?;
         let (prompt, key, proxy, endpoint) = app.update(|cx| {
             let settings = settings.read(cx);
             let input = |key| {
@@ -2755,6 +2869,17 @@ mod tests {
             "llm":{"prompt_overrides":{"output_type":{"enabled":true,"prompt":"Saved prompt"}}}
         },"api_key_set":false});
         let (window, settings) = app.update(|cx| super::open(snapshot.clone(), sink, cx))?;
+        visit_controls(
+            &mut app,
+            window,
+            &settings,
+            &[
+                super::Tab::Engine,
+                super::Tab::General,
+                super::Tab::Dictionary,
+                super::Tab::Polish,
+            ],
+        )?;
         let (key, proxy, exclusions, prompt, other_prompt) = app.update(|cx| {
             let settings = settings.read(cx);
             let input = |key| {
@@ -3003,6 +3128,7 @@ mod tests {
         assert_eq!(meter_notifies.get(), 2);
         app.update(|cx| assert_eq!(settings.read(cx).calibration.quiet, [0.01, 0.01, 0.02]));
 
+        visit_controls(&mut app, window, &settings, &[super::Tab::General])?;
         let input = app.update(|cx| {
             let super::Control::Input(input) = &settings.read(cx).controls["network.proxy_url"]
             else {

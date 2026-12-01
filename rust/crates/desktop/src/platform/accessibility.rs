@@ -5,7 +5,7 @@ use crate::{
     bridge::CommandSink,
     delivery::{Foreground, TargetBinding},
 };
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use objc2::{msg_send, rc::autoreleasepool, runtime::AnyObject};
 use serde_json::{Value, json};
 use std::{
@@ -214,12 +214,45 @@ fn attribute_checked(
 fn attribute(element: ffi::Ref, name: &str, deadline: Instant) -> Option<ffi::Owned> {
     attribute_checked(element, name, deadline).ok().flatten()
 }
+pub(super) fn focused_window_bounds(pid: i32) -> Option<ffi::Rect> {
+    if !unsafe { ffi::AXIsProcessTrusted() } {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_millis(60);
+    let app = unsafe { ffi::Owned::from_create(ffi::AXUIElementCreateApplication(pid)) }?;
+    let window = attribute(app.as_ptr(), "AXFocusedWindow", deadline)?;
+    let [position, size] = batch(window.as_ptr(), ["AXPosition", "AXSize"], deadline).ok()?;
+    fn ax_value<T: Default>(raw: Attribute, kind: u32) -> Option<T> {
+        let raw = raw.ok()?;
+        let mut value = T::default();
+        unsafe {
+            (ffi::CFGetTypeID(raw.as_ptr()) == ffi::AXValueGetTypeID()
+                && ffi::AXValueGetValue(raw.as_ptr(), kind, (&mut value as *mut T).cast()))
+            .then_some(value)
+        }
+    }
+    Some(ffi::Rect {
+        origin: ax_value(position, 1)?, // kAXValueCGPointType
+        size: ax_value(size, 2)?,       // kAXValueCGSizeType
+    })
+}
+
 fn text_attribute(element: ffi::Ref, name: &str, deadline: Instant) -> Option<String> {
     attribute(element, name, deadline).and_then(|v| ffi::cf_string(v.as_ptr()))
 }
+fn ax_boolean(raw: u8) -> bool {
+    raw != 0
+}
+
+#[test]
+fn ax_boolean_accepts_any_nonzero_byte() {
+    assert!(ax_boolean(255));
+    assert!(!ax_boolean(0));
+}
+
 fn is_attribute_settable(element: ffi::Ref, name: &str, deadline: Instant) -> Result<bool, ()> {
     set_timeout(element, deadline)?;
-    let mut settable = false;
+    let mut settable = 0_u8;
     let error = unsafe {
         ffi::AXUIElementIsAttributeSettable(
             element,
@@ -231,7 +264,7 @@ fn is_attribute_settable(element: ffi::Ref, name: &str, deadline: Instant) -> Re
         return Err(());
     }
     match error {
-        0 => Ok(settable),
+        0 => Ok(ax_boolean(settable)),
         AX_ERROR_ATTRIBUTE_UNSUPPORTED => Ok(false),
         _ => Err(()),
     }
@@ -849,7 +882,7 @@ pub struct AccessibilityWorker {
 }
 
 impl AccessibilityWorker {
-    pub fn new(commands: CommandSink) -> Self {
+    pub fn new(commands: CommandSink) -> Result<Self> {
         let (sender, receiver) = mpsc::sync_channel::<(u64, Command)>(16);
         let closed = Arc::new(AtomicBool::new(false));
         let stopping = closed.clone();
@@ -894,14 +927,14 @@ impl AccessibilityWorker {
                     }
                 }
             })
-            .expect("create accessibility worker");
-        Self {
+            .context("could not start the accessibility worker")?;
+        Ok(Self {
             sender: Some(sender),
             closed,
             lease_epoch,
             worker: Some(worker),
             exited,
-        }
+        })
     }
 
     fn submit(&self, command: Command) -> Result<()> {

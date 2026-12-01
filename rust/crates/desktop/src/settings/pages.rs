@@ -3,11 +3,10 @@
 use super::{
     Control, MicState, SearchTarget, Settings, calibration,
     components::{
-        PAGE_SIZE, Tone, advanced_section_divider, badge, banner, brand_mark, bytes, card,
-        disclosure_header, disclosure_subheading, format_db_from_linear, keycap, literal_markdown,
-        localized_mode, localized_status, money, number, readable_timestamp, readout,
-        recessed_disclosure_card, row_divider, section_heading, status_dot, summary_strip,
-        titled_card,
+        Tone, advanced_section_divider, badge, banner, brand_mark, bytes, card, disclosure_header,
+        disclosure_subheading, format_db_from_linear, keycap, literal_markdown, localized_mode,
+        localized_status, money, number, readable_timestamp, readout, recessed_disclosure_card,
+        row_divider, section_heading, status_dot, summary_strip, titled_card,
     },
     schema::{self, Kind, Tab, get},
     shortcut,
@@ -165,12 +164,60 @@ pub(super) fn note(text: impl Into<SharedString>, cx: &App) -> Div {
 pub(super) struct HistoryCache {
     pub query: String,
     indices: Vec<usize>,
+    rows: Vec<HistorySearchRow>,
     billing: [f64; 3],
     estimated: bool,
 }
 
+struct HistorySearchRow {
+    id: String,
+    failed: bool,
+    meeting: bool,
+    text: Vec<String>,
+}
+
+impl HistorySearchRow {
+    fn new(record: &Value) -> Self {
+        fn collect(value: &Value, text: &mut Vec<String>) {
+            match value {
+                Value::String(value) => text.push(value.to_lowercase()),
+                Value::Array(items) => items.iter().for_each(|item| collect(item, text)),
+                Value::Object(fields) => fields.values().for_each(|value| collect(value, text)),
+                _ => {}
+            }
+        }
+        let mut text = Vec::new();
+        for key in [
+            "final_text",
+            "transcript",
+            "raw_text",
+            "error",
+            "timestamp",
+            "created_at",
+            "asr_model",
+            "mode",
+            "status",
+            "id",
+            "meeting",
+        ] {
+            collect(&record[key], &mut text);
+        }
+        Self {
+            id: record["id"].as_str().unwrap_or_default().to_owned(),
+            failed: record["status"] == "failed",
+            meeting: record["mode"] == "meeting" || record["meeting"].is_object(),
+            text,
+        }
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        query.is_empty() || self.text.iter().any(|text| text.contains(query))
+    }
+}
+
 impl HistoryCache {
-    pub fn update_billing(&mut self, recordings: &[Value]) {
+    pub fn rebuild(&mut self, recordings: &[Value]) {
+        self.rows = recordings.iter().map(HistorySearchRow::new).collect();
         self.billing = [0.; 3];
         self.estimated = false;
         for record in recordings {
@@ -186,55 +233,27 @@ impl HistoryCache {
         }
     }
 
-    pub fn update_indices(&mut self, recordings: &[Value], filter: &str, focus: Option<&str>) {
+    pub fn update_indices(&mut self, filter: &str, focus: Option<&str>) {
         self.indices.clear();
         self.indices
-            .extend(recordings.iter().enumerate().filter_map(|(index, record)| {
+            .extend(self.rows.iter().enumerate().filter_map(|(index, row)| {
                 let matches_filter = match filter {
-                    "failed" => record["status"] == "failed",
-                    "meeting" => record["mode"] == "meeting" || record["meeting"].is_object(),
+                    "failed" => row.failed,
+                    "meeting" => row.meeting,
                     _ => true,
                 };
-                (matches_filter && history_matches(record, &self.query)).then_some(index)
+                (matches_filter && row.matches(&self.query)).then_some(index)
             }));
         if let Some(focus) = focus
             && let Some(position) = self
                 .indices
                 .iter()
-                .position(|&index| recordings[index]["id"] == focus)
+                .position(|&index| self.rows[index].id == focus)
         {
             self.indices[..=position].rotate_right(1);
         }
     }
 }
-
-fn history_matches(record: &Value, query: &str) -> bool {
-    fn contains(value: &Value, query: &str) -> bool {
-        match value {
-            Value::String(text) => text.to_lowercase().contains(query),
-            Value::Array(items) => items.iter().any(|item| contains(item, query)),
-            Value::Object(fields) => fields.values().any(|value| contains(value, query)),
-            _ => false,
-        }
-    }
-    query.is_empty()
-        || [
-            "final_text",
-            "transcript",
-            "raw_text",
-            "error",
-            "timestamp",
-            "created_at",
-            "asr_model",
-            "mode",
-            "status",
-            "id",
-            "meeting",
-        ]
-        .iter()
-        .any(|field| contains(&record[*field], query))
-}
-
 pub(super) struct MicMeterView {
     rms: f64,
     ceiling: f64,
@@ -1296,7 +1315,7 @@ impl Settings {
             .when(self.narrow, |row| row.flex_col().items_stretch())
             .child(div().flex_1().min_w_0().child(self.filter_input(
                 "history-filter",
-                &self.filter,
+                self.filter.as_ref().expect("history controls"),
                 self.text("搜索录音文本", "Search recording text"),
                 cx,
             )))
@@ -1320,7 +1339,7 @@ impl Settings {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.history_filter != filter_id {
                                 this.history_filter = filter_id;
-                                this.history_limit = PAGE_SIZE;
+                                this.history_page.reset();
                                 this.refresh_history(false);
                                 cx.notify();
                             }
@@ -1436,8 +1455,8 @@ impl Settings {
         }
 
         let mut shown = 0;
-        let mut has_more = false;
-        for &index in &self.history.indices {
+        let range = self.history_page.range(self.history.indices.len());
+        for &index in &self.history.indices[range.clone()] {
             let record = &recordings[index];
             let id = record["id"].as_str().unwrap_or_default().to_owned();
             if self
@@ -1446,10 +1465,6 @@ impl Settings {
                 .is_some_and(|(pending, _)| pending == &id)
             {
                 continue;
-            }
-            if shown == self.history_limit {
-                has_more = true;
-                break;
             }
             shown += 1;
             let status = record["status"].as_str().unwrap_or("pending");
@@ -1671,16 +1686,14 @@ impl Settings {
             page = page.child(item);
         }
 
-        if has_more {
-            page = page.child(
-                Button::new("history-load-more")
-                    .label(self.text("加载更多", "Load more"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.history_limit += PAGE_SIZE;
-                        cx.notify();
-                    })),
-            );
-        }
+        page = page.child(self.list_navigation(
+            range,
+            self.history.indices.len(),
+            "history-load-more",
+            "history-previous-page",
+            |this, start, forward| this.history_page.step(start, forward),
+            cx,
+        ));
         if shown == 0 {
             page = page.child(
                 card(cx).items_center().py_8().child(
@@ -2669,7 +2682,14 @@ impl Settings {
         let fn_enabled = active.iter().any(|key| key == "fn");
         let keys = shortcut::custom_keys(self.config());
 
-        let query = self.shortcut_filter.read(cx).value().trim().to_lowercase();
+        let query = self
+            .shortcut_filter
+            .as_ref()
+            .expect("shortcut controls")
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
         let fn_matches = self
             .text("fn globe 地球键 内置热键", "fn globe built-in hotkeys")
             .contains(&query);
@@ -2843,7 +2863,7 @@ impl Settings {
 
         v_flex().w_full().min_w_0().gap_5()
             .child(v_flex().gap_2()
-                .child(self.filter_input("shortcut-filter", &self.shortcut_filter, self.text("筛选快捷键", "Filter Shortcuts"), cx))
+                .child(self.filter_input("shortcut-filter", self.shortcut_filter.as_ref().expect("shortcut controls"), self.text("筛选快捷键", "Filter Shortcuts"), cx))
                 .child(note(self.text(
                     "按住说话，松开结束。轻按一次进入免手持听写，再按一次结束。按 Esc 取消。",
                     "Hold to speak and release to finish. Tap once for hands-free, then tap again to finish. Press Esc to cancel."
@@ -4136,6 +4156,7 @@ impl Settings {
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.recover_rejected_action(window, cx);
+        self.ensure_visible_controls(window, cx);
         self.narrow = window.viewport_size().width < px(780.);
         let glass = self.preferences.interface_material == "glass";
         let mut root = h_flex()
@@ -4234,7 +4255,7 @@ impl Render for Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::{HistoryCache, history_matches};
+    use super::{HistoryCache, HistorySearchRow};
     use serde_json::json;
 
     #[test]
@@ -4248,6 +4269,7 @@ mod tests {
             "mode": "meeting",
             "meeting": {"minutes": {"summary": "Roadmap"}, "segments": [{"text": "Next steps"}]},
         });
+        let row = HistorySearchRow::new(&record);
         for query in [
             "café #notes",
             "original",
@@ -4259,10 +4281,10 @@ mod tests {
             "next steps",
             "",
         ] {
-            assert!(history_matches(&record, query), "missing match for {query}");
+            assert!(row.matches(query), "missing match for {query}");
         }
-        assert!(!history_matches(&record, "raw_text"));
-        assert!(!history_matches(&record, "unknown phrase"));
+        assert!(!row.matches("raw_text"));
+        assert!(!row.matches("unknown phrase"));
     }
 
     #[test]
@@ -4273,14 +4295,16 @@ mod tests {
             json!({"id":"three"}),
         ];
         let mut cache = HistoryCache::default();
-        cache.update_billing(&recordings);
-        cache.update_indices(&recordings, "failed", None);
+        cache.rebuild(&recordings);
+        let index = cache.rows.as_ptr();
+        cache.update_indices("failed", None);
         assert_eq!(cache.indices, [1]);
         assert_eq!(cache.billing, [0.75, 0.375, 0.375]);
         assert!(cache.estimated);
-        cache.update_indices(&recordings, "all", Some("three"));
+        cache.update_indices("all", Some("three"));
+        assert_eq!(cache.rows.as_ptr(), index);
         assert_eq!(cache.indices, [2, 0, 1]);
-        cache.update_billing(&recordings[..1]);
+        cache.rebuild(&recordings[..1]);
         assert_eq!(cache.billing, [0.5, 0.125, 0.375]);
         assert!(!cache.estimated);
     }

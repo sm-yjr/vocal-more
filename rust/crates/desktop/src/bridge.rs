@@ -1169,6 +1169,17 @@ pub struct BackendDriver {
 
 impl BackendDriver {
     pub fn start(options: Options) -> Result<(Self, CommandSink, UiReceivers)> {
+        Self::start_with_payload(options, true)
+    }
+
+    pub(crate) fn start_desktop(options: Options) -> Result<(Self, CommandSink, UiReceivers)> {
+        Self::start_with_payload(options, false)
+    }
+
+    fn start_with_payload(
+        options: Options,
+        full_startup: bool,
+    ) -> Result<(Self, CommandSink, UiReceivers)> {
         let (events, event_rx) = async_channel::bounded(UI_QUEUE_CAPACITY);
         let (control_events, controls) = async_channel::bounded(CONTROL_EVENT_CAPACITY);
         let sink = CommandSink {
@@ -1200,7 +1211,7 @@ impl BackendDriver {
             .spawn(move || {
                 supervise_driver(&thread_exit, &thread_sink, |failures| {
                     run_driver(
-                        options,
+                        (options, full_startup),
                         incoming,
                         control_incoming,
                         &thread_fallback,
@@ -1224,6 +1235,32 @@ impl BackendDriver {
                 controls,
             },
         ))
+    }
+
+    // The host allows one outstanding screen receipt. Go directly to the
+    // bounded driver lane so image data never traverses the bulk UI queue.
+    pub(crate) fn try_send_screen_frame(&self, epoch: u64, params: Value) -> Option<u64> {
+        let shared = &self.sink.shared;
+        if shared.closing.load(Ordering::Acquire) || epoch != self.sink.paste_epoch() {
+            return None;
+        }
+        let permit = RequestPermit::acquire(&shared.budget)?;
+        let id = shared.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        let now = Instant::now();
+        self.commands
+            .try_send(Request {
+                id,
+                admitted_at: now,
+                forwarded_at: now,
+                epoch,
+                params,
+                method: "append_screen_frame".into(),
+                permit: Some(permit),
+                #[cfg(feature = "perf-test")]
+                driver_timing: None,
+            })
+            .ok()?;
+        Some(id)
     }
 
     pub fn send(&self, mut request: Request) {
@@ -1439,7 +1476,7 @@ async fn next_driver_input(
 }
 
 fn run_driver(
-    options: Options,
+    (options, full_startup): (Options, bool),
     commands: async_channel::Receiver<Request>,
     control_commands: async_channel::Receiver<Request>,
     control_fallback: &DriverControlFallback,
@@ -1459,6 +1496,11 @@ fn run_driver(
         let mut events = app.subscribe();
         let mut epochs = SessionEpochs::default();
         let mut snapshot = app.call("initialize", json!({})).await?;
+        if !full_startup && let Some(object) = snapshot.as_object_mut() {
+            for key in ["recordings", "recording_storage", "dictionary", "dictionary_learning_records"] {
+                object.remove(key);
+            }
+        }
         epochs.annotate(&mut snapshot);
         let _=sink.events.send(UiEvent::Backend { queued_at: std::time::Instant::now(), method: "initialized".into(), params: snapshot }).await;
         let mut fatal = None;
@@ -1560,6 +1602,7 @@ fn run_driver(
                 result
             } else if (starts_session && !sink.can_start_in_epoch(request.epoch))
                 || (request.method == "cancel" && sink.cancel_is_stale(request.epoch))
+                || (request.method == "append_screen_frame" && request.epoch != sink.paste_epoch())
             {
                 Ok(json!({"ok":true,"ignored":true}))
             } else {

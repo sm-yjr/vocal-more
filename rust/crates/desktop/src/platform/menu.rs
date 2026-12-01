@@ -55,6 +55,11 @@ pub struct Menu {
     current_is_recording: Option<bool>,
     audio_controls: Vec<Retained<AnyObject>>,
     audio_busy: Option<bool>,
+    models: Vec<(String, Retained<AnyObject>)>,
+    structure: Vec<Value>,
+    selected_audio_preset: Option<&'static str>,
+    selected_model: Option<String>,
+    last_status_title: String,
     language: String,
     /// Name of the first active trigger key, shown in the idle status line;
     /// `None` when no key starts a recording (all off, or `--no-hotkeys`).
@@ -65,6 +70,47 @@ pub struct Menu {
     /// True when API key or any macOS environment check needs user action.
     has_issue: bool,
 }
+pub(super) fn menu_structure_fields(snapshot: &Value) -> [&Value; 15] {
+    let config = &snapshot["config"];
+    [
+        &config["ui"]["language"],
+        &config["ui"]["advanced_settings"],
+        &config["hotkey"]["active_hotkeys"],
+        &config["hotkey"]["custom_keys"],
+        &config["default_mode"],
+        &config["asr"]["scenes"],
+        &config["audio"]["input_device"],
+        &config["enable_polish"],
+        &config["llm"]["level"],
+        &config["cursor_context_enabled"],
+        &config["screen_context_enabled"],
+        &snapshot["devices"],
+        &snapshot["asr_models"],
+        &snapshot["version"],
+        &snapshot["dictionary_path"],
+    ]
+}
+
+fn audio_preset(config: &Value) -> Option<&'static str> {
+    let audio = &config["audio"];
+    let gain_mode = audio["gain_mode"].as_str().unwrap_or("manual");
+    if gain_mode != "manual" || audio["highpass_filter"] != true || audio["soft_limiter"] != true {
+        return None;
+    }
+    let gain = audio["gain"].as_f64().unwrap_or(0.0);
+    let frequency = audio["highpass_freq"].as_f64().unwrap_or(0.0);
+    [
+        ("whisper", 8.0, 220.0),
+        ("noisy", 6.0, 280.0),
+        ("normal", 4.0, 200.0),
+    ]
+    .into_iter()
+    .find_map(|(preset, target_gain, target_frequency)| {
+        ((gain - target_gain).abs() < 0.25 && (frequency - target_frequency).abs() < 5.0)
+            .then_some(preset)
+    })
+}
+
 fn menu(title: &str) -> Retained<AnyObject> {
     unsafe {
         let allocated: objc2::rc::Allocated<AnyObject> = msg_send![class(c"NSMenu"), alloc];
@@ -136,6 +182,11 @@ impl Menu {
             current_is_recording: None,
             audio_controls: Vec::new(),
             audio_busy: None,
+            models: Vec::new(),
+            structure: Vec::new(),
+            selected_audio_preset: None,
+            selected_model: None,
+            last_status_title: String::new(),
             language: "zh".into(),
             trigger: Some("Fn".into()),
             hotkeys_enabled,
@@ -208,12 +259,38 @@ impl Menu {
         }
     }
     pub fn update(&mut self, snapshot: &Value) {
+        let structure = menu_structure_fields(snapshot);
+        let config = &snapshot["config"];
+        let model = config["asr"]["model"].as_str();
+        let preset = audio_preset(config);
+        if self.structure.iter().eq(structure) {
+            if self.selected_audio_preset != preset {
+                self.selected_audio_preset = preset;
+                for (id, item) in ["whisper", "normal", "noisy"]
+                    .into_iter()
+                    .zip(&self.audio_controls)
+                {
+                    Self::check_item(item, preset == Some(id));
+                }
+            }
+            if self.selected_model.as_deref() != model {
+                self.selected_model = model.map(str::to_owned);
+                for (id, item) in &self.models {
+                    Self::check_item(item, model == Some(id));
+                }
+            }
+            self.update_status(snapshot);
+            return;
+        }
+        self.structure = structure.map(Value::clone).into();
+        self.models.clear();
+        self.selected_audio_preset = preset;
+        self.selected_model = model.map(str::to_owned);
         self.language = snapshot
             .pointer("/config/ui/language")
             .and_then(Value::as_str)
             .unwrap_or("zh")
             .into();
-        let config = &snapshot["config"];
         let fn_active = config["hotkey"]["active_hotkeys"]
             .as_array()
             .is_none_or(|keys| keys.iter().any(|key| key == "fn"));
@@ -270,24 +347,6 @@ impl Menu {
         Self::separator(&menu);
         Self::header(&menu, self.t("录音", "Recording"));
         let voice_scenes = self.sub(&menu, self.t("声音场景", "Voice Scene"));
-        let gain_mode = config["audio"]["gain_mode"].as_str().unwrap_or("manual");
-        let gain = config["audio"]["gain"].as_f64().unwrap_or(0.0);
-        let hp_on = config["audio"]["highpass_filter"] == true;
-        let hp_freq = config["audio"]["highpass_freq"].as_f64().unwrap_or(0.0);
-        let limiter = config["audio"]["soft_limiter"] == true;
-        let active_preset = if gain_mode == "manual" && hp_on && limiter {
-            if (gain - 8.0).abs() < 0.25 && (hp_freq - 220.0).abs() < 5.0 {
-                Some("whisper")
-            } else if (gain - 6.0).abs() < 0.25 && (hp_freq - 280.0).abs() < 5.0 {
-                Some("noisy")
-            } else if (gain - 4.0).abs() < 0.25 && (hp_freq - 200.0).abs() < 5.0 {
-                Some("normal")
-            } else {
-                None
-            }
-        } else {
-            None
-        };
         for (id, zh, en) in [
             (
                 "whisper",
@@ -302,7 +361,7 @@ impl Menu {
                 self.t(zh, en),
                 Some("platform_apply_audio_preset"),
                 json!({"preset":id}),
-                active_preset == Some(id),
+                preset == Some(id),
             );
             self.audio_controls.push(item);
         }
@@ -397,13 +456,14 @@ impl Menu {
             if let Some(values) = snapshot["asr_models"].as_array() {
                 for model in values {
                     if let Some(id) = model["id"].as_str() {
-                        self.add(
+                        let item = self.add(
                             &models,
                             model["display_name"].as_str().unwrap_or(id),
                             Some("set_asr_model"),
                             json!({"model":id}),
-                            config["asr"]["model"] == id,
+                            model["id"] == config["asr"]["model"],
                         );
+                        self.models.push((id.to_owned(), item));
                     }
                 }
             }
@@ -515,6 +575,10 @@ impl Menu {
         }
         self.update_status(snapshot);
     }
+    fn check_item(item: &AnyObject, checked: bool) {
+        let _: () = unsafe { msg_send![item, setState: isize::from(checked)] };
+    }
+
     fn update_issue(&mut self, snapshot: &Value) {
         self.has_issue = snapshot["api_key_set"] != true
             || snapshot["environment_checks"]
@@ -581,14 +645,20 @@ impl Menu {
     }
     pub fn set_status(&mut self, state: &str) {
         let title = self.status_title(state);
-        if let Some(item) = &self.state_item {
+        if title != self.last_status_title {
+            self.last_status_title = title;
+            let title = ns(&self.last_status_title);
             unsafe {
-                let _: () = msg_send![&**item,setTitle:&*ns(&title)];
+                if let Some(item) = &self.state_item {
+                    let _: () = msg_send![&**item, setTitle: &*title];
+                }
+                if let Some(button) = &self.button {
+                    let _: () = msg_send![&**button, setToolTip: &*title];
+                }
             }
         }
         if let Some(button) = &self.button {
             unsafe {
-                let _: () = msg_send![&**button,setToolTip:&*ns(&title)];
                 let recording = matches!(state, "starting" | "recording");
                 if self.current_is_recording != Some(recording) {
                     self.current_is_recording = Some(recording);

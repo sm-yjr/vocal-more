@@ -4,9 +4,16 @@ use anyhow::{Context, Result, bail};
 use objc2::{
     msg_send,
     rc::{Retained, autoreleasepool},
-    runtime::AnyObject,
+    runtime::{AnyClass, AnyObject},
 };
-use std::ptr;
+use objc2_core_foundation::{CFRetained, CGRect};
+use objc2_core_graphics::CGImage;
+use objc2_foundation::NSArray;
+use std::{
+    ptr,
+    sync::{OnceLock, mpsc},
+    time::{Duration, Instant},
+};
 
 pub use vocal_more_core::runtime::MAX_SCREEN_JPEG_BYTES as MAX_JPEG_BYTES;
 /// Minimum active window intersection size (in display points) worth cropping to;
@@ -26,10 +33,17 @@ pub struct CapturedFrame {
     pub fingerprint: Option<[u8; FINGERPRINT_LEN]>,
 }
 
-/// Captures the active window (cropped to its containing display for 2x-4x higher
-/// text readability on HiDPI/multi-monitor setups) or falls back to the active/main
-/// display. Pixels and JPEG bytes stay in memory only.
-/// Invoke from the bounded platform lane, never from the audio/event-tap lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScreenSource {
+    Window(u32),
+    Display(Option<u32>),
+}
+
+pub(crate) type ScreenFingerprint = (ScreenSource, [u8; FINGERPRINT_LEN]);
+
+/// Captures the active window at the target size. If the window can't be
+/// isolated, try the CoreGraphics crop on its containing display. Invoke
+/// from a worker: native enumeration and capture have a shared deadline.
 pub fn capture_screen(request_permission: bool) -> Result<CapturedFrame> {
     capture_changed_screen(request_permission, None)?.context("未能读取当前屏幕画面")
 }
@@ -38,6 +52,27 @@ pub fn capture_changed_screen(
     request_permission: bool,
     previous: Option<&[u8; FINGERPRINT_LEN]>,
 ) -> Result<Option<CapturedFrame>> {
+    capture_frame(request_permission, |_, luma| {
+        previous.is_some_and(|old| frames_visually_similar(old, luma))
+    })
+    .map(|frame| frame.map(|(frame, _)| frame))
+}
+
+pub(crate) fn capture_context_frame(
+    request_permission: bool,
+    previous: Option<&ScreenFingerprint>,
+) -> Result<Option<(CapturedFrame, ScreenSource)>> {
+    capture_frame(request_permission, |source, luma| {
+        previous.is_some_and(|(old_source, old_luma)| {
+            *old_source == source && frames_visually_similar(old_luma, luma)
+        })
+    })
+}
+
+fn capture_frame(
+    request_permission: bool,
+    unchanged: impl FnOnce(ScreenSource, &[u8; FINGERPRINT_LEN]) -> bool,
+) -> Result<Option<(CapturedFrame, ScreenSource)>> {
     autoreleasepool(|_| unsafe {
         if !ffi::CGPreflightScreenCaptureAccess() {
             if request_permission {
@@ -47,7 +82,22 @@ pub fn capture_changed_screen(
                 "需要屏幕录制权限；请在系统设置 → 隐私与安全性 → 屏幕录制中允许 Vocal More，然后重试"
             );
         }
-        let image = capture_focused_image().context("未能读取当前屏幕画面")?;
+        let target = frontmost_window();
+        let window_id = target.map(|window| window.id);
+        let captured = window_id.and_then(|id| capture_window(id).map(|image| (id, image)));
+        // Focus may change during asynchronous enumeration/capture. Never
+        // submit the previous window or fall back to its old screen region.
+        if window_id != frontmost_window().map(|window| window.id) {
+            return Ok(None);
+        }
+        let (image, source) = match captured {
+            Some((id, image)) => (image, ScreenSource::Window(id)),
+            None => (
+                capture_cropped_display(target.map(|window| window.bounds))
+                    .context("未能读取当前屏幕画面")?,
+                ScreenSource::Display(window_id),
+            ),
+        };
         let source_width = ffi::CGImageGetWidth(image.as_ptr());
         let source_height = ffi::CGImageGetHeight(image.as_ptr());
         let (width, height) =
@@ -55,9 +105,9 @@ pub fn capture_changed_screen(
         let space = ffi::Owned::from_create(ffi::CGColorSpaceCreateDeviceRGB())
             .context("无法创建屏幕色彩空间")?;
         let fingerprint = compute_fingerprint(image.as_ptr(), space.as_ptr());
-        if previous
-            .zip(fingerprint.as_ref())
-            .is_some_and(|(a, b)| frames_visually_similar(a, b))
+        if fingerprint
+            .as_ref()
+            .is_some_and(|luma| unchanged(source, luma))
         {
             return Ok(None);
         }
@@ -80,10 +130,13 @@ pub fn capture_changed_screen(
             bytes.starts_with(&[0xff, 0xd8, 0xff]),
             "屏幕帧 JPEG 编码失败"
         );
-        Ok(Some(CapturedFrame {
-            jpeg: bytes.to_vec(),
-            fingerprint,
-        }))
+        Ok(Some((
+            CapturedFrame {
+                jpeg: bytes.to_vec(),
+                fingerprint,
+            },
+            source,
+        )))
     })
 }
 
@@ -128,30 +181,34 @@ fn encode_jpeg(
     let w = (width as f64 * scale).round().max(1.0) as usize;
     let h = (height as f64 * scale).round().max(1.0) as usize;
     unsafe {
-        let context = ffi::Owned::from_create(ffi::CGBitmapContextCreate(
-            ptr::null_mut(),
-            w,
-            h,
-            8,
-            w * 4,
-            space,
-            1,
-        ))
-        .context("无法创建屏幕图像缓冲区")?;
-        ffi::CGContextSetInterpolationQuality(context.as_ptr(), 3);
-        ffi::CGContextDrawImage(
-            context.as_ptr(),
-            ffi::Rect {
-                origin: ffi::Point { x: 0.0, y: 0.0 },
-                size: ffi::Size {
-                    width: w as f64,
-                    height: h as f64,
+        let scaled = if w == ffi::CGImageGetWidth(image) && h == ffi::CGImageGetHeight(image) {
+            ffi::Owned::retain(image).context("无法读取截图")?
+        } else {
+            let context = ffi::Owned::from_create(ffi::CGBitmapContextCreate(
+                ptr::null_mut(),
+                w,
+                h,
+                8,
+                w * 4,
+                space,
+                1,
+            ))
+            .context("无法创建屏幕图像缓冲区")?;
+            ffi::CGContextSetInterpolationQuality(context.as_ptr(), 3);
+            ffi::CGContextDrawImage(
+                context.as_ptr(),
+                ffi::Rect {
+                    origin: ffi::Point { x: 0.0, y: 0.0 },
+                    size: ffi::Size {
+                        width: w as f64,
+                        height: h as f64,
+                    },
                 },
-            },
-            image,
-        );
-        let scaled = ffi::Owned::from_create(ffi::CGBitmapContextCreateImage(context.as_ptr()))
-            .context("无法缩放屏幕图像")?;
+                image,
+            );
+            ffi::Owned::from_create(ffi::CGBitmapContextCreateImage(context.as_ptr()))
+                .context("无法缩放屏幕图像")?
+        };
         let data = ffi::Owned::from_create(ffi::CFDataCreateMutable(ptr::null(), 0))
             .context("无法创建 JPEG 缓冲区")?;
         let destination = ffi::Owned::from_create(ffi::CGImageDestinationCreateWithData(
@@ -235,9 +292,90 @@ unsafe fn compute_fingerprint(image: ffi::Ref, space: ffi::Ref) -> Option<[u8; F
     Some(luma)
 }
 
-unsafe fn capture_focused_image() -> Option<ffi::Owned> {
+// Keep the framework resident: ScreenCaptureKit can invoke a copied block
+// after our deadline. Only the worker waits, and both native stages share it.
+fn capture_window(id: u32) -> Option<ffi::Owned> {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    if !AVAILABLE.get_or_init(|| unsafe {
+        !ffi::dlopen(
+            c"/System/Library/Frameworks/ScreenCaptureKit.framework/ScreenCaptureKit".as_ptr(),
+            1, // RTLD_LAZY
+        )
+        .is_null()
+    }) {
+        return None;
+    }
+    let content_class = AnyClass::get(c"SCShareableContent")?;
+    let screenshot_class = AnyClass::get(c"SCScreenshotManager")?;
+    let filter_class = AnyClass::get(c"SCContentFilter")?;
+    let config_class = AnyClass::get(c"SCStreamConfiguration")?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let listed = block2::RcBlock::new(move |content: *mut AnyObject, _: *mut AnyObject| {
+        let window = (|| {
+            if content.is_null() || Instant::now() >= deadline {
+                return None;
+            }
+            let windows: Retained<NSArray<AnyObject>> = unsafe { msg_send![&*content, windows] };
+            windows.iter().find(|window| unsafe {
+                let window_id: u32 = msg_send![&**window, windowID];
+                window_id == id
+            })
+        })();
+        let Some(window) = window else {
+            let _ = sender.try_send(None);
+            return;
+        };
+        unsafe {
+            let frame: CGRect = msg_send![&*window, frame];
+            if frame.size.width < MIN_WINDOW_CROP_WIDTH
+                || frame.size.height < MIN_WINDOW_CROP_HEIGHT
+            {
+                let _ = sender.try_send(None);
+                return;
+            }
+            let filter: objc2::rc::Allocated<AnyObject> = msg_send![filter_class, alloc];
+            let filter: Option<Retained<AnyObject>> =
+                msg_send![filter, initWithDesktopIndependentWindow: &*window];
+            let Some(filter) = filter else {
+                let _ = sender.try_send(None);
+                return;
+            };
+            let scale: f32 = msg_send![&*filter, pointPixelScale];
+            let Some((width, height)) = scaled_dimensions(
+                (frame.size.width * f64::from(scale.max(1.0))) as usize,
+                (frame.size.height * f64::from(scale.max(1.0))) as usize,
+            ) else {
+                let _ = sender.try_send(None);
+                return;
+            };
+            let config: Retained<AnyObject> = msg_send![config_class, new];
+            let _: () = msg_send![&*config, setWidth: width];
+            let _: () = msg_send![&*config, setHeight: height];
+            let _: () = msg_send![&*config, setShowsCursor: false];
+            let _: () = msg_send![&*config, setIgnoreShadowsSingleWindow: true];
+            let sender = sender.clone();
+            let captured = block2::RcBlock::new(move |image: *mut CGImage, _: *mut AnyObject| {
+                let image = ptr::NonNull::new(image).map(|image| CFRetained::retain(image));
+                let _ = sender.try_send(image);
+            });
+            let _: () = msg_send![screenshot_class, captureImageWithFilter: &*filter,
+                configuration: &*config, completionHandler: &*captured];
+        }
+    });
+    unsafe {
+        let _: () = msg_send![content_class, getShareableContentExcludingDesktopWindows: true,
+            onScreenWindowsOnly: true, completionHandler: &*listed];
+    }
+    let image = receiver
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()??;
+    unsafe { ffi::Owned::retain(CFRetained::as_ptr(&image).as_ptr().cast()) }
+}
+
+unsafe fn capture_cropped_display(bounds: Option<ffi::Rect>) -> Option<ffi::Owned> {
     let main_display = unsafe { ffi::CGMainDisplayID() };
-    if let Some(window_rect) = unsafe { frontmost_window_bounds() } {
+    if let Some(window_rect) = bounds {
         let mut display_ids = [0u32; 8];
         let mut count = 0u32;
         let err = unsafe {
@@ -249,8 +387,9 @@ unsafe fn capture_focused_image() -> Option<ffi::Owned> {
             )
         };
         if err == 0 && count > 0 {
-            let displays: Vec<(u32, ffi::Rect)> = display_ids[..count as usize]
+            let displays: Vec<(u32, ffi::Rect)> = display_ids
                 .iter()
+                .take(count as usize)
                 .map(|&id| (id, unsafe { ffi::CGDisplayBounds(id) }))
                 .collect();
             let (display_id, local_crop) =
@@ -272,7 +411,13 @@ unsafe fn capture_focused_image() -> Option<ffi::Owned> {
     unsafe { ffi::Owned::from_create(ffi::CGDisplayCreateImage(main_display)) }
 }
 
-unsafe fn frontmost_window_bounds() -> Option<ffi::Rect> {
+#[derive(Clone, Copy)]
+struct FocusedWindow {
+    id: u32,
+    bounds: ffi::Rect,
+}
+
+fn frontmost_window() -> Option<FocusedWindow> {
     let workspace: Option<Retained<AnyObject>> =
         unsafe { msg_send![class(c"NSWorkspace"), sharedWorkspace] };
     let front_app: Option<Retained<AnyObject>> =
@@ -281,11 +426,9 @@ unsafe fn frontmost_window_bounds() -> Option<ffi::Rect> {
         .map(|app| unsafe { msg_send![&*app, processIdentifier] })
         .unwrap_or(0);
     let own_pid = std::process::id() as i32;
-    let target_pid = if front_pid > 0 && front_pid != own_pid {
-        Some(front_pid)
-    } else {
-        None
-    };
+    if front_pid <= 0 || front_pid == own_pid {
+        return None;
+    }
 
     let list = unsafe {
         ffi::Owned::from_create(ffi::CGWindowListCopyWindowInfo(
@@ -298,7 +441,8 @@ unsafe fn frontmost_window_bounds() -> Option<ffi::Rect> {
     let layer_key = ns("kCGWindowLayer");
     let bounds_key = ns("kCGWindowBounds");
 
-    let mut fallback: Option<ffi::Rect> = None;
+    let number_key = ns("kCGWindowNumber");
+    let mut normal_windows = Vec::new();
     for idx in 0..count {
         let dict = unsafe { ffi::CFArrayGetValueAtIndex(list.as_ptr(), idx) };
         if dict.is_null() {
@@ -321,7 +465,7 @@ unsafe fn frontmost_window_bounds() -> Option<ffi::Rect> {
             )
         }
         .unwrap_or(0) as i32;
-        if pid <= 0 || pid == own_pid {
+        if pid != front_pid {
             continue;
         }
         let bounds_dict = unsafe {
@@ -343,17 +487,41 @@ unsafe fn frontmost_window_bounds() -> Option<ffi::Rect> {
         if !unsafe { ffi::CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut rect) } {
             continue;
         }
-        if rect.size.width < 120.0 || rect.size.height < 80.0 {
-            continue;
+        let id = unsafe {
+            dict_i64(
+                dict,
+                (&*number_key as *const objc2_foundation::NSString).cast(),
+            )
         }
-        if target_pid == Some(pid) {
-            return Some(rect);
-        }
-        if fallback.is_none() {
-            fallback = Some(rect);
+        .and_then(|number| u32::try_from(number).ok())
+        .filter(|id| *id != 0);
+        if let Some(id) = id {
+            normal_windows.push(FocusedWindow { id, bounds: rect });
         }
     }
-    fallback
+    // CG supplies the window ID without a private AX SPI. Resolve an
+    // ambiguous stacking order with the app's actual focused AX window.
+    let front = *normal_windows.first()?;
+    if normal_windows.len() > 1
+        && let Some(bounds) = super::accessibility::focused_window_bounds(front_pid)
+        && let Some(focused) = normal_windows
+            .into_iter()
+            .find(|window| matching_bounds(window.bounds, bounds))
+    {
+        return Some(focused);
+    }
+    Some(front)
+}
+
+fn matching_bounds(window: ffi::Rect, focused: ffi::Rect) -> bool {
+    [
+        window.origin.x - focused.origin.x,
+        window.origin.y - focused.origin.y,
+        window.size.width - focused.size.width,
+        window.size.height - focused.size.height,
+    ]
+    .into_iter()
+    .all(|difference| difference.abs() <= 2.0)
 }
 
 /// The WindowServer reports stacking order, not which window accepts keys.

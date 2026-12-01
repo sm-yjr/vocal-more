@@ -20,13 +20,13 @@ pub struct Range {
     pub length: isize,
 }
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Point {
     pub x: f64,
     pub y: f64,
 }
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Size {
     pub width: f64,
     pub height: f64,
@@ -37,26 +37,6 @@ pub struct Rect {
     pub origin: Point,
     pub size: Size,
 }
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Time {
-    pub value: i64,
-    pub timescale: i32,
-    pub flags: u32,
-    pub epoch: i64,
-}
-unsafe impl objc2::Encode for Time {
-    const ENCODING: objc2::encode::Encoding = objc2::encode::Encoding::Struct(
-        "?",
-        &[
-            objc2::encode::Encoding::LongLong,
-            objc2::encode::Encoding::Int,
-            objc2::encode::Encoding::UInt,
-            objc2::encode::Encoding::LongLong,
-        ],
-    );
-}
-
 pub struct Owned(NonNull<c_void>);
 impl Owned {
     pub unsafe fn from_create(value: Ref) -> Option<Self> {
@@ -153,6 +133,7 @@ unsafe extern "C" {
     pub fn AXIsProcessTrusted() -> bool;
     pub fn AXIsProcessTrustedWithOptions(options: Ref) -> bool;
     pub fn AXUIElementCreateSystemWide() -> Ref;
+    pub fn AXUIElementCreateApplication(pid: i32) -> Ref;
     pub fn AXUIElementCopyAttributeValue(element: Ref, name: Ref, out: *mut Ref) -> i32;
     pub fn AXUIElementCopyMultipleAttributeValues(
         element: Ref,
@@ -166,7 +147,7 @@ unsafe extern "C" {
         parameter: Ref,
         out: *mut Ref,
     ) -> i32;
-    pub fn AXUIElementIsAttributeSettable(element: Ref, name: Ref, settable: *mut bool) -> i32;
+    pub fn AXUIElementIsAttributeSettable(element: Ref, name: Ref, settable: *mut u8) -> i32;
     pub fn AXUIElementGetPid(element: Ref, pid: *mut i32) -> i32;
     pub fn AXUIElementSetMessagingTimeout(element: Ref, seconds: f32) -> i32;
     pub fn AXValueGetTypeID() -> usize;
@@ -248,12 +229,15 @@ unsafe extern "C" {
     pub fn CGImageDestinationAddImage(destination: Ref, image: Ref, properties: Ref);
     pub fn CGImageDestinationFinalize(destination: Ref) -> bool;
 }
-#[link(name = "CoreMedia", kind = "framework")]
-unsafe extern "C" {
-    pub fn CMTimeGetSeconds(time: Time) -> f64;
-}
 #[link(name = "AVFoundation", kind = "framework")]
-unsafe extern "C" {}
+unsafe extern "C" {
+    pub static AVPlayerItemDidPlayToEndTimeNotification: &'static objc2_foundation::NSString;
+    pub static AVPlayerItemFailedToPlayToEndTimeNotification: &'static objc2_foundation::NSString;
+}
+#[link(name = "UniformTypeIdentifiers", kind = "framework")]
+unsafe extern "C" {
+    pub static UTTypePlainText: &'static objc2::runtime::AnyObject;
+}
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {}
 unsafe extern "C" {

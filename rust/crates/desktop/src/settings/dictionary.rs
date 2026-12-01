@@ -6,7 +6,7 @@
 use super::{
     Control, Settings,
     components::{
-        PAGE_SIZE, Tone, badge, banner, card, localized_learning_reason, localized_learning_status,
+        ListPage, Tone, badge, banner, card, localized_learning_reason, localized_learning_status,
         localized_learning_term_type, readable_unix_timestamp, status_dot,
     },
     pages::titled,
@@ -24,7 +24,11 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 const PRIVACY_PRESETS: &[(&str, &str, &str)] = &[
     ("com.1password.1password", "1Password", "1Password"),
@@ -37,15 +41,17 @@ const PRIVACY_PRESETS: &[(&str, &str, &str)] = &[
     ("com.electron.lark", "飞书", "Lark"),
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum DictionaryTab {
+    #[default]
     Terms,
     Suggestions,
     Privacy,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum LearningFilter {
+    #[default]
     Review,
     Applied,
     History,
@@ -73,22 +79,81 @@ pub(super) struct DeletedTermUndo {
     pub pending_restore_id: Option<u64>,
 }
 
+type BatchEntries = Vec<(String, Vec<String>)>;
+const BATCH_RPC_LIMIT: usize = 500;
+
+#[derive(Default)]
+struct BatchSubmission {
+    sent: usize,
+    counts: (u64, u64),
+    request: u64,
+}
+
+#[derive(Default)]
+struct DictionaryIndex {
+    exact: HashMap<String, HashSet<String>>,
+    search: Vec<(String, Vec<String>)>,
+}
+
+impl DictionaryIndex {
+    fn new(entries: &[Value]) -> Self {
+        let mut index = Self::default();
+        for entry in entries {
+            let term = entry["term"].as_str().unwrap_or_default().trim();
+            let aliases = entry["aliases"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim);
+            index.search.push((
+                term.to_lowercase(),
+                aliases.clone().map(str::to_lowercase).collect(),
+            ));
+            index
+                .exact
+                .entry(term.to_owned())
+                .or_insert_with(|| aliases.map(str::to_owned).collect());
+        }
+        index
+    }
+
+    fn preview(&self, entries: &[(String, Vec<String>)]) -> (usize, usize) {
+        let mut new = 0;
+        let mut updated = 0;
+        for (term, aliases) in entries {
+            if let Some(existing) = self.exact.get(term) {
+                updated += usize::from(aliases.iter().any(|alias| !existing.contains(alias)));
+            } else {
+                new += 1;
+            }
+        }
+        (new, updated)
+    }
+}
+
+#[derive(Default)]
 pub(super) struct State {
     pub sub_tab: DictionaryTab,
-    pub search: Entity<InputState>,
+    search: Option<Entity<InputState>>,
+    entries_revision: u64,
+    index: Option<(u64, Arc<DictionaryIndex>)>,
     pub sort_alpha: bool,
     term_query: String,
     term_indices: Vec<usize>,
-    term_limit: usize,
-    suggestion_limit: usize,
+    terms_page: ListPage,
+    suggestions_page: ListPage,
     review_records: Vec<usize>,
     applied_records: Vec<usize>,
     history_records: Vec<usize>,
     clearable_count: usize,
-    batch_entries: Vec<(String, Vec<String>)>,
+    batch_entries: BatchEntries,
+    batch_revision: u64,
+    batch_preview_task: Option<Task<()>>,
+    batch_submission: Option<BatchSubmission>,
     batch_counts: (usize, usize),
     pub batch_open: bool,
-    pub batch_input: Entity<TextareaState>,
+    batch_input: Option<Entity<TextareaState>>,
     pub term_editor: Option<TermEditor>,
     pub review_editor: Option<ReviewEditor>,
     pub learning_filter: LearningFilter,
@@ -100,56 +165,53 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn new(window: &mut Window, cx: &mut Context<Settings>) -> Self {
+    fn index_for_entries(&mut self, entries: &[Value]) -> &Arc<DictionaryIndex> {
+        let revision = self.entries_revision;
+        if self
+            .index
+            .as_ref()
+            .is_none_or(|(indexed, _)| *indexed != revision)
+        {
+            self.index = Some((revision, Arc::new(DictionaryIndex::new(entries))));
+        }
+        &self.index.as_ref().unwrap().1
+    }
+
+    pub(super) fn ensure_search(&mut self, window: &mut Window, cx: &mut Context<Settings>) {
+        if self.search.is_some() {
+            return;
+        }
         let search = cx.new(|cx| InputState::new(window, cx));
-        let batch_input = cx.new(|cx| TextareaState::new(window, cx));
         cx.subscribe(&search, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 let query = input.read(cx).value().trim().to_lowercase();
                 if this.dict.term_query != query {
                     this.dict.term_query = query;
-                    this.dict.term_limit = PAGE_SIZE;
+                    this.dict.terms_page.reset();
                     this.refresh_dictionary_terms();
                 }
                 cx.notify();
             }
         })
         .detach();
+        self.search = Some(search);
+    }
+
+    fn ensure_batch_input(&mut self, window: &mut Window, cx: &mut Context<Settings>) {
+        if self.batch_input.is_some() {
+            return;
+        }
+        let batch_input = cx.new(|cx| TextareaState::new(window, cx));
         cx.subscribe(&batch_input, |this, input, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.dict.batch_entries = parse_batch_lines(&input.read(cx).value());
-                this.refresh_dictionary_preview();
+            if matches!(event, InputEvent::Change) && this.dict.batch_submission.is_none() {
+                let text = input.read(cx).value().to_string();
+                this.prepare_batch_preview(text, cx);
                 cx.notify();
             }
         })
         .detach();
-        Self {
-            sub_tab: DictionaryTab::Terms,
-            search,
-            sort_alpha: false,
-            term_query: String::new(),
-            term_indices: Vec::new(),
-            term_limit: PAGE_SIZE,
-            suggestion_limit: PAGE_SIZE,
-            review_records: Vec::new(),
-            applied_records: Vec::new(),
-            history_records: Vec::new(),
-            clearable_count: 0,
-            batch_entries: Vec::new(),
-            batch_counts: (0, 0),
-            batch_open: false,
-            batch_input,
-            term_editor: None,
-            review_editor: None,
-            learning_filter: LearningFilter::Review,
-            learning_filter_explicit: false,
-            undo_deleted: None,
-            undo_epoch: 0,
-            notice: None,
-            notice_epoch: 0,
-        }
+        self.batch_input = Some(batch_input);
     }
-
     pub(super) fn sync_placeholders(
         &self,
         english: bool,
@@ -161,17 +223,21 @@ impl State {
         } else {
             "搜索词条或别名…"
         };
-        self.search.update(cx, |input, cx| {
-            input.set_placeholder(search_placeholder, window, cx)
-        });
+        if let Some(search) = &self.search {
+            search.update(cx, |input, cx| {
+                input.set_placeholder(search_placeholder, window, cx)
+            });
+        }
         let batch_placeholder = if english {
             "One term per line. Optional aliases after ':'\nKubernetes\nVocal More: vocal more, vocalmore"
         } else {
             "每行一条词条，可选用冒号填写误识别别名：\nKubernetes\n阿里云百炼: 阿里云白练, 阿里百炼"
         };
-        self.batch_input.update(cx, |input, cx| {
-            input.set_placeholder(batch_placeholder, window, cx)
-        });
+        if let Some(input) = &self.batch_input {
+            input.update(cx, |input, cx| {
+                input.set_placeholder(batch_placeholder, window, cx)
+            });
+        }
     }
 }
 
@@ -186,7 +252,11 @@ impl State {
     }
 
     pub(super) fn testing_batch_input_id(&self) -> ElementId {
-        ("input", self.batch_input.entity_id()).into()
+        (
+            "input",
+            self.batch_input.as_ref().expect("batch editor").entity_id(),
+        )
+            .into()
     }
 
     pub(super) fn testing_review_editor_ids(&self) -> Option<(ElementId, ElementId)> {
@@ -198,46 +268,46 @@ impl State {
     }
 }
 
-pub(super) fn parse_batch_lines(text: &str) -> Vec<(String, Vec<String>)> {
-    let mut result: Vec<(String, Vec<String>)> = Vec::new();
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
+pub(super) fn parse_batch_lines(text: &str) -> BatchEntries {
+    // Match the backend's identity rules: trim surrounding whitespace and
+    // retain case. Keep the first occurrence's order for terms and aliases.
+    let mut positions = HashMap::<&str, usize>::new();
+    let mut entries = Vec::<(&str, Vec<&str>, HashSet<&str>)>::new();
+    for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (raw_term, raw_aliases) = split_batch_line(line);
-        let term = raw_term.trim();
+        let (term, aliases) = split_batch_line(line);
+        let term = term.trim();
         if term.is_empty() {
             continue;
         }
-        let aliases: Vec<String> = raw_aliases
-            .map(|value| {
-                value
-                    .split([',', '，', '、', ';', '；'])
-                    .map(str::trim)
-                    .filter(|alias| !alias.is_empty() && *alias != term)
-                    .fold(Vec::new(), |mut list, alias| {
-                        if !list.iter().any(|existing| existing == alias) {
-                            list.push(alias.to_owned());
-                        }
-                        list
-                    })
-            })
-            .unwrap_or_default();
-        if let Some((_, existing)) = result
-            .iter_mut()
-            .find(|(existing_term, _)| existing_term == term)
+        let position = *positions.entry(term).or_insert_with(|| {
+            let position = entries.len();
+            entries.push((term, Vec::new(), HashSet::new()));
+            position
+        });
+        let (_, ordered, seen) = &mut entries[position];
+        for alias in aliases
+            .into_iter()
+            .flat_map(|value| value.split([',', '，', '、', ';', '；']))
+            .map(str::trim)
+            .filter(|alias| !alias.is_empty() && *alias != term)
         {
-            for alias in aliases {
-                if !existing.contains(&alias) {
-                    existing.push(alias);
-                }
+            if seen.insert(alias) {
+                ordered.push(alias);
             }
-        } else {
-            result.push((term.to_owned(), aliases));
         }
     }
-    result
+    entries
+        .into_iter()
+        .map(|(term, aliases, _)| {
+            (
+                term.to_owned(),
+                aliases.into_iter().map(str::to_owned).collect(),
+            )
+        })
+        .collect()
 }
 
 fn split_batch_line(line: &str) -> (&str, Option<&str>) {
@@ -255,34 +325,6 @@ fn split_batch_line(line: &str) -> (&str, Option<&str>) {
     } else {
         (line, None)
     }
-}
-
-pub(super) fn preview_batch_counts(
-    parsed: &[(String, Vec<String>)],
-    existing: &[Value],
-) -> (usize, usize) {
-    let mut new_terms = 0usize;
-    let mut updated_terms = 0usize;
-    for (term, aliases) in parsed {
-        if let Some(entry) = existing
-            .iter()
-            .find(|entry| entry["term"].as_str() == Some(term.as_str()))
-        {
-            let existing_aliases = entry["aliases"]
-                .as_array()
-                .map(|list| list.iter().filter_map(Value::as_str).collect::<Vec<_>>())
-                .unwrap_or_default();
-            if aliases
-                .iter()
-                .any(|alias| !existing_aliases.contains(&alias.as_str()))
-            {
-                updated_terms += 1;
-            }
-        } else {
-            new_terms += 1;
-        }
-    }
-    (new_terms, updated_terms)
 }
 
 pub(super) fn remove_alias_from_csv(raw: &str, target: &str) -> String {
@@ -353,37 +395,53 @@ fn is_clearable_history_record(record: &Value) -> bool {
 }
 
 impl Settings {
-    pub(super) fn refresh_dictionary_terms(&mut self) {
+    pub(super) fn rebuild_dictionary_index(&mut self) {
+        self.dict.entries_revision += 1;
+        if self.dict.search.is_some() {
+            self.refresh_dictionary_terms();
+            self.refresh_dictionary_preview();
+        }
+    }
+
+    fn dictionary_index(&mut self) -> &Arc<DictionaryIndex> {
         let entries = self.snapshot["dictionary"]
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let query = &self.dict.term_query;
-        let mut matches = entries
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| {
-                let term = entry["term"].as_str().unwrap_or_default();
-                let key = if self.dict.sort_alpha || !query.is_empty() {
-                    term.to_lowercase()
-                } else {
-                    String::new()
-                };
-                (query.is_empty()
-                    || key.contains(query)
-                    || entry_aliases(entry)
-                        .iter()
-                        .any(|alias| alias.to_lowercase().contains(query)))
-                .then_some((index, key))
-            })
-            .collect::<Vec<_>>();
-        if self.dict.sort_alpha {
-            matches.sort_by(|(_, a), (_, b)| a.cmp(b));
+        self.dict.index_for_entries(entries)
+    }
+
+    pub(super) fn refresh_dictionary_terms(&mut self) {
+        self.dictionary_index();
+        let dict = &mut self.dict;
+        let search = &dict.index.as_ref().unwrap().1.search;
+        dict.term_indices.clear();
+        dict.term_indices
+            .extend(
+                search
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, (term, aliases))| {
+                        (dict.term_query.is_empty()
+                            || term.contains(&dict.term_query)
+                            || aliases.iter().any(|alias| alias.contains(&dict.term_query)))
+                        .then_some(index)
+                    }),
+            );
+        if dict.sort_alpha {
+            dict.term_indices
+                .sort_by(|&a, &b| search[a].0.cmp(&search[b].0));
         }
-        self.dict.term_indices.clear();
-        self.dict
-            .term_indices
-            .extend(matches.into_iter().map(|(index, _)| index));
+    }
+
+    fn clear_dictionary_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(search) = &self.dict.search {
+            search.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.dict.term_query.clear();
+        self.dict.terms_page.reset();
+        self.refresh_dictionary_terms();
+        cx.notify();
     }
 
     pub(super) fn refresh_dictionary_suggestions(&mut self) {
@@ -411,11 +469,77 @@ impl Settings {
         self.dict.review_records.len()
     }
 
-    pub(super) fn refresh_dictionary_preview(&mut self) {
-        self.dict.batch_counts =
-            preview_batch_counts(&self.dict.batch_entries, self.array("dictionary"));
+    fn refresh_dictionary_preview(&mut self) {
+        if !self.dict.batch_entries.is_empty() {
+            self.dict.batch_counts = self
+                .dict
+                .index
+                .as_ref()
+                .unwrap()
+                .1
+                .preview(&self.dict.batch_entries);
+        }
     }
 
+    fn prepare_batch_preview(&mut self, text: String, cx: &mut Context<Self>) {
+        self.dict.batch_revision += 1;
+        self.dict.batch_preview_task = None;
+        self.dict.batch_entries.clear();
+        self.dict.batch_counts = (0, 0);
+        let index = self.dictionary_index().clone();
+        if text.len() <= 4096 {
+            self.dict.batch_entries = parse_batch_lines(&text);
+            self.dict.batch_counts = index.preview(&self.dict.batch_entries);
+            return;
+        }
+        let draft_revision = self.dict.batch_revision;
+        let entries_revision = self.dict.entries_revision;
+        self.dict.batch_preview_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(90))
+                .await;
+            let (entries, counts) = cx
+                .background_executor()
+                .spawn(async move {
+                    let entries = parse_batch_lines(&text);
+                    let counts = index.preview(&entries);
+                    (entries, counts)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.closed || this.dict.batch_revision != draft_revision {
+                    return;
+                }
+                this.dict.batch_entries = entries;
+                if entries_revision == this.dict.entries_revision {
+                    this.dict.batch_counts = counts;
+                } else {
+                    this.refresh_dictionary_preview();
+                }
+                this.dict.batch_preview_task = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    fn submit_batch_chunk(&mut self, cx: &mut Context<Self>) {
+        let Some(submission) = &self.dict.batch_submission else {
+            return;
+        };
+        let start = submission.sent;
+        let end = (start + BATCH_RPC_LIMIT).min(self.dict.batch_entries.len());
+        let payload: Vec<Value> = self.dict.batch_entries[start..end]
+            .iter()
+            .map(|(term, aliases)| json!({"term":term, "aliases":aliases}))
+            .collect();
+        let request = self.action("batchAddDictEntries", json!({"entries":payload}), cx);
+        if request == 0 {
+            self.dict.batch_submission = None;
+        } else if let Some(submission) = &mut self.dict.batch_submission {
+            submission.sent = end;
+            submission.request = request;
+        }
+    }
     pub(super) fn show_dictionary_notice(
         &mut self,
         message: impl Into<String>,
@@ -481,11 +605,15 @@ impl Settings {
     }
 
     pub(super) fn submit_quick_add_term(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let term = self.term.read(cx).value().trim().to_owned();
+        let Some(term_input) = self.term.clone() else {
+            return;
+        };
+        let aliases_input = self.aliases.clone().expect("dictionary aliases");
+        let term = term_input.read(cx).value().trim().to_owned();
         if term.is_empty() {
             return;
         }
-        let aliases = schema::list_from_text(&self.aliases.read(cx).value());
+        let aliases = schema::list_from_text(&aliases_input.read(cx).value());
         if self.action(
             "addDictEntry",
             json!({"term": term, "aliases": aliases}),
@@ -494,10 +622,8 @@ impl Settings {
         {
             return;
         }
-        self.term
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.aliases
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        term_input.update(cx, |input, cx| input.set_value("", window, cx));
+        aliases_input.update(cx, |input, cx| input.set_value("", window, cx));
     }
 
     fn begin_term_edit(
@@ -728,12 +854,28 @@ impl Settings {
                 self.show_dictionary_notice(message, Tone::Success, window, cx);
             }
             "batchAddDictEntries" => {
+                let Some(submission) = self
+                    .dict
+                    .batch_submission
+                    .as_mut()
+                    .filter(|submission| submission.request == request_id)
+                else {
+                    return;
+                };
+                submission.counts.0 += result["summary"]["added_terms"].as_u64().unwrap_or(0);
+                submission.counts.1 += result["summary"]["updated_terms"].as_u64().unwrap_or(0);
+                if submission.sent < self.dict.batch_entries.len() {
+                    self.submit_batch_chunk(cx);
+                    return;
+                }
+                let (added, updated) = submission.counts;
+                self.dict.batch_submission = None;
                 self.dict.batch_open = false;
-                self.dict
-                    .batch_input
-                    .update(cx, |input, cx| input.set_value("", window, cx));
-                let added = result["summary"]["added_terms"].as_u64().unwrap_or(0);
-                let updated = result["summary"]["updated_terms"].as_u64().unwrap_or(0);
+                self.dict.batch_entries.clear();
+                self.dict.batch_counts = (0, 0);
+                if let Some(input) = &self.dict.batch_input {
+                    input.update(cx, |input, cx| input.set_value("", window, cx));
+                }
                 let message = if self.english() {
                     format!("Imported {added} new, updated {updated}")
                 } else {
@@ -830,6 +972,10 @@ impl Settings {
     }
 
     pub(super) fn on_dictionary_rpc_error(&mut self, request_id: u64, action: Option<&str>) {
+        self.dict
+            .batch_submission
+            .take_if(|batch| batch.request == request_id);
+
         if let Some(editor) = self.dict.term_editor.as_mut()
             && (editor.pending_request_id == Some(request_id) || action == Some("updateDictEntry"))
         {
@@ -1099,17 +1245,22 @@ impl Settings {
 
     fn dictionary_terms_view(&self, cx: &mut Context<Self>) -> Div {
         let entries = self.array("dictionary");
-        let query_raw = self.dict.search.read(cx).value().to_string();
-        let draft_term = self.term.read(cx).value().trim().to_owned();
-        let draft_exists = !draft_term.is_empty()
-            && entries
-                .iter()
-                .any(|entry| entry["term"].as_str() == Some(draft_term.as_str()));
+        let search = self.dict.search.as_ref().expect("dictionary search");
+        let query_raw = search.read(cx).value();
+        let term_input = self.term.as_ref().expect("dictionary term");
+        let aliases_input = self.aliases.as_ref().expect("dictionary aliases");
+        let draft = term_input.read(cx).value();
+        let draft_term = draft.trim();
+        let draft_exists = self
+            .dict
+            .index
+            .as_ref()
+            .is_some_and(|(_, index)| index.exact.contains_key(draft_term));
 
         // Toolbar: search + sort + batch toggle
         let mut search_box = h_flex().flex_1().min_w_0().items_center().gap_1p5().child(
             div().flex_1().min_w_0().child(
-                Input::new(&self.dict.search)
+                Input::new(search)
                     .id("dictionary-search")
                     .aria_label(self.text("搜索词条或别名", "Search terms or aliases")),
             ),
@@ -1122,10 +1273,7 @@ impl Settings {
                     .icon(IconName::X)
                     .accessibility_label(self.text("清除搜索", "Clear search"))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.dict
-                            .search
-                            .update(cx, |input, cx| input.set_value("", window, cx));
-                        cx.notify();
+                        this.clear_dictionary_search(window, cx);
                     })),
             );
         }
@@ -1154,7 +1302,7 @@ impl Settings {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dict.sort_alpha = !this.dict.sort_alpha;
-                                this.dict.term_limit = PAGE_SIZE;
+                                this.dict.terms_page.reset();
                                 this.refresh_dictionary_terms();
                                 cx.notify();
                             })),
@@ -1165,8 +1313,12 @@ impl Settings {
                             .icon(IconName::ListPlus)
                             .selected(self.dict.batch_open)
                             .label(self.text("批量添加", "Batch add"))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.dict.batch_open = !this.dict.batch_open;
+                                if this.dict.batch_open {
+                                    this.dict.ensure_batch_input(window, cx);
+                                    this.dict.sync_placeholders(this.english(), window, cx);
+                                }
                                 cx.notify();
                             })),
                     ),
@@ -1181,14 +1333,14 @@ impl Settings {
             .when(self.narrow, |row| row.flex_col().items_stretch())
             .child(
                 div().flex_1().min_w_0().child(
-                    Input::new(&self.term)
+                    Input::new(term_input)
                         .id("dictionary-term")
                         .aria_label(self.text("标准词条", "Standard term")),
                 ),
             )
             .child(
                 div().flex_1().min_w_0().child(
-                    Input::new(&self.aliases)
+                    Input::new(aliases_input)
                         .id("dictionary-aliases")
                         .aria_label(self.text("误识别别名，逗号分隔", "Aliases, comma-separated")),
                 ),
@@ -1225,8 +1377,18 @@ impl Settings {
         if self.dict.batch_open {
             let (new_count, updated_count) = self.dict.batch_counts;
             let total_parsed = self.dict.batch_entries.len();
-            let can_import = new_count > 0 || updated_count > 0;
-            let preview = if total_parsed == 0 {
+            let importing = self.dict.batch_submission.is_some();
+            let can_import = !importing && (new_count > 0 || updated_count > 0);
+            let preview = if let Some(batch) = &self.dict.batch_submission {
+                format!(
+                    "{} {}/{}",
+                    self.text("正在导入", "Importing"),
+                    batch.sent,
+                    total_parsed
+                )
+            } else if self.dict.batch_preview_task.is_some() {
+                self.text("正在解析词条…", "Parsing terms…").into()
+            } else if total_parsed == 0 {
                 self.text(
                     "每行一条：纯词条或「标准词条: 别名1, 别名2」",
                     "One per line: term or 'Term: alias1, alias2'",
@@ -1263,7 +1425,8 @@ impl Settings {
                         ),
                 )
                 .child(
-                    Textarea::new(&self.dict.batch_input)
+                    Textarea::new(self.dict.batch_input.as_ref().expect("batch editor"))
+                        .disabled(importing)
                         .aria_label(self.text("批量词条列表", "Batch terms list"))
                         .h(px(108.)),
                 )
@@ -1277,22 +1440,19 @@ impl Settings {
                                 .disabled(!can_import)
                                 .label(self.text("导入词条", "Import terms"))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    let payload: Vec<Value> = this.dict.batch_entries
-                                        .iter()
-                                        .map(|(term, aliases)| {
-                                            json!({"term": term, "aliases": aliases})
-                                        })
-                                        .collect();
-                                    this.action(
-                                        "batchAddDictEntries",
-                                        json!({"entries": payload}),
-                                        cx,
-                                    );
+                                    if this.dict.batch_submission.is_none()
+                                        && !this.dict.batch_entries.is_empty()
+                                    {
+                                        this.dict.batch_submission =
+                                            Some(BatchSubmission::default());
+                                        this.submit_batch_chunk(cx);
+                                    }
                                 })),
                         )
                         .child(
                             Button::new("dictionary-batch-cancel")
                                 .small()
+                                .disabled(importing)
                                 .ghost()
                                 .label(self.text("取消", "Cancel"))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1445,9 +1605,7 @@ impl Settings {
                                     cx,
                                 ) != 0
                                 {
-                                    this.dict
-                                        .search
-                                        .update(cx, |input, cx| input.set_value("", window, cx));
+                                    this.clear_dictionary_search(window, cx);
                                 }
                             })),
                     ),
@@ -1459,7 +1617,8 @@ impl Settings {
                 .border_t_1()
                 .border_color(cx.theme().border.opacity(0.7));
 
-            for (row_idx, &orig_index) in visible.iter().take(self.dict.term_limit).enumerate() {
+            let range = self.dict.terms_page.range(visible.len());
+            for (row_idx, &orig_index) in (range.start..).zip(&visible[range.clone()]) {
                 let entry = &entries[orig_index];
                 let term = entry["term"].as_str().unwrap_or_default().to_owned();
                 let aliases = entry_aliases(entry);
@@ -1554,16 +1713,14 @@ impl Settings {
                         ),
                 );
             }
-            if visible.len() > self.dict.term_limit {
-                list = list.child(
-                    Button::new("dictionary-terms-load-more")
-                        .label(self.text("加载更多", "Load more"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.dict.term_limit += PAGE_SIZE;
-                            cx.notify();
-                        })),
-                );
-            }
+            list = list.child(self.list_navigation(
+                range,
+                visible.len(),
+                "dictionary-terms-load-more",
+                "dictionary-terms-previous-page",
+                |this, start, forward| this.dict.terms_page.step(start, forward),
+                cx,
+            ));
             terms_card = terms_card.child(list);
         }
 
@@ -1763,7 +1920,7 @@ impl Settings {
                             ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dict.learning_filter = LearningFilter::Review;
-                                this.dict.suggestion_limit = PAGE_SIZE;
+                                this.dict.suggestions_page.reset();
                                 this.dict.learning_filter_explicit = true;
                                 cx.notify();
                             })),
@@ -1780,7 +1937,7 @@ impl Settings {
                             ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dict.learning_filter = LearningFilter::Applied;
-                                this.dict.suggestion_limit = PAGE_SIZE;
+                                this.dict.suggestions_page.reset();
                                 this.dict.learning_filter_explicit = true;
                                 cx.notify();
                             })),
@@ -1797,7 +1954,7 @@ impl Settings {
                             ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dict.learning_filter = LearningFilter::History;
-                                this.dict.suggestion_limit = PAGE_SIZE;
+                                this.dict.suggestions_page.reset();
                                 this.dict.learning_filter_explicit = true;
                                 cx.notify();
                             })),
@@ -1888,12 +2045,8 @@ impl Settings {
                 );
         } else {
             let now = std::time::SystemTime::now();
-            let has_more = selected_rows.len() > self.dict.suggestion_limit;
-            for (row_idx, &orig_index) in selected_rows
-                .iter()
-                .take(self.dict.suggestion_limit)
-                .enumerate()
-            {
+            let range = self.dict.suggestions_page.range(selected_rows.len());
+            for (row_idx, &orig_index) in (range.start..).zip(&selected_rows[range.clone()]) {
                 let record = &records[orig_index];
                 let id = record["id"].as_str().unwrap_or_default().to_owned();
                 let term = record["term"]
@@ -2165,16 +2318,14 @@ impl Settings {
 
                 list_card = list_card.child(row_block);
             }
-            if has_more {
-                list_card = list_card.child(
-                    Button::new("dictionary-suggestions-load-more")
-                        .label(self.text("加载更多", "Load more"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.dict.suggestion_limit += PAGE_SIZE;
-                            cx.notify();
-                        })),
-                );
-            }
+            list_card = list_card.child(self.list_navigation(
+                range,
+                selected_rows.len(),
+                "dictionary-suggestions-load-more",
+                "dictionary-suggestions-previous-page",
+                |this, start, forward| this.dict.suggestions_page.step(start, forward),
+                cx,
+            ));
         }
 
         v_flex()
@@ -2534,6 +2685,50 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::{merge_excluded_ids, parse_batch_lines, remove_alias_from_csv};
+
+    #[test]
+    fn dictionary_search_reuses_normalized_rows_until_the_revision_changes() {
+        use serde_json::json;
+        use std::sync::Arc;
+        let mut state = super::State::default();
+        let first = [json!({"term":"Café","aliases":["CAFETERIA"]})];
+        let second = [json!({"term":"Mañana"})];
+        let indexed = state.index_for_entries(&first).clone();
+        for query in ["café", "cafe", "cafeteria"] {
+            state.term_query = query.to_owned();
+            assert!(Arc::ptr_eq(&indexed, state.index_for_entries(&first)));
+        }
+        state.entries_revision += 1;
+        let refreshed = state.index_for_entries(&second);
+        assert!(!Arc::ptr_eq(&indexed, refreshed));
+        assert_eq!(refreshed.search[0].0, "mañana");
+        assert_eq!(indexed.search[0].1, ["cafeteria"]);
+    }
+
+    #[test]
+    fn ten_thousand_term_batch_merges_duplicate_terms_and_aliases_in_order() {
+        use serde_json::json;
+        let text = (0..10_000)
+            .map(|i| format!(" Term {i} : A{i}, A{i}\nTerm {i}: B{i}\n"))
+            .collect::<String>();
+        let entries = parse_batch_lines(&text);
+        assert_eq!(entries.len(), 10_000);
+        assert_eq!(
+            entries[9999],
+            ("Term 9999".into(), vec!["A9999".into(), "B9999".into()])
+        );
+        let existing: Vec<_> = (0..5_000)
+            .map(|i| {
+                json!({
+                    "term": format!("Term {i}"),
+                    "aliases": [format!("A{i}")]
+                })
+            })
+            .collect();
+        let index = super::DictionaryIndex::new(&existing);
+        assert_eq!(index.preview(&entries), (5_000, 5_000));
+        assert_eq!(index.search[123], ("term 123".into(), vec!["a123".into()]));
+    }
 
     #[test]
     fn batch_parser_supports_colons_tabs_comments_and_dedup() {

@@ -8,12 +8,14 @@ use anyhow::{Context, Result};
 use model::*;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
 use objc2_app_kit::{
     NSAttributedStringNSStringDrawingDeprecated, NSBackingStoreType, NSBitmapImageFileType,
-    NSButton, NSColor, NSEvent, NSFont, NSFontAttributeName, NSFontWeightMedium, NSPanel, NSScreen,
-    NSScrollView, NSStringDrawingOptions, NSTextAlignment, NSTextField, NSTextView, NSView,
-    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSButton, NSColor, NSEvent, NSFont, NSFontAttributeName, NSFontWeightMedium, NSLayoutManager,
+    NSPanel, NSScreen, NSScrollView, NSStringDrawingOptions, NSTextAlignment, NSTextContainer,
+    NSTextField, NSTextView, NSView, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGPath};
@@ -171,6 +173,8 @@ struct Renderer {
     language: String,
     stage: String,
     streaming_text: String,
+    streaming_utf16: usize,
+    measurement: Option<(Retained<NSLayoutManager>, Retained<NSTextContainer>)>,
     timer_text: String,
     connection_title: String,
     notice_tone: NoticeTone,
@@ -332,6 +336,8 @@ impl Renderer {
             language: "en".into(),
             stage: "transcribing".into(),
             streaming_text: String::new(),
+            streaming_utf16: 0,
+            measurement: None,
             timer_text: String::new(),
             connection_title: String::new(),
             notice_tone: NoticeTone::Default,
@@ -393,7 +399,7 @@ impl Renderer {
         self.surface
             .setAlphaValue(if state == State::Hidden { 0.0 } else { 1.0 });
         if state != State::ConnectionError {
-            self.streaming_text.clear();
+            self.set_text("");
             self.expanded = false;
             self.animation.progress = 0.0;
         }
@@ -488,7 +494,10 @@ impl Renderer {
         self.recording_label.setFrame(rect(l.recording_label));
         self.timer_label.setFrame(rect(l.timer_label));
         for (i, frame) in l.bars.iter().enumerate() {
-            self.waveform[i].setFrame(cgrect(*frame));
+            let bounds = cgrect(*frame);
+            if self.waveform[i].frame() != bounds {
+                self.waveform[i].setFrame(bounds);
+            }
         }
         self.thinking_label.setFrame(rect(l.thinking_label));
         self.progress_track.setFrame(rect(l.progress_track));
@@ -540,20 +549,70 @@ impl Renderer {
         let manager = unsafe { self.streaming_label.layoutManager() }.expect("layout manager");
         preferred_height(bounds.size.height, manager.defaultLineHeightForFont(&font))
     }
+    fn measured_transcript_height(&mut self, width: f64) -> f64 {
+        let (manager, container) = self.measurement.get_or_insert_with(|| {
+            let manager = NSLayoutManager::new();
+            let container = NSTextContainer::initWithContainerSize(
+                NSTextContainer::alloc(),
+                NSSize::new(width - 64.0, 100000.0),
+            );
+            container.setLineFragmentPadding(0.0);
+            manager.addTextContainer(&container);
+            // SAFETY: The NSTextView retains its TextKit 1 storage, and it
+            // retains both layout managers for the life of the document.
+            unsafe { self.streaming_label.textStorage() }
+                .expect("text storage")
+                .addLayoutManager(&manager);
+            (manager, container)
+        });
+        let size = NSSize::new(width - 64.0, 100000.0);
+        if container.containerSize() != size {
+            container.setContainerSize(size);
+        }
+        let font = self.streaming_label.font().expect("streaming font");
+        manager.ensureLayoutForTextContainer(container);
+        preferred_height(
+            manager.usedRectForTextContainer(container).size.height,
+            manager.defaultLineHeightForFont(&font),
+        )
+    }
     fn set_text(&mut self, text: &str) {
+        let was_expanded = self.is_expanded();
+        if let Some(scroll_x) = self.replace_text(text) {
+            if was_expanded != self.is_expanded() {
+                self.relayout();
+            }
+            self.pin_text_document_width();
+            self.scroll_to_latest(scroll_x);
+        }
+    }
+
+    fn replace_text(&mut self, text: &str) -> Option<f64> {
         if self.streaming_text == text {
-            return;
+            return None;
         }
         let previous_scroll_x = self.streaming_scroll.contentView().bounds().origin.x;
-        let was_expanded = self.is_expanded();
-        text.clone_into(&mut self.streaming_text);
-        self.streaming_label.setString(&NSString::from_str(text));
-        if was_expanded != self.is_expanded() {
-            self.relayout();
+        if let Some(tail) = appended_text(&self.streaming_text, text)
+            && let Some(storage) = unsafe { self.streaming_label.textStorage() }
+        {
+            let tail_text = NSString::from_str(tail);
+            storage.replaceCharactersInRange_withString(
+                NSRange::new(self.streaming_utf16, 0),
+                &tail_text,
+            );
+            self.streaming_utf16 += tail_text.length();
+            self.streaming_text.push_str(tail);
+        } else {
+            let document = NSString::from_str(text);
+            self.streaming_label.setString(&document);
+            self.streaming_utf16 = document.length();
+            text.clone_into(&mut self.streaming_text);
         }
-        self.pin_text_document_width();
+        Some(previous_scroll_x)
+    }
+    fn scroll_to_latest(&self, previous_scroll_x: f64) {
         self.streaming_label
-            .scrollRangeToVisible(NSRange::new(text.encode_utf16().count(), 0));
+            .scrollRangeToVisible(NSRange::new(self.streaming_utf16, 0));
         self.preserve_horizontal_scroll(previous_scroll_x);
     }
     fn set_container(&mut self, width: f64, height: f64, expanded: bool) {
@@ -613,16 +672,55 @@ impl Renderer {
         }
     }
     fn progress_tick(&mut self, elapsed: f64) -> bool {
-        let _transaction = NoLayerActions::begin();
         let active = self.animation.advance_progress(elapsed);
+        let _transaction = NoLayerActions::begin();
         self.layout.progress_fill.width = 48.0 * self.animation.progress;
         self.progress_fill.setFrame(rect(self.layout.progress_fill));
         active
     }
 }
 
+fn appended_text<'a>(previous: &str, next: &'a str) -> Option<&'a str> {
+    next.strip_prefix(previous)
+        .filter(|tail| !previous.is_empty() && !tail.is_empty())
+}
+
+const DISPLAY_INTERVAL: Duration = Duration::from_nanos(16_666_667);
+
+#[derive(Default)]
+struct DisplayFrames {
+    deadline: Option<Instant>,
+}
+
+impl DisplayFrames {
+    fn wake(&mut self, now: Instant) -> bool {
+        if self.deadline.is_some() {
+            return false;
+        }
+        self.deadline = Some(now + DISPLAY_INTERVAL);
+        true
+    }
+
+    fn take_due(&mut self, now: Instant) -> bool {
+        self.deadline.take_if(|deadline| *deadline <= now).is_some()
+    }
+
+    fn continue_waveform(&mut self, now: Instant, level: f64, heights: &[f64]) {
+        // Rendered heights are already quantized to backing pixels. During
+        // silent decay each decreases monotonically to the 2pt baseline.
+        if level > SILENCE_THRESHOLD || heights.iter().any(|height| *height > 2.0) {
+            self.wake(now);
+        }
+    }
+}
+
+enum PendingText {
+    Transcript,
+    PromptHint,
+}
+
 /// All AppKit objects and mutable presentation state are confined to the main
-/// thread. The host supplies one common-run-loop 60 Hz tick while visible.
+/// thread. The host schedules display frames only while their contents change.
 pub struct Capsule {
     mtm: MainThreadMarker,
     panel: Retained<CapsulePanel>,
@@ -641,6 +739,8 @@ pub struct Capsule {
     latest_transcript: String,
     prompt_hint: String,
     latest_audio_level: f64,
+    display_frames: DisplayFrames,
+    pending_text: Option<PendingText>,
     last_animation_tick: Instant,
     progress_active: bool,
     pending_cancel: Rc<Cell<bool>>,
@@ -700,6 +800,8 @@ impl Capsule {
             latest_transcript: String::new(),
             prompt_hint: String::new(),
             latest_audio_level: 0.0,
+            display_frames: DisplayFrames::default(),
+            pending_text: None,
             last_animation_tick: Instant::now(),
             progress_active: false,
             pending_cancel,
@@ -794,6 +896,7 @@ impl Capsule {
         self.hide_deadline = None;
         self.pending_cancel.set(false);
         self.latest_transcript.clear();
+        self.pending_text = None;
         self.prompt_hint = hint.into();
         self.state = state;
         self.renderer.mode = display_mode(mode, prompt_mode);
@@ -830,7 +933,7 @@ impl Capsule {
         self.panel.orderFront(None);
         self.latest_audio_level = 0.0;
         self.progress_active = false;
-        self.last_animation_tick = Instant::now();
+        self.restart_frames();
     }
     fn show_initial_prompt_hint(&mut self) {
         if is_prompt(&self.renderer.mode) {
@@ -854,6 +957,7 @@ impl Capsule {
             return;
         }
         self.renderer.mode = display_mode("handsFree", prompt_mode);
+        self.restart_frames();
         self.panel.setIgnoresMouseEvents(false);
         self.panel.setMovableByWindowBackground(true);
         self.expected_frame = Some(self.panel.frame());
@@ -870,6 +974,8 @@ impl Capsule {
         self.last_timer_second = 0;
         self.progress_active = false;
         self.state = State::Hidden;
+        self.display_frames.deadline = None;
+        self.pending_text = None;
         self.renderer.set_timer("");
         self.renderer.set_notice_tone(NoticeTone::Default);
         self.renderer.set_state(State::Hidden);
@@ -891,6 +997,8 @@ impl Capsule {
         self.latest_audio_level = 0.0;
         self.pending_cancel.set(false);
         self.state = State::Hidden;
+        self.display_frames.deadline = None;
+        self.pending_text = None;
         self.renderer.set_timer("");
         self.renderer.set_notice_tone(NoticeTone::Default);
         self.renderer.set_state(State::Hidden);
@@ -930,7 +1038,7 @@ impl Capsule {
         let was_starting = self.state == State::Starting;
         self.state = next;
         self.renderer.set_state(next);
-        self.last_animation_tick = Instant::now();
+        self.restart_frames();
         if next == State::Processing {
             self.resize(false, "");
             self.progress_active = true;
@@ -944,12 +1052,15 @@ impl Capsule {
         }
     }
     pub fn set_language(&mut self, language: &str) {
-        self.renderer.language = if language.to_lowercase().starts_with("zh") {
+        let language = if language.to_lowercase().starts_with("zh") {
             "zh"
         } else {
             "en"
+        };
+        if self.renderer.language == language {
+            return;
         }
-        .into();
+        self.renderer.language = language.into();
         self.renderer.update_labels();
         self.renderer.relayout();
         if let Some(notice) = self.connection_notice.clone() {
@@ -971,13 +1082,95 @@ impl Capsule {
             self.renderer.relayout();
         }
     }
+    fn restart_frames(&mut self) -> bool {
+        let now = Instant::now();
+        let scheduled = self.display_frames.wake(now);
+        if scheduled {
+            self.last_animation_tick = now;
+        }
+        scheduled
+    }
+
     pub fn update_audio_level(&mut self, level: f64) {
-        self.latest_audio_level = if level.is_finite() {
-            level.clamp(0.0, 1.0)
+        self.queue_audio_level(level);
+    }
+
+    pub(crate) fn queue_audio_level(&mut self, level: f64) -> bool {
+        let level = if level.is_finite() && level > SILENCE_THRESHOLD {
+            level.min(1.0)
         } else {
             0.0
         };
+        let previous = std::mem::replace(&mut self.latest_audio_level, level);
+        self.state == State::Recording
+            && self.connection_notice.is_none()
+            && self.failure_deadline.is_none()
+            && (previous != level || level > SILENCE_THRESHOLD)
+            && self.restart_frames()
     }
+
+    pub(crate) fn queue_streaming_text(&mut self, text: &str) -> bool {
+        if self.latest_transcript == text {
+            return false;
+        }
+        text.clone_into(&mut self.latest_transcript);
+        self.pending_text = Some(PendingText::Transcript);
+        self.connection_notice.is_none() && self.failure_deadline.is_none() && self.restart_frames()
+    }
+
+    pub(crate) fn queue_prompt_hint(&mut self, hint: &str) -> bool {
+        hint.clone_into(&mut self.prompt_hint);
+        if self.state != State::Recording || !is_prompt(&self.renderer.mode) {
+            return false;
+        }
+        self.pending_text = Some(PendingText::PromptHint);
+        self.connection_notice.is_none() && self.failure_deadline.is_none() && self.restart_frames()
+    }
+
+    fn flush_streaming_text(&mut self) {
+        if matches!(self.state, State::Hidden | State::Starting) {
+            return;
+        }
+        let Some(pending) = self.pending_text.take() else {
+            return;
+        };
+        let prompt = self.state == State::Recording && is_prompt(&self.renderer.mode);
+        let text = match pending {
+            PendingText::PromptHint if prompt => &self.prompt_hint,
+            PendingText::PromptHint => return,
+            PendingText::Transcript if prompt => {
+                self.prompt_hint =
+                    local_prompt_hint(&self.latest_transcript, &self.renderer.language);
+                &self.prompt_hint
+            }
+            PendingText::Transcript => &self.latest_transcript,
+        };
+        let visible = visible_text(text);
+        let expanded = !visible.trim().is_empty();
+        let width = if !expanded {
+            COMPACT_WIDTH
+        } else if self.state == State::Recording {
+            RECORDING_WIDTH
+        } else {
+            NOTICE_WIDTH
+        };
+        let append_at_cap = self.renderer.width == width
+            && self.renderer.height == MAX_HEIGHT
+            && appended_text(&self.renderer.streaming_text, &visible).is_some();
+        if let Some(scroll_x) = self.renderer.replace_text(&visible) {
+            let height = if !expanded {
+                COMPACT_HEIGHT
+            } else if append_at_cap {
+                MAX_HEIGHT
+            } else {
+                self.renderer.measured_transcript_height(width)
+            };
+            self.apply_bounds(width, height, expanded);
+            self.renderer.pin_text_document_width();
+            self.renderer.scroll_to_latest(scroll_x);
+        }
+    }
+
     pub fn update_prompt_hint(&mut self, hint: &str) {
         self.prompt_hint = hint.into();
         if self.state == State::Recording
@@ -991,6 +1184,7 @@ impl Capsule {
         }
     }
     pub fn update_streaming_text(&mut self, text: &str) {
+        self.pending_text = None;
         let appended =
             !self.latest_transcript.is_empty() && text.starts_with(&self.latest_transcript);
         if self.latest_transcript != text {
@@ -1102,7 +1296,7 @@ impl Capsule {
             self.panel.setMovableByWindowBackground(interactive);
             self.progress_active = self.state == State::Processing;
             self.latest_audio_level = 0.0;
-            self.last_animation_tick = Instant::now();
+            self.restart_frames();
             return;
         }
         self.connection_notice = Some(status.clone());
@@ -1147,6 +1341,16 @@ impl Capsule {
         } else {
             self.renderer.preferred_height(text, width)
         };
+        self.apply_bounds(width, height, expanded);
+    }
+
+    fn apply_bounds(&mut self, width: f64, height: f64, expanded: bool) {
+        if self.renderer.width == width
+            && self.renderer.height == height
+            && self.renderer.expanded == expanded
+        {
+            return;
+        }
         let frame = self.panel.frame();
         let center = frame.origin.x + frame.size.width / 2.0;
         let raw_x = center - width / 2.0;
@@ -1203,37 +1407,62 @@ impl Capsule {
         if self.connection_notice.is_some() || self.failure_deadline.is_some() {
             return;
         }
+        if let Some(deadline) = self.elapsed_label_deadline()
+            && now >= deadline
+            && let Some(started) = self.recording_started
+        {
+            let secs = now.duration_since(started).as_secs();
+            self.last_timer_second = secs;
+            self.renderer.set_timer(&format_elapsed(secs));
+        }
+        if !self.display_frames.take_due(now) {
+            return;
+        }
+        self.flush_streaming_text();
         let elapsed = now.duration_since(self.last_animation_tick).as_secs_f64();
         self.last_animation_tick = now;
         if self.state == State::Recording {
-            if matches!(self.renderer.mode.as_str(), "handsFree" | "prompt")
-                && let Some(started) = self.recording_started
-            {
-                let secs = now.duration_since(started).as_secs();
-                if secs >= 1 && secs != self.last_timer_second {
-                    self.last_timer_second = secs;
-                    self.renderer.set_timer(&format_elapsed(secs));
-                }
-            }
             self.renderer.waveform_tick(
                 self.latest_audio_level,
                 elapsed,
                 self.panel.backingScaleFactor(),
             );
+            self.display_frames.continue_waveform(
+                now,
+                self.latest_audio_level,
+                &self.renderer.animation.heights[..self.renderer.layout.bars.len()],
+            );
+            if self.display_frames.deadline.is_none() {
+                self.renderer.animation.reset_waveform();
+            }
         } else if self.state == State::Processing && self.progress_active {
             self.progress_active = self.renderer.progress_tick(elapsed);
+            if self.progress_active {
+                self.display_frames.wake(now);
+            }
         }
     }
+    fn elapsed_label_deadline(&self) -> Option<Instant> {
+        (self.state == State::Recording
+            && matches!(self.renderer.mode.as_str(), "handsFree" | "prompt"))
+        .then(|| {
+            self.recording_started
+                .map(|start| start + Duration::from_secs(self.last_timer_second + 1))
+        })
+        .flatten()
+    }
+
     pub fn next_tick_delay(&self, now: Instant) -> Option<Duration> {
-        let animating = self.connection_notice.is_none()
-            && self.failure_deadline.is_none()
-            && (self.state == State::Recording
-                || self.state == State::Processing && self.progress_active);
+        let live = self.connection_notice.is_none() && self.failure_deadline.is_none();
         next_tick_delay(
             now,
             self.pending_cancel.get(),
-            animating,
-            [self.failure_deadline, self.hide_deadline],
+            [
+                self.failure_deadline,
+                self.hide_deadline,
+                live.then_some(self.display_frames.deadline).flatten(),
+                live.then(|| self.elapsed_label_deadline()).flatten(),
+            ],
         )
     }
     pub fn is_visible(&self) -> bool {
@@ -1685,8 +1914,7 @@ impl Drop for Capsule {
 fn next_tick_delay(
     now: Instant,
     pending_cancel: bool,
-    animating: bool,
-    deadlines: [Option<Instant>; 2],
+    deadlines: impl IntoIterator<Item = Option<Instant>>,
 ) -> Option<Duration> {
     if pending_cancel {
         return Some(Duration::ZERO);
@@ -1695,7 +1923,6 @@ fn next_tick_delay(
         .into_iter()
         .flatten()
         .map(|deadline| deadline.saturating_duration_since(now))
-        .chain(animating.then(|| Duration::from_secs_f64(1. / 60.)))
         .min()
 }
 
@@ -1788,29 +2015,70 @@ fn local_prompt_hint(text: &str, language: &str) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn settled_silence_stops_frame_ticks_and_audio_or_text_reschedules() {
+        let start = Instant::now();
+        let mut frames = DisplayFrames::default();
+        let mut animation = Animation::default();
+        animation.waveform(0.8, 0.05, 20, 2.0, false);
+        assert!(frames.wake(start));
+        let mut settle_ticks = 0;
+        for step in 1..=120 {
+            let now = start + DISPLAY_INTERVAL * step;
+            if frames.take_due(now) {
+                settle_ticks += 1;
+                animation.waveform(0.0, DISPLAY_INTERVAL.as_secs_f64(), 20, 2.0, false);
+                frames.continue_waveform(now, 0.0, &animation.heights[..20]);
+            }
+        }
+        assert!(settle_ticks > 1);
+        assert!(frames.deadline.is_none());
+        let mut settled_ticks = 0;
+        for step in 121..=720 {
+            let now = start + DISPLAY_INTERVAL * step;
+            settled_ticks += usize::from(frames.take_due(now));
+        }
+        assert!(settled_ticks * 10 <= 600);
+        let audio_at = start + DISPLAY_INTERVAL * 721;
+        frames.continue_waveform(audio_at, 0.6, &animation.heights[..20]);
+        assert_eq!(frames.deadline, Some(audio_at + DISPLAY_INTERVAL));
+        assert!(frames.take_due(audio_at + DISPLAY_INTERVAL));
+        let text_at = audio_at + DISPLAY_INTERVAL * 2;
+        assert!(frames.wake(text_at));
+        assert!(!frames.wake(text_at));
+        assert!(frames.take_due(text_at + DISPLAY_INTERVAL));
+        assert!(frames.deadline.is_none());
+    }
+
+    #[test]
+    fn incremental_text_delta_preserves_utf8_boundaries_and_falls_back_on_corrections() {
+        assert_eq!(appended_text("文本🎙", "文本🎙尾"), Some("尾"));
+        assert_eq!(appended_text("文本🎙", "文本🎙"), None);
+        assert_eq!(appended_text("文本🎙", "文本"), None);
+        assert_eq!(appended_text("文本🎙", "文本🎤尾"), None);
+        assert_eq!(appended_text("", "新文本"), None);
+    }
+
+    #[test]
     fn static_notices_wake_at_the_deadline() {
         let now = Instant::now();
         let delay = Duration::from_millis(1234);
         assert_eq!(
-            next_tick_delay(now, false, false, [Some(now + delay), None]),
+            next_tick_delay(now, false, [Some(now + delay), None]),
             Some(delay)
         );
         assert_eq!(
-            next_tick_delay(now, false, false, [None, Some(now + delay)]),
+            next_tick_delay(now, false, [None, Some(now + delay)]),
             Some(delay)
         );
         assert_eq!(
-            next_tick_delay(now + delay, false, false, [Some(now), None]),
+            next_tick_delay(now + delay, false, [Some(now), None]),
             Some(Duration::ZERO)
         );
-        assert_eq!(next_tick_delay(now, false, false, [None; 2]), None);
+        assert_eq!(next_tick_delay(now, false, [None; 2]), None);
+        assert_eq!(next_tick_delay(now, true, [None; 2]), Some(Duration::ZERO));
         assert_eq!(
-            next_tick_delay(now, true, false, [None; 2]),
-            Some(Duration::ZERO)
-        );
-        assert_eq!(
-            next_tick_delay(now, false, true, [None; 2]),
-            Some(Duration::from_secs_f64(1. / 60.))
+            next_tick_delay(now, false, [Some(now + DISPLAY_INTERVAL)]),
+            Some(DISPLAY_INTERVAL)
         );
     }
 

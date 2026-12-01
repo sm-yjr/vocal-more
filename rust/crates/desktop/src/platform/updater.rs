@@ -57,6 +57,7 @@ impl Delegate {
 pub struct Updater {
     controller: Option<Retained<AnyObject>>,
     load_deadline: Option<Instant>,
+    closed: bool,
     delegate: Retained<Delegate>,
     channel: String,
     error: Option<String>,
@@ -75,6 +76,7 @@ impl Updater {
         Self {
             controller: None,
             load_deadline: Some(Instant::now() + LOAD_DELAY),
+            closed: false,
             delegate,
             channel,
             error: None,
@@ -96,10 +98,12 @@ impl Updater {
         }
     }
     pub fn close(&mut self) {
+        self.closed = true;
         self.load_deadline = None;
+        self.controller = None;
     }
     fn initialize(&mut self) {
-        if self.load_deadline.take().is_none() {
+        if !take_deferred_load(self.closed, &mut self.load_deadline) {
             return;
         }
         unsafe {
@@ -135,6 +139,9 @@ impl Updater {
         }
     }
     pub fn update(&mut self, config: &Value) {
+        if self.closed {
+            return;
+        }
         let Some(channel) = config["update_channel"]
             .as_str()
             .filter(|v| matches!(*v, "stable" | "beta"))
@@ -154,6 +161,9 @@ impl Updater {
         }
     }
     pub fn check(&mut self) -> bool {
+        if self.closed {
+            return false;
+        }
         self.initialize();
         if let Some(controller) = &self.controller {
             unsafe {
@@ -168,6 +178,18 @@ impl Updater {
         serde_json::json!({"available":self.controller.is_some(),"channel":self.channel,"feed":FEED,"startup_error":self.error})
     }
 }
+fn take_deferred_load(closed: bool, deadline: &mut Option<Instant>) -> bool {
+    !closed && deadline.take().is_some()
+}
+
+#[test]
+fn closed_updater_cannot_run_a_late_load() {
+    let mut deadline = Some(Instant::now());
+    assert!(!take_deferred_load(true, &mut deadline));
+    assert!(take_deferred_load(false, &mut deadline));
+    assert!(!take_deferred_load(false, &mut deadline));
+}
+
 /// An explicit preference wins; otherwise a beta bundle follows beta and every
 /// other build (including retired alpha preferences) follows stable.
 pub fn effective_channel(configured: Option<&str>, release: &str) -> &'static str {
