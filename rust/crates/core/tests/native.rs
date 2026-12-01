@@ -934,10 +934,15 @@ async fn rms_uses_native_measurement_only_for_complete_reads() -> Result<()> {
     );
     assert_eq!(DeviceOptions::default().block_frames as usize, BLOCK_FRAMES);
     let generation = host.start(request(1.0)).await?.generation;
-    until(&host, |h| h.status().pcm_bytes > 0).await?;
-    assert!((host.status().audio_rms - 0.01).abs() < 1e-8);
+    until(&host, |h| h.status().observed_pcm_bytes > 0).await?;
+    let first = host.status();
+    assert_eq!(first.phase, Phase::Recording);
+    assert!(first.startup_timing_ms.first_pcm_ms.is_some());
+    assert!((first.audio_rms - 0.01).abs() < 1e-8);
     host.finish(generation)?;
-    wait_terminal(&host, Duration::from_secs(2)).await?;
+    let sealed = wait_terminal(&host, Duration::from_secs(2)).await?;
+    assert_eq!(sealed.observed_pcm_bytes, sealed.archived_pcm_bytes);
+    assert_eq!(sealed.observed_pcm_bytes, sealed.sealed_pcm_bytes);
     until(&host, |h| !h.status().native_busy).await?;
 
     let generation = host
@@ -957,7 +962,7 @@ async fn rms_uses_native_measurement_only_for_complete_reads() -> Result<()> {
         .generation;
     until(&host, |h| {
         let status = h.status();
-        status.pcm_bytes >= (BLOCK_BYTES * 2) as u64
+        status.observed_pcm_bytes >= (BLOCK_BYTES * 2) as u64
             && status.audio_rms == 0.125
             && status.last_speech_at.is_some()
     })

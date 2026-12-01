@@ -54,7 +54,7 @@ async fn wait_archived_pcm(host: &Host, expected_bytes: u64) -> Result<()> {
                 !current.phase.terminal(),
                 "session ended before PCM archival: {current:?}"
             );
-            if current.pcm_bytes == expected_bytes {
+            if current.archived_pcm_bytes == expected_bytes {
                 return Ok::<_, anyhow::Error>(());
             }
             status.changed().await.context("session status closed")?;
@@ -93,6 +93,7 @@ fn write_wav(path: &std::path::Path, samples: &[i16], sample_rate: u32) -> Resul
 async fn real_websocket_preserves_audio_tail_and_commits_only_final_text() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("ws://{}/realtime", listener.local_addr()?);
+    let (sealed, wait_for_seal) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await?;
         let mut socket = accept_hdr_async(stream, |request: &Request, response: Response| {
@@ -138,6 +139,7 @@ async fn real_websocket_preserves_audio_tail_and_commits_only_final_text() -> Re
                 }
                 "response.create" => {
                     assert!(committed);
+                    wait_for_seal.await?;
                     for value in [
                         json!({"type":"response.text.delta","delta":"partial"}),
                         json!({"type":"response.text.done","text":"中文 final ✓"}),
@@ -172,10 +174,24 @@ async fn real_websocket_preserves_audio_tail_and_commits_only_final_text() -> Re
         asr: Some(asr(endpoint)),
     })
     .await?;
+    let mut status = host.subscribe().context("session status")?;
+    {
+        let sealing = timeout(
+            Duration::from_secs(5),
+            status.wait_for(|s| s.sealed_pcm_bytes == 10002),
+        )
+        .await??;
+        assert_eq!(sealing.phase, Phase::Finishing);
+        assert!(sealing.transcript.is_empty());
+    }
+    sealed.send(()).unwrap();
     let state = wait_terminal(&host, Duration::from_secs(5)).await?;
     assert_eq!(state.phase, Phase::Completed, "{state:?}");
     assert_eq!(state.transcript, "中文 final ✓");
     assert_eq!(state.pcm_bytes, 10002);
+    assert_eq!(state.observed_pcm_bytes, 10002);
+    assert_eq!(state.archived_pcm_bytes, 10002);
+    assert_eq!(state.sealed_pcm_bytes, 10002);
     let (audio, sizes) = server.await??;
     assert_eq!(sizes, [3200, 3200, 3200, 402]);
     assert_eq!(
@@ -378,7 +394,7 @@ async fn screen_frame_backpressure_keeps_archiving_until_the_user_finishes() -> 
     let expected_bytes = ((AUDIO_QUEUE_BLOCKS + 4) * BLOCK_BYTES) as u64;
     timeout(Duration::from_secs(2), async {
         loop {
-            if status.borrow_and_update().pcm_bytes == expected_bytes {
+            if status.borrow_and_update().observed_pcm_bytes == expected_bytes {
                 break;
             }
             status.changed().await?;
@@ -410,6 +426,75 @@ async fn screen_frame_backpressure_keeps_archiving_until_the_user_finishes() -> 
             .iter()
             .all(|sample| *sample == i16::from_le_bytes([9, 9]))
     );
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_minimum_and_audio_limit_use_exact_observed_pcm() -> Result<()> {
+    use vocal_more_core::runtime::NetworkInput;
+
+    let temp = tempfile::tempdir()?;
+    let mut host = Host::new(RecordingStore::open(temp.path()).await?, None, None);
+    for bytes in [3198, 3200, 3202] {
+        let (received, provider_audio) = tokio::sync::oneshot::channel();
+        let asr = ExternalAsr {
+            model: "duration-fixture".into(),
+            audio_limit_bytes: Some(3200),
+            run: Box::new(move |mut input, _, _| {
+                Box::pin(async move {
+                    let mut pcm = Vec::new();
+                    while let Some(event) = input.recv().await {
+                        match event {
+                            NetworkInput::Pcm(block) => pcm.extend_from_slice(&block),
+                            NetworkInput::Finish => {
+                                let _ = received.send(pcm);
+                                return Ok("exact duration".into());
+                            }
+                            _ => {}
+                        }
+                    }
+                    anyhow::bail!("input closed")
+                })
+            }),
+        };
+        let generation = host.start_external(Source::Stream, asr).await?.generation;
+        // Keep the final sample as its own block so the over-limit case
+        // crosses the provider's exact boundary by only one PCM16 frame.
+        let first_bytes = bytes.min(3200);
+        for block in vec![7; first_bytes].chunks(BLOCK_BYTES) {
+            host.append(generation, Bytes::copy_from_slice(block))?;
+        }
+        if bytes > 3200 {
+            host.append(generation, Bytes::from_static(&[8, 0]))?;
+        }
+        host.finish(generation)?;
+        let state = wait_committed(&host, Duration::from_secs(2)).await?;
+        assert_eq!(state.observed_pcm_bytes, bytes as u64);
+        assert_eq!(state.sealed_pcm_bytes, bytes as u64);
+        match bytes {
+            3198 => {
+                assert_eq!(state.phase, Phase::Failed);
+                assert!(state.error.unwrap().contains("at least 100 ms"));
+                assert!(provider_audio.await.is_err());
+            }
+            3200 => {
+                assert_eq!(state.phase, Phase::Completed);
+                assert_eq!(provider_audio.await?, vec![7; bytes]);
+            }
+            3202 => {
+                assert_eq!(state.phase, Phase::Failed);
+                assert!(
+                    state
+                        .error
+                        .unwrap()
+                        .contains("cloud model audio context limit")
+                );
+                assert!(provider_audio.await.is_err());
+            }
+            _ => unreachable!(),
+        }
+    }
     host.shutdown().await?;
     Ok(())
 }

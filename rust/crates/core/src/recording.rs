@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! A session owns one streaming WAV writer. No whole-recording PCM allocation.
 use anyhow::{Context, Result, bail, ensure};
+use bytes::Bytes;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,7 +12,9 @@ use std::{
 };
 use tokio::{
     fs::{self, File},
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter},
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
+    task::JoinHandle,
 };
 use uuid::Uuid;
 
@@ -19,6 +22,8 @@ const HEADER_BYTES: u64 = 44;
 const MAX_PCM_BYTES: u64 = u32::MAX as u64 - 36;
 const MAX_METADATA_BYTES: usize = 2 * 1024 * 1024;
 const STORE_MARKER: &str = ".vocal-more-rust-store.json";
+const ARCHIVE_BYTE_BUDGET: u32 = 8 * 1024 * 1024;
+const PCM_BUFFER_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Recording {
@@ -157,9 +162,15 @@ impl RecordingStore {
         Ok(RecordingWriter {
             store: self.clone(),
             writer: None,
+            pending_pcm: Vec::new(),
+            flushed_pcm_bytes: 0,
+            initialized: false,
+            sealing: false,
             sealed: false,
             record,
             partial,
+            #[cfg(test)]
+            fail_next_pcm_flush: false,
         })
     }
 
@@ -435,27 +446,179 @@ impl RecordingStore {
     }
 }
 
+pub(crate) struct ArchiveOptions {
+    pub(crate) byte_budget: u32,
+    #[cfg(test)]
+    pub(crate) before_first_write: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl Default for ArchiveOptions {
+    fn default() -> Self {
+        Self {
+            byte_budget: ARCHIVE_BYTE_BUDGET,
+            #[cfg(test)]
+            before_first_write: None,
+        }
+    }
+}
+
+pub(crate) struct ArchiveWriter {
+    input: Option<mpsc::UnboundedSender<(Bytes, OwnedSemaphorePermit)>>,
+    budget: Arc<Semaphore>,
+    byte_budget: u32,
+    failure: watch::Sender<Option<String>>,
+    worker: JoinHandle<Result<RecordingWriter>>,
+}
+
+pub(crate) enum ArchiveProgress {
+    Appended(u64),
+    Sealed(u64),
+}
+
+impl ArchiveWriter {
+    pub(crate) fn spawn(
+        mut writer: RecordingWriter,
+        options: ArchiveOptions,
+        report: impl Fn(ArchiveProgress) + Send + 'static,
+    ) -> Self {
+        let (input, mut queue) = mpsc::unbounded_channel::<(Bytes, OwnedSemaphorePermit)>();
+        let failure = watch::Sender::new(None);
+        let worker_failure = failure.clone();
+        let worker = tokio::spawn(async move {
+            #[cfg(test)]
+            let mut before_first_write = options.before_first_write;
+            while let Some((pcm, _permit)) = queue.recv().await {
+                #[cfg(test)]
+                if let Some(stall) = before_first_write.take() {
+                    stall.await;
+                }
+                if let Err(error) = writer.append(&pcm).await {
+                    Self::fail(
+                        &worker_failure,
+                        format!("recording archive write failed: {error}"),
+                    );
+                    break;
+                }
+                report(ArchiveProgress::Appended(writer.pcm_bytes()));
+            }
+            drop(queue);
+            if let Err(error) = writer.seal_audio().await {
+                // The writer retains both its handle and buffered state for a
+                // transient failure, including an unsuccessful rename.
+                if let Err(error) = writer
+                    .seal_audio()
+                    .await
+                    .with_context(|| format!("recording seal failed (first attempt: {error})"))
+                {
+                    Self::fail(&worker_failure, error.to_string());
+                    return Err(error);
+                }
+            }
+            report(ArchiveProgress::Sealed(writer.pcm_bytes()));
+            Ok(writer)
+        });
+        Self {
+            input: Some(input),
+            budget: Arc::new(Semaphore::new(options.byte_budget as usize)),
+            byte_budget: options.byte_budget,
+            failure,
+            worker,
+        }
+    }
+
+    fn fail(failure: &watch::Sender<Option<String>>, error: String) {
+        failure.send_if_modified(|current| {
+            if current.is_some() {
+                return false;
+            }
+            *current = Some(error);
+            true
+        });
+    }
+
+    pub(crate) fn failure(&self) -> Option<String> {
+        self.failure.borrow().clone()
+    }
+
+    pub(crate) fn subscribe_failure(&self) -> watch::Receiver<Option<String>> {
+        self.failure.subscribe()
+    }
+
+    pub(crate) fn try_append(&self, pcm: Bytes) -> Result<()> {
+        if let Some(error) = self.failure() {
+            bail!(error);
+        }
+        let input = self
+            .input
+            .as_ref()
+            .context("recording archive is closing")?;
+        // Every admitted block holds its bytes until append completes. There
+        // is no separate unaccounted block in flight during a stalled write.
+        ensure!(!pcm.is_empty(), "empty PCM block");
+        let Ok(permit) = self.budget.clone().try_acquire_many_owned(pcm.len() as u32) else {
+            Self::fail(
+                &self.failure,
+                format!(
+                    "recording archive byte budget exhausted ({} bytes); capture stopped",
+                    self.byte_budget
+                ),
+            );
+            bail!(self.failure().expect("archive failure was latched"));
+        };
+        input.send((pcm, permit)).map_err(|_| {
+            anyhow::anyhow!(
+                self.failure()
+                    .unwrap_or_else(|| "recording archive worker stopped".into())
+            )
+        })
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.input.take();
+    }
+
+    pub(crate) async fn join(&mut self) -> Result<RecordingWriter> {
+        self.close();
+        (&mut self.worker)
+            .await
+            .context("recording archive worker failed")?
+    }
+}
+
 pub struct RecordingWriter {
     store: RecordingStore,
-    writer: Option<BufWriter<File>>,
+    writer: Option<File>,
+    pending_pcm: Vec<u8>,
+    flushed_pcm_bytes: u64,
+    initialized: bool,
+    sealing: bool,
     sealed: bool,
     record: Recording,
     partial: PathBuf,
+    #[cfg(test)]
+    fail_next_pcm_flush: bool,
 }
 
 impl RecordingWriter {
     async fn ensure_open(&mut self) -> Result<()> {
         if self.writer.is_none() {
-            let mut file = File::options()
+            let file = File::options()
                 .create_new(true)
                 .write(true)
                 .read(true)
                 .open(&self.partial)
                 .await?;
-            file.write_all(&wav_header(0)?).await?;
-            file.sync_all().await?;
+            self.writer = Some(file);
+            self.pending_pcm.reserve_exact(PCM_BUFFER_BYTES);
+        }
+        if !self.initialized {
+            let writer = self.writer.as_mut().unwrap();
+            writer.seek(std::io::SeekFrom::Start(0)).await?;
+            writer.write_all(&wav_header(0)?).await?;
+            writer.flush().await?;
+            writer.sync_all().await?;
             self.store.save_metadata(&self.record).await?;
-            self.writer = Some(BufWriter::with_capacity(64 * 1024, file));
+            self.initialized = true;
         }
         Ok(())
     }
@@ -470,8 +633,8 @@ impl RecordingWriter {
         self.sealed.then(|| self.record.clone())
     }
 
-    pub async fn append(&mut self, pcm: &[u8]) -> Result<()> {
-        ensure!(!self.sealed, "recording audio is already sealed");
+    pub async fn append(&mut self, mut pcm: &[u8]) -> Result<()> {
+        ensure!(!self.sealing, "recording audio sealing has already started");
         ensure!(
             pcm.len().is_multiple_of(2),
             "PCM16 input must contain complete samples"
@@ -481,8 +644,40 @@ impl RecordingWriter {
             "WAV size limit reached"
         );
         self.ensure_open().await?;
-        self.writer.as_mut().unwrap().write_all(pcm).await?;
-        self.record.pcm_bytes += pcm.len() as u64;
+        while !pcm.is_empty() {
+            if self.pending_pcm.len() + pcm.len() > PCM_BUFFER_BYTES {
+                self.flush_pcm().await?;
+            }
+            let (block, rest) = pcm.split_at(pcm.len().min(PCM_BUFFER_BYTES));
+            self.pending_pcm.extend_from_slice(block);
+            self.record.pcm_bytes += block.len() as u64;
+            pcm = rest;
+        }
+        Ok(())
+    }
+
+    async fn flush_pcm(&mut self) -> Result<()> {
+        if self.pending_pcm.is_empty() {
+            return Ok(());
+        }
+        let file = self.writer.as_mut().unwrap();
+        // Tokio File can accept a write before the OS reports its result.
+        // Retain the bytes until flush confirms success. After a partial
+        // write, retry from the same offset so the prefix isn't duplicated.
+        file.seek(std::io::SeekFrom::Start(
+            HEADER_BYTES + self.flushed_pcm_bytes,
+        ))
+        .await?;
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_pcm_flush) {
+            file.write_all(&self.pending_pcm[..3]).await?;
+            file.flush().await?;
+            bail!("injected PCM flush failure after a partial write");
+        }
+        file.write_all(&self.pending_pcm).await?;
+        file.flush().await?;
+        self.flushed_pcm_bytes += self.pending_pcm.len() as u64;
+        self.pending_pcm.clear();
         Ok(())
     }
 
@@ -493,20 +688,20 @@ impl RecordingWriter {
         }
         let started = std::time::Instant::now();
         let _timing = crate::diagnostics::Timing::new("core_seal");
+        self.sealing = true;
         self.ensure_open().await?;
-        let mut writer = self.writer.take().unwrap();
-        writer.flush().await?;
-        let mut file = writer.into_inner();
-        // A cancelled write_all may have persisted only a prefix. Derive the
-        // final header from bytes actually present, retaining complete samples.
-        self.record.pcm_bytes = (file.metadata().await?.len().saturating_sub(HEADER_BYTES)) & !1;
-        file.set_len(HEADER_BYTES + self.record.pcm_bytes).await?;
+        self.flush_pcm().await?;
+        let file = self.writer.as_mut().unwrap();
+        let pcm_bytes = self.flushed_pcm_bytes;
         file.seek(std::io::SeekFrom::Start(0)).await?;
-        file.write_all(&wav_header(self.record.pcm_bytes)?).await?;
+        file.write_all(&wav_header(pcm_bytes)?).await?;
+        file.flush().await?;
         file.sync_all().await?;
-        drop(file);
-        self.record.filename = format!("{}.wav", self.record.id);
-        fs::rename(&self.partial, self.store.0.dir.join(&self.record.filename)).await?;
+        let filename = format!("{}.wav", self.record.id);
+        fs::rename(&self.partial, self.store.0.dir.join(&filename)).await?;
+        self.writer.take();
+        self.record.pcm_bytes = pcm_bytes;
+        self.record.filename = filename;
         self.sealed = true;
         crate::diagnostics::record(crate::diagnostics::Stage::WavSealed, started.elapsed());
         Ok(())
@@ -584,13 +779,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn seal_retries_failed_pcm_flush_and_rename_with_exact_buffered_pcm() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = RecordingStore::open(temp.path()).await?;
+        let mut writer = store.create(1, "test").await?;
+        let pcm: Vec<u8> = (0..40_000u32)
+            .flat_map(|sample| (sample.wrapping_mul(31) as i16).to_le_bytes())
+            .collect();
+        for block in pcm.chunks(1024) {
+            writer.append(block).await?;
+        }
+        let buffered = writer.pending_pcm.len();
+        assert!(buffered > 3);
+        writer.fail_next_pcm_flush = true;
+        assert!(
+            writer
+                .seal_audio()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("injected PCM flush failure")
+        );
+        assert_eq!(writer.pending_pcm.len(), buffered);
+        assert_eq!(
+            fs::metadata(&writer.partial).await?.len(),
+            HEADER_BYTES + writer.flushed_pcm_bytes + 3
+        );
+        let final_path = temp.path().join(format!("{}.wav", writer.id()));
+        fs::create_dir(&final_path).await?;
+        assert!(writer.seal_audio().await.is_err());
+        assert!(writer.sealed_record().is_none());
+        assert!(writer.partial.is_file());
+        assert!(writer.writer.is_some());
+        fs::remove_dir(&final_path).await?;
+
+        writer.seal_audio().await?;
+        let wav = fs::read(final_path).await?;
+        assert_eq!(&wav[..44], &wav_header(pcm.len() as u64)?);
+        assert_eq!(&wav[44..], pcm);
+        assert_eq!(writer.sealed_record().unwrap().pcm_bytes, pcm.len() as u64);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn restores_interrupted_audio_and_excludes_other_hosts() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let store = RecordingStore::open(temp.path()).await?;
         assert!(RecordingStore::open(temp.path()).await.is_err());
         let mut writer = store.create(2, "test").await?;
         writer.append(&[2, 0, 3, 0]).await?;
-        writer.writer.as_mut().unwrap().flush().await?;
+        writer.flush_pcm().await?;
         drop(writer);
         drop(store);
         let recovered = RecordingStore::open(temp.path()).await?;
