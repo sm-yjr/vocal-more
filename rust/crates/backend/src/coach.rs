@@ -25,7 +25,9 @@ static PATTERNS: LazyLock<HashMap<&'static str, regex::Regex>> = LazyLock::new(|
     .collect()
 });
 pub fn assess(text: &str, language: &str) -> Value {
-    let matched = |name: &str| PATTERNS[name].is_match(text.trim());
+    let end = text.char_indices().nth(350).map_or(text.len(), |(i, _)| i);
+    let text = text[..end].trim();
+    let matched = |name: &str| PATTERNS[name].is_match(text);
     let mut present = vec![];
     for (facet, pattern) in [
         ("goal", "_ACTION_RE"),
@@ -37,18 +39,19 @@ pub fn assess(text: &str, language: &str) -> Value {
             present.push(facet);
         }
     }
-    let suggested =
-        if text.chars().filter(|c| c.is_alphanumeric()).count() < 6 || !present.contains(&"goal") {
-            Some("goal")
-        } else if !present.contains(&"output") {
-            Some("output")
-        } else if !present.contains(&"boundaries") && matched("_TECHNICAL_RE") {
-            Some("boundaries")
-        } else if !present.contains(&"context") && matched("_CONTEXT_NEEDED_RE") {
-            Some("context")
-        } else {
-            None
-        };
+    let suggested = if text.chars().filter(|c| c.is_alphanumeric()).take(6).count() < 6
+        || !present.contains(&"goal")
+    {
+        Some("goal")
+    } else if !present.contains(&"output") {
+        Some("output")
+    } else if !present.contains(&"boundaries") && matched("_TECHNICAL_RE") {
+        Some("boundaries")
+    } else if !present.contains(&"context") && matched("_CONTEXT_NEEDED_RE") {
+        Some("context")
+    } else {
+        None
+    };
     let locale = if language
         .as_bytes()
         .get(..2)

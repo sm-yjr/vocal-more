@@ -10,16 +10,16 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
-    future::pending,
+    ops::Range,
     sync::Arc,
     time::Duration,
 };
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
     time::{Instant, timeout},
 };
@@ -27,7 +27,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use vocal_more_core::{
     protocol::{self, Socket},
-    runtime::{ExternalAsr, NetworkInput, NetworkReporter, ScreenImage},
+    runtime::{
+        ExternalAsr, NetworkInput, NetworkReporter, NetworkUpdateSender, NetworkUpdates, PcmSender,
+    },
 };
 
 pub const MAX_TEXT_BYTES: usize = 256 * 1024;
@@ -232,7 +234,7 @@ impl Provider {
     pub fn set_recent_turns(&mut self, turns: Vec<String>) {
         self.recent_turns = Arc::new(turns);
     }
-    fn apply_context_update(&mut self, value: Value) -> bool {
+    fn apply_context_update(&mut self, value: &Value) -> bool {
         if let Some(obj) = value.as_object()
             && obj.contains_key("cursor")
         {
@@ -253,7 +255,7 @@ impl Provider {
             }
             return updated;
         }
-        if let Ok(ctx) = serde_json::from_value::<CursorContext>(value) {
+        if let Ok(ctx) = serde_json::from_value::<CursorContext>(value.clone()) {
             self.cursor_context = Some(Arc::new(ctx));
             return true;
         }
@@ -408,7 +410,7 @@ impl Provider {
         text::build_prompt_with_scene(
             &self.config,
             kind,
-            &dictionary::format_prompt(&self.entries),
+            self.compiled_dict.prompt(),
             &full_context,
             &self.scene,
         )
@@ -607,12 +609,16 @@ impl Provider {
             .as_u64()
             .is_some_and(|seconds| seconds > 0)
         {
+            reporter.own_archive_recovery();
             self.realtime_segmented(input, cancel, reporter).await
         } else {
+            let updates = reporter.updates();
             Ok(self
-                .realtime_once(input, cancel, reporter, false, None)
+                .realtime_once(input, updates, cancel, reporter, false, None)
                 .await?
-                .text)
+                .text
+                .trim()
+                .to_owned())
         }
     }
 
@@ -629,158 +635,194 @@ impl Provider {
                 * 32_000,
         );
         let vad_rollover_enabled = rollover_bytes >= ROLLOVER_VAD_MIN_LIMIT_BYTES;
+        let mut updates = reporter.updates();
         let mut segments = JoinSet::new();
         let mut results = BTreeMap::new();
-        let mut index = 0_usize;
-        let mut segment_bytes = 0_u64;
-        let mut trailing_silence_bytes = 0_u64;
-        let mut overlap_ring = VecDeque::with_capacity(if vad_rollover_enabled {
-            ROLLOVER_OVERLAP_BYTES
-        } else {
-            0
-        });
+        let mut ranges = Vec::<Range<u64>>::new();
+        let mut cancelled_segments = std::collections::HashSet::new();
+        let mut total_bytes = 0;
+        let mut start = 0;
+        let mut overlap_bytes = 0;
+        let mut trailing_silence_bytes = 0;
+        let mut overlap_ring = VecDeque::new();
         let mut latest_segment_tail: Option<(usize, String)> = None;
         let mut input_finished = false;
         let rollover_window_start = rollover_bytes.saturating_sub(ROLLOVER_SILENCE_WINDOW_BYTES);
-        let mut warm_socket = None;
-        let (mut segment_tx, segment_rx) = mpsc::channel(vocal_more_core::AUDIO_QUEUE_BLOCKS);
-        let provider = self.clone();
-        let segment_cancel = cancel.clone();
-        let segment_reporter = reporter.segment(0);
-        segments.spawn(async move {
-            (
-                0,
-                false,
-                provider
-                    .realtime_once(segment_rx, segment_cancel, segment_reporter, true, None)
-                    .await,
-            )
-        });
+        let mut warm = None;
+        if let Some(ctx) = updates.take_context() {
+            self.apply_context_update(&ctx);
+        }
+        let mut segment =
+            SegmentFeed::spawn(&mut segments, self.clone(), &reporter, &cancel, 0, None);
 
-        loop {
+        let mut buffered_text = 0;
+        let mut buffered_raw = 0;
+        while !input_finished || !segments.is_empty() {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => bail!("ASR cancelled"),
                 completed = segments.join_next(), if !segments.is_empty() => {
-                    let Some(completed) = completed else { continue };
-                    let (completed_index, has_overlap, result) = completed.context("realtime segment worker failed")?;
-                    let result = result?;
-                    let trimmed = result.text.trim();
-                    if !trimmed.is_empty()
-                        && latest_segment_tail.as_ref().is_none_or(|(index, _)| completed_index > *index)
+                    let (index, result) = completed.unwrap().context("realtime segment worker failed")?;
+                    if let Ok(result) = &result
+                        && latest_segment_tail.as_ref().is_none_or(|(last, _)| index > *last)
                     {
+                        let trimmed = result.text.trim();
                         let start = trimmed.char_indices().rev().nth(199).map_or(0, |(start, _)| start);
-                        latest_segment_tail = Some((completed_index, trimmed[start..].into()));
+                        latest_segment_tail = Some((index, trimmed[start..].into()));
                     }
-                    results.insert(completed_index, (has_overlap, result));
-                    if input_finished && segments.is_empty() {
-                        break;
+                    if let Ok(result) = &result {
+                        buffered_text += result.text.len();
+                        buffered_raw += result.raw.len();
+                        ensure!(buffered_text <= MAX_TEXT_BYTES && buffered_raw <= MAX_TEXT_BYTES,
+                            "ASR text exceeds size limit");
                     }
-                },
+                    results.insert(index, result);
+                }
                 next = input.recv(), if !input_finished => {
+                    self.forward_segment_updates(&mut updates, &segment);
                     match next {
                         Some(NetworkInput::Pcm(pcm)) => {
-                            let is_silent = vad_rollover_enabled
+                            let segment_bytes = total_bytes - start + overlap_bytes;
+                            if vad_rollover_enabled
                                 && segment_bytes >= rollover_window_start
-                                && pcm_rms_i16(&pcm) < ROLLOVER_SILENCE_RMS_THRESHOLD;
-                            if is_silent {
-                                trailing_silence_bytes =
-                                    trailing_silence_bytes.saturating_add(pcm.len() as u64);
+                                && pcm_rms_i16(&pcm) < ROLLOVER_SILENCE_RMS_THRESHOLD
+                            {
+                                trailing_silence_bytes += pcm.len() as u64;
                             } else {
                                 trailing_silence_bytes = 0;
                             }
-
-                            let soft_cut = should_soft_rollover(
-                                segment_bytes,
-                                rollover_bytes,
-                                trailing_silence_bytes,
-                            );
-                            let hard_cut = should_rollover(segment_bytes, pcm.len(), rollover_bytes);
-
-                            if soft_cut || hard_cut {
-                                segment_tx.send(NetworkInput::Finish).await
-                                    .context("realtime rollover segment closed")?;
-                                index += 1;
-                                let (next_tx, next_rx) = mpsc::channel(vocal_more_core::AUDIO_QUEUE_BLOCKS);
-                                segment_tx = next_tx;
-                                segment_bytes = 0;
+                            let soft = should_soft_rollover(segment_bytes, rollover_bytes, trailing_silence_bytes);
+                            let hard = should_rollover(segment_bytes, pcm.len(), rollover_bytes);
+                            if soft || hard {
+                                segment.finish(&mut cancelled_segments);
+                                ranges.push(start..total_bytes);
+                                start = total_bytes;
                                 trailing_silence_bytes = 0;
                                 let mut provider = self.clone();
                                 if let Some((_, tail)) = &latest_segment_tail {
                                     Arc::make_mut(&mut provider.recent_turns).push(tail.clone());
                                 }
-                                let has_overlap = hard_cut && !soft_cut && !overlap_ring.is_empty();
-                                let segment_cancel = cancel.clone();
-                                let segment_reporter = reporter.segment(index);
-                                let segment_index = index;
-                                let warm = warm_socket.take();
-                                segments.spawn(async move {
-                                    (segment_index, has_overlap, provider.realtime_once(next_rx, segment_cancel, segment_reporter, true, warm).await)
-                                });
-                                // On a forced hard cut (continuous speech with no pause),
-                                // replay the last 1.5s into the next segment so words at the
-                                // boundary are never chopped in half.
-                                if has_overlap {
+                                segment = SegmentFeed::spawn(
+                                    &mut segments, provider, &reporter, &cancel, ranges.len(), warm.take(),
+                                );
+                                overlap_bytes = 0;
+                                if hard && !soft && !overlap_ring.is_empty() {
                                     let overlap = Bytes::copy_from_slice(overlap_ring.make_contiguous());
-                                    segment_bytes += overlap.len() as u64;
-                                    segment_tx.send(NetworkInput::Pcm(overlap)).await
-                                        .context("realtime segment overlap queue closed")?;
+                                    overlap_bytes = overlap.len() as u64;
+                                    segment.pcm(overlap, &mut cancelled_segments);
                                 }
                                 overlap_ring.clear();
                             }
-
                             if vad_rollover_enabled {
                                 push_overlap(&mut overlap_ring, &pcm, ROLLOVER_OVERLAP_BYTES);
                             }
-                            segment_bytes += pcm.len() as u64;
-                            // Preconnect only the transport. Admission still uses the latest
-                            // context at rollover, and Finish drops any unused preconnection.
-                            if vad_rollover_enabled && warm_socket.is_none()
-                                && segment_bytes >= rollover_window_start.saturating_sub(32_000)
+                            total_bytes += pcm.len() as u64;
+                            if vad_rollover_enabled && warm.is_none()
+                                && total_bytes - start + overlap_bytes >= rollover_window_start.saturating_sub(32_000)
                             {
                                 let provider = self.clone();
-                                warm_socket = Some(AbortOnDropHandle::new(tokio::spawn(async move {
+                                warm = Some(AbortOnDropHandle::new(tokio::spawn(async move {
                                     provider.connect_realtime().await
                                 })));
                             }
-                            segment_tx.send(NetworkInput::Pcm(pcm)).await
-                                .context("realtime segment audio queue closed")?;
-                        }
-                        Some(NetworkInput::Image(jpeg)) => {
-                            segment_tx.send(NetworkInput::Image(jpeg)).await
-                                .context("realtime segment image queue closed")?;
-                        }
-                        Some(NetworkInput::Context(ctx)) => {
-                            self.apply_context_update(ctx.clone());
-                            let _ = segment_tx.send(NetworkInput::Context(ctx)).await;
+                            segment.pcm(pcm, &mut cancelled_segments);
                         }
                         Some(NetworkInput::Finish) => {
-                            segment_tx.send(NetworkInput::Finish).await
-                                .context("realtime final segment closed")?;
+                            segment.finish(&mut cancelled_segments);
+                            ranges.push(start..total_bytes);
                             input_finished = true;
-                            drop(warm_socket.take());
+                            drop(warm.take());
+                        }
+                        Some(NetworkInput::Image(jpeg)) => segment.updates.image(jpeg),
+                        Some(NetworkInput::Context(ctx)) => {
+                            self.apply_context_update(&ctx);
+                            let ctx = Arc::new(ctx);
+                                segment.updates.context(ctx);
                         }
                         None => bail!("audio source closed before commit"),
                     }
-                },
+                }
+                _ = updates.changed(), if !input_finished => {
+                    self.forward_segment_updates(&mut updates, &segment);
+                }
             }
         }
+
         let mut text = String::new();
         let mut raw = String::new();
         let mut usage = json!({});
-        for (_, (has_overlap, result)) in results {
-            append_segment_text(&mut text, &result.text, has_overlap);
-            append_segment_text(&mut raw, &result.raw, has_overlap);
+        let mut failure = None;
+        let final_reporter = reporter.segment(ranges.len());
+        for (index, range) in ranges.into_iter().enumerate() {
+            let result = results
+                .remove(&index)
+                .context("missing realtime segment outcome")?;
+            let result = match result {
+                Ok(result) => result,
+                Err(error)
+                    if (cancelled_segments.contains(&index) || transient_ws_error(&error))
+                        && !range.is_empty() =>
+                {
+                    let Some(finish) = reporter.finish() else {
+                        return Err(error);
+                    };
+                    match self
+                        .transcribe_file_until(
+                            &finish.path,
+                            &self.fallback_model(),
+                            &cancel,
+                            None,
+                            Some(range),
+                            finish.deadline,
+                        )
+                        .await
+                    {
+                        Ok(recovered) if !recovered.text.trim().is_empty() => RealtimeResult {
+                            raw: recovered.text.clone(),
+                            text: recovered.text,
+                            usage: recovered.usage,
+                        },
+                        Ok(_) => {
+                            failure
+                                .get_or_insert_with(|| anyhow::anyhow!("empty recovered segment"));
+                            continue;
+                        }
+                        Err(error) => {
+                            failure.get_or_insert(error);
+                            continue;
+                        }
+                    }
+                }
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    continue;
+                }
+            };
+            append_segment_text(&mut text, &result.text)?;
+            append_segment_text(&mut raw, &result.raw)?;
             merge_usage(&mut usage, &result.usage);
         }
+        final_reporter.usage(usage);
+        if let Some(error) = failure {
+            final_reporter.transcript(if raw.is_empty() { &text } else { &raw });
+            return Err(error);
+        }
+        final_reporter.transcript(&raw);
         ensure!(
             !text.trim().is_empty(),
             "ASR returned an empty segmented response"
         );
-        let final_reporter = reporter.segment(index);
-        final_reporter.transcript(&raw);
-        final_reporter.usage(usage);
         Ok(text)
+    }
+
+    fn forward_segment_updates(&mut self, updates: &mut NetworkUpdates, segment: &SegmentFeed) {
+        if let Some(context) = updates.take_context() {
+            self.apply_context_update(&context);
+            segment.updates.context(context);
+        }
+        if let Some(image) = updates.take_image() {
+            segment.updates.image(image);
+        }
     }
 
     async fn connect_realtime(&self) -> Result<Socket> {
@@ -817,6 +859,7 @@ impl Provider {
     async fn realtime_once(
         mut self,
         mut input: mpsc::Receiver<NetworkInput>,
+        mut updates: NetworkUpdates,
         cancel: CancellationToken,
         reporter: NetworkReporter,
         retry_admission: bool,
@@ -826,164 +869,381 @@ impl Provider {
             biased;
             _ = cancel.cancelled() => bail!("ASR cancelled"),
             result = async {
-                let recognition = self.model_info()["protocol"] == "audio_recognition";
-                // Drain any cursor context that arrived while TLS/WS handshake was
-                // in flight so it can enrich the initial run-task / session.update
-                // (including dynamic hotwords) with zero added startup latency.
-                let mut prebuffered: VecDeque<NetworkInput> = VecDeque::new();
                 let mut retry = retry_admission;
-                let (mut socket, task) = loop {
-                    let admitted = async {
-                        let mut socket = if let Some(warm) = warm.take() {
-                            warm.await.context("ASR preconnection worker failed")??
-                        } else {
-                            self.connect_realtime().await?
-                        };
-                while let Ok(item) = input.try_recv() {
-                    match item {
-                        NetworkInput::Context(value) => {
-                            self.apply_context_update(value);
-                        }
-                        other => prebuffered.push_back(other),
-                    }
-                }
-                let task = uuid::Uuid::new_v4().simple().to_string();
-                send_json(&mut socket, if recognition { self.recognition_start(&task) } else { self.session_update() }).await?;
-                timeout(CONNECT_TIMEOUT, async {
-                    loop {
-                        let event = protocol::receive(&mut socket).await?;
-                        check_error(&event)?;
-                        if recognition {
-                            if event["header"]["event"] == "task-started" && event["header"]["task_id"] == task { break; }
-                        } else if event["type"] == "session.updated" { break; }
-                    }
-                    Ok::<_,anyhow::Error>(())
-                }).await.context("ASR session admission timed out")??;
-                        Ok::<_, anyhow::Error>((socket, task))
-                    }.await;
-                    match admitted {
-                        Ok(session) => break session,
-                        Err(_) if retry => retry = false,
-                        Err(error) => return Err(error),
-                    }
-                };
-                reporter.ready();
-                let mut accumulator = RealtimeText::new(self.wants_response(),recognition);
-                let mut pending_pcm = Vec::with_capacity(3200);
-                let mut pending_image: Option<ScreenImage> = None;
-                let mut audio_event_sent = false;
-                let mut committed = false; let mut total_bytes = 0_u64;
-                let mut completion_deadline = None;
-                let mut response_start_deadline = None;
-                let mut heartbeat = tokio::time::interval(Duration::from_secs(15)); heartbeat.tick().await;
                 loop {
-                    enum Event { Input(Option<NetworkInput>), Server(Value), Heartbeat, Timeout }
-                    let event = if !committed && let Some(item) = prebuffered.pop_front() {
-                        Event::Input(Some(item))
-                    } else {
-                        tokio::select! {
-                            value = input.recv(), if !committed => Event::Input(value),
-                            value = protocol::receive(&mut socket) => Event::Server(value?),
-                            _ = heartbeat.tick() => Event::Heartbeat,
-                            _ = async { match completion_deadline { Some(d) => tokio::time::sleep_until(d).await, None => pending().await } } => Event::Timeout,
-                            _ = async { match response_start_deadline { Some(d) => tokio::time::sleep_until(d).await, None => pending().await } }, if !accumulator.response_started => Event::Timeout,
-                        }
-                    };
-                    match event {
-                        Event::Timeout => bail!("ASR result deadline exceeded; recover from recorded audio"),
-                        Event::Heartbeat => {
-                            timeout(SEND_TIMEOUT,socket.send(tokio_tungstenite::tungstenite::Message::Ping(Bytes::new()))).await.context("ASR heartbeat timed out")??;
-                        },
-                        Event::Input(Some(NetworkInput::Pcm(pcm))) => {
-                            total_bytes += pcm.len() as u64;
-                            let is_omni_realtime = self.model().starts_with("qwen3.5-omni")
-                                || self.model().starts_with("qwen3.8-omni");
-                            if !self.endpoints.fixture && is_omni_realtime {
-                                // Mirrors protocol::RealtimeConfig::cloud_audio_limit_bytes:
-                                // Qwen3.5 Flash holds 480s; Plus and Qwen3.8 hold 600s.
-                                let seconds =
-                                    if self.model() == "qwen3.5-omni-flash-realtime" { 480 } else { 600 };
-                                ensure!(total_bytes <= seconds * 32000, "ASR context duration exceeded; recover from recorded audio");
-                            }
-                            pending_pcm.extend_from_slice(&pcm);
-                            while pending_pcm.len() >= 3200 {
-                                send_pcm(&mut socket,&pending_pcm[..3200],recognition).await?;
-                                pending_pcm.drain(..3200);
-                                audio_event_sent = true;
-                                if let Some(jpeg) = pending_image.take() {
-                                    send_image(&mut socket, &jpeg, recognition, self.supports_screen_context()).await?;
-                                }
-                            }
-                        },
-                        Event::Input(Some(NetworkInput::Image(jpeg))) => {
-                            ensure!(self.supports_screen_context(), "selected model does not support screen context");
-                            ensure!(!recognition, "screen context is unavailable for recognition protocol models");
-                            if audio_event_sent {
-                                send_image(&mut socket, &jpeg, recognition, true).await?;
-                            } else {
-                                // The provider requires at least one audio append before
-                                // an image append. Keep only the newest pre-audio frame.
-                                pending_image = Some(jpeg);
-                            }
-                        },
-                        Event::Input(Some(NetworkInput::Context(value))) => {
-                            if self.apply_context_update(value)
-                                && recognition
-                                && let Some(update) = self.recognition_continue_context(&task)
-                            {
-                                send_json(&mut socket, update).await?;
-                            }
-                        },
-                        Event::Input(Some(NetworkInput::Finish)) => {
-                            if !pending_pcm.is_empty() {
-                                if recognition && pending_pcm.len() < 1280 { pending_pcm.resize(1280,0); }
-                                send_pcm(&mut socket,&pending_pcm,recognition).await?;
-                                pending_pcm.clear();
-                            }
-                            if recognition { send_json(&mut socket,json!({"header":{"action":"finish-task","task_id":task,"streaming":"duplex"},"payload":{"input":{}}})).await?; }
-                            else {
-                                timeout(SEND_TIMEOUT, async {
-                                    socket.feed(Message::Text(protocol::command("input_audio_buffer.commit").to_string().into())).await?;
-                                    if self.wants_response() {
-                                        let mut create = protocol::command("response.create");
-                                        if self.model_info()["protocol"] == "realtime_conversation" { create["response"] = json!({"modalities":["text"]}); }
-                                        socket.feed(Message::Text(create.to_string().into())).await?;
-                                    }
-                                    socket.flush().await
-                                }).await.context("ASR commit timed out")??;
-                            }
-                            committed = true;
-                            let extra_minutes = ((total_bytes as f64 / 32000.0) - 60.0).max(0.0) / 60.0;
-                            completion_deadline = Some(Instant::now() + Duration::from_secs_f64((30.0 + extra_minutes*4.0).min(90.0)));
-                            if self.wants_response() { response_start_deadline = Some(Instant::now() + Duration::from_secs_f64((3.0 + extra_minutes*1.5).min(20.0) + 6.0)); }
-                        },
-                        Event::Input(None) => bail!("audio source closed before commit"),
-                        Event::Server(event) => {
-                            if recognition && event["header"].get("task_id").is_some_and(|id| id != &json!(task)) { continue; }
-                            let changes = accumulator.consume(&event, committed)?;
-                            if changes.partial { reporter.partial(&accumulator.partial); }
-                            if changes.raw { reporter.transcript(&accumulator.raw); }
-                            if changes.usage && !accumulator.usage.is_null() {
-                                reporter.usage_ref(&accumulator.usage);
-                            }
-                            if committed && accumulator.completed {
-                                let result = accumulator.result().to_owned();
-                                tokio::spawn(async move {
-                                    let _timing = vocal_more_core::diagnostics::Timing::new("provider_close");
-                                    let _ = timeout(Duration::from_millis(250), socket.close(None)).await;
-                                });
-                                return Ok(RealtimeResult {
-                                    text: result,
-                                    raw: accumulator.raw,
-                                    usage: accumulator.usage,
-                                });
-                            }
-                        },
+                    let (admitted, ready) = watch::channel(false);
+                    let result = async {
+                        let socket = match warm.take() {
+                            Some(warm) => warm.await.context("ASR preconnection worker failed")??,
+                            None => self.connect_realtime().await?,
+                        };
+                        self.realtime_socket(socket, &mut input, &mut updates, &reporter, admitted).await
+                    }.await;
+                    if retry && !*ready.borrow()
+                        && result.as_ref().is_err_and(|error| {
+                            transient_ws_error(error) || (self.endpoints.fixture
+                                && error.downcast_ref::<ProviderFailure>()
+                                    .is_some_and(|failure| failure.code == "FixtureAdmissionFailure"))
+                        })
+                    {
+                        retry = false;
+                        continue;
                     }
+                    return result;
                 }
             } => result,
         }
     }
+
+    async fn realtime_socket(
+        &mut self,
+        socket: Socket,
+        input: &mut mpsc::Receiver<NetworkInput>,
+        updates: &mut NetworkUpdates,
+        reporter: &NetworkReporter,
+        admitted: watch::Sender<bool>,
+    ) -> Result<RealtimeResult> {
+        if let Some(ctx) = updates.take_context() {
+            self.apply_context_update(&ctx);
+        }
+        let task = uuid::Uuid::new_v4().simple().to_string();
+        let recognition = self.model_info()["protocol"] == "audio_recognition";
+        let conversation = self.model_info()["protocol"] == "realtime_conversation";
+        let wants_response = self.wants_response();
+        let screen = self.supports_screen_context() && !recognition;
+        let task_id = Value::String(task.clone());
+        let (mut sink, mut stream) = socket.split();
+        let (ready, ready_rx) = oneshot::channel();
+        let (commit, mut committed) = watch::channel(None::<Instant>);
+        let mut accumulator = RealtimeText::new(wants_response, recognition);
+        let start = if recognition {
+            self.recognition_start(&task)
+        } else {
+            self.session_update()
+        };
+
+        let reader = async {
+            timeout(CONNECT_TIMEOUT, async {
+                loop {
+                    let event = protocol::receive_live(&mut stream).await?;
+                    check_error(&event)?;
+                    if (recognition
+                        && event["header"]["event"] == "task-started"
+                        && event["header"]["task_id"] == task_id)
+                        || (!recognition && event["type"] == "session.updated")
+                    {
+                        break Ok::<_, anyhow::Error>(());
+                    }
+                }
+            })
+            .await
+            .context("ASR session admission timed out")??;
+            admitted.send_replace(true);
+            let _ = ready.send(());
+            let mut deadline = None;
+            loop {
+                if let Some(value) = *committed.borrow_and_update() {
+                    deadline = Some(value);
+                }
+                let event = tokio::select! {
+                    biased;
+                    _ = async {
+                        if let Some(deadline) = deadline {
+                            tokio::time::sleep_until(deadline).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => return Err(RealtimeDeadline.into()),
+                    event = protocol::receive_live(&mut stream) => event?,
+                    Ok(()) = committed.changed(), if deadline.is_none() => continue,
+                };
+                if recognition
+                    && event["header"]
+                        .get("task_id")
+                        .is_some_and(|id| id != &task_id)
+                {
+                    continue;
+                }
+                let changes = accumulator.consume(&event, committed.borrow().is_some())?;
+                if changes.partial {
+                    reporter.partial(&accumulator.partial);
+                }
+                if changes.raw {
+                    reporter.transcript(&accumulator.raw);
+                }
+                if changes.usage && !accumulator.usage.is_null() {
+                    reporter.usage_ref(&accumulator.usage);
+                }
+                if accumulator.completed {
+                    return Ok(RealtimeResult {
+                        text: accumulator.result().to_owned(),
+                        raw: std::mem::take(&mut accumulator.raw),
+                        usage: std::mem::take(&mut accumulator.usage),
+                    });
+                }
+            }
+        };
+        let writer = async {
+            sink.send(Message::Text(start.to_string().into())).await?;
+            ready_rx.await.context("ASR admission closed")?;
+            reporter.ready();
+            let mut pcm_frame = Vec::with_capacity(3200);
+            let mut audio_sent = false;
+            let mut pending_image = None;
+            let interval = Duration::from_secs(15);
+            let mut heartbeat = tokio::time::interval_at(Instant::now() + interval, interval);
+            let mut visual_tick = tokio::time::interval(Duration::from_millis(350));
+            visual_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut total_bytes = 0_u64;
+            let mut finished = false;
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = heartbeat.tick() => {
+                        sink.send(Message::Ping(Bytes::new())).await?;
+                        continue;
+                    }
+                    _ = visual_tick.tick(), if !finished && input.is_empty() => {
+                        if let Some(ctx) = updates.take_context()
+                            && self.apply_context_update(&ctx)
+                            && recognition
+                            && let Some(update) = self.recognition_continue_context(&task)
+                        {
+                            sink.send(Message::Text(update.to_string().into())).await?;
+                        }
+                        if screen && audio_sent && let Some(image) = updates.take_image().or(pending_image.take()) {
+                            sink.send(protocol::image_message(&image.base64())?).await?;
+                        }
+                        continue;
+                    }
+                    next = input.recv(), if !finished => next,
+                };
+                match next {
+                    Some(NetworkInput::Pcm(pcm)) => {
+                        total_bytes += pcm.len() as u64;
+                        if !self.endpoints.fixture
+                            && (self.model().starts_with("qwen3.5-omni")
+                                || self.model().starts_with("qwen3.8-omni"))
+                        {
+                            let seconds = if self.model() == "qwen3.5-omni-flash-realtime" {
+                                480
+                            } else {
+                                600
+                            };
+                            ensure!(
+                                total_bytes <= seconds * 32_000,
+                                "ASR context duration exceeded; recover from recorded audio"
+                            );
+                        }
+                        let mut remaining = pcm.as_ref();
+                        while !remaining.is_empty() {
+                            let count = remaining.len().min(3200 - pcm_frame.len());
+                            pcm_frame.extend_from_slice(&remaining[..count]);
+                            remaining = &remaining[count..];
+                            if pcm_frame.len() == 3200 {
+                                sink.send(pcm_message(&pcm_frame, recognition)).await?;
+                                pcm_frame.clear();
+                                if !audio_sent
+                                    && screen
+                                    && let Some(image) =
+                                        updates.take_image().or(pending_image.take())
+                                {
+                                    sink.send(protocol::image_message(&image.base64())?).await?;
+                                }
+                                audio_sent = true;
+                            }
+                        }
+                    }
+                    Some(NetworkInput::Image(image)) => pending_image = Some(image),
+                    Some(NetworkInput::Context(ctx)) => {
+                        self.apply_context_update(&ctx);
+                    }
+                    Some(NetworkInput::Finish) => {
+                        if let Some(ctx) = updates.take_context()
+                            && self.apply_context_update(&ctx)
+                            && recognition
+                            && let Some(update) = self.recognition_continue_context(&task)
+                        {
+                            sink.send(Message::Text(update.to_string().into())).await?;
+                        }
+                        if !pcm_frame.is_empty() {
+                            if recognition && pcm_frame.len() < 1280 {
+                                pcm_frame.resize(1280, 0);
+                            }
+                            sink.send(pcm_message(&pcm_frame, recognition)).await?;
+                            audio_sent = true;
+                        }
+                        if screen
+                            && audio_sent
+                            && let Some(image) = updates.take_image().or(pending_image.take())
+                        {
+                            sink.send(protocol::image_message(&image.base64())?).await?;
+                        }
+                        finished = true;
+                        let completion_budget = Duration::from_secs_f64(
+                            (30.0 + (total_bytes as f64 / 32_000.0 / 60.0 - 1.0).max(0.0) * 4.0)
+                                .min(90.0),
+                        );
+                        let local_deadline = Instant::now() + completion_budget;
+                        commit.send_replace(Some(
+                            reporter
+                                .finish()
+                                .map_or(local_deadline, |f| f.deadline.min(local_deadline)),
+                        ));
+                        if recognition {
+                            sink.send(Message::Text(json!({"header":{"action":"finish-task","task_id":task,"streaming":"duplex"},"payload":{"input":{}}}).to_string().into())).await?;
+                        } else {
+                            sink.feed(Message::Text(
+                                protocol::command("input_audio_buffer.commit")
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await?;
+                            if wants_response {
+                                let mut response = protocol::command("response.create");
+                                if conversation {
+                                    response["response"] = json!({"modalities":["text"]});
+                                }
+                                sink.feed(Message::Text(response.to_string().into()))
+                                    .await?;
+                            }
+                            sink.flush().await?;
+                        }
+                    }
+                    None => bail!("audio source closed before commit"),
+                }
+            }
+        };
+        let result = protocol::complete_duplex(reader, writer).await;
+        if result.is_ok() {
+            tokio::spawn(async move {
+                let _timing = vocal_more_core::diagnostics::Timing::new("provider_close");
+                let _ = timeout(Duration::from_millis(250), sink.close()).await;
+            });
+        }
+        result
+    }
+}
+
+struct SegmentFeed {
+    index: usize,
+    tx: PcmSender,
+    updates: NetworkUpdateSender,
+    cancel: CancellationToken,
+}
+
+impl SegmentFeed {
+    fn spawn(
+        segments: &mut JoinSet<(usize, Result<RealtimeResult>)>,
+        provider: Provider,
+        reporter: &NetworkReporter,
+        cancel: &CancellationToken,
+        index: usize,
+        warm: Option<AbortOnDropHandle<Result<Socket>>>,
+    ) -> Self {
+        let (tx, rx) = PcmSender::channel();
+        let (updates, update_rx) = NetworkUpdateSender::channel();
+        let cancel = cancel.child_token();
+        let segment_cancel = cancel.clone();
+        let reporter = reporter.segment(index);
+        // Keep the mailbox alive until the segment has sent its final pending
+        // update, even if the router has moved on to another segment.
+        let keep_updates = updates.clone();
+        segments.spawn(async move {
+            let _keep_updates = keep_updates;
+            (
+                index,
+                provider
+                    .realtime_once(rx, update_rx, segment_cancel, reporter, true, warm)
+                    .await,
+            )
+        });
+        Self {
+            index,
+            tx,
+            updates,
+            cancel,
+        }
+    }
+
+    fn pcm(&self, pcm: Bytes, cancelled: &mut std::collections::HashSet<usize>) {
+        if !self.cancel.is_cancelled()
+            && let Err(error) = self.tx.try_send(pcm)
+            && error.to_string().contains("queue full")
+        {
+            cancelled.insert(self.index);
+            self.cancel.cancel();
+        }
+    }
+
+    fn finish(&self, cancelled: &mut std::collections::HashSet<usize>) {
+        if !self.cancel.is_cancelled() && self.tx.try_finish().is_err() {
+            // Closed indicates the reader already has the authoritative error.
+            // A live, full queue is a recoverable transport stall.
+            if !self.tx.is_closed() {
+                cancelled.insert(self.index);
+                self.cancel.cancel();
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RealtimeDeadline;
+impl std::fmt::Display for RealtimeDeadline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ASR result deadline exceeded")
+    }
+}
+impl std::error::Error for RealtimeDeadline {}
+
+fn transient_ws_error(error: &anyhow::Error) -> bool {
+    use tokio_tungstenite::tungstenite::Error;
+    if let Some(err) = error.downcast_ref::<protocol::ConnectFailure>() {
+        return err.is_transient();
+    }
+    if let Some(err) = error.downcast_ref::<Error>() {
+        return match err {
+            Error::Http(response) => matches!(
+                response.status().as_u16(),
+                408 | 429 | 500 | 502 | 503 | 504
+            ),
+            Error::Io(_)
+            | Error::ConnectionClosed
+            | Error::AlreadyClosed
+            | Error::WriteBufferFull(_) => true,
+            Error::Protocol(
+                tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+            ) => true,
+            _ => false,
+        };
+    }
+    if let Some(err) = error.downcast_ref::<ProviderFailure>() {
+        let code = err.code.to_ascii_lowercase();
+        return matches!(
+            code.as_str(),
+            "408"
+                | "429"
+                | "500"
+                | "502"
+                | "503"
+                | "504"
+                | "throttling"
+                | "internalerror"
+                | "internal_error"
+                | "serviceunavailable"
+                | "service_unavailable"
+                | "temporarily_unavailable"
+                | "timeout"
+                | "requesttimeout"
+                | "request_timeout"
+                | "server_error"
+                | "rate_limit_exceeded"
+        );
+    }
+    error.is::<tokio::time::error::Elapsed>()
+        || error.is::<RealtimeDeadline>()
+        || error.is::<std::io::Error>()
 }
 
 struct RealtimeResult {
@@ -1045,95 +1305,22 @@ fn should_soft_rollover(current_bytes: u64, limit_bytes: u64, silence_bytes: u64
         && silence_bytes >= ROLLOVER_SILENCE_MIN_BYTES
 }
 
-fn is_boundary_meaningful(ch: char) -> bool {
-    ch.is_alphanumeric()
-        || matches!(
-            ch as u32,
-            0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
-        )
-}
-
-/// Joins two consecutive segment transcripts, deduplicating any short overlapping
-/// boundary phrase introduced by a forced 1.5s audio overlap.
-fn append_segment_text(acc: &mut String, next: &str, has_overlap: bool) {
-    let next = next.trim();
-    if next.is_empty() {
-        return;
+// The server does not reliably timestamp the recognized text within the
+// overlap. Preserve ambiguous repetitions and never edit committed text.
+fn append_segment_text(acc: &mut String, next: &str) -> Result<()> {
+    if next.trim().is_empty() {
+        return Ok(());
     }
-    if acc.is_empty() {
-        acc.push_str(next);
-        return;
-    }
-    if !has_overlap {
+    let separator = usize::from(!acc.is_empty());
+    ensure!(
+        acc.len() + separator + next.len() <= MAX_TEXT_BYTES,
+        "ASR text exceeds size limit"
+    );
+    if separator != 0 {
         acc.push('\n');
-        acc.push_str(next);
-        return;
     }
-    let mut acc_tail: Vec<char> = acc
-        .chars()
-        .rev()
-        .filter(|ch| is_boundary_meaningful(*ch))
-        .flat_map(|ch| ch.to_lowercase().rev())
-        .take(28)
-        .collect();
-    acc_tail.reverse();
-
-    let mut next_tokens: Vec<(char, usize)> = Vec::new();
-    for (idx, ch) in next.char_indices() {
-        if is_boundary_meaningful(ch) {
-            let end = idx + ch.len_utf8();
-            for lower in ch.to_lowercase() {
-                next_tokens.push((lower, end));
-            }
-            if next_tokens.len() >= 28 {
-                break;
-            }
-        }
-    }
-
-    let max_k = acc_tail.len().min(next_tokens.len());
-    let mut matched_trim: Option<usize> = None;
-    for k in (2..=max_k).rev() {
-        let suffix = &acc_tail[acc_tail.len() - k..];
-        if suffix
-            .iter()
-            .zip(next_tokens[..k].iter())
-            .all(|(a, (b, _))| a == b)
-        {
-            let has_non_ascii = suffix.iter().any(|ch| !ch.is_ascii());
-            // For pure ASCII require at least 5 chars so short tokens like "in" never falsely match.
-            if has_non_ascii || k >= 5 {
-                matched_trim = Some(next_tokens[k - 1].1);
-                break;
-            }
-        }
-    }
-
-    if let Some(trim_at) = matched_trim {
-        let remainder = next[trim_at..].trim_start();
-        if !remainder.is_empty() {
-            if remainder.chars().next().is_some_and(is_boundary_meaningful) {
-                while acc.ends_with(['。', '，', ',', '.']) {
-                    acc.pop();
-                }
-            }
-            let needs_space = acc
-                .chars()
-                .last()
-                .is_some_and(|c| c.is_ascii_alphanumeric())
-                && remainder
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphanumeric());
-            if needs_space {
-                acc.push(' ');
-            }
-            acc.push_str(remainder);
-        }
-    } else {
-        acc.push('\n');
-        acc.push_str(next);
-    }
+    acc.push_str(next);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1192,18 +1379,13 @@ mod tests {
     }
 
     #[test]
-    fn segment_merge_deduplicates_overlap_and_preserves_distinct_segments() {
-        let mut zh = "今天我们讨论语音识别延迟优化。".to_string();
-        append_segment_text(&mut zh, "延迟优化的具体方案如下", true);
-        assert_eq!(zh, "今天我们讨论语音识别延迟优化的具体方案如下");
-
-        let mut en = "We should measure latency before".to_string();
-        append_segment_text(&mut en, "before shipping the release", true);
-        assert_eq!(en, "We should measure latency before shipping the release");
-
-        let mut distinct = "第1段".to_string();
-        append_segment_text(&mut distinct, "第2段", true);
-        assert_eq!(distinct, "第1段\n第2段");
+    fn segmented_stitching_preserves_ambiguous_repetitions() -> anyhow::Result<()> {
+        for repeated in ["哈哈", "好的好的", "no no"] {
+            let mut text = repeated.to_owned();
+            append_segment_text(&mut text, repeated)?;
+            assert_eq!(text, format!("{repeated}\n{repeated}"));
+        }
+        Ok(())
     }
 
     #[test]
@@ -1232,54 +1414,12 @@ async fn send_json(socket: &mut Socket, value: Value) -> Result<()> {
         .await
         .context("ASR event send timed out")?
 }
-async fn send_pcm(socket: &mut Socket, pcm: &[u8], binary: bool) -> Result<()> {
+fn pcm_message(pcm: &[u8], binary: bool) -> Message {
     if binary {
-        timeout(
-            SEND_TIMEOUT,
-            socket.send(tokio_tungstenite::tungstenite::Message::Binary(
-                Bytes::copy_from_slice(pcm),
-            )),
-        )
-        .await
-        .context("ASR PCM send timed out")?
-        .context("ASR PCM connection closed")
+        Message::Binary(Bytes::copy_from_slice(pcm))
     } else {
-        timeout(
-            SEND_TIMEOUT,
-            socket.send(Message::Text(protocol::append_event_text(pcm).into())),
-        )
-        .await
-        .context("ASR PCM send timed out")?
-        .context("ASR PCM connection closed")
+        Message::Text(protocol::append_event_text(pcm).into())
     }
-}
-async fn send_image(
-    socket: &mut Socket,
-    jpeg: &ScreenImage,
-    recognition: bool,
-    supported: bool,
-) -> Result<()> {
-    ensure!(
-        supported && !recognition,
-        "screen context is unsupported by this model"
-    );
-    #[derive(serde::Serialize)]
-    struct ImageEvent<'a> {
-        event_id: String,
-        #[serde(rename = "type")]
-        kind: &'static str,
-        image: &'a str,
-    }
-    let encoded = jpeg.base64();
-    let event = serde_json::to_string(&ImageEvent {
-        event_id: event_id(),
-        kind: "input_image_buffer.append",
-        image: &encoded,
-    })?;
-    timeout(SEND_TIMEOUT, socket.send(Message::Text(event.into())))
-        .await
-        .context("ASR image send timed out")?
-        .context("send realtime image")
 }
 
 pub(crate) fn safe_code(value: &Value) -> String {
@@ -1291,44 +1431,33 @@ pub(crate) fn safe_code(value: &Value) -> String {
         .take(80)
         .collect()
 }
+#[derive(Debug)]
+struct ProviderFailure {
+    code: String,
+}
+impl std::fmt::Display for ProviderFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ASR provider error: {}", self.code)
+    }
+}
+impl std::error::Error for ProviderFailure {}
+
 fn check_error(event: &Value) -> Result<()> {
-    if event["type"] == "error"
+    let code = if event["type"] == "error"
         || event["type"] == "conversation.item.input_audio_transcription.failed"
     {
-        bail!("ASR provider error: {}", safe_code(&event["error"]["code"]));
+        &event["error"]["code"]
+    } else if event["header"]["event"] == "task-failed" {
+        &event["header"]["error_code"]
+    } else {
+        return Ok(());
+    };
+    Err(ProviderFailure {
+        code: code
+            .as_u64()
+            .map_or_else(|| safe_code(code), |number| number.to_string()),
     }
-    if event["header"]["event"] == "task-failed" {
-        bail!(
-            "ASR task failed: {}",
-            safe_code(&event["header"]["error_code"])
-        );
-    }
-    Ok(())
-}
-
-fn content_text(value: &Value) -> String {
-    if let Some(s) = value.as_str() {
-        return s.trim().into();
-    }
-    if let Some(items) = value.as_array() {
-        return items.iter().map(content_text).collect();
-    }
-    if let Some(s) = value["text"]
-        .as_str()
-        .or_else(|| value["transcript"].as_str())
-    {
-        return s.trim().into();
-    }
-    if let Some(content) = value.get("content").or_else(|| value.get("output")) {
-        return content_text(content);
-    }
-    String::new()
-}
-fn prefer_longer(current: &mut String, value: &Value) {
-    let candidate = content_text(value);
-    if !candidate.is_empty() && candidate.chars().count() >= current.trim().chars().count() {
-        *current = candidate;
-    }
+    .into())
 }
 
 #[derive(Default)]
@@ -1359,12 +1488,11 @@ fn update_usage(usage: &mut Value, next: &Value) -> bool {
 #[derive(Default)]
 struct RealtimeText {
     raw: String,
-    response: String,
+    response: protocol::ResponseText,
     partial: String,
     usage: Value,
     wants_response: bool,
     recognition: bool,
-    response_started: bool,
     completed: bool,
     final_items: std::collections::HashSet<String>,
 }
@@ -1378,9 +1506,9 @@ impl RealtimeText {
     }
     fn result(&self) -> &str {
         if self.wants_response && !self.recognition {
-            self.response.trim()
+            self.response.text()
         } else {
-            self.raw.trim()
+            &self.raw
         }
     }
     fn consume(&mut self, event: &Value, committed: bool) -> Result<TextChanges> {
@@ -1455,42 +1583,27 @@ impl RealtimeText {
                     }
                 }
                 kind if committed && self.wants_response && kind.starts_with("response.") => {
-                    self.response_started = true;
-                    match kind {
-                        "response.text.delta" | "response.audio_transcript.delta" => self
-                            .response
-                            .push_str(event["delta"].as_str().unwrap_or("")),
-                        "response.text.done" | "response.audio_transcript.done" => {
-                            prefer_longer(&mut self.response, event)
-                        }
-                        "response.content_part.done" => {
-                            prefer_longer(&mut self.response, &event["part"])
-                        }
-                        "response.output_item.done" => {
-                            prefer_longer(&mut self.response, &event["item"])
-                        }
-                        "response.done" => {
-                            let response = &event["response"];
-                            ensure!(
-                                response["status"] == "completed" || response["status"].is_null(),
-                                "ASR response did not complete"
-                            );
-                            prefer_longer(&mut self.response, response);
-                            ensure!(!self.response.is_empty(), "ASR returned an empty response");
-                            self.completed = true;
-                            changes.usage = update_usage(&mut self.usage, &response["usage"]);
-                        }
-                        _ => {}
+                    self.response.consume(event)?;
+                    if kind == "response.done" {
+                        let response = &event["response"];
+                        ensure!(
+                            response["status"] == "completed" || response["status"].is_null(),
+                            "ASR response did not complete"
+                        );
+                        ensure!(
+                            !self.response.text().is_empty(),
+                            "ASR returned an empty response"
+                        );
+                        self.completed = true;
+                        changes.usage = update_usage(&mut self.usage, &response["usage"]);
                     }
-                    changes.partial = update_partial(&mut self.partial, &self.response, "");
+                    changes.partial = update_partial(&mut self.partial, self.response.text(), "");
                 }
                 _ => {}
             }
         }
         ensure!(
-            self.raw.len() <= MAX_TEXT_BYTES
-                && self.response.len() <= MAX_TEXT_BYTES
-                && self.partial.len() <= MAX_TEXT_BYTES,
+            self.raw.len() <= MAX_TEXT_BYTES && self.partial.len() <= MAX_TEXT_BYTES,
             "ASR text exceeds size limit"
         );
         Ok(changes)

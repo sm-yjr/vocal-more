@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #![allow(clippy::result_large_err)] // Tungstenite supplies the handshake error type.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     time::{sleep, timeout},
 };
@@ -447,6 +448,195 @@ async fn qwen38_rolls_over_before_the_context_limit_and_merges_results() -> Resu
     let received = server.await??;
     assert_eq!(received[0].len(), 6_400);
     assert_eq!(received[1].len(), 3_840);
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_second_rollover_recovers_only_uncommitted_pcm_and_preserves_repeats() -> Result<()>
+{
+    rollover_after_segment_one(Some("503")).await
+}
+
+#[tokio::test]
+async fn permanent_rollover_error_does_not_retry_or_retranscribe_committed_audio() -> Result<()> {
+    rollover_after_segment_one(Some("InvalidApiKey")).await
+}
+
+#[tokio::test]
+async fn external_runner_sends_latest_screen_on_short_segment_finish() -> Result<()> {
+    rollover_after_segment_one(None).await
+}
+
+async fn rollover_after_segment_one(error_code: Option<&'static str>) -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("ws://{}", listener.local_addr()?);
+    let http = TcpListener::bind("127.0.0.1:0").await?;
+    let http_endpoint = format!("http://{}", http.local_addr()?);
+    let jpeg = vec![0xff, 0xd8, 0xff, 0xe0, 0x01];
+    let (second_started, second_ready) = tokio::sync::oneshot::channel();
+    let expected_jpeg = jpeg.clone();
+    let server = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        for index in 0..2 {
+            let (stream, _) = listener.accept().await?;
+            let mut socket = tokio_tungstenite::accept_async(stream).await?;
+            let event: Value = serde_json::from_str(next(&mut socket).await?.to_text()?)?;
+            ensure!(event["type"] == "session.update");
+            send(&mut socket, json!({"type":"session.updated"})).await?;
+            sockets.push(socket);
+            if index == 1 {
+                second_started.send(()).unwrap();
+                break;
+            }
+        }
+        let mut first = sockets.remove(0);
+        let mut second = sockets.remove(0);
+        let first = async {
+            while let Ok(message) = next(&mut first).await {
+                let event: Value = serde_json::from_str(message.to_text()?)?;
+                if event["type"] == "response.create" {
+                    send(
+                        &mut first,
+                        json!({"type":"response.done","response":{"status":"completed",
+                        "output":[{"id":"s1","content":[{"text":"  哈哈 好的好的 no no"}]}]}}),
+                    )
+                    .await?;
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+            anyhow::bail!("segment one never committed")
+        };
+        let second = async {
+            let mut pcm_seen = false;
+            let mut image_seen = false;
+            loop {
+                let event: Value = serde_json::from_str(next(&mut second).await?.to_text()?)?;
+                match event["type"].as_str().unwrap_or("") {
+                    "input_audio_buffer.append" => {
+                        assert_eq!(
+                            STANDARD.decode(event["audio"].as_str().unwrap())?,
+                            vec![0x77; 1280]
+                        );
+                        pcm_seen = true;
+                    }
+                    "input_image_buffer.append" => {
+                        assert!(pcm_seen);
+                        assert_eq!(
+                            STANDARD.decode(event["image"].as_str().unwrap())?,
+                            expected_jpeg
+                        );
+                        image_seen = true;
+                    }
+                    "input_audio_buffer.commit" => {
+                        if let Some(code) = error_code {
+                            send(&mut second, json!({"type":"error","error":{"code":code}}))
+                                .await?;
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                        assert!(
+                            pcm_seen && image_seen,
+                            "short Finish omitted pending screen frame"
+                        );
+                    }
+                    "response.create" => {
+                        send(&mut second, json!({"type":"response.done","response":{"status":"completed","text":"哈哈"}})).await?;
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    _ => {}
+                }
+            }
+        };
+        tokio::try_join!(first, second)?;
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let fallback = (error_code == Some("503")).then(|| tokio::spawn(async move {
+        let (stream, _) = http.accept().await?;
+        let mut stream = BufReader::new(stream);
+        let mut content_length = None;
+        loop {
+            let mut line = String::new();
+            ensure!(stream.read_line(&mut line).await? > 0, "truncated HTTP header");
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = Some(length.trim().parse::<usize>()?);
+            }
+        }
+        let mut body = vec![0; content_length.context("missing HTTP length")?];
+        stream.read_exact(&mut body).await?;
+        let payload: Value = serde_json::from_slice(&body)?;
+        let wav = payload["messages"].as_array().and_then(|messages| messages.last())
+            .and_then(|message| message["content"][0]["input_audio"]["data"].as_str())
+            .or_else(|| payload["input"]["messages"].as_array().and_then(|messages| messages.last())
+                .and_then(|message| message["content"][0]["input_audio"]["data"].as_str()
+                    .or_else(|| message["content"][0]["audio"].as_str())))
+            .context("missing fallback audio")?;
+        let pcm = STANDARD.decode(wav.split_once(',').context("invalid data URL")?.1)?;
+        assert_eq!(&pcm[44..], &[0x77; 1280], "fallback touched committed segment audio");
+        let (mime, body) = if payload["stream"] == true {
+            ("text/event-stream", format!("data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[{"delta":{"content":"no no 哈哈"}}]})))
+        } else {
+            ("application/json", json!({"output":{"choices":[{"message":{"content":[{"text":"no no 哈哈"}]}}]}}).to_string())
+        };
+        stream.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await?;
+        Ok::<_, anyhow::Error>(())
+    }));
+
+    let mut config = Config::default();
+    config.apply_update("asr.model", &json!("qwen3.8-omni-flash-realtime"))?;
+    config.apply_update("enable_polish", &json!(false))?;
+    let mut provider = Provider::new(
+        config,
+        vec![],
+        "",
+        Endpoints::loopback(&http_endpoint, &endpoint)?.with_fixture_rollover_bytes(3840)?,
+        None,
+    );
+    provider.enable_screen_context()?;
+    let dir = tempfile::tempdir()?;
+    let mut host = Host::new(RecordingStore::open(dir.path()).await?, None, None);
+    let generation = host
+        .start_external(Source::Stream, provider.external()?)
+        .await?
+        .generation;
+    for _ in 0..3 {
+        host.append(generation, vec![0x11; 1280].into())?;
+    }
+    host.append(generation, vec![0x77; 1280].into())?;
+    timeout(Duration::from_secs(2), second_ready).await??;
+    if error_code.is_none() {
+        host.append_image(generation, bytes::Bytes::from(jpeg))?;
+    }
+    host.finish(generation)?;
+    let result = wait_terminal(&host, Duration::from_secs(3)).await?;
+    match error_code {
+        None => {
+            assert_eq!(result.phase, Phase::Completed, "{:?}", result.error);
+            assert_eq!(result.transcript, "  哈哈 好的好的 no no\n哈哈");
+        }
+        Some("503") => {
+            assert_eq!(result.phase, Phase::Completed, "{:?}", result.error);
+            assert_eq!(result.transcript, "  哈哈 好的好的 no no\nno no 哈哈");
+        }
+        Some(_) => {
+            assert_eq!(result.phase, Phase::Failed);
+            assert!(
+                result
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("Segmented ASR failed")
+            );
+        }
+    }
+    server.await??;
+    if let Some(fallback) = fallback {
+        timeout(Duration::from_secs(2), fallback).await???;
+    }
     host.shutdown().await?;
     Ok(())
 }

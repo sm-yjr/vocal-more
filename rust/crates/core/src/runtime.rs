@@ -7,11 +7,10 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
-    future::pending,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -19,15 +18,16 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{broadcast, mpsc, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch},
     task::JoinHandle,
-    time::{Instant, timeout},
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub const SPEECH_RMS_THRESHOLD: f64 = 0.008;
+pub const ARCHIVE_RECOVERY_FAILURE: &str = "Segmented ASR failed";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -37,6 +37,10 @@ const STOP_DRAIN_BUDGET: Duration = Duration::from_millis(500);
 const EXTERNAL_QUEUE_SEND_BUDGET: Duration = Duration::from_millis(500);
 const EXTERNAL_FINISH_BUDGET: Duration = Duration::from_secs(1);
 const ASR_CANCELLATION_GRACE: Duration = Duration::from_millis(500);
+// At 16 kHz, mono PCM16: at most 6.4 seconds, with a separate
+// message cap for small blocks. Permits follow PCM through the runner.
+const NETWORK_PCM_DURATION_MS: usize = 6_400;
+const NETWORK_PCM_BYTES: usize = crate::SAMPLE_RATE as usize * 2 * NETWORK_PCM_DURATION_MS / 1_000;
 const ARCHIVE_STALL_NOTICE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -127,10 +131,10 @@ pub(crate) enum Input {
 }
 pub const MAX_SCREEN_JPEG_BYTES: usize = 190 * 1024;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ScreenImage(ScreenImageData);
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum ScreenImageData {
     Jpeg(Bytes),
     Base64(Arc<str>),
@@ -209,6 +213,150 @@ pub enum NetworkInput {
     Finish,
 }
 
+struct QueuedPcm {
+    bytes: Bytes,
+    _budget: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for QueuedPcm {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Bounded PCM FIFO; visual and context updates have separate mailboxes.
+pub struct PcmSender {
+    tx: mpsc::Sender<NetworkInput>,
+    budget: Arc<Semaphore>,
+}
+
+impl PcmSender {
+    pub fn channel() -> (Self, mpsc::Receiver<NetworkInput>) {
+        let (tx, rx) = mpsc::channel(crate::AUDIO_QUEUE_BLOCKS);
+        (
+            Self {
+                tx,
+                budget: Arc::new(Semaphore::new(NETWORK_PCM_BYTES)),
+            },
+            rx,
+        )
+    }
+
+    pub fn try_send(&self, bytes: Bytes) -> Result<()> {
+        let budget = self
+            .budget
+            .clone()
+            .try_acquire_many_owned(bytes.len().try_into()?)
+            .context("ASR queue full; recording stopped with recoverable audio")?;
+        self.tx
+            .try_send(NetworkInput::Pcm(Bytes::from_owner(QueuedPcm {
+                bytes,
+                _budget: budget,
+            })))
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    anyhow::anyhow!("ASR queue full; recording stopped with recoverable audio")
+                }
+                mpsc::error::TrySendError::Closed(_) => anyhow::anyhow!("ASR channel closed"),
+            })
+    }
+
+    async fn send(&self, bytes: Bytes) -> Result<()> {
+        let budget = self
+            .budget
+            .clone()
+            .acquire_many_owned(bytes.len().try_into()?)
+            .await?;
+        self.tx
+            .send(NetworkInput::Pcm(Bytes::from_owner(QueuedPcm {
+                bytes,
+                _budget: budget,
+            })))
+            .await
+            .context("ASR closed; recording stopped with recoverable audio")
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    pub fn try_finish(&self) -> Result<()> {
+        self.tx
+            .try_send(NetworkInput::Finish)
+            .context("ASR finish queue full or closed")
+    }
+}
+
+/// Independent latest-wins input slots for realtime transports.
+#[derive(Clone)]
+pub struct NetworkUpdateSender {
+    image: watch::Sender<Option<ScreenImage>>,
+    context: watch::Sender<Option<Arc<serde_json::Value>>>,
+}
+
+#[derive(Clone)]
+pub struct NetworkUpdates {
+    image: watch::Receiver<Option<ScreenImage>>,
+    context: watch::Receiver<Option<Arc<serde_json::Value>>>,
+}
+
+impl NetworkUpdateSender {
+    pub fn channel() -> (Self, NetworkUpdates) {
+        let (image, image_rx) = watch::channel(None);
+        let (context, context_rx) = watch::channel(None);
+        (
+            Self { image, context },
+            NetworkUpdates {
+                image: image_rx,
+                context: context_rx,
+            },
+        )
+    }
+
+    pub fn image(&self, image: ScreenImage) {
+        self.image.send_replace(Some(image));
+    }
+
+    pub fn context(&self, context: Arc<serde_json::Value>) {
+        self.context.send_replace(Some(context));
+    }
+}
+
+impl NetworkUpdates {
+    pub fn take_image(&mut self) -> Option<ScreenImage> {
+        let latest = self.image.borrow_and_update();
+        if latest.has_changed() {
+            latest.clone()
+        } else {
+            None
+        }
+    }
+
+    pub fn take_context(&mut self) -> Option<Arc<serde_json::Value>> {
+        let latest = self.context.borrow_and_update();
+        if latest.has_changed() {
+            latest.clone()
+        } else {
+            None
+        }
+    }
+
+    pub async fn changed(&self) {
+        let mut image = self.image.clone();
+        let mut context = self.context.clone();
+        tokio::select! {
+            _ = async { if image.changed().await.is_err() { std::future::pending::<()>().await; } } => {},
+            _ = async { if context.changed().await.is_err() { std::future::pending::<()>().await; } } => {},
+        }
+    }
+}
+
+/// The sealed archive remains available until the runner returns.
+pub struct NetworkFinish {
+    pub path: std::path::PathBuf,
+    pub deadline: Instant,
+}
+
 /// An application transport plugs into the same bounded capture/archive owner.
 /// The core does not depend on provider SDKs or application configuration.
 pub type ExternalAsrRunner = Box<
@@ -234,6 +382,10 @@ pub struct NetworkReporter {
     epoch: usize,
     state: watch::Sender<Status>,
     finish_budget: Arc<Mutex<Duration>>,
+    finish: Arc<OnceLock<NetworkFinish>>,
+    owns_archive_recovery: Arc<AtomicBool>,
+    updates: NetworkUpdates,
+    partial: watch::Sender<Arc<str>>,
 }
 
 impl NetworkReporter {
@@ -269,8 +421,26 @@ impl NetworkReporter {
             epoch,
             state: self.state.clone(),
             finish_budget: self.finish_budget.clone(),
+            finish: self.finish.clone(),
+            owns_archive_recovery: self.owns_archive_recovery.clone(),
+            updates: self.updates.clone(),
+            partial: self.partial.clone(),
         }
     }
+    pub fn updates(&self) -> NetworkUpdates {
+        self.updates.clone()
+    }
+
+    /// The transport can recover exact ranges from the sealed archive. A
+    /// timeout or queue fault must not start a second whole-archive recovery.
+    pub fn own_archive_recovery(&self) {
+        self.owns_archive_recovery.store(true, Ordering::Release);
+    }
+
+    pub fn finish(&self) -> Option<&NetworkFinish> {
+        self.finish.get()
+    }
+
     fn publishes_text(&self) -> bool {
         self.active_epoch.load(Ordering::Acquire) == self.epoch
     }
@@ -281,6 +451,7 @@ impl NetworkReporter {
                     return false;
                 }
                 s.partial_text = text.into();
+                self.partial.send_replace(Arc::from(text));
                 true
             });
         }
@@ -313,12 +484,46 @@ impl NetworkReporter {
     }
 }
 
+pub struct CaptureUpdates {
+    status: watch::Receiver<Status>,
+    partial: watch::Receiver<Arc<str>>,
+}
+
+impl CaptureUpdates {
+    pub fn snapshot(&mut self) -> (Status, Option<Arc<str>>) {
+        let status = self.status.borrow_and_update();
+        let partial = self
+            .partial
+            .has_changed()
+            .unwrap_or(false)
+            .then(|| self.partial.borrow_and_update().clone());
+        let progress = if status.phase.terminal() {
+            status.clone()
+        } else {
+            Status {
+                generation: status.generation,
+                phase: status.phase.clone(),
+                pcm_bytes: status.pcm_bytes,
+                audio_rms: status.audio_rms,
+                last_speech_at: status.last_speech_at,
+                archive_error: status.archive_error.clone(),
+                ..Status::default()
+            }
+        };
+        (progress, partial)
+    }
+
+    pub async fn changed(&mut self) -> Result<()> {
+        self.status.changed().await.context("capture closed")
+    }
+}
+
 struct Active {
     generation: u64,
     source: Source,
     input: mpsc::Sender<Input>,
-    visual: mpsc::Sender<ScreenImage>,
-    context: mpsc::Sender<serde_json::Value>,
+    updates: NetworkUpdateSender,
+    partial: watch::Receiver<Arc<str>>,
     cancel: CancellationToken,
     stop: CancellationToken,
     stop_admitted_at: Arc<OnceLock<Instant>>,
@@ -483,6 +688,15 @@ impl Host {
         self.active.as_ref().map(|active| active.state.clone())
     }
 
+    /// Subscribe to capture progress without copying transcript strings on
+    /// level-only ticks. The text slot changes only on a new partial result.
+    pub fn subscribe_capture(&self) -> Option<CaptureUpdates> {
+        self.active.as_ref().map(|active| CaptureUpdates {
+            status: active.state.clone(),
+            partial: active.partial.clone(),
+        })
+    }
+
     /// Report admission after validation and reservation, before PCM can arrive.
     pub async fn start_with_acceptance(
         &mut self,
@@ -555,8 +769,8 @@ impl Host {
             },
         );
         let (input_tx, input_rx) = mpsc::channel(crate::AUDIO_QUEUE_BLOCKS);
-        let (visual_tx, visual_rx) = mpsc::channel(2);
-        let (context_tx, context_rx) = mpsc::channel(2);
+        let (updates, network_updates) = NetworkUpdateSender::channel();
+        let (partial_tx, partial_rx) = watch::channel(Arc::from(""));
         let cancel = CancellationToken::new();
         let stop = CancellationToken::new();
         let stop_admitted_at = Arc::new(OnceLock::new());
@@ -575,8 +789,8 @@ impl Host {
             native: self.native.clone(),
             input_tx: input_tx.clone(),
             input_rx,
-            visual_rx,
-            context_rx,
+            updates: network_updates,
+            partial: partial_tx,
             cancel: cancel.clone(),
             stop: stop.clone(),
             stop_admitted_at: stop_admitted_at.clone(),
@@ -596,8 +810,8 @@ impl Host {
             generation,
             source: request.source,
             input: input_tx,
-            visual: visual_tx,
-            context: context_tx,
+            updates,
+            partial: partial_rx,
             cancel,
             stop,
             stop_admitted_at,
@@ -666,14 +880,7 @@ impl Host {
         let jpeg = jpeg.try_into().map_err(Into::into)?;
         let active = self.active_for(generation)?;
         ensure!(!active.finishing, "session input is already finished");
-        active.visual.try_send(jpeg).map_err(|error| match error {
-            mpsc::error::TrySendError::Full(_) => {
-                anyhow::anyhow!("screen frame queue full; frame was not accepted")
-            }
-            mpsc::error::TrySendError::Closed(_) => {
-                anyhow::anyhow!("session input is closed")
-            }
-        })?;
+        active.updates.image(jpeg);
         Ok(())
     }
 
@@ -682,7 +889,7 @@ impl Host {
         if active.finishing {
             return Ok(());
         }
-        let _ = active.context.try_send(context);
+        active.updates.context(Arc::new(context));
         Ok(())
     }
 
@@ -798,8 +1005,8 @@ struct Session {
     native: Option<NativeAudio>,
     input_tx: mpsc::Sender<Input>,
     input_rx: mpsc::Receiver<Input>,
-    visual_rx: mpsc::Receiver<ScreenImage>,
-    context_rx: mpsc::Receiver<serde_json::Value>,
+    updates: NetworkUpdates,
+    partial: watch::Sender<Arc<str>>,
     cancel: CancellationToken,
     stop: CancellationToken,
     stop_admitted_at: Arc<OnceLock<Instant>>,
@@ -818,7 +1025,9 @@ impl Session {
     async fn run(mut self) -> Result<()> {
         let source_cancel = self.cancel.child_token();
         let network_cancel = self.cancel.child_token();
-        let (network_tx, network_rx) = mpsc::channel(crate::AUDIO_QUEUE_BLOCKS);
+        let (network_tx, network_rx) = PcmSender::channel();
+        let finish = Arc::new(OnceLock::new());
+        let owns_archive_recovery = Arc::new(AtomicBool::new(false));
         let recover_network_failure = self.external.is_some();
         let finish_budget = Arc::new(Mutex::new(if recover_network_failure {
             EXTERNAL_FINISH_BUDGET
@@ -841,6 +1050,10 @@ impl Session {
             epoch: 0,
             state: self.state.clone(),
             finish_budget: finish_budget.clone(),
+            finish: finish.clone(),
+            owns_archive_recovery: owns_archive_recovery.clone(),
+            updates: self.updates.clone(),
+            partial: self.partial.clone(),
         };
         let mut network = if let Some(external) = self.external.take() {
             let cancel = network_cancel.clone();
@@ -887,8 +1100,6 @@ impl Session {
         self.stop.cancel();
         self.wake.signal();
         self.input_rx.close();
-        self.visual_rx.close();
-        self.context_rx.close();
         if outcome.is_err() {
             network_cancel.cancel();
         }
@@ -954,12 +1165,22 @@ impl Session {
         let outcome = match (outcome, network) {
             (Ok(()), Some(task)) if seal.is_ok() && archive_error.is_none() => {
                 let budget = *finish_budget.lock().unwrap();
+                let deadline = finish_at + budget;
+                let record = seal
+                    .as_ref()
+                    .unwrap()
+                    .sealed_record()
+                    .expect("sealed archive");
+                let _ = finish.set(NetworkFinish {
+                    path: self.store.directory().join(record.filename),
+                    deadline,
+                });
                 self.complete_network(
                     &network_tx,
                     task,
                     &network_cancel,
                     finish_at,
-                    budget,
+                    deadline,
                     recover_network_failure,
                 )
                 .await
@@ -1006,7 +1227,11 @@ impl Session {
                     Phase::Failed,
                     "failed",
                     String::new(),
-                    Some(error.to_string()),
+                    Some(if owns_archive_recovery.load(Ordering::Acquire) {
+                        format!("{ARCHIVE_RECOVERY_FAILURE}: {error:#}")
+                    } else {
+                        error.to_string()
+                    }),
                 ),
             }
         };
@@ -1050,7 +1275,7 @@ impl Session {
 
     async fn drive(
         &mut self,
-        network_tx: &mpsc::Sender<NetworkInput>,
+        network_tx: &PcmSender,
         network: &mut Option<JoinHandle<Result<String>>>,
         network_cancel: &CancellationToken,
         cloud_audio_limit: Option<u64>,
@@ -1068,8 +1293,6 @@ impl Session {
         loop {
             enum Event {
                 Input(Option<Input>),
-                Image(Option<ScreenImage>),
-                Context(Option<serde_json::Value>),
                 Network(Result<String>),
                 ArchiveFailed(String),
                 DrainTimeout,
@@ -1089,8 +1312,6 @@ impl Session {
                 value = async {
                     network.as_mut().expect("active network").await.context("realtime worker failed")?
                 }, if network.is_some() && network_error.is_none() => Event::Network(value),
-                value = self.context_rx.recv() => Event::Context(value),
-                value = self.visual_rx.recv() => Event::Image(value),
                 value = self.input_rx.recv() => Event::Input(value),
             };
             match event {
@@ -1172,19 +1393,9 @@ impl Session {
                         self.send_replay_pcm(network_tx, pcm, recover_network_failure)
                             .await
                     } else {
-                        network_tx
-                            .try_send(NetworkInput::Pcm(pcm))
-                            .map_err(|error| {
-                                if matches!(error, mpsc::error::TrySendError::Closed(_)) {
-                                    anyhow::anyhow!("ASR channel closed")
-                                } else {
-                                    anyhow::anyhow!(
-                                        "ASR queue full; recording stopped with recoverable audio"
-                                    )
-                                }
-                            })
+                        network_tx.try_send(pcm)
                     };
-                    let queue_depth = crate::AUDIO_QUEUE_BLOCKS - network_tx.capacity();
+                    let queue_depth = crate::AUDIO_QUEUE_BLOCKS - network_tx.tx.capacity();
                     self.state.send_if_modified(|s| {
                         if queue_depth <= s.asr_queue_high_watermark {
                             return false;
@@ -1203,16 +1414,6 @@ impl Session {
                         network_error = Some(error);
                     }
                 }
-                Event::Image(Some(jpeg)) => {
-                    if network.is_some() && network_error.is_none() {
-                        let _ = network_tx.try_send(NetworkInput::Image(jpeg));
-                    }
-                }
-                Event::Context(Some(context)) => {
-                    if network.is_some() && network_error.is_none() {
-                        let _ = network_tx.try_send(NetworkInput::Context(context));
-                    }
-                }
                 Event::Input(Some(Input::Discontinuity)) => self.mark_discontinuity(),
                 Event::Input(Some(Input::Finish)) => {
                     if network.is_some() && network_error.is_none() {
@@ -1225,7 +1426,6 @@ impl Session {
                 }
                 Event::Input(Some(Input::Fault(error))) => bail!(error),
                 Event::Input(None) => bail!("audio source closed without finish"),
-                Event::Image(None) | Event::Context(None) => {}
             }
         }
     }
@@ -1236,11 +1436,11 @@ impl Session {
 
     async fn complete_network(
         &mut self,
-        tx: &mpsc::Sender<NetworkInput>,
+        tx: &PcmSender,
         mut task: JoinHandle<Result<String>>,
         cancel: &CancellationToken,
         finish_at: Instant,
-        budget: Duration,
+        deadline: Instant,
         external: bool,
     ) -> Result<String> {
         let send_budget = if external {
@@ -1252,11 +1452,11 @@ impl Session {
             biased;
             _ = cancel.cancelled() => Err(anyhow::anyhow!("session cancelled")),
             result = async {
-                timeout(send_budget, tx.send(NetworkInput::Finish))
+                timeout_at(deadline.min(Instant::now() + send_budget), tx.tx.send(NetworkInput::Finish))
                     .await
                     .context("ASR finish deadline exceeded while sending to the network queue")?
                     .context("ASR channel closed before finish")?;
-                timeout(budget, &mut task).await.context("ASR finish deadline exceeded")?
+                timeout_at(deadline, &mut task).await.context("ASR finish deadline exceeded")?
                     .context("ASR worker failed")?
             } => result,
         };
@@ -1326,12 +1526,7 @@ impl Session {
         self.archive.close();
     }
 
-    async fn send_replay_pcm(
-        &mut self,
-        tx: &mpsc::Sender<NetworkInput>,
-        pcm: Bytes,
-        external: bool,
-    ) -> Result<()> {
+    async fn send_replay_pcm(&mut self, tx: &PcmSender, pcm: Bytes, external: bool) -> Result<()> {
         let mut archive_failure = self.archive.subscribe_failure();
         tokio::select! {
             biased;
@@ -1343,7 +1538,7 @@ impl Session {
             _ = tokio::time::sleep(EXTERNAL_QUEUE_SEND_BUDGET), if external => {
                 bail!("ASR replay PCM send deadline exceeded")
             },
-            result = tx.send(NetworkInput::Pcm(pcm)) => result.context("ASR closed; recording stopped with recoverable audio"),
+            result = tx.send(pcm) => result,
         }
     }
 }
@@ -1352,7 +1547,7 @@ async fn stop_deadline(stop: &CancellationToken, admitted_at: &OnceLock<Instant>
     stop.cancelled().await;
     match admitted_at.get() {
         Some(admitted_at) => deadline_elapsed(*admitted_at + STOP_DRAIN_BUDGET).await,
-        None => pending().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -1370,80 +1565,104 @@ async fn run_network(
     cancel: CancellationToken,
     reporter: NetworkReporter,
 ) -> Result<String> {
+    let mut updates = reporter.updates();
     tokio::select! {
         biased;
         _ = cancel.cancelled() => bail!("realtime session cancelled"),
         result = async {
-            let mut socket = timeout(CONNECT_TIMEOUT, protocol::connect(&config, api_key.as_deref())).await.context("realtime connect deadline exceeded")??;
-            timeout(SEND_TIMEOUT, protocol::send(&mut socket, protocol::session_update(&config))).await.context("session.update send timeout")??;
-            timeout(CONNECT_TIMEOUT, async {
+            let socket = timeout(CONNECT_TIMEOUT, protocol::connect(&config, api_key.as_deref()))
+                .await.context("realtime connect deadline exceeded")??;
+            let (mut sink, mut stream) = socket.split();
+            let (admitted, ready) = tokio::sync::oneshot::channel();
+            let committed = AtomicBool::new(false);
+            let reader = async {
+                timeout(CONNECT_TIMEOUT, async {
+                    loop {
+                        let value = protocol::receive_live(&mut stream).await?;
+                        if value["type"] == "session.updated" {
+                            break Ok::<_, anyhow::Error>(());
+                        }
+                        Transcript::default().consume(&value, false)?;
+                    }
+                }).await.context("session.updated deadline exceeded")??;
+                let _ = admitted.send(());
+                let mut transcript = Transcript::default();
                 loop {
-                    let value = protocol::receive(&mut socket).await?;
-                    if value["type"] == "session.updated" { return Ok::<_, anyhow::Error>(()) }
-                    Transcript::default().consume(&value, false)?;
+                    let value = protocol::receive_live(&mut stream).await?;
+                    if transcript.consume(&value, committed.load(Ordering::Acquire))? {
+                        return Ok(transcript.text().to_owned());
+                    }
                 }
-            }).await.context("session.updated deadline exceeded")??;
-            reporter.ready();
-            let mut pending_pcm = Vec::with_capacity(crate::NETWORK_FRAME_BYTES);
-            let mut transcript = Transcript::default();
-            let mut committed = false;
-            let mut completion_deadline = None;
-            let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
-            heartbeat.tick().await;
-            loop {
-                enum Event { Input(Option<NetworkInput>), Server(serde_json::Value), Heartbeat, Timeout }
-                let event = tokio::select! {
-                    value = input.recv(), if !committed => Event::Input(value),
-                    value = protocol::receive(&mut socket) => Event::Server(value?),
-                    _ = heartbeat.tick() => Event::Heartbeat,
-                    _ = async { match completion_deadline { Some(deadline) => tokio::time::sleep_until(deadline).await, None => pending().await } } => Event::Timeout,
-                };
-                match event {
-                    Event::Timeout => bail!("realtime response completion deadline exceeded"),
-                    Event::Heartbeat => {
-                        timeout(SEND_TIMEOUT, socket.send(tokio_tungstenite::tungstenite::Message::Ping(Bytes::new()))).await.context("heartbeat timeout")??;
-                    },
-                    Event::Input(Some(NetworkInput::Pcm(pcm))) => {
-                        let mut remaining = pcm.as_ref();
-                        while !remaining.is_empty() {
-                            let count = remaining.len().min(crate::NETWORK_FRAME_BYTES - pending_pcm.len());
-                            pending_pcm.extend_from_slice(&remaining[..count]); remaining = &remaining[count..];
-                            if pending_pcm.len() == crate::NETWORK_FRAME_BYTES {
-                                timeout(SEND_TIMEOUT, socket.send(Message::Text(protocol::append_event_text(&pending_pcm).into()))).await.context("audio send timeout")??;
-                                pending_pcm.clear();
+            };
+            let writer = async {
+                sink.send(Message::Text(protocol::session_update(&config).to_string().into())).await?;
+                ready.await.context("realtime admission closed")?;
+                reporter.ready();
+                let mut pcm_frame = Vec::with_capacity(crate::NETWORK_FRAME_BYTES);
+                let mut audio_sent = false;
+                let mut heartbeat = tokio::time::interval_at(
+                    Instant::now() + Duration::from_secs(15), Duration::from_secs(15));
+                let mut visual_tick = tokio::time::interval(Duration::from_millis(350));
+                visual_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    let next = tokio::select! {
+                        biased;
+                        _ = heartbeat.tick() => {
+                            sink.send(Message::Ping(Bytes::new())).await?;
+                            continue;
+                        }
+                        _ = visual_tick.tick(), if audio_sent && input.is_empty() && !committed.load(Ordering::Acquire) => {
+                            let _ = updates.take_context();
+                            if let Some(image) = updates.take_image() {
+                                sink.send(protocol::image_message(&image.base64())?).await?;
+                            }
+                            continue;
+                        }
+                        next = input.recv(), if !committed.load(Ordering::Acquire) => next,
+                    };
+                    match next {
+                        Some(NetworkInput::Pcm(pcm)) => {
+                            let mut remaining = pcm.as_ref();
+                            while !remaining.is_empty() {
+                                let count = remaining.len().min(crate::NETWORK_FRAME_BYTES - pcm_frame.len());
+                                pcm_frame.extend_from_slice(&remaining[..count]);
+                                remaining = &remaining[count..];
+                                if pcm_frame.len() == crate::NETWORK_FRAME_BYTES {
+                                    sink.send(Message::Text(protocol::append_event_text(&pcm_frame).into())).await?;
+                                    pcm_frame.clear();
+                                    if !audio_sent && let Some(image) = updates.take_image() {
+                                        sink.send(protocol::image_message(&image.base64())?).await?;
+                                    }
+                                    audio_sent = true;
+                                }
                             }
                         }
-                    },
-                    Event::Input(Some(NetworkInput::Image(_))) => {
-                        bail!("screen frames are unsupported by the core realtime protocol")
-                    },
-                    Event::Input(Some(NetworkInput::Context(_))) => {},
-                    Event::Input(Some(NetworkInput::Finish)) => {
-                        if !pending_pcm.is_empty() {
-                            timeout(SEND_TIMEOUT, socket.send(Message::Text(protocol::append_event_text(&pending_pcm).into()))).await.context("tail audio send timeout")??;
-                            pending_pcm.clear();
-                        }
-                        timeout(SEND_TIMEOUT, async {
+                        Some(NetworkInput::Finish) => {
+                            if !pcm_frame.is_empty() {
+                                sink.send(Message::Text(protocol::append_event_text(&pcm_frame).into())).await?;
+                                audio_sent = true;
+                            }
+                            if audio_sent && let Some(image) = updates.take_image() {
+                                sink.send(protocol::image_message(&image.base64())?).await?;
+                            }
+                            committed.store(true, Ordering::Release);
                             for command in ["input_audio_buffer.commit", "response.create"] {
-                                socket.feed(Message::Text(protocol::command(command).to_string().into())).await?;
+                                sink.feed(Message::Text(protocol::command(command).to_string().into())).await?;
                             }
-                            socket.flush().await
-                        }).await.context("commit send timeout")??;
-                        committed = true;
-                        completion_deadline = Some(Instant::now() + COMPLETION_TIMEOUT);
-                    },
-                    Event::Input(None) => bail!("audio sender closed without commit"),
-                    Event::Server(value) => {
-                        if transcript.consume(&value, committed)? {
-                            // Consumed sessions are never reused with prior audio/context.
-                            tokio::spawn(async move {
-                                let _ = timeout(Duration::from_millis(500), socket.close(None)).await;
-                            });
-                            return Ok(transcript.text().to_owned())
+                            sink.flush().await?;
                         }
-                    },
+                        Some(NetworkInput::Image(_) | NetworkInput::Context(_)) => {}
+                        None => bail!("audio sender closed without commit"),
+                    }
                 }
+            };
+            let result = protocol::complete_duplex(reader, writer).await;
+            if result.is_ok() {
+                tokio::spawn(async move {
+                    let _ = timeout(Duration::from_millis(500), sink.close()).await;
+                });
             }
+            result
         } => result,
     }
 }
@@ -1467,6 +1686,92 @@ pub async fn records(host: &Host) -> Result<Vec<Recording>> {
 mod tests {
     use super::*;
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn pcm_byte_budget_holds_until_consumer_releases_pcm() -> Result<()> {
+        let (tx, mut rx) = PcmSender::channel();
+        let first = Bytes::from(vec![1; NETWORK_PCM_BYTES - 2]);
+        tx.try_send(first)?;
+        let in_flight = rx.recv().await.context("missing PCM")?;
+        // The queue has room, but the in-flight block still owns its permits.
+        tx.try_send(Bytes::from_static(&[2, 0]))?;
+        assert!(tx.try_send(Bytes::from_static(&[3, 0])).is_err());
+        assert_eq!(tx.budget.available_permits(), 0);
+        assert_eq!(rx.len(), 1);
+        drop(in_flight);
+        tx.try_send(Bytes::from_static(&[3, 0]))?;
+        assert_eq!(tx.budget.available_permits(), NETWORK_PCM_BYTES - 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn built_in_runner_sends_pending_jpeg_on_short_finish() -> Result<()> {
+        use serde_json::{Value, json};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let config = RealtimeConfig {
+            endpoint: format!("ws://{}", listener.local_addr()?),
+            model: "qwen3.8-omni-flash-realtime".into(),
+            instructions: String::new(),
+        };
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            let mut socket = tokio_tungstenite::accept_async(stream).await?;
+            assert_eq!(
+                socket.next().await.unwrap()?.to_text()?.parse::<Value>()?["type"],
+                "session.update"
+            );
+            socket
+                .send(Message::Text(
+                    json!({"type":"session.updated"}).to_string().into(),
+                ))
+                .await?;
+            for expected in [
+                "input_audio_buffer.append",
+                "input_image_buffer.append",
+                "input_audio_buffer.commit",
+                "response.create",
+            ] {
+                let value: Value = socket.next().await.unwrap()?.to_text()?.parse()?;
+                assert_eq!(value["type"], expected);
+            }
+            socket
+                .send(Message::Text(
+                    json!({"type":"response.done",
+                "response":{"status":"completed","text":"screen final"}})
+                    .to_string()
+                    .into(),
+                ))
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let (tx, rx) = PcmSender::channel();
+        let (updates, update_rx) = NetworkUpdateSender::channel();
+        let reporter = NetworkReporter {
+            started_at: Instant::now(),
+            ready: Arc::default(),
+            active_epoch: Arc::default(),
+            epoch: 0,
+            state: watch::channel(Status::default()).0,
+            finish_budget: Arc::new(Mutex::new(COMPLETION_TIMEOUT)),
+            finish: Arc::default(),
+            owns_archive_recovery: Arc::default(),
+            updates: update_rx,
+            partial: watch::channel(Arc::from("")).0,
+        };
+        updates.image(ScreenImage::from_jpeg(Bytes::from_static(&[
+            0xff, 0xd8, 0xff, 0xe0,
+        ]))?);
+        tx.try_send(Bytes::from_static(&[1; 1280]))?;
+        tx.try_finish()?;
+        let result = timeout(
+            Duration::from_secs(2),
+            run_network(config, None, rx, CancellationToken::new(), reporter),
+        )
+        .await??;
+        assert_eq!(result, "screen final");
+        peer.await??;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn shutdown_keeps_waiting_for_admitted_archive_writes() -> Result<()> {

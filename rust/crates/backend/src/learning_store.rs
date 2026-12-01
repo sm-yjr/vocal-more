@@ -10,11 +10,20 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, path::Path, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    path::Path,
+    time::Duration,
+};
 use uuid::Uuid;
 
 type ReviewMetadata = std::collections::HashMap<String, (u64, Option<String>)>;
 
+const ACTIVE_STATUSES: &str = "('review','pending','processing','retry','applying','reverting')";
+const MAX_ACTIVE_JOBS: usize = 1_000;
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(3600);
+const DISPLAY_COLUMNS: &str = "id,status,created_at,updated_at,error,result_json,observation_id,
+    candidate_index,candidate_count,model,prompt_version,apply_origin,app_name";
 const PROCESSING_LEASE_SECONDS: f64 = 120.0;
 
 #[derive(Deserialize, Serialize)]
@@ -52,30 +61,44 @@ pub struct Job {
     pub app_name: String,
 }
 fn row(r: &Row<'_>) -> rusqlite::Result<Job> {
+    read_job(r, true)
+}
+
+fn read_job(r: &Row<'_>, full: bool) -> rusqlite::Result<Job> {
     let json_error =
         |e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e));
-    let evidence: String = r.get("evidence_json")?;
     let decision: Option<String> = r.get("result_json")?;
-    let aliases: String = r.get("aliases_added_json")?;
     Ok(Job {
         id: r.get("id")?,
-        evidence: serde_json::from_str(&evidence).map_err(json_error)?,
+        evidence: if full {
+            serde_json::from_str(r.get_ref("evidence_json")?.as_str()?).map_err(json_error)?
+        } else {
+            Value::Null
+        },
         status: r.get("status")?,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
-        attempt_count: r.get("attempt_count")?,
-        next_retry_at: r.get("next_retry_at")?,
+        attempt_count: if full { r.get("attempt_count")? } else { 0 },
+        next_retry_at: if full { r.get("next_retry_at")? } else { 0.0 },
         error: r.get("error")?,
         result: decision
             .map(|s| serde_json::from_str(&s))
             .transpose()
             .map_err(json_error)?,
-        term_created: r.get("term_created")?,
-        aliases_added: serde_json::from_str(&aliases).map_err(json_error)?,
+        term_created: if full { r.get("term_created")? } else { false },
+        aliases_added: if full {
+            serde_json::from_str(r.get_ref("aliases_added_json")?.as_str()?).map_err(json_error)?
+        } else {
+            Vec::new()
+        },
         observation_id: r.get("observation_id")?,
         candidate_index: r.get("candidate_index")?,
         candidate_count: r.get("candidate_count")?,
-        notification_emitted: r.get("notification_emitted")?,
+        notification_emitted: if full {
+            r.get("notification_emitted")?
+        } else {
+            false
+        },
         model: r.get("model")?,
         prompt_version: r.get("prompt_version")?,
         apply_origin: r.get("apply_origin")?,
@@ -196,7 +219,7 @@ impl LearningStore {
                     ) AS position
                     FROM dictionary_learning_jobs
                     WHERE status IN ('applied','ignored','reverted','failed')
-                ) WHERE position > 500
+                ) WHERE position > 500 LIMIT 1000
              ) AND (observation_id='' OR notification_emitted=1 OR NOT EXISTS (
                 SELECT 1 FROM dictionary_learning_jobs sibling
                 WHERE sibling.observation_id=dictionary_learning_jobs.observation_id
@@ -204,10 +227,12 @@ impl LearningStore {
              ))",
         )?
         .execute([])?;
-        tx.prepare_cached("DELETE FROM dictionary_learning_confirmations WHERE created_at < ?1")?
+        tx.prepare_cached("DELETE FROM dictionary_learning_confirmations WHERE rowid IN (SELECT rowid FROM dictionary_learning_confirmations WHERE created_at < ?1 LIMIT 1000)")?
             .execute([now - 180.0 * 86_400.0])?;
         tx.commit()?;
-        self.next_prune_at.set(now + 3600.0);
+        self.connection.execute_batch("PRAGMA optimize;")?;
+        self.next_prune_at
+            .set(now + MAINTENANCE_INTERVAL.as_secs_f64());
         Ok(())
     }
     pub fn get(&self, id: &str) -> Result<Option<Job>> {
@@ -254,6 +279,28 @@ impl LearningStore {
         });
         Ok(jobs)
     }
+    /// Legacy snapshots include active jobs and the latest terminal rows.
+    /// Explicit pages use the same ordering and exclude unused evidence columns.
+    pub(crate) fn list_display(&self, page: Option<(usize, usize)>) -> Result<Vec<Job>> {
+        let sql = format!("SELECT {DISPLAY_COLUMNS} FROM (
+             SELECT {DISPLAY_COLUMNS} FROM dictionary_learning_jobs WHERE status IN {ACTIVE_STATUSES}
+             UNION ALL
+             SELECT * FROM (
+                 SELECT {DISPLAY_COLUMNS} FROM dictionary_learning_jobs WHERE status NOT IN {ACTIVE_STATUSES}
+                 ORDER BY created_at DESC,id DESC LIMIT ?1
+             )
+        ) ORDER BY created_at DESC,id DESC LIMIT ?2 OFFSET ?3");
+        let (history, limit, offset) = match page {
+            Some((limit, offset)) => (-1_i64, limit.clamp(1, 100) as i64, i64::try_from(offset)?),
+            None => (100, -1, 0),
+        };
+        Ok(self
+            .connection
+            .prepare_cached(&sql)?
+            .query_map(params![history, limit, offset], |r| read_job(r, false))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn enqueue(&mut self, candidates: &[Value], now: f64) -> Result<Vec<Job>> {
         if candidates.is_empty() {
             return Ok(vec![]);
@@ -275,6 +322,15 @@ impl LearningStore {
             .query_row([observation], |r| r.get(0))?;
         // Re-delivered OS observation/IPC notification is idempotent.
         if existing > 0 {
+            return Ok(vec![]);
+        }
+        let backlog: usize = tx
+            .prepare_cached(&format!(
+                "SELECT COUNT(*) FROM dictionary_learning_jobs WHERE status IN {ACTIVE_STATUSES}"
+            ))?
+            .query_row([], |r| r.get(0))?;
+        if backlog + candidates.len() > MAX_ACTIVE_JOBS {
+            // Leave existing reviews and running jobs intact when saturated.
             return Ok(vec![]);
         }
         let mut insert = tx.prepare_cached(
@@ -992,14 +1048,56 @@ impl LearningStore {
     }
     pub fn reject_many(&mut self, ids: &[String], now: f64) -> Result<usize> {
         let tx = self.connection.unchecked_transaction()?;
-        let mut rejected = 0usize;
+        let mut statement = tx.prepare_cached(
+            "SELECT id,result_json FROM dictionary_learning_jobs WHERE status='review' AND result_json IS NOT NULL",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut reviews = HashMap::new();
+        for row in rows {
+            let (id, decision) = row?;
+            let decision: Decision = serde_json::from_str(&decision)?;
+            let signature = mapping_signature(&decision);
+            reviews.insert(id, (decision, signature));
+        }
+        drop(statement);
+
+        let mut resolved = HashSet::new();
+        let mut retired = 0;
         for id in ids {
-            if self.reject_row(id, now)? {
-                rejected += 1;
+            let Some((decision, signature)) = reviews.get(id) else {
+                continue;
+            };
+            let valid_mapping = !signature.0.is_empty() && !signature.1.is_empty();
+            if valid_mapping && !resolved.insert(signature.clone()) {
+                continue;
+            }
+            self.suppress_rows(decision)?;
+            self.finish_row(id, "ignored", decision, None, now)?;
+            reviews.remove(id);
+            retired += 1;
+        }
+
+        let mut retire = tx.prepare_cached(
+            "UPDATE dictionary_learning_jobs SET status='ignored',updated_at=?1,
+                result_json=?2,evidence_json=?3 WHERE id=?4",
+        )?;
+        for (id, (mut decision, signature)) in reviews {
+            if resolved.contains(&signature) {
+                decision.action = "ignore".into();
+                decision.reason_code = "superseded_by_rejected".into();
+                retire.execute(params![
+                    now,
+                    serde_json::to_string(&decision)?,
+                    REDACTED,
+                    id
+                ])?;
             }
         }
+        drop(retire);
         tx.commit()?;
-        Ok(rejected)
+        Ok(retired)
     }
     pub fn undo(&mut self, id: &str, dictionary: &mut Dictionary, now: f64) -> Result<bool> {
         let Some(job) = self.get(id)?.filter(|j| {
@@ -1246,8 +1344,25 @@ impl LearningWorker {
                     .send(Ok(DictionarySnapshot::from(&dictionary)))
                     .is_ok()
                 {
-                    for operation in receiver {
-                        operation(&mut store, &mut dictionary);
+                    let started = std::time::Instant::now();
+                    let mut next = started + MAINTENANCE_INTERVAL;
+                    loop {
+                        match receiver
+                            .recv_timeout(next.saturating_duration_since(std::time::Instant::now()))
+                        {
+                            Ok(operation) => operation(&mut store, &mut dictionary),
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        }
+                        let clock = std::time::Instant::now();
+                        if clock >= next {
+                            if let Err(error) =
+                                store.prune_if_due(now + (clock - started).as_secs_f64())
+                            {
+                                eprintln!("Dictionary learning maintenance failed: {error}");
+                            }
+                            next = clock + MAINTENANCE_INTERVAL;
+                        }
                     }
                 }
             })?;
@@ -1564,6 +1679,54 @@ mod tests {
         store.connection.execute_batch("DROP TRIGGER fail_last")?;
         assert_eq!(store.reject_many(&ids, 22.0)?, 20);
         assert!(store.list(20)?.iter().all(|job| job.status == "ignored"));
+        Ok(())
+    }
+
+    #[test]
+    fn active_backlog_and_projected_pages_are_bounded() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = LearningStore::open(&dir.path().join("learning.sqlite3"), 0.0)?;
+        for i in 0..MAX_ACTIVE_JOBS {
+            enqueue(&mut store, &format!("queued-{i}"), i as f64)?;
+        }
+        assert!(
+            store
+                .enqueue(&[json!({"observation_id":"overflow"})], 1001.0)?
+                .is_empty()
+        );
+        let first = store.list_display(Some((500, 0)))?;
+        let second = store.list_display(Some((100, 100)))?;
+        assert_eq!(first.len(), 100);
+        assert_eq!(second.len(), 100);
+        assert!(first[99].created_at > second[0].created_at);
+        assert!(first.iter().all(|item| item.evidence.is_null()));
+        assert_eq!(store.list_display(None)?.len(), MAX_ACTIVE_JOBS);
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_reject_resolves_each_mapping_once_and_marks_its_duplicate_reviews() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = LearningStore::open(&dir.path().join("learning.sqlite3"), 0.0)?;
+        let first = enqueue(&mut store, "first", 1.0)?;
+        let second = enqueue(&mut store, "second", 2.0)?;
+        let review = decision("Rust", "rust");
+        // Simulate old duplicate rows from a previous schema.
+        for job in [&first, &second] {
+            store.finish_row(&job.id, "review", &review, None, 3.0)?;
+        }
+        assert_eq!(
+            store.reject_many(
+                &[first.id.clone(), second.id.clone(), first.id.clone()],
+                4.0
+            )?,
+            1
+        );
+        assert_eq!(store.get(&first.id)?.unwrap().result.unwrap().action, "add");
+        assert_eq!(
+            store.get(&second.id)?.unwrap().result.unwrap().reason_code,
+            "superseded_by_rejected"
+        );
         Ok(())
     }
 

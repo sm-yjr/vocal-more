@@ -2,6 +2,7 @@
 //! Frontend-compatible history backed by streamed core recordings.
 use crate::persistence::{self, prepare_atomic_write_limited};
 use anyhow::{Context, Result, ensure};
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -13,14 +14,14 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 use vocal_more_core::recording::{Recording, RecordingStore};
 
 #[cfg(target_os = "macos")]
-mod flac;
+pub(crate) mod flac;
 
 const HISTORY_LIMIT: usize = 30;
 const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
@@ -867,12 +868,130 @@ fn wait_for_write(receipt: Receipt) -> Result<()> {
         .map_err(Into::into)
 }
 
+const SKIP_FILE: &str = ".flac-skip.json";
+const PREVIEW_PREFIX: &str = "preview-";
+static PREVIEW_DIRECTORIES: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+struct WavFingerprint {
+    bytes: u64,
+    modified: SystemTime,
+}
+
+impl WavFingerprint {
+    fn read(path: &Path) -> Result<Self> {
+        let metadata = fs::metadata(path)?;
+        Ok(Self {
+            bytes: metadata.len(),
+            modified: metadata.modified()?,
+        })
+    }
+}
+
+pub(crate) struct PreviewDirectory {
+    dir: tempfile::TempDir,
+    _lock: fs::File,
+}
+
+impl PreviewDirectory {
+    pub(crate) fn open(root: &Path) -> Result<Self> {
+        let _guard = PREVIEW_DIRECTORIES.lock().unwrap();
+        fs::create_dir_all(root)?;
+        ensure!(
+            fs::symlink_metadata(root)?.is_dir(),
+            "invalid preview directory"
+        );
+        let dir = tempfile::Builder::new()
+            .prefix(PREVIEW_PREFIX)
+            .tempdir_in(root)?;
+        let lock = fs::File::create_new(dir.path().join(".lease"))?;
+        lock.try_lock_exclusive()?;
+        Ok(Self { dir, _lock: lock })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub(crate) fn cleanup_legacy_microphone_previews(data_dir: &Path) -> Result<()> {
+        // Older versions created a tempfile directory directly in data_dir.
+        // The nested Rust store marker distinguishes those previews from
+        // unrelated temporary and migration directories.
+        for entry in fs::read_dir(data_dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir()
+                || !entry.file_name().to_string_lossy().starts_with(".tmp")
+            {
+                continue;
+            }
+            let store = entry.path().join("recordings");
+            let marker = store.join(".vocal-more-rust-store.json");
+            if !fs::symlink_metadata(&store).is_ok_and(|meta| meta.is_dir())
+                || !fs::symlink_metadata(&marker)
+                    .is_ok_and(|meta| meta.is_file() && meta.len() <= 1024)
+            {
+                continue;
+            }
+            let owned = fs::read(marker)
+                .ok()
+                .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
+                .is_some_and(|value| {
+                    value["owner"] == "vocal-more-rust" && value["schema_version"] == 1
+                });
+            if owned
+                && let Ok(lock) = fs::OpenOptions::new()
+                    .write(true)
+                    .open(store.join(".vocal-more-rust.lock"))
+                && lock.try_lock_exclusive().is_ok()
+            {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cleanup(root: &Path) -> Result<()> {
+        let _guard = PREVIEW_DIRECTORIES.lock().unwrap();
+        match fs::symlink_metadata(root) {
+            Ok(meta) => ensure!(meta.is_dir(), "invalid preview directory"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if kind.is_dir() && name.starts_with(PREVIEW_PREFIX) {
+                let path = entry.path();
+                let marker = path.join(".lease");
+                let _lock = match fs::symlink_metadata(&marker) {
+                    Ok(meta) if meta.is_file() => {
+                        let file = fs::OpenOptions::new().write(true).open(marker)?;
+                        if file.try_lock_exclusive().is_err() {
+                            continue;
+                        }
+                        Some(file)
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    _ => continue,
+                };
+                fs::remove_dir_all(path)?;
+            } else if kind.is_file() && name.starts_with(PREVIEW_PREFIX) && name.ends_with(".wav") {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct History {
     store: RecordingStore,
     state: Arc<Mutex<Arc<Index>>>,
     archive: Arc<tokio::sync::Mutex<()>>,
     pinned: Arc<Mutex<HashSet<String>>>,
+    wav_skips: Arc<Mutex<HashMap<String, WavFingerprint>>>,
     publisher: Arc<Publisher>,
     #[cfg(test)]
     before_archive_rename: Option<HistoryHook>,
@@ -1048,6 +1167,14 @@ impl History {
         mut dirty: bool,
         recovered: Vec<Recording>,
     ) -> Result<Self> {
+        PreviewDirectory::cleanup(&store.directory().join(".previews"))?;
+        let skip_path = store.directory().join(SKIP_FILE);
+        let wav_skips = fs::symlink_metadata(&skip_path)
+            .ok()
+            .filter(|meta| meta.is_file() && meta.len() <= 16 * 1024)
+            .and_then(|_| fs::read(skip_path).ok())
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
         let mut journal_ids = Vec::new();
         for record in recovered {
             let id = record.id.to_string();
@@ -1141,6 +1268,7 @@ impl History {
             store,
             state,
             archive: Arc::new(tokio::sync::Mutex::new(())),
+            wav_skips: Arc::new(Mutex::new(wav_skips)),
             pinned,
             #[cfg(test)]
             before_archive_rename: None,
@@ -1450,6 +1578,7 @@ impl History {
             }
             worker.join = None;
         }
+        PreviewDirectory::cleanup(&self.store.directory().join(".previews"))?;
         self.publisher
             .errors
             .lock()
@@ -1730,7 +1859,7 @@ impl History {
                 _temporary: None,
             });
         }
-        let temp = tempfile::tempdir_in(self.store.directory())?;
+        let temp = PreviewDirectory::open(&self.store.directory().join(".previews"))?;
         let output = temp.path().join("decoded.wav");
         convert(&path, &output, false, cancel).await?;
         Ok(WaveLease {
@@ -1754,14 +1883,19 @@ impl History {
                 matches!(r["status"].as_str(), Some("success" | "failed"))
                     && r["storage_format"] == "wav"
             })
-            .take(max_files)
             .collect::<Vec<_>>();
         let mut result =
             json!({"compressed_count":0,"bytes_saved":0,"error_count":0,"skipped_count":0});
+        let mut attempted = 0;
         for candidate in candidates {
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || attempted == max_files {
                 break;
             }
+            if self.has_wav_skip(&candidate) {
+                result["skipped_count"] = json!(result["skipped_count"].as_u64().unwrap() + 1);
+                continue;
+            }
+            attempted += 1;
             match self.compact_one(&candidate, cancel).await {
                 Ok(Some(saved)) => {
                     result["compressed_count"] =
@@ -1779,6 +1913,38 @@ impl History {
         result["storage"] = self.storage_summary();
         Ok(result)
     }
+    fn has_wav_skip(&self, candidate: &Value) -> bool {
+        let Some(id) = candidate["id"].as_str() else {
+            return false;
+        };
+        let fingerprint = self.wav_skips.lock().unwrap().get(id).cloned();
+        fingerprint.is_some_and(|fingerprint| {
+            self.path(id)
+                .and_then(|path| WavFingerprint::read(&path).ok())
+                == Some(fingerprint)
+        })
+    }
+
+    fn remember_wav_skip(&self, id: &str, fingerprint: WavFingerprint) {
+        let current = self.state.lock().unwrap().clone();
+        let mut skips = self.wav_skips.lock().unwrap();
+        skips.retain(|id, _| current.recordings.iter().any(|row| row["id"] == *id));
+        skips.insert(id.to_owned(), fingerprint);
+        let path = self.store.directory().join(SKIP_FILE);
+        let write = |bytes: &[u8]| -> Result<()> {
+            prepare_atomic_write_limited(&path, bytes, 16 * 1024)?
+                .commit_with_sync_hook(None)?
+                .warn_if_uncertain();
+            Ok(())
+        };
+        if let Err(error) = serde_json::to_vec(&*skips)
+            .map_err(Into::into)
+            .and_then(|bytes| write(&bytes))
+        {
+            eprintln!("Could not persist history compression skip: {error}");
+        }
+    }
+
     async fn compact_one(
         &self,
         candidate: &Value,
@@ -1792,9 +1958,25 @@ impl History {
         if source.extension().is_none_or(|s| s != "wav") {
             return Ok(None);
         }
+        let fingerprint = WavFingerprint::read(&source)?;
+        if !valid_archive_wav(&source, fingerprint.bytes)? {
+            self.remember_wav_skip(id, fingerprint);
+            return Ok(None);
+        }
         let temporary = tempfile::tempdir_in(self.store.directory())?;
         let encoded = temporary.path().join("encoded.flac");
         convert(&source, &encoded, true, cancel).await?;
+        #[cfg(target_os = "macos")]
+        if let Err(error) = flac::declared_frames(&encoded)
+            && (error.is::<UnverifiedAudioFormat>() || invalid_audio(&error))
+        {
+            self.remember_wav_skip(id, fingerprint);
+            return Ok(None);
+        }
+        if fs::metadata(&encoded)?.len() >= fingerprint.bytes {
+            self.remember_wav_skip(id, fingerprint);
+            return Ok(None);
+        }
         self.install_archive(candidate, source, encoded, cancel)
             .await
     }
@@ -1999,7 +2181,32 @@ pub(crate) fn safe_basename(value: &str) -> bool {
 }
 pub struct WaveLease {
     pub path: PathBuf,
-    _temporary: Option<tempfile::TempDir>,
+    _temporary: Option<PreviewDirectory>,
+}
+
+fn valid_archive_wav(path: &Path, bytes: u64) -> Result<bool> {
+    use std::io::{ErrorKind, Seek};
+    let reader = match hound::WavReader::open(path) {
+        Ok(reader) => reader,
+        Err(hound::Error::IoError(error))
+            if !matches!(
+                error.kind(),
+                ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+            ) =>
+        {
+            return Err(error.into());
+        }
+        Err(_) => return Ok(false),
+    };
+    let spec = reader.spec();
+    let frames = u64::from(reader.duration());
+    let start = reader.into_inner().stream_position()?;
+    Ok(frames > 0
+        && spec.sample_rate == 16_000
+        && spec.channels == 1
+        && spec.bits_per_sample == 16
+        && spec.sample_format == hound::SampleFormat::Int
+        && start.saturating_add(frames * 2) <= bytes)
 }
 
 async fn convert(
@@ -2140,6 +2347,70 @@ fn wav_digest(source: &Path, cancel: &CancellationToken) -> Result<(u32, [u8; 32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn invalid_wav_skip_survives_restart_and_is_invalidated_by_file_change() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let history = History::open_directory(dir.path()).await?;
+        let mut writer = history.store().create(1, "test").await?;
+        writer.append(&[3, 0].repeat(3200)).await?;
+        let recording = writer.finish("completed", String::new(), None).await?;
+        history.register_completed(&recording, "realtime_long", "auto", "done", Value::Null)?;
+        let id = recording.id.to_string();
+        let source = history.path(&id).unwrap();
+        let valid = fs::read(&source)?;
+        let mut invalid = valid.clone();
+        invalid[0] = 0;
+        fs::write(&source, &invalid)?;
+        let cancel = CancellationToken::new();
+        let compact = history.compact(0, 1, &cancel).await?;
+        assert_eq!(compact["skipped_count"], 1);
+        assert_eq!(compact["error_count"], 0);
+        assert!(dir.path().join(SKIP_FILE).exists());
+        history.close().await?;
+        drop(history);
+        let history = History::open_directory(dir.path()).await?;
+        assert!(history.has_wav_skip(&history.get(&id).unwrap()));
+        let mut changed = valid;
+        changed.extend_from_slice(&[0, 0]);
+        fs::write(&source, changed)?;
+        assert!(!history.has_wav_skip(&history.get(&id).unwrap()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_and_close_remove_orphan_previews_but_keep_active_leases() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join(".previews");
+        fs::create_dir(&root)?;
+        let flat = root.join("preview-lost.wav");
+        let orphan = root.join("preview-crashed");
+        fs::write(&flat, b"preview")?;
+        fs::create_dir(&orphan)?;
+        fs::write(orphan.join("decoded.wav"), b"preview")?;
+        let active = PreviewDirectory::open(&root)?;
+        let active_wav = active.path().join("decoded.wav");
+        fs::write(&active_wav, b"active")?;
+        // Create the actual recording store first. It owns its own path.
+        let store = RecordingStore::open(dir.path().join("recordings")).await?;
+        let legacy = dir.path().join(".tmp-old-microphone-preview");
+        drop(RecordingStore::open(legacy.join("recordings")).await?);
+        let other = dir.path().join(".tmp-unrelated");
+        fs::create_dir(&other)?;
+        PreviewDirectory::cleanup_legacy_microphone_previews(dir.path())?;
+        assert!(!legacy.exists() && other.exists());
+        PreviewDirectory::cleanup(&root)?;
+        assert!(!flat.exists() && !orphan.exists() && active_wav.exists());
+        let history = History::open(store).await?;
+        let own = history.store().directory().join(".previews");
+        fs::create_dir(&own)?;
+        let abandoned = own.join("preview-abandoned.wav");
+        fs::write(&abandoned, [])?;
+        history.close().await?;
+        assert!(!abandoned.exists());
+        assert!(active_wav.exists());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn commit_journal_restores_final_and_raw_text_across_two_opens() -> Result<()> {

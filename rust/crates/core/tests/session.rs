@@ -699,3 +699,62 @@ async fn provider_minimum_and_audio_limit_use_exact_observed_pcm() -> Result<()>
     host.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn max_size_screen_and_context_flood_only_overwrites_side_slots() -> Result<()> {
+    use vocal_more_core::runtime::{MAX_SCREEN_JPEG_BYTES, NetworkInput};
+    let temp = tempfile::tempdir()?;
+    let mut host = Host::new(RecordingStore::open(temp.path()).await?, None, None);
+    let (drain, start) = tokio::sync::oneshot::channel();
+    let asr = ExternalAsr {
+        model: "isolated-mailboxes".into(),
+        audio_limit_bytes: None,
+        run: Box::new(move |mut input, _, reporter| {
+            Box::pin(async move {
+                start.await?;
+                let mut updates = reporter.updates();
+                let image = updates.take_image().context("missing latest image")?;
+                let jpeg =
+                    base64::engine::general_purpose::STANDARD.decode(image.base64().as_bytes())?;
+                assert_eq!(jpeg[MAX_SCREEN_JPEG_BYTES - 1], 255);
+                assert_eq!(updates.take_context().unwrap()["sequence"], 255);
+                assert!(updates.take_image().is_none());
+                assert!(updates.take_context().is_none());
+                let mut blocks = 0;
+                loop {
+                    match input.recv().await {
+                        Some(NetworkInput::Pcm(pcm)) => {
+                            assert_eq!(pcm.as_ref(), &[7; BLOCK_BYTES]);
+                            blocks += 1;
+                        }
+                        Some(NetworkInput::Finish) => break,
+                        _ => anyhow::bail!("PCM FIFO contained a non-audio update"),
+                    }
+                }
+                assert_eq!(blocks, 140);
+                Ok("all PCM received".into())
+            })
+        }),
+    };
+    let generation = host.start_external(Source::Stream, asr).await?.generation;
+    let mut jpeg = vec![0; MAX_SCREEN_JPEG_BYTES];
+    jpeg[..3].copy_from_slice(&[0xff, 0xd8, 0xff]);
+    for sequence in 0_u8..=255 {
+        jpeg[MAX_SCREEN_JPEG_BYTES - 1] = sequence;
+        host.append_image(generation, Bytes::copy_from_slice(&jpeg))?;
+        host.update_context(generation, serde_json::json!({"sequence":sequence}))?;
+        if sequence < 140 {
+            host.append(generation, Bytes::from_static(&[7; BLOCK_BYTES]))?;
+        }
+    }
+    wait_archived_pcm(&host, (140 * BLOCK_BYTES) as u64).await?;
+    assert_eq!(host.status().asr_queue_high_watermark, 140);
+    host.finish(generation)?;
+    drain.send(()).unwrap();
+    let status = wait_terminal(&host, Duration::from_secs(3)).await?;
+    assert_eq!(status.phase, Phase::Completed, "{:?}", status.error);
+    assert_eq!(status.transcript, "all PCM received");
+    assert_eq!(status.pcm_bytes, (140 * BLOCK_BYTES) as u64);
+    host.shutdown().await?;
+    Ok(())
+}

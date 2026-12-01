@@ -3,19 +3,23 @@ use crate::{
     catalog::asr_model,
     provider::{MAX_TEXT_BYTES, Provider, safe_code},
     text::{self, PromptKind},
-    wave::{WaveChunks, join_segments, wav_bytes},
+    wave::{WavDataUrl, WaveChunks, append_file_segment, wav_data_url},
 };
 use anyhow::{Context, Result, bail, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, stream};
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Serialize, Serializer,
+    ser::{SerializeMap, SerializeSeq},
+};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, VecDeque},
+    ops::Range,
     path::Path,
     sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
@@ -34,7 +38,10 @@ pub struct Completion {
 type ClientKey = (bool, Option<String>);
 
 #[derive(Default)]
-pub(crate) struct HttpClientPool(Mutex<HashMap<ClientKey, reqwest::Client>>);
+pub(crate) struct HttpClientPool(Mutex<VecDeque<(ClientKey, reqwest::Client)>>);
+
+const MAX_HTTP_CLIENTS: usize = 16;
+const TERMINAL_USAGE_WINDOW: Duration = Duration::from_millis(200);
 
 impl HttpClientPool {
     pub(crate) fn shared() -> Arc<Self> {
@@ -44,9 +51,8 @@ impl HttpClientPool {
 
     fn client(&self, fixture: bool, proxy: Option<&str>) -> Result<reqwest::Client> {
         let key = (fixture, proxy.map(str::to_owned));
-        let mut clients = self.0.lock().unwrap();
-        if let Some(client) = clients.get(&key) {
-            return Ok(client.clone());
+        if let Some(client) = Self::cached(&mut self.0.lock().unwrap(), &key) {
+            return Ok(client);
         }
         let mut builder = reqwest::Client::builder()
             .use_preconfigured_tls(vocal_more_core::protocol::tls_config()?)
@@ -63,8 +69,66 @@ impl HttpClientPool {
             builder = builder.proxy(reqwest::Proxy::all(proxy)?);
         }
         let client = builder.build()?;
-        clients.insert(key, client.clone());
+        let mut clients = self.0.lock().unwrap();
+        if let Some(existing) = Self::cached(&mut clients, &key) {
+            return Ok(existing);
+        }
+        let evicted = (clients.len() == MAX_HTTP_CLIENTS).then(|| clients.pop_front());
+        clients.push_back((key, client.clone()));
+        drop(clients);
+        drop(evicted);
         Ok(client)
+    }
+
+    fn cached(
+        clients: &mut VecDeque<(ClientKey, reqwest::Client)>,
+        key: &ClientKey,
+    ) -> Option<reqwest::Client> {
+        let position = clients.iter().position(|(cached, _)| cached == key)?;
+        let entry = clients.remove(position).unwrap();
+        let client = entry.1.clone();
+        clients.push_back(entry);
+        Some(client)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ResponseMode {
+    streaming: bool,
+    compatible: bool,
+}
+
+// Serialize the regular request envelope, streaming Base64 only at the
+// designated audio field. Large audio strings never exist outside the body.
+#[derive(Clone, Copy)]
+struct FileRequest<'a> {
+    value: &'a Value,
+    audio_field: &'a Value,
+    audio: &'a WavDataUrl<'a>,
+}
+
+impl Serialize for FileRequest<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        if std::ptr::eq(self.value, self.audio_field) {
+            return serializer.collect_str(self.audio);
+        }
+        match self.value {
+            Value::Object(fields) => {
+                let mut map = serializer.serialize_map(Some(fields.len()))?;
+                for (key, value) in fields {
+                    map.serialize_entry(key, &Self { value, ..*self })?;
+                }
+                map.end()
+            }
+            Value::Array(values) => {
+                let mut seq = serializer.serialize_seq(Some(values.len()))?;
+                for value in values {
+                    seq.serialize_element(&Self { value, ..*self })?;
+                }
+                seq.end()
+            }
+            value => value.serialize(serializer),
+        }
     }
 }
 
@@ -122,13 +186,57 @@ impl Provider {
         cancel: &CancellationToken,
         partial: Option<TextCallback>,
     ) -> Result<Completion> {
+        self.transcribe_file_until(
+            path,
+            model,
+            cancel,
+            partial,
+            None,
+            Instant::now() + Duration::from_secs(120),
+        )
+        .await
+    }
+
+    pub(crate) async fn transcribe_file_until(
+        &self,
+        path: &Path,
+        model: &str,
+        cancel: &CancellationToken,
+        partial: Option<TextCallback>,
+        range: Option<Range<u64>>,
+        deadline: Instant,
+    ) -> Result<Completion> {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("file transcription cancelled"),
+            result = timeout_at(deadline, self.transcribe_chunks(path, model, cancel, partial, range, deadline)) =>
+                result.context("file transcription deadline exceeded")?,
+        }
+    }
+
+    async fn transcribe_chunks(
+        &self,
+        path: &Path,
+        model: &str,
+        cancel: &CancellationToken,
+        partial: Option<TextCallback>,
+        range: Option<Range<u64>>,
+        deadline: Instant,
+    ) -> Result<Completion> {
         let info = asr_model(model).context("unknown file transcription model")?;
         ensure!(
             info["transport"] == "omni_offline" || info["transport"] == "short_file",
             "model requires realtime transport"
         );
         let path = path.to_owned();
-        let chunks = tokio::task::spawn_blocking(move || WaveChunks::open(&path)).await??;
+        let chunks = tokio::task::spawn_blocking(move || {
+            let mut chunks = WaveChunks::open(&path)?;
+            if let Some(range) = range {
+                chunks.restrict_bytes(range)?;
+            }
+            Ok::<_, anyhow::Error>(chunks)
+        })
+        .await??;
         let mut result = Completion {
             model: model.into(),
             inline_polished: info["handles_inline_polish"] == true
@@ -153,11 +261,7 @@ impl Provider {
                         return Ok(None);
                     };
                     let seconds = pcm.len() as f64 / 32000.0;
-                    let payload = if omni {
-                        provider.omni_request(&model, &pcm)?
-                    } else {
-                        provider.short_file_request(&model, &pcm)?
-                    };
+                    let payload = provider.file_request_body(&model, &pcm, omni)?;
                     Ok::<_, anyhow::Error>(Some((seconds, payload, chunks)))
                 })
                 .await;
@@ -180,61 +284,91 @@ impl Provider {
                 let response = if omni {
                     // Only the first chunk streams live. Later chunks can complete
                     // out of order, so publish them when the ordered buffer yields.
-                    self.request_json(
+                    self.request_body(
                         "/compatible-mode/v1/chat/completions",
                         payload,
-                        true,
-                        true,
+                        ResponseMode {
+                            streaming: true,
+                            compatible: true,
+                        },
                         cancel,
+                        deadline,
                         if index == 0 { callback.clone() } else { None },
                     )
                     .await?
                 } else {
-                    self.request_json(MULTIMODAL, payload, false, false, cancel, None)
-                        .await?
+                    self.request_body(
+                        MULTIMODAL,
+                        payload,
+                        ResponseMode {
+                            streaming: false,
+                            compatible: false,
+                        },
+                        cancel,
+                        deadline,
+                        None,
+                    )
+                    .await?
                 };
-                Ok::<_, anyhow::Error>((seconds, response))
+                Ok::<_, anyhow::Error>((index, seconds, response))
             })
-            .buffered(2);
-        let mut texts = Vec::new();
+            .buffer_unordered(2);
+        let mut pending = BTreeMap::new();
+        let mut next = 0;
         let mut text_bytes = 0;
         futures_util::pin_mut!(responses);
         while let Some(completed) = responses.next().await {
-            let (seconds, completed) = completed?;
-            result
-                .parts
-                .push(json!({"model":model,"audio_seconds":seconds,"usage":completed.usage}));
-            result.usage = completed.usage;
+            let (index, seconds, completed) = completed?;
             text_bytes += completed.text.len();
             ensure!(
                 text_bytes <= MAX_TEXT_BYTES,
                 "transcription exceeds size limit"
             );
-            texts.push(completed.text);
-            if omni
-                && texts.len() > 1
-                && let Some(callback) = &partial
-            {
-                callback(&join_segments(&texts));
+            pending.insert(index, (seconds, completed));
+            while let Some((seconds, completed)) = pending.remove(&next) {
+                result
+                    .parts
+                    .push(json!({"model":model,"audio_seconds":seconds,"usage":completed.usage}));
+                result.usage = completed.usage;
+                append_file_segment(&mut result.text, &completed.text);
+                ensure!(
+                    result.text.len() <= MAX_TEXT_BYTES,
+                    "transcription exceeds size limit"
+                );
+                if omni
+                    && next > 0
+                    && let Some(callback) = &partial
+                {
+                    callback(&result.text);
+                }
+                next += 1;
             }
         }
         ensure!(!cancel.is_cancelled(), "file transcription cancelled");
-        result.text = join_segments(&texts);
         if result.inline_polished {
             result.text = text::structured(&result.text, &self.config);
         }
+        ensure!(
+            result.text.len() <= MAX_TEXT_BYTES,
+            "transcription exceeds size limit"
+        );
         Ok(result)
     }
 
     pub fn short_file_request(&self, model: &str, pcm: &[u8]) -> Result<Value> {
-        let audio = format!("data:audio/wav;base64,{}", STANDARD.encode(wav_bytes(pcm)?));
+        Ok(self.short_file_payload(
+            model,
+            Value::String(wav_data_url("data:audio/wav;base64,", pcm)?),
+        ))
+    }
+
+    fn short_file_payload(&self, model: &str, audio: Value) -> Value {
         let info = asr_model(model);
         if info.is_some_and(|m| m["protocol"] == "qwen_audio_http") {
             let mut messages = self.recognition_context_turns();
-            messages.push(json!({
-                "role": "user",
-                "content": [{"type": "input_audio", "input_audio": {"data": audio}}]
-            }));
+            let mut message = json!({"role":"user","content":[{"type":"input_audio","input_audio":{"data":null}}]});
+            message["content"][0]["input_audio"]["data"] = audio;
+            messages.push(message);
             let mut parameters = json!({
                 "format": "wav",
                 "sample_rate": 16000
@@ -253,11 +387,11 @@ impl Provider {
             {
                 parameters["disfluency_removal_enabled"] = json!(true);
             }
-            return Ok(json!({
+            return json!({
                 "model": model,
                 "input": {"messages": messages},
                 "parameters": parameters
-            }));
+            });
         }
         let corpus = self.corpus();
         let mut messages = Vec::new();
@@ -269,18 +403,21 @@ impl Provider {
         if !context.is_empty() {
             messages.push(json!({"role":"system","content":[{"text":context}]}));
         }
-        messages.push(json!({"role":"user","content":[{"audio":audio}]}));
+        let mut message = json!({"role":"user","content":[{"audio":null}]});
+        message["content"][0]["audio"] = audio;
+        messages.push(message);
         let mut options = json!({"enable_itn":true});
         if self.config.get("asr.language") != "auto" {
             options["language"] = self.config.get("asr.language").clone();
         }
-        Ok(
-            json!({"model":model,"input":{"messages":messages},"parameters":{"result_format":"message","asr_options":options}}),
-        )
+        json!({"model":model,"input":{"messages":messages},"parameters":{"result_format":"message","asr_options":options}})
     }
 
     pub fn omni_request(&self, model: &str, pcm: &[u8]) -> Result<Value> {
-        let audio = format!("data:;base64,{}", STANDARD.encode(wav_bytes(pcm)?));
+        Ok(self.omni_payload(model, Value::String(wav_data_url("data:;base64,", pcm)?)))
+    }
+
+    fn omni_payload(&self, model: &str, audio: Value) -> Value {
         let prompt = if self.config.get("enable_polish") == true {
             self.prompt(PromptKind::Inline)
         } else if !self.scene.is_empty() {
@@ -288,9 +425,48 @@ impl Provider {
         } else {
             "请将以下音频准确转录为文字，直接输出转录结果。".into()
         };
-        Ok(
-            json!({"model":model,"messages":[{"role":"system","content":prompt},{"role":"user","content":[{"type":"input_audio","input_audio":{"data":audio,"format":"wav"}}]}],"modalities":["text"],"stream":true,"stream_options":{"include_usage":true}}),
-        )
+        let mut payload = json!({"model":model,"messages":[{"role":"system","content":prompt},{"role":"user","content":[{"type":"input_audio","input_audio":{"data":null,"format":"wav"}}]}],"modalities":["text"],"stream":true,"stream_options":{"include_usage":true}});
+        payload["messages"][1]["content"][0]["input_audio"]["data"] = audio;
+        payload
+    }
+
+    fn file_request_body(&self, model: &str, pcm: &[u8], omni: bool) -> Result<Vec<u8>> {
+        let payload = if omni {
+            self.omni_payload(model, Value::Null)
+        } else {
+            self.short_file_payload(model, Value::Null)
+        };
+        let (audio_field, prefix) = if omni {
+            (
+                payload.pointer("/messages/1/content/0/input_audio/data"),
+                "data:;base64,",
+            )
+        } else {
+            let content = payload["input"]["messages"]
+                .as_array()
+                .and_then(|messages| messages.last())
+                .and_then(|message| message.pointer("/content/0"))
+                .context("file ASR body has no user message")?;
+            (
+                content
+                    .pointer("/input_audio/data")
+                    .or_else(|| content.get("audio")),
+                "data:audio/wav;base64,",
+            )
+        };
+        let audio_field = audio_field.context("file ASR body has no audio field")?;
+        let audio = WavDataUrl::new(prefix, pcm)?;
+        let envelope_bytes = serde_json::to_vec(&payload)?.len();
+        let mut body = Vec::with_capacity(audio.length() + envelope_bytes);
+        serde_json::to_writer(
+            &mut body,
+            &FileRequest {
+                value: &payload,
+                audio_field,
+                audio: &audio,
+            },
+        )?;
+        Ok(body)
     }
 
     pub fn polish_request(&self, text: &str, _stream: bool) -> Value {
@@ -350,18 +526,44 @@ impl Provider {
         cancel: &CancellationToken,
         partial: Option<TextCallback>,
     ) -> Result<Completion> {
+        self.request_body(
+            path,
+            serde_json::to_vec(&payload)?,
+            ResponseMode {
+                streaming: stream,
+                compatible,
+            },
+            cancel,
+            Instant::now() + Duration::from_secs(120),
+            partial,
+        )
+        .await
+    }
+
+    async fn request_body(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        mode: ResponseMode,
+        cancel: &CancellationToken,
+        deadline: Instant,
+        partial: Option<TextCallback>,
+    ) -> Result<Completion> {
         ensure!(
             matches!(path, MULTIMODAL | "/compatible-mode/v1/chat/completions"),
             "unsupported provider API path"
         );
         let client = self.http_client()?;
+        let compatible = mode.compatible;
         let mut request = client
             .post(format!("{}{path}", self.http_base_url()))
-            .json(&payload);
+            .timeout(deadline.saturating_duration_since(Instant::now()))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body);
         if let Some(key) = self.api_key()? {
             request = request.bearer_auth(key);
         }
-        if stream && !compatible {
+        if mode.streaming && !compatible {
             request = request.header("X-DashScope-SSE", "enable");
         }
         tokio::select! {
@@ -386,25 +588,59 @@ impl Provider {
                     result.text = extract_content(&choice["message"]["content"]);
                     result.usage = value["usage"].clone();
                 } else {
-                    let mut decoder = SseDecoder::default(); let mut finished = false;
-                    while let Some(chunk) = bytes.next().await {
-                        let chunk = chunk.map_err(|_|anyhow::anyhow!("provider stream interrupted"))?;
-                        for event in decoder.push(&chunk)? {
-                            let Some(value) = event else { finished = true; continue; };
+                    let mut decoder = SseDecoder::default();
+                    let mut terminal = None;
+                    'response: loop {
+                        let next = if let Some(deadline) = terminal {
+                            tokio::time::timeout_at(deadline, bytes.next()).await.ok().flatten()
+                        } else {
+                            bytes.next().await
+                        };
+                        let Some(chunk) = next else { break };
+                        let chunk = match chunk {
+                            Ok(chunk) => chunk,
+                            Err(_) if terminal.is_some() => break,
+                            Err(_) => bail!("provider stream interrupted"),
+                        };
+                        for line in chunk.split_inclusive(|byte| *byte == b'\n') {
+                            let event = match decoder.push_line(line) {
+                                Ok(Some(event)) => event,
+                                Ok(None) => continue,
+                                Err(_) if terminal.is_some() => break 'response,
+                                Err(error) => return Err(error),
+                            };
+                            let Some(value) = event else {
+                                terminal.get_or_insert_with(|| deadline.min(Instant::now() + TERMINAL_USAGE_WINDOW));
+                                continue;
+                            };
+                            let choice = choices(&value, compatible);
+                            if terminal.is_some() {
+                                if choice.is_null() && value["code"].is_null()
+                                    && let Some(usage) = value.get("usage").filter(|u| !u.is_null())
+                                {
+                                    result.usage = usage.clone();
+                                    break 'response;
+                                }
+                                continue;
+                            }
                             check_http_error(&value)?;
-                            let choice = choices(&value,compatible);
                             let text = extract_content(if compatible { &choice["delta"]["content"] } else { &choice["message"]["content"] });
                             ensure!(result.text.len()+text.len() <= MAX_TEXT_BYTES,"provider text exceeds size limit");
                             result.text.push_str(&text);
                             if !text.is_empty() && let Some(callback) = &partial { callback(&result.text); }
                             if let Some(usage) = value.get("usage").filter(|u| !u.is_null()) { result.usage = usage.clone(); }
-                            if completed_finish_reason(choice)? {
-                                finished = true;
+                            if completed_finish_reason(choice)?
+                                || (matches!(value["type"].as_str(), Some("response.completed" | "response.done" | "message_stop" | "message.completed"))
+                                    && matches!(value["response"]["status"].as_str(), None | Some("completed")))
+                            {
+                                terminal = Some(deadline.min(Instant::now() + TERMINAL_USAGE_WINDOW));
                             }
                         }
                     }
-                    decoder.finish()?;
-                    ensure!(finished,"provider stream closed before completion");
+                    if terminal.is_none() {
+                        decoder.finish()?;
+                        bail!("provider stream closed before completion");
+                    }
                 }
                 ensure!(result.text.len() <= MAX_TEXT_BYTES,"provider text exceeds size limit");
                 result.text = result.text.trim().into();
@@ -466,42 +702,43 @@ pub struct SseDecoder {
 }
 impl SseDecoder {
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Option<Value>>> {
-        // A TCP read can contain many small events; limit each event, not the
-        // size of the caller's read. Preserve UTF-8 split across packet borders.
-        let mut result = Vec::new();
-        for chunk in bytes.split_inclusive(|byte| *byte == b'\n') {
-            let complete = chunk.last() == Some(&b'\n');
-            let content = &chunk[..chunk.len() - usize::from(complete)];
-            if !content.is_empty() {
-                ensure!(
-                    self.pending.len() + self.event.len() + content.len() <= MAX_EVENT_BYTES,
-                    "SSE event exceeds size limit"
-                );
-                self.pending.extend_from_slice(content);
-            }
-            if !complete {
-                continue;
-            }
-            let line = std::str::from_utf8(&self.pending)
-                .context("invalid UTF-8 in SSE event")?
-                .trim_end_matches('\r');
-            if line.is_empty() {
-                let data = self.event.trim();
-                if data == "[DONE]" {
-                    result.push(None);
-                } else if !data.is_empty() {
-                    result.push(Some(
-                        serde_json::from_str(data).context("invalid SSE JSON")?,
-                    ));
-                }
-                self.event.clear();
-            } else if let Some(data) = line.strip_prefix("data:") {
-                self.event.push_str(data.strip_prefix(' ').unwrap_or(data));
-                self.event.push('\n');
-            }
-            self.pending.clear();
+        bytes
+            .split_inclusive(|byte| *byte == b'\n')
+            .filter_map(|line| self.push_line(line).transpose())
+            .collect()
+    }
+
+    fn push_line(&mut self, chunk: &[u8]) -> Result<Option<Option<Value>>> {
+        let complete = chunk.last() == Some(&b'\n');
+        let content = &chunk[..chunk.len() - usize::from(complete)];
+        ensure!(
+            self.pending.len() + self.event.len() + content.len() <= MAX_EVENT_BYTES,
+            "SSE event exceeds size limit"
+        );
+        self.pending.extend_from_slice(content);
+        if !complete {
+            return Ok(None);
         }
-        Ok(result)
+        let line = std::str::from_utf8(&self.pending)
+            .context("invalid UTF-8 in SSE event")?
+            .trim_end_matches('\r');
+        let mut frame = None;
+        if line.is_empty() {
+            let data = self.event.trim();
+            if data == "[DONE]" {
+                frame = Some(None);
+            } else if !data.is_empty() {
+                frame = Some(Some(
+                    serde_json::from_str(data).context("invalid SSE JSON")?,
+                ));
+            }
+            self.event.clear();
+        } else if let Some(data) = line.strip_prefix("data:") {
+            self.event.push_str(data.strip_prefix(' ').unwrap_or(data));
+            self.event.push('\n');
+        }
+        self.pending.clear();
+        Ok(frame)
     }
     pub fn finish(&self) -> Result<()> {
         ensure!(
@@ -530,6 +767,22 @@ mod tests {
             &HttpClientPool::shared(),
             &HttpClientPool::shared()
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn client_pool_evicts_the_least_recently_used_configuration() -> Result<()> {
+        let pool = HttpClientPool::default();
+        let proxy = |port| format!("socks5://127.0.0.1:{port}");
+        for port in 8000..8016 {
+            pool.client(false, Some(&proxy(port)))?;
+        }
+        pool.client(false, Some(&proxy(8000)))?;
+        pool.client(false, Some(&proxy(8016)))?;
+        let clients = pool.0.lock().unwrap();
+        assert_eq!(clients.len(), MAX_HTTP_CLIENTS);
+        assert!(clients.iter().any(|(key, _)| key.1 == Some(proxy(8000))));
+        assert!(clients.iter().all(|(key, _)| key.1 != Some(proxy(8001))));
         Ok(())
     }
 

@@ -61,11 +61,10 @@ pub struct RecentHistory {
 impl RecentHistory {
     pub fn record(&mut self, text: &str, app_bundle_id: &str, now: Instant) {
         self.prune(now);
-        let cleaned = collapse_whitespace(text);
-        if cleaned.is_empty() {
+        let text = normalized_tail(text, 350);
+        if text.is_empty() {
             return;
         }
-        let text = take_tail_chars(&cleaned, 350);
         self.turns.push_back(RecentTurn {
             text,
             app_bundle_id: app_bundle_id.trim().to_string(),
@@ -115,6 +114,29 @@ impl RecentHistory {
             }
         }
     }
+}
+
+fn normalized_tail(input: &str, limit: usize) -> String {
+    let mut reverse = Vec::with_capacity(limit);
+    let mut space = false;
+    for ch in input.chars().rev() {
+        if ch.is_whitespace() {
+            space = !reverse.is_empty();
+            continue;
+        }
+        if space {
+            reverse.push(' ');
+            if reverse.len() == limit {
+                break;
+            }
+            space = false;
+        }
+        reverse.push(ch);
+        if reverse.len() == limit {
+            break;
+        }
+    }
+    reverse.into_iter().rev().collect()
 }
 
 fn collapse_whitespace(input: &str) -> String {

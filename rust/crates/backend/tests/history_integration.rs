@@ -146,6 +146,13 @@ async fn real_system_flac_round_trip_preserves_pcm_and_history_after_restart() -
             .extension()
             .is_some_and(|s| s == "flac")
     );
+    let mut streamed =
+        vocal_more_backend::wave::WaveChunks::with_duration(&history.path(&id).unwrap(), 1)?;
+    let mut streamed_pcm = Vec::new();
+    while let Some(chunk) = streamed.next_chunk()? {
+        streamed_pcm.extend(chunk);
+    }
+    assert_eq!(streamed_pcm, pcm);
     let lease = history.wav(&id, &CancellationToken::new()).await?;
     let decoded_path = lease.path.clone();
     let mut wav = hound::WavReader::open(&lease.path)?;

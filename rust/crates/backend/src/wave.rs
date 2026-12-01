@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! File-based, bounded chunking with the existing 250 ms / 12 s silence policy.
 use anyhow::{Result, ensure};
+use base64::{display::Base64Display, engine::general_purpose::STANDARD};
 use std::{
+    fmt::{self, Write},
     fs::File,
     io::{BufReader, Read, Seek, SeekFrom},
     path::Path,
@@ -13,12 +15,20 @@ const HEADER: [u8; 44] =
 enum WaveReader {
     Pcm(BufReader<File>, u32),
     Other(hound::WavReader<BufReader<File>>),
+    #[cfg(target_os = "macos")]
+    Flac {
+        file: crate::history::flac::AudioFile,
+        frames: u32,
+        position: u32,
+    },
 }
 impl WaveReader {
     fn frames(&self) -> u32 {
         match self {
             Self::Pcm(_, frames) => *frames,
             Self::Other(reader) => reader.duration(),
+            #[cfg(target_os = "macos")]
+            Self::Flac { frames, .. } => *frames,
         }
     }
 }
@@ -27,6 +37,7 @@ pub struct WaveChunks {
     reader: WaveReader,
     next_frame: u32,
     max_frames: usize,
+    end_frame: u32,
 }
 impl WaveChunks {
     pub fn open(path: &Path) -> Result<Self> {
@@ -39,10 +50,23 @@ impl WaveChunks {
         );
         let mut input = BufReader::new(File::open(path)?);
         let mut header = [0; HEADER.len()];
-        let reader = if input.read_exact(&mut header).is_ok()
-            && header[..4] == HEADER[..4]
-            && header[8..40] == HEADER[8..40]
-        {
+        let has_header = input.read_exact(&mut header).is_ok();
+        let pcm_header = has_header && header[..4] == HEADER[..4] && header[8..40] == HEADER[8..40];
+        #[cfg(target_os = "macos")]
+        if &header[..4] == b"fLaC" {
+            let end_frame = crate::history::flac::declared_frames(path)?.try_into()?;
+            return Ok(Self {
+                reader: WaveReader::Flac {
+                    file: crate::history::flac::AudioFile::open(path)?,
+                    frames: end_frame,
+                    position: 0,
+                },
+                next_frame: 0,
+                max_frames: seconds as usize * 16000,
+                end_frame,
+            });
+        }
+        let reader = if pcm_header {
             let bytes = u32::from_le_bytes(header[40..44].try_into().unwrap());
             ensure!(bytes.is_multiple_of(2), "incomplete PCM frame");
             WaveReader::Pcm(input, bytes / 2)
@@ -60,16 +84,30 @@ impl WaveChunks {
             WaveReader::Other(reader)
         };
         Ok(Self {
+            end_frame: reader.frames(),
             reader,
             next_frame: 0,
             max_frames: seconds as usize * 16000,
         })
     }
+    pub(crate) fn restrict_bytes(&mut self, range: std::ops::Range<u64>) -> Result<()> {
+        ensure!(
+            range.start.is_multiple_of(2)
+                && range.end.is_multiple_of(2)
+                && range.start <= range.end
+                && range.end / 2 <= u64::from(self.reader.frames()),
+            "invalid PCM recovery range"
+        );
+        self.next_frame = (range.start / 2).try_into()?;
+        self.end_frame = (range.end / 2).try_into()?;
+        Ok(())
+    }
+
     pub fn duration(&self) -> f64 {
         self.reader.frames() as f64 / 16000.0
     }
     pub fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> {
-        let remaining = (self.reader.frames() - self.next_frame) as usize;
+        let remaining = (self.end_frame - self.next_frame) as usize;
         if remaining == 0 {
             return Ok(None);
         }
@@ -89,6 +127,21 @@ impl WaveChunks {
                 for sample in reader.samples::<i16>().take(frames) {
                     pcm.extend_from_slice(&sample?.to_le_bytes());
                 }
+                pcm
+            }
+            #[cfg(target_os = "macos")]
+            WaveReader::Flac { file, position, .. } => {
+                if self.next_frame != *position {
+                    file.seek(self.next_frame)?;
+                }
+                let mut pcm = vec![0; frames * 2];
+                let mut read = 0;
+                while read < pcm.len() {
+                    let count = file.read(&mut pcm[read..])?;
+                    ensure!(count > 0, "FLAC ended before its declared frame count");
+                    read += count;
+                }
+                *position = self.next_frame + frames as u32;
                 pcm
             }
         };
@@ -137,7 +190,7 @@ fn silence_end(samples: &[[u8; 2]]) -> usize {
     best
 }
 
-pub fn wav_bytes(pcm: &[u8]) -> Result<Vec<u8>> {
+fn wav_header(pcm: &[u8]) -> Result<[u8; 44]> {
     ensure!(pcm.len().is_multiple_of(2), "incomplete PCM frame");
     let bytes = u32::try_from(pcm.len())?;
     let riff_size = bytes
@@ -146,26 +199,86 @@ pub fn wav_bytes(pcm: &[u8]) -> Result<Vec<u8>> {
     let mut header = HEADER;
     header[4..8].copy_from_slice(&riff_size.to_le_bytes());
     header[40..44].copy_from_slice(&bytes.to_le_bytes());
+    Ok(header)
+}
+
+pub fn wav_bytes(pcm: &[u8]) -> Result<Vec<u8>> {
     let mut wav = Vec::with_capacity(HEADER.len() + pcm.len());
-    wav.extend_from_slice(&header);
+    wav.extend_from_slice(&wav_header(pcm)?);
     wav.extend_from_slice(pcm);
     Ok(wav)
 }
 
+pub(crate) struct WavDataUrl<'a> {
+    prefix: &'a str,
+    header: [u8; 44],
+    pcm: &'a [u8],
+}
+
+impl<'a> WavDataUrl<'a> {
+    pub(crate) fn new(prefix: &'a str, pcm: &'a [u8]) -> Result<Self> {
+        Ok(Self {
+            prefix,
+            header: wav_header(pcm)?,
+            pcm,
+        })
+    }
+
+    pub(crate) fn length(&self) -> usize {
+        self.prefix.len() + (self.header.len() + self.pcm.len()).div_ceil(3) * 4
+    }
+}
+
+impl fmt::Display for WavDataUrl<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.prefix)?;
+        if let Some((&first_sample_byte, rest)) = self.pcm.split_first() {
+            // Complete the header's last Base64 triplet with one PCM byte.
+            // Both slices can then be encoded directly, without a WAV copy.
+            let mut first_triplets = [0; 45];
+            first_triplets[..44].copy_from_slice(&self.header);
+            first_triplets[44] = first_sample_byte;
+            write!(
+                formatter,
+                "{}{}",
+                Base64Display::new(&first_triplets, &STANDARD),
+                Base64Display::new(rest, &STANDARD)
+            )
+        } else {
+            write!(formatter, "{}", Base64Display::new(&self.header, &STANDARD))
+        }
+    }
+}
+
+pub(crate) fn wav_data_url(prefix: &str, pcm: &[u8]) -> Result<String> {
+    let audio = WavDataUrl::new(prefix, pcm)?;
+    let mut result = String::with_capacity(audio.length());
+    write!(&mut result, "{audio}")?;
+    Ok(result)
+}
+
 pub fn join_segments(segments: &[String]) -> String {
     let mut output = String::new();
-    for segment in segments.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        if !output.is_empty()
-            && !output.ends_with(['。', '！', '？', '!', '?', '\n'])
-            && !segment.starts_with([
-                '，', '。', '！', '？', '、', '；', '：', ',', '.', '!', '?', ';', ':',
-            ])
-        {
-            output.push('\n');
-        }
-        output.push_str(segment);
+    for segment in segments {
+        append_file_segment(&mut output, segment);
     }
     output
+}
+
+pub(crate) fn append_file_segment(output: &mut String, segment: &str) {
+    let segment = segment.trim();
+    if segment.is_empty() {
+        return;
+    }
+    if !output.is_empty()
+        && !output.ends_with(['。', '！', '？', '!', '?', '\n'])
+        && !segment.starts_with([
+            '，', '。', '！', '？', '、', '；', '：', ',', '.', '!', '?', ';', ':',
+        ])
+    {
+        output.push('\n');
+    }
+    output.push_str(segment);
 }
 
 #[cfg(test)]

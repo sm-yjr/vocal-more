@@ -5,7 +5,10 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::{Arc, LazyLock};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, LazyLock},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -123,6 +126,25 @@ pub async fn connect_url(url: Url, api_key: Option<&str>) -> Result<Socket> {
 
 /// Connect through an explicit application proxy. Loopback fixtures always
 /// remain direct so local test servers never leak through a configured proxy.
+#[derive(Debug)]
+pub struct ConnectFailure {
+    message: &'static str,
+    transient: bool,
+}
+
+impl ConnectFailure {
+    pub fn is_transient(&self) -> bool {
+        self.transient
+    }
+}
+
+impl std::fmt::Display for ConnectFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message)
+    }
+}
+impl std::error::Error for ConnectFailure {}
+
 pub async fn connect_url_with_proxy(
     url: Url,
     api_key: Option<&str>,
@@ -171,14 +193,26 @@ pub async fn connect_url_with_proxy(
     } else {
         TcpStream::connect((host, port)).await.map_err(Into::into)
     };
-    let stream = stream_result.map_err(|_| anyhow::anyhow!("WebSocket connection failed"))?;
+    let stream = stream_result.map_err(|error| ConnectFailure {
+        message: "WebSocket connection failed",
+        transient: error.is::<std::io::Error>(),
+    })?;
     stream
         .set_nodelay(true)
         .map_err(|_| anyhow::anyhow!("WebSocket connection failed"))?;
     // Do not include the request or authorization header in error strings.
     let (socket, _) = client_async_tls_with_config(request, stream, Some(wire_config), connector)
         .await
-        .map_err(|_| anyhow::anyhow!("WebSocket connection or TLS handshake failed"))?;
+        .map_err(|error| {
+            use tokio_tungstenite::tungstenite::Error;
+            let transient = match error {
+                Error::Http(response) => matches!(response.status().as_u16(), 408 | 429 | 500 | 502 | 503 | 504),
+                Error::Io(_) | Error::ConnectionClosed |
+                    Error::Protocol(tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake) => true,
+                _ => false,
+            };
+            ConnectFailure { message: "WebSocket connection or TLS handshake failed", transient }
+        })?;
     Ok(socket)
 }
 
@@ -331,15 +365,240 @@ pub async fn receive(socket: &mut Socket) -> Result<Value> {
     }
 }
 
+/// Each future owns one half of the WebSocket. A terminal read can return
+/// even while the writer is waiting for the peer to drain its receive buffer.
+pub async fn complete_duplex<T>(
+    reader: impl Future<Output = Result<T>>,
+    writer: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        result = reader => result,
+        result = writer => result,
+    }
+}
+
+/// Read liveness is independent of write progress. Tungstenite automatically
+/// queues a Pong when reading a Ping; the writer also flushes on heartbeats.
+pub async fn receive_live<S>(stream: &mut S) -> Result<Value>
+where
+    S: futures_util::Stream<
+            Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>,
+        > + Unpin,
+{
+    loop {
+        let message = tokio::time::timeout(std::time::Duration::from_secs(45), stream.next())
+            .await
+            .context("realtime peer stopped sending frames")?;
+        match message {
+            Some(Ok(Message::Text(text))) => {
+                return serde_json::from_str(&text).context("invalid realtime JSON event");
+            }
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            Some(Ok(Message::Close(_))) | None => {
+                return Err(tokio_tungstenite::tungstenite::Error::ConnectionClosed)
+                    .context("realtime connection closed before completion");
+            }
+            Some(Ok(_)) => bail!("unexpected binary realtime response"),
+            Some(Err(error)) => return Err(error).context("realtime connection failed"),
+        }
+    }
+}
+
+pub fn image_message(base64: &str) -> Result<Message> {
+    #[derive(Serialize)]
+    struct ImageEvent<'a> {
+        event_id: String,
+        #[serde(rename = "type")]
+        kind: &'static str,
+        image: &'a str,
+    }
+    Ok(Message::Text(
+        serde_json::to_string(&ImageEvent {
+            event_id: event_id(),
+            kind: "input_image_buffer.append",
+            image: base64,
+        })?
+        .into(),
+    ))
+}
+
+const MAX_RESPONSE_PARTS: usize = 1024;
+
+#[derive(Default)]
+struct TextPart {
+    text: String,
+    final_text: bool,
+    audio_transcript: bool,
+}
+
+/// Assemble response text by output item and content part. Final snapshots
+/// replace the matching part and never append a duplicate of its deltas.
+#[derive(Default)]
+pub struct ResponseText {
+    parts: BTreeMap<(u64, u64), TextPart>,
+    items: HashMap<String, u64>,
+    bytes: usize,
+    next_index: u64,
+    joined: String,
+}
+
+impl ResponseText {
+    pub fn text(&self) -> &str {
+        if self.parts.len() == 1 {
+            &self.parts.first_key_value().unwrap().1.text
+        } else {
+            &self.joined
+        }
+    }
+
+    fn item_index(&mut self, id: Option<&str>, position: Option<u64>) -> Result<u64> {
+        let position = if let Some(id) = id {
+            if let Some(&index) = self.items.get(id) {
+                return Ok(index);
+            }
+            ensure!(
+                id.len() <= 256 && self.items.len() < MAX_RESPONSE_PARTS,
+                "too many realtime output items"
+            );
+            let index = position.unwrap_or(self.next_index);
+            self.items.insert(id.into(), index);
+            index
+        } else {
+            position.unwrap_or(0)
+        };
+        self.next_index = self.next_index.max(position.saturating_add(1));
+        Ok(position)
+    }
+
+    fn set_part(
+        &mut self,
+        key: (u64, u64),
+        text: &str,
+        final_text: bool,
+        audio: bool,
+    ) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            self.parts.len() < MAX_RESPONSE_PARTS || self.parts.contains_key(&key),
+            "too many realtime text parts"
+        );
+        let part = self.parts.entry(key).or_default();
+        if (!part.audio_transcript && !part.text.is_empty() && audio)
+            || (part.final_text && !final_text && part.audio_transcript == audio)
+        {
+            return Ok(());
+        }
+        let replace = final_text || part.audio_transcript != audio;
+        let bytes = self.bytes - if replace { part.text.len() } else { 0 } + text.len();
+        ensure!(
+            bytes <= MAX_TRANSCRIPT_BYTES,
+            "transcript exceeds size limit"
+        );
+        if replace {
+            part.text.clear();
+        }
+        part.text.push_str(text);
+        part.final_text = final_text;
+        part.audio_transcript = audio;
+        self.bytes = bytes;
+        Ok(())
+    }
+
+    fn read_part(&mut self, item: u64, index: u64, part: &Value) -> Result<()> {
+        if let Some(text) = part["text"].as_str().or_else(|| part.as_str()) {
+            self.set_part((item, index), text, true, false)?;
+        } else if let Some(text) = part["transcript"].as_str() {
+            self.set_part((item, index), text, true, true)?;
+        }
+        Ok(())
+    }
+
+    fn read_item(&mut self, index: u64, item: &Value) -> Result<()> {
+        if let Some(parts) = item["content"].as_array() {
+            for (part_index, part) in parts.iter().enumerate() {
+                self.read_part(index, part_index as u64, part)?;
+            }
+        } else {
+            self.read_part(index, 0, item)?;
+        }
+        Ok(())
+    }
+
+    pub fn consume(&mut self, event: &Value) -> Result<()> {
+        let kind = event["type"].as_str().unwrap_or("");
+        let position = event["output_index"].as_u64();
+        let id = event["item_id"]
+            .as_str()
+            .or_else(|| event["item"]["id"].as_str());
+        match kind {
+            "response.text.delta"
+            | "response.output_text.delta"
+            | "response.audio_transcript.delta"
+            | "response.text.done"
+            | "response.output_text.done"
+            | "response.audio_transcript.done" => {
+                let item = self.item_index(id, position)?;
+                let part = event["content_index"].as_u64().unwrap_or(0);
+                let done = kind.ends_with(".done");
+                let text = if done {
+                    event["text"]
+                        .as_str()
+                        .or_else(|| event["transcript"].as_str())
+                } else {
+                    event["delta"].as_str()
+                }
+                .unwrap_or("");
+                self.set_part((item, part), text, done, kind.contains("audio_transcript"))?;
+            }
+            "response.content_part.done" => {
+                let item = self.item_index(id, position)?;
+                self.read_part(
+                    item,
+                    event["content_index"].as_u64().unwrap_or(0),
+                    &event["part"],
+                )?;
+            }
+            "response.output_item.added" | "response.output_item.done" => {
+                let item = self.item_index(id, position)?;
+                if kind.ends_with(".done") {
+                    self.read_item(item, &event["item"])?;
+                }
+            }
+            "response.done" => {
+                let response = &event["response"];
+                if let Some(output) = response["output"].as_array() {
+                    for (index, item) in output.iter().enumerate() {
+                        let index = self.item_index(item["id"].as_str(), Some(index as u64))?;
+                        self.read_item(index, item)?;
+                    }
+                } else if let Some(text) = response["text"].as_str() {
+                    self.set_part((0, 0), text, true, false)?;
+                }
+            }
+            _ => return Ok(()),
+        }
+        if self.parts.len() > 1 {
+            self.joined.clear();
+            self.joined.reserve(self.bytes);
+            for part in self.parts.values() {
+                self.joined.push_str(&part.text);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub struct Transcript {
-    text: String,
-    text_done: bool,
+    response: ResponseText,
 }
 
 impl Transcript {
     pub fn text(&self) -> &str {
-        &self.text
+        self.response.text()
     }
 
     /// Returns completion only on a successful response.done, never a partial.
@@ -360,53 +619,17 @@ impl Transcript {
         if !committed {
             return Ok(false);
         }
-        match kind {
-            "response.text.delta" | "response.output_text.delta" => {
-                let delta = value["delta"].as_str().context("text delta is missing")?;
-                ensure!(!self.text_done, "text arrived after text.done");
-                ensure!(
-                    self.text.len() + delta.len() <= MAX_TRANSCRIPT_BYTES,
-                    "transcript exceeds size limit"
-                );
-                self.text.push_str(delta);
-            }
-            "response.text.done" | "response.output_text.done" => {
-                let text = value["text"].as_str().context("final text is missing")?;
-                ensure!(
-                    text.len() <= MAX_TRANSCRIPT_BYTES,
-                    "transcript exceeds size limit"
-                );
-                self.text = text.into();
-                self.text_done = true;
-            }
-            "response.done" => {
-                ensure!(
-                    value["response"]["status"] == "completed",
-                    "provider response did not complete successfully"
-                );
-                if !self.text_done {
-                    let mut output_text = String::new();
-                    if let Some(output) = value["response"]["output"].as_array() {
-                        for item in output {
-                            if let Some(content) = item["content"].as_array() {
-                                for part in content {
-                                    if let Some(text) = part["text"].as_str() {
-                                        ensure!(
-                                            output_text.len() + text.len() <= MAX_TRANSCRIPT_BYTES,
-                                            "transcript exceeds size limit"
-                                        );
-                                        output_text.push_str(text);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    ensure!(!output_text.is_empty(), "response.done has no final text");
-                    self.text = output_text;
-                }
-                return Ok(true);
-            }
-            _ => {}
+        self.response.consume(value)?;
+        if kind == "response.done" {
+            ensure!(
+                value["response"]["status"] == "completed",
+                "provider response did not complete successfully"
+            );
+            ensure!(
+                !self.text().is_empty() && self.response.parts.values().any(|part| part.final_text),
+                "response.done has no final text"
+            );
+            return Ok(true);
         }
         Ok(false)
     }
@@ -415,6 +638,79 @@ impl Transcript {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn terminal_event_is_read_while_websocket_write_is_backpressured() -> Result<()> {
+        use std::task::Poll;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let (client, server) = tokio::io::duplex(256);
+        let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let (mut sink, mut stream) = client.split();
+        let (blocked, blocked_rx) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            blocked_rx.await?;
+            // Send completion without ever draining the client's write.
+            server
+                .send(Message::Text(
+                    json!({
+                        "type":"response.done",
+                        "response":{"status":"completed","text":"completed while blocked"}
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let writer = async {
+            let write = sink.send(Message::Binary(bytes::Bytes::from(vec![1; 64 * 1024])));
+            let mut write = std::pin::pin!(write);
+            let mut blocked = Some(blocked);
+            std::future::poll_fn(|cx| match write.as_mut().poll(cx) {
+                Poll::Pending => {
+                    if let Some(blocked) = blocked.take() {
+                        let _ = blocked.send(());
+                    }
+                    Poll::Pending
+                }
+                Poll::Ready(_) => Poll::Ready(Err(anyhow::anyhow!("writer unexpectedly finished"))),
+            })
+            .await
+        };
+        let reader = async {
+            let event = receive_live(&mut stream).await?;
+            let mut transcript = Transcript::default();
+            ensure!(transcript.consume(&event, true)?);
+            Ok(transcript.text().to_owned())
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            complete_duplex(reader, writer),
+        )
+        .await??;
+        assert_eq!(result, "completed while blocked");
+        peer.await??;
+        Ok(())
+    }
+
+    #[test]
+    fn response_text_orders_items_and_parts_and_reconciles_final_snapshots() -> Result<()> {
+        let mut parts = ResponseText::default();
+        for event in [
+            json!({"type":"response.text.delta","item_id":"second","output_index":1,"content_index":0,"delta":"no no"}),
+            json!({"type":"response.text.delta","item_id":"first","output_index":0,"content_index":1,"delta":"好的"}),
+            json!({"type":"response.text.delta","item_id":"first","content_index":0,"delta":"哈"}),
+            json!({"type":"response.text.done","item_id":"first","content_index":0,"text":"哈哈"}),
+            json!({"type":"response.content_part.done","item_id":"first","content_index":1,"part":{"text":"好的好的"}}),
+            json!({"type":"response.done","response":{"output":[{"id":"first","content":[{"text":"哈哈"},{"text":"好的好的"}]}]}}),
+        ] {
+            parts.consume(&event)?;
+        }
+        assert_eq!(parts.text(), "哈哈好的好的no no");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn http_proxy_opens_a_connect_tunnel() -> Result<()> {

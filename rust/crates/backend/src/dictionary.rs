@@ -123,7 +123,10 @@ struct Replacement {
 }
 
 #[derive(Default)]
-pub struct CompiledDictionary(Vec<Replacement>);
+pub struct CompiledDictionary {
+    replacements: Vec<Replacement>,
+    prompt: String,
+}
 
 impl CompiledDictionary {
     pub fn new(entries: &[Entry]) -> Self {
@@ -139,8 +142,9 @@ impl CompiledDictionary {
             .map(|(alias, canonical)| (alias.chars().count(), alias, canonical))
             .collect::<Vec<_>>();
         replacements.sort_by_key(|(length, _, _)| std::cmp::Reverse(*length));
-        Self(
-            replacements
+        Self {
+            prompt: format_prompt(entries),
+            replacements: replacements
                 .into_iter()
                 .filter_map(|(_, alias, canonical)| {
                     let pattern = regex::RegexBuilder::new(&regex::escape(alias))
@@ -155,7 +159,11 @@ impl CompiledDictionary {
                     })
                 })
                 .collect(),
-        )
+        }
+    }
+
+    pub(crate) fn prompt(&self) -> &str {
+        &self.prompt
     }
 
     pub fn normalize<'a>(&self, text: &'a str) -> Cow<'a, str> {
@@ -165,7 +173,7 @@ impl CompiledDictionary {
             .min(MAX_EXPANSION_BYTES)
             .max(text.len());
         let mut owned: Option<String> = None;
-        for rule in &self.0 {
+        for rule in &self.replacements {
             let input = owned.as_deref().unwrap_or(text);
             let mut cursor = 0;
             let mut replaced = None;
@@ -452,6 +460,9 @@ impl Dictionary {
     }
 
     fn replace(&mut self, entries: Vec<Entry>) -> Result<()> {
+        if self.entries.as_ref() == entries {
+            return Ok(());
+        }
         let mut old: std::collections::HashMap<_, std::collections::VecDeque<_>> =
             std::collections::HashMap::new();
         for (entry, identity) in self.entries.iter().zip(&self.identities) {
@@ -493,6 +504,12 @@ impl Dictionary {
     }
 
     fn install(&mut self, entries: Vec<Entry>, identities: Vec<EntryIdentity>) -> Result<()> {
+        if self.identities_persisted
+            && self.entries.as_ref() == entries
+            && self.identities == identities
+        {
+            return Ok(());
+        }
         let yaml = Self::encode_entries(&entries, &identities)?;
         let durability = persistence::prepare_atomic_write_limited(
             &self.path,
@@ -960,6 +977,33 @@ mod tests {
         dict.remove("Rust")?;
         assert_eq!(compiled.normalize("拉斯特"), "Rust");
         assert_eq!(dict.compiled.normalize("拉斯特"), "拉斯特");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_entries_reuse_compiled_revision_and_skip_disk_write() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dictionary.yaml");
+        let mut dictionary = Dictionary::open(&path)?;
+        dictionary.add("VoiceOver", &json!(["voice over"]))?;
+        let compiled = dictionary.compiled.clone();
+        let mut preserved = std::fs::read(&path)?;
+        preserved.extend_from_slice(b"# hand-edited comment\n");
+        std::fs::write(&path, &preserved)?;
+        dictionary.replace(dictionary.entries.to_vec())?;
+        dictionary.add("VoiceOver", &json!(["voice over"]))?;
+        assert_eq!(std::fs::read(&path)?, preserved);
+        assert!(Arc::ptr_eq(&compiled, &dictionary.compiled));
+        assert_eq!(compiled.prompt(), format_prompt(&dictionary.entries));
+        assert_eq!(compiled.normalize("voice over"), "VoiceOver");
+        dictionary.add("AudioUnit", &json!(["audio unit"]))?;
+        assert!(!Arc::ptr_eq(&compiled, &dictionary.compiled));
+        assert!(dictionary.compiled.prompt().contains("AudioUnit"));
         Ok(())
     }
 }

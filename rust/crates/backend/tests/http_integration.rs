@@ -309,6 +309,80 @@ async fn empty_polish_response_preserves_transcription_and_paste() -> Result<()>
 }
 
 #[tokio::test]
+async fn sse_done_closes_a_hanging_peer_and_keeps_text_and_trailing_usage() -> Result<()> {
+    for trailing_usage in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            read_request(&mut stream).await?;
+            let mut frames = event(json!({"choices":[{"delta":{"content":"完整听写"}}]}));
+            frames.push_str("data: [DONE]\r\n\r\n");
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await?;
+            stream
+                .write_all(format!("{:x}\r\n{frames}\r\n", frames.len()).as_bytes())
+                .await?;
+            if trailing_usage {
+                let frames = event(json!({"choices":[],"usage":{"total_tokens":42}}));
+                stream
+                    .write_all(format!("{:x}\r\n{frames}\r\n", frames.len()).as_bytes())
+                    .await?;
+            }
+            // Never send the terminating HTTP chunk or EOF. The client
+            // should release the incomplete response body on its own.
+            let mut byte = [0];
+            assert_eq!(
+                timeout(Duration::from_secs(2), stream.read(&mut byte)).await??,
+                0
+            );
+            Ok::<_, anyhow::Error>(())
+        });
+        let provider = provider(&endpoint);
+        let cancel = CancellationToken::new();
+        let result = timeout(
+            Duration::from_secs(1),
+            provider.request_json(
+                "/compatible-mode/v1/chat/completions",
+                json!({}),
+                true,
+                true,
+                &cancel,
+                None,
+            ),
+        )
+        .await??;
+        assert_eq!(result.text, "完整听写");
+        if trailing_usage {
+            assert_eq!(result.usage["total_tokens"], 42);
+        } else {
+            assert!(result.usage.is_null());
+        }
+        server.await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sse_terminal_keeps_text_when_malformed_data_follows_in_the_same_read() -> Result<()> {
+    let mut frames = event(json!({"choices":[{"delta":{"content":"completed"}}]}));
+    frames.push_str("data: [DONE]\r\n\r\ndata: {broken}\r\n\r\n");
+    let (endpoint, server) = http_fixture(200, frames, true).await?;
+    let result = provider(&endpoint)
+        .request_json(
+            "/compatible-mode/v1/chat/completions",
+            json!({}),
+            true,
+            true,
+            &CancellationToken::new(),
+            None,
+        )
+        .await?;
+    assert_eq!(result.text, "completed");
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancellation_interrupts_stalled_http_and_releases_the_request() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);

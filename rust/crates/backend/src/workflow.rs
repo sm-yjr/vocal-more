@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{path::Path, sync::Arc};
 use tokio_util::sync::CancellationToken;
-use vocal_more_core::runtime::{Phase, Status};
+use vocal_more_core::runtime::{ARCHIVE_RECOVERY_FAILURE, Phase, Status};
 
 pub type StageCallback = Arc<dyn Fn(&str) + Send + Sync>;
 #[derive(Clone, Debug, Serialize)]
@@ -108,6 +108,13 @@ pub async fn finish(
             ..Default::default()
         }
     } else {
+        if let Some(error) = status
+            .error
+            .as_deref()
+            .filter(|error| error.starts_with(ARCHIVE_RECOVERY_FAILURE))
+        {
+            anyhow::bail!("{error}");
+        }
         let model = provider.fallback_model();
         let started = std::time::Instant::now();
         let completion = provider

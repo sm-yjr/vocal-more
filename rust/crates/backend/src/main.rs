@@ -487,18 +487,37 @@ mod tests {
                 .is_err()
         );
         assert!(app.call("status", json!({})).await.is_ok());
-        let (protocol_result, ids) = tokio::join!(protocol, async {
-            let mut ids = Vec::new();
-            while ids.len() < 3 {
-                let frame = writes.recv().await.context("stdout queue closed")?;
-                if let Some(id) = frame["id"].as_u64() {
-                    ids.push(id);
-                }
-            }
-            Ok::<_, anyhow::Error>(ids)
-        });
+        let (exited, mut done) = tokio::sync::oneshot::channel();
+        let (protocol_result, ids) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                async {
+                    let result = protocol.await;
+                    let _ = exited.send(());
+                    result
+                },
+                async {
+                    let mut ids = Vec::new();
+                    // Also drain events emitted after the last reply. They may
+                    // fill the bounded output before the loop observes EOF.
+                    loop {
+                        let frame = tokio::select! {
+                            biased;
+                            frame = writes.recv() => frame,
+                            _ = &mut done => None,
+                        };
+                        let Some(frame) = frame else { break };
+                        if let Some(id) = frame["id"].as_u64() {
+                            ids.push(id);
+                        }
+                    }
+                    ids
+                },
+            )
+        })
+        .await
+        .context("protocol did not drain the bounded stdout queue")?;
         protocol_result?;
-        assert_eq!(ids?, [1, 2, 3]);
+        assert_eq!(ids, [1, 2, 3]);
         app.close().await
     }
 

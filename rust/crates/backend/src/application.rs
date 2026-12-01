@@ -220,7 +220,7 @@ impl ObservationCompletion {
 }
 
 enum Internal {
-    Core(u64, Status),
+    Core(u64, Status, Option<Arc<str>>),
     Finished(u64, Arc<Recording>, Result<Outcome>),
     MicStop(u64),
     TailFinish(u64),
@@ -297,7 +297,6 @@ struct Active {
     last_speech_at: Option<Instant>,
     speech_present: bool,
     last_coach_at: Option<Instant>,
-    partial: String,
     screen_context: bool,
 }
 struct State {
@@ -321,7 +320,7 @@ struct State {
     learning_snapshot_revision: u64,
     host: Host,
     preview: Host,
-    _preview_dir: tempfile::TempDir,
+    _preview_dir: crate::history::PreviewDirectory,
     preview_path: Option<PathBuf>,
     history: History,
     pending_commits: HashMap<(bool, u64, Uuid), u64>,
@@ -556,7 +555,10 @@ impl Application {
         }
         let dictionary_path = options.data_dir.join("dictionary.yaml");
         let (learning, dictionary) = LearningWorker::open(options.data_dir.clone(), now()).await?;
-        let preview_dir = tempfile::tempdir_in(&options.data_dir)?;
+        crate::history::PreviewDirectory::cleanup_legacy_microphone_previews(&options.data_dir)?;
+        let previews = options.data_dir.join(".previews");
+        crate::history::PreviewDirectory::cleanup(&previews)?;
+        let preview_dir = crate::history::PreviewDirectory::open(&previews)?;
         let preview_store = RecordingStore::open(preview_dir.path().join("recordings")).await?;
         let (commands, mut receiver) = mpsc::channel::<Command>(64);
         let (events, _) = broadcast::channel(256);
@@ -1004,8 +1006,11 @@ impl State {
         })
     }
 
-    fn learning_records_on_worker(store: &LearningStore) -> Result<Value> {
-        let jobs = store.list_for_ui(100)?;
+    fn learning_records_on_worker(
+        store: &LearningStore,
+        page: Option<(usize, usize)>,
+    ) -> Result<Value> {
+        let jobs = store.list_display(page)?;
         let mut metadata =
             store.review_metadata_batch(jobs.iter().filter(|job| job.status == "review"))?;
         let mut out = Vec::with_capacity(jobs.len());
@@ -1050,7 +1055,17 @@ impl State {
             "devices_revision":self.device_applied}),
         )
     }
-    fn defer_learning_read(&mut self, method: &str, reply: Reply) {
+    fn defer_learning_read(&mut self, method: &str, params: &Value, reply: Reply) {
+        let page = if method == "get_dictionary_learning"
+            && (params.get("limit").is_some() || params.get("offset").is_some())
+        {
+            Some((
+                params["limit"].as_u64().unwrap_or(100).clamp(1, 100) as usize,
+                params["offset"].as_u64().unwrap_or(0).min(i64::MAX as u64) as usize,
+            ))
+        } else {
+            None
+        };
         let read = (|| {
             let permit = self
                 .learning_reads
@@ -1072,7 +1087,7 @@ impl State {
             }
         };
         if let Err(error) = self.queue_learning(
-            |store, _| Self::learning_records_on_worker(store),
+            move |store, _| Self::learning_records_on_worker(store, page),
             move |state, result| {
                 let _permit = permit;
                 let _ = reply.send(result.map(|records| {
@@ -1236,7 +1251,6 @@ impl State {
             last_speech_at: None,
             speech_present: true,
             last_coach_at: None,
-            partial: String::new(),
             screen_context,
         });
         self.change_state("starting");
@@ -1253,15 +1267,15 @@ impl State {
         }
         let mut status = self
             .active_host()
-            .subscribe()
+            .subscribe_capture()
             .context("capture status unavailable")?;
         let internal = self.internal.clone();
         self.tasks.spawn(async move {
             loop {
-                let value = status.borrow_and_update().clone();
+                let (value, partial) = status.snapshot();
                 let terminal = value.phase.terminal();
                 if internal
-                    .send(Internal::Core(generation, value))
+                    .send(Internal::Core(generation, value, partial))
                     .await
                     .is_err()
                     || terminal
@@ -1494,7 +1508,7 @@ impl State {
                 }
             }
             "initialize" | "snapshot" | "get_dictionary_learning" => {
-                self.defer_learning_read(method, reply);
+                self.defer_learning_read(method, &params, reply);
             }
             "list_devices" | "refresh_devices" => self.queue_device_enumeration(Some(reply)),
             "export_diagnostics" => {
@@ -2451,9 +2465,9 @@ impl State {
         self.emit("retry_started", json!({"id":id}));
         self.tasks.spawn(async move {
             let result = async {
-                let wav = history.wav(&id, &cancel).await?;
+                let path = history.path(&id).context("recording file not found")?;
                 provider
-                    .transcribe_file(&wav.path, "qwen3.5-omni-plus", &cancel, None)
+                    .transcribe_file(&path, "qwen3.5-omni-plus", &cancel, None)
                     .await
             }
             .await;
@@ -2617,7 +2631,7 @@ impl State {
         json!({"id":id,"source":source,"status":job.as_ref().map(|j|j.status.clone()),
             "term":job.as_ref().and_then(|j|j.result.as_ref()).map(|d|d.term.clone()),
             "aliases":job.as_ref().and_then(|j|j.result.as_ref()).map(|d|d.aliases.clone()),
-            "records":Self::learning_records_on_worker(store).unwrap_or(json!([]))})
+            "records":Self::learning_records_on_worker(store, None).unwrap_or(json!([]))})
     }
 
     fn learning_changed(&mut self, mut data: Value) {
@@ -2906,8 +2920,8 @@ impl State {
 
     async fn handle_internal(&mut self, message: Internal) -> Result<()> {
         match message {
-            Internal::Core(generation, status) => {
-                if let Err(error) = self.core_status(generation, status).await {
+            Internal::Core(generation, status, partial) => {
+                if let Err(error) = self.core_status(generation, status, partial).await {
                     if self
                         .active
                         .as_ref()
@@ -3230,7 +3244,12 @@ impl State {
         }
         Ok(())
     }
-    async fn core_status(&mut self, generation: u64, status: Status) -> Result<()> {
+    async fn core_status(
+        &mut self,
+        generation: u64,
+        status: Status,
+        partial: Option<Arc<str>>,
+    ) -> Result<()> {
         if !self.active.as_ref().is_some_and(|a| {
             a.generation == generation && a.core_generation == status.generation && !a.core_done
         }) {
@@ -3252,12 +3271,9 @@ impl State {
             if first_preview {
                 active.mic_started = true;
             }
-            let changed = status.partial_text != active.partial;
-            if changed {
-                active.partial = status.partial_text.clone();
-            }
+
             let update_coach = !cancelled
-                && changed
+                && partial.is_some()
                 && provider.config.get("enable_polish") == true
                 && provider.config.get("llm.polish_mode") == "prompt"
                 && active
@@ -3266,7 +3282,7 @@ impl State {
             let hint = update_coach.then(|| {
                 active.last_coach_at = Some(Instant::now());
                 crate::coach::assess(
-                    &status.partial_text,
+                    partial.as_deref().unwrap_or_default(),
                     provider.config.get("ui.language").as_str().unwrap(),
                 )
             });
@@ -3296,13 +3312,13 @@ impl State {
                     json!({"rms":status.audio_rms,"generation":generation,
                     "waveform_level":crate::coach::waveform(status.audio_rms,ceiling)}),
                 );
-                if changed {
+                if let Some(partial) = partial {
                     if let Some(hint) = hint {
                         self.emit("prompt_hint", hint);
                     }
                     self.emit(
                         "partial_result",
-                        json!({"text":status.partial_text,"generation":generation}),
+                        json!({"text":partial.as_ref(),"generation":generation}),
                     );
                 }
             }
@@ -3427,7 +3443,7 @@ impl State {
         self.claimed_paste = None;
         while let Ok(message) = incoming.try_recv() {
             if (matches!(&message, Internal::Finished(..) | Internal::Retry(..))
-                || matches!(&message, Internal::Core(_, status) if status.phase.terminal()))
+                || matches!(&message, Internal::Core(_, status, _) if status.phase.terminal()))
                 && let Err(error) = self.handle_internal(message).await
             {
                 self.emit("error", json!({"message":error.to_string()}));
@@ -3479,9 +3495,11 @@ impl State {
         } else {
             Ok(())
         };
+        let preview_cleanup =
+            crate::history::PreviewDirectory::cleanup(&self.options.data_dir.join(".previews"));
         let history = self.history.close().await;
         let learning = self.learning.close().await;
-        let mut failures = [core, preview, history, learning, blocking]
+        let mut failures = [core, preview, preview_cleanup, history, learning, blocking]
             .into_iter()
             .filter_map(Result::err)
             .map(|error| error.to_string())
@@ -3720,7 +3738,6 @@ mod tests {
                 last_speech_at: None,
                 speech_present: false,
                 last_coach_at: None,
-                partial: String::new(),
                 screen_context: false,
             });
             state.retry = Some((retry.clone(), state.shutdown.child_token()));

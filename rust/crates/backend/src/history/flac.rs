@@ -64,10 +64,15 @@ unsafe extern "C" {
         size: u32,
         value: *const c_void,
     ) -> i32;
+    fn ExtAudioFileSeek(file: *mut c_void, frame: i64) -> i32;
     fn ExtAudioFileRead(file: *mut c_void, frames: *mut u32, buffers: *mut MonoBufferList) -> i32;
 }
 
-struct AudioFile(*mut c_void);
+pub(crate) struct AudioFile(*mut c_void);
+
+// SAFETY: This handle has unique ownership. It may move between blocking
+// threads, but all reads/seeks require &mut self and are serialized.
+unsafe impl Send for AudioFile {}
 
 impl Drop for AudioFile {
     fn drop(&mut self) {
@@ -112,6 +117,11 @@ pub(super) fn verify(
 }
 
 pub(super) fn declared_digest(path: &Path, cancel: &CancellationToken) -> Result<(u64, [u8; 32])> {
+    let frames = declared_frames(path)?;
+    Ok((frames, decode_digest(path, frames, cancel)?))
+}
+
+pub(crate) fn declared_frames(path: &Path) -> Result<u64> {
     use std::io::Read;
     let mut header = [0u8; 42];
     std::fs::File::open(path)?.read_exact(&mut header)?;
@@ -130,7 +140,107 @@ pub(super) fn declared_digest(path: &Path, cancel: &CancellationToken) -> Result
     if frames == 0 {
         return Err(super::UnverifiedAudioFormat.into());
     }
-    Ok((frames, decode_digest(path, frames, cancel)?))
+    Ok(frames)
+}
+
+impl AudioFile {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        let bytes = path.as_os_str().as_bytes();
+        // SAFETY: The byte slice stays live for the call. The returned URL is
+        // released after OpenURL, which does not transfer the caller's reference.
+        let file = unsafe {
+            let url = CFURLCreateFromFileSystemRepresentation(
+                ptr::null(),
+                bytes.as_ptr(),
+                bytes.len().try_into()?,
+                0,
+            );
+            ensure!(!url.is_null(), "cannot create FLAC file URL");
+            let mut file = ptr::null_mut();
+            let status = ExtAudioFileOpenURL(url, &mut file);
+            CFRelease(url);
+            check(status, "open FLAC")?;
+            ensure!(!file.is_null(), "AudioToolbox returned a null file");
+            AudioFile(file)
+        };
+        let mut format = StreamFormat::default();
+        let mut size = size_of::<StreamFormat>() as u32;
+        // SAFETY: The property is an AudioStreamBasicDescription and format
+        // provides initialized writable storage with the ABI's size and layout.
+        check(
+            unsafe {
+                ExtAudioFileGetProperty(
+                    file.0,
+                    FILE_DATA_FORMAT,
+                    &mut size,
+                    ptr::from_mut(&mut format).cast(),
+                )
+            },
+            "inspect FLAC format",
+        )?;
+        ensure!(
+            size == size_of::<StreamFormat>() as u32 && format.format_id == FLAC,
+            "unexpected FLAC source format"
+        );
+        // For FLAC, format flags specify the source bit depth.
+        if format.sample_rate != 16_000.0 || format.channels != 1 || format.flags != 1 {
+            return Err(super::UnverifiedAudioFormat.into());
+        }
+        let pcm = StreamFormat {
+            sample_rate: 16_000.0,
+            format_id: LINEAR_PCM,
+            flags: SIGNED_PACKED,
+            bytes_per_packet: 2,
+            frames_per_packet: 1,
+            bytes_per_frame: 2,
+            channels: 1,
+            bits_per_channel: 16,
+            reserved: 0,
+        };
+        // SAFETY: PCM is a valid little-endian mono AudioStreamBasicDescription.
+        check(
+            unsafe {
+                ExtAudioFileSetProperty(
+                    file.0,
+                    CLIENT_DATA_FORMAT,
+                    size,
+                    ptr::from_ref(&pcm).cast(),
+                )
+            },
+            "configure FLAC decoder",
+        )?;
+
+        Ok(file)
+    }
+
+    pub(crate) fn seek(&mut self, frame: u32) -> Result<()> {
+        // SAFETY: The live handle is exclusively borrowed for this call.
+        check(
+            unsafe { ExtAudioFileSeek(self.0, i64::from(frame)) },
+            "seek FLAC",
+        )
+    }
+
+    pub(crate) fn read(&mut self, pcm: &mut [u8]) -> Result<usize> {
+        let mut frames = (pcm.len() / 2).try_into()?;
+        let mut list = MonoBufferList {
+            count: 1,
+            buffer: AudioBuffer {
+                channels: 1,
+                size: pcm.len().try_into()?,
+                data: pcm.as_mut_ptr().cast(),
+            },
+        };
+        // SAFETY: The buffer is writable for its declared size and the handle is
+        // exclusively borrowed. Core Audio writes little-endian PCM16.
+        check(
+            unsafe { ExtAudioFileRead(self.0, &mut frames, &mut list) },
+            "decode FLAC",
+        )?;
+        ensure!(frames as usize <= pcm.len() / 2, "invalid FLAC frame count");
+        ensure!(list.buffer.size == frames * 2, "invalid FLAC byte count");
+        Ok(list.buffer.size as usize)
+    }
 }
 
 fn decode_digest(
@@ -138,98 +248,19 @@ fn decode_digest(
     expected_frames: u64,
     cancel: &CancellationToken,
 ) -> Result<[u8; 32]> {
-    let bytes = path.as_os_str().as_bytes();
-    // SAFETY: The byte slice stays live for the call. The returned URL is
-    // released after OpenURL, which does not transfer the caller's reference.
-    let file = unsafe {
-        let url = CFURLCreateFromFileSystemRepresentation(
-            ptr::null(),
-            bytes.as_ptr(),
-            bytes.len().try_into()?,
-            0,
-        );
-        ensure!(!url.is_null(), "cannot create FLAC file URL");
-        let mut file = ptr::null_mut();
-        let status = ExtAudioFileOpenURL(url, &mut file);
-        CFRelease(url);
-        check(status, "open FLAC")?;
-        ensure!(!file.is_null(), "AudioToolbox returned a null file");
-        AudioFile(file)
-    };
-    let mut format = StreamFormat::default();
-    let mut size = size_of::<StreamFormat>() as u32;
-    // SAFETY: The property is an AudioStreamBasicDescription and format
-    // provides initialized writable storage with the ABI's size and layout.
-    check(
-        unsafe {
-            ExtAudioFileGetProperty(
-                file.0,
-                FILE_DATA_FORMAT,
-                &mut size,
-                ptr::from_mut(&mut format).cast(),
-            )
-        },
-        "inspect FLAC format",
-    )?;
-    ensure!(
-        size == size_of::<StreamFormat>() as u32 && format.format_id == FLAC,
-        "unexpected FLAC source format"
-    );
-    // For FLAC, format flags specify the source bit depth.
-    if format.sample_rate != 16_000.0 || format.channels != 1 || format.flags != 1 {
-        return Err(super::UnverifiedAudioFormat.into());
-    }
-    let pcm = StreamFormat {
-        sample_rate: 16_000.0,
-        format_id: LINEAR_PCM,
-        flags: SIGNED_PACKED,
-        bytes_per_packet: 2,
-        frames_per_packet: 1,
-        bytes_per_frame: 2,
-        channels: 1,
-        bits_per_channel: 16,
-        reserved: 0,
-    };
-    // SAFETY: PCM is a valid little-endian mono AudioStreamBasicDescription.
-    check(
-        unsafe {
-            ExtAudioFileSetProperty(file.0, CLIENT_DATA_FORMAT, size, ptr::from_ref(&pcm).cast())
-        },
-        "configure FLAC decoder",
-    )?;
-
-    let mut buffer = [0i16; 32768];
+    let mut file = AudioFile::open(path)?;
+    let mut buffer = [0; 64 * 1024];
     let mut total = 0;
     let mut digest = Sha256::new();
     loop {
         ensure!(!cancel.is_cancelled(), "history verification cancelled");
-        let mut frames = buffer.len() as u32;
-        let mut list = MonoBufferList {
-            count: 1,
-            buffer: AudioBuffer {
-                channels: 1,
-                size: frames * 2,
-                data: buffer.as_mut_ptr().cast(),
-            },
-        };
-        // SAFETY: The one-element AudioBufferList points to a writable 64 KiB
-        // buffer of the declared capacity. Check the returned size before use.
-        check(
-            unsafe { ExtAudioFileRead(file.0, &mut frames, &mut list) },
-            "decode FLAC",
-        )?;
-        ensure!(frames <= buffer.len() as u32, "invalid FLAC frame count");
-        if frames == 0 {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
             break;
         }
-        ensure!(list.buffer.size == frames * 2, "invalid FLAC byte count");
-        total += u64::from(frames);
+        total += (count / 2) as u64;
         ensure!(total <= expected_frames, "decoded FLAC has excess frames");
-        // SAFETY: These are the initialized bytes written by ExtAudioFileRead.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(buffer.as_ptr().cast(), list.buffer.size as usize)
-        };
-        digest.update(bytes);
+        digest.update(&buffer[..count]);
     }
     ensure!(total == expected_frames, "incomplete FLAC decode");
     Ok(digest.finalize().into())
