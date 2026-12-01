@@ -21,7 +21,16 @@ pub struct Clipboard {
     restore: Option<Restore>,
     failed: bool,
     pending: Option<PendingPaste>,
+    #[cfg(feature = "ui-test")]
+    fixture_recipient: Option<FixtureRecipient>,
 }
+#[cfg(feature = "ui-test")]
+#[derive(Clone)]
+struct FixtureRecipient {
+    board: Retained<AnyObject>,
+    on_read: std::rc::Rc<dyn Fn(String)>,
+}
+
 struct PendingWrite {
     text: String,
     before: Option<String>,
@@ -45,8 +54,8 @@ struct PasteEvents {
     command_up: Option<ffi::Owned>,
 }
 impl PasteEvents {
-    fn post(self) {
-        let _span = vocal_more_core::diagnostics::Span::new(
+    fn post(self, #[cfg(feature = "ui-test")] recipient: Option<FixtureRecipient>) {
+        let span = vocal_more_core::diagnostics::Span::new(
             vocal_more_core::diagnostics::Stage::NativePastePost,
         );
         unsafe {
@@ -57,6 +66,18 @@ impl PasteEvents {
             {
                 ffi::CGEventSetIntegerValueField(event.as_ptr(), 42, OWN_EVENT_TAG);
             }
+        }
+        #[cfg(feature = "ui-test")]
+        if let Some(recipient) = recipient {
+            // This is the only substitution for the system keyboard post.
+            // The recipient reads the board the real clipboard write committed.
+            drop(span);
+            if let Ok((_, Some(text))) = SystemPasteboard(recipient.board).snapshot() {
+                (recipient.on_read)(text);
+            }
+            return;
+        }
+        unsafe {
             if let Some(event) = self.command_down {
                 ffi::CGEventSetFlags(event.as_ptr(), 0x100000);
                 ffi::CGEventPost(0, event.as_ptr());
@@ -70,6 +91,7 @@ impl PasteEvents {
                 ffi::CGEventPost(0, event.as_ptr());
             }
         }
+        drop(span);
     }
 }
 #[derive(Debug)]
@@ -128,6 +150,23 @@ fn write_text(board: &AnyObject, text: &str) -> Result<isize> {
     }
 }
 impl Clipboard {
+    #[cfg(feature = "ui-test")]
+    pub(super) fn set_fixture_recipient(&mut self, on_read: impl Fn(String) + 'static) {
+        let board = unsafe { msg_send![class(c"NSPasteboard"), pasteboardWithUniqueName] };
+        self.fixture_recipient = Some(FixtureRecipient {
+            board,
+            on_read: std::rc::Rc::new(on_read),
+        });
+    }
+
+    fn delivery_board(&self) -> SystemPasteboard {
+        #[cfg(feature = "ui-test")]
+        if let Some(recipient) = &self.fixture_recipient {
+            return SystemPasteboard(recipient.board.clone());
+        }
+        SystemPasteboard(pasteboard())
+    }
+
     pub fn next_tick_delay(&self) -> Option<Duration> {
         self.restore
             .iter()
@@ -178,7 +217,7 @@ impl Clipboard {
         if !native_fast && (command_down.is_none() || command_up.is_none()) {
             bail!("无法创建兼容模式粘贴事件");
         }
-        let mut board = SystemPasteboard(pasteboard());
+        let mut board = self.delivery_board();
         let Some(write) = self.begin(
             &mut board,
             text,
@@ -196,12 +235,19 @@ impl Clipboard {
             command_up,
         };
         if native_fast {
+            #[cfg(feature = "ui-test")]
+            let recipient = self.fixture_recipient.clone();
             self.finish(
                 &mut board,
                 write,
                 true,
                 || commands.can_paste(epoch, generation),
-                || events.post(),
+                || {
+                    events.post(
+                        #[cfg(feature = "ui-test")]
+                        recipient,
+                    )
+                },
                 Instant::now(),
             )
         } else {
@@ -233,12 +279,19 @@ impl Clipboard {
             vocal_more_core::diagnostics::Stage::NativePasteWait,
             entry.admitted.elapsed(),
         );
+        #[cfg(feature = "ui-test")]
+        let recipient = self.fixture_recipient.clone();
         self.finish(
-            &mut SystemPasteboard(pasteboard()),
+            &mut self.delivery_board(),
             entry.write,
             false,
             || entry.commands.can_paste(entry.epoch, entry.generation),
-            || entry.events.post(),
+            || {
+                entry.events.post(
+                    #[cfg(feature = "ui-test")]
+                    recipient,
+                )
+            },
             Instant::now(),
         )
         .map(Some)
@@ -246,7 +299,7 @@ impl Clipboard {
     pub fn cancel_delivery(&mut self) -> Result<()> {
         if let Some(entry) = self.pending.take() {
             self.finish(
-                &mut SystemPasteboard(pasteboard()),
+                &mut self.delivery_board(),
                 entry.write,
                 false,
                 || false,
@@ -433,7 +486,7 @@ impl Clipboard {
     pub fn tick(&mut self) {
         let now = Instant::now();
         if self.restore.as_ref().is_some_and(|entry| entry.at <= now) {
-            self.tick_with(&mut SystemPasteboard(pasteboard()), now);
+            self.tick_with(&mut self.delivery_board(), now);
         }
     }
     fn tick_with(&mut self, board: &mut impl Pasteboard, now: Instant) {

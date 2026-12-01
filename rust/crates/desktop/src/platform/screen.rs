@@ -356,6 +356,33 @@ unsafe fn frontmost_window_bounds() -> Option<ffi::Rect> {
     fallback
 }
 
+#[cfg(feature = "ui-test")]
+pub(crate) fn window_is_onscreen(window_number: i64) -> bool {
+    let Some(list) = (unsafe {
+        ffi::Owned::from_create(ffi::CGWindowListCopyWindowInfo(
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY,
+            0,
+        ))
+    }) else {
+        return false;
+    };
+    let window_key = ns("kCGWindowNumber");
+    let pid_key = ns("kCGWindowOwnerPID");
+    let pid = i64::from(std::process::id());
+    (0..unsafe { ffi::CFArrayGetCount(list.as_ptr()) }).any(|idx| unsafe {
+        let entry = ffi::CFArrayGetValueAtIndex(list.as_ptr(), idx);
+        !entry.is_null()
+            && dict_i64(
+                entry,
+                (&*window_key as *const objc2_foundation::NSString).cast(),
+            ) == Some(window_number)
+            && dict_i64(
+                entry,
+                (&*pid_key as *const objc2_foundation::NSString).cast(),
+            ) == Some(pid)
+    })
+}
+
 unsafe fn dict_i64(dict: ffi::Ref, key: ffi::Ref) -> Option<i64> {
     let raw = unsafe { ffi::CFDictionaryGetValue(dict, key) };
     if raw.is_null() || unsafe { ffi::CFGetTypeID(raw) != ffi::CFNumberGetTypeID() } {

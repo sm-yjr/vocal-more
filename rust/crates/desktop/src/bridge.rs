@@ -345,6 +345,51 @@ impl UiReceivers {
     }
 }
 
+const UNPAIRED_TERMINAL: &str = "Hotkey press was not accepted";
+const RETAINED_TERMINAL: &str = "A terminal for an earlier hotkey gesture is still pending";
+
+fn gesture_id(request: &Request) -> u64 {
+    request.params["gesture_id"].as_u64().unwrap_or_default()
+}
+
+fn is_terminal(request: &Request) -> bool {
+    matches!(
+        request.method.as_str(),
+        "hotkey_released" | "hotkey_reconcile_released"
+    )
+}
+
+fn owns_terminal(held: &Request, incoming: &Request) -> bool {
+    let held_id = gesture_id(held);
+    is_terminal(held) && held_id != 0 && held_id != gesture_id(incoming)
+}
+
+#[derive(Default)]
+struct RejectedGestures {
+    ids: [u64; CONTROL_COMMAND_CAPACITY],
+    next: usize,
+}
+
+impl RejectedGestures {
+    fn remember_press(&mut self, request: &Request) {
+        if request.method == "hotkey_pressed" {
+            let id = gesture_id(request);
+            if id != 0 && !self.ids.contains(&id) {
+                self.ids[self.next] = id;
+                self.next = (self.next + 1) % self.ids.len();
+            }
+        }
+    }
+
+    fn rejects_terminal(&self, request: &Request) -> bool {
+        if !is_terminal(request) {
+            return false;
+        }
+        let id = gesture_id(request);
+        id != 0 && self.ids.contains(&id)
+    }
+}
+
 type QueuedControl = (ControlIntent, Request);
 const CONTROL_FALLBACK_CAPACITY: usize = 5;
 
@@ -355,8 +400,10 @@ struct ControlFallback {
     control_reconcile_pending: AtomicBool,
     control_capture_end_pending: AtomicBool,
     control_press_pending: AtomicBool,
-    // Keep the latest request for each latch, including the capture lease.
-    // The lock covers only the exceptional overflow path.
+    // The admission lock sequences rejected IDs with direct sends, fallback
+    // replacement, and the consumer's fallback drain.
+    rejected: Mutex<RejectedGestures>,
+    // Retain one request per control kind on the overflow path.
     requests: Mutex<[Option<QueuedControl>; CONTROL_FALLBACK_CAPACITY]>,
 }
 
@@ -387,9 +434,20 @@ impl ControlFallback {
             _ => return Some(request),
         };
         let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
-        if requests[slot]
-            .as_ref()
-            .is_some_and(|(_, held)| held.id > request.id)
+        let blocks_press = matches!(
+            intent,
+            ControlIntent::HotkeyPressed {
+                gesture_id: 1..,
+                ..
+            }
+        ) && requests
+            .iter()
+            .flatten()
+            .any(|(_, held)| owns_terminal(held, &request));
+        if blocks_press
+            || requests[slot]
+                .as_ref()
+                .is_some_and(|(_, held)| held.id > request.id || owns_terminal(held, &request))
         {
             return Some(request);
         }
@@ -449,10 +507,16 @@ struct Shared {
 }
 
 #[derive(Default)]
+struct DriverControlState {
+    terminals: [Option<Request>; 3],
+    rejected: RejectedGestures,
+}
+
+#[derive(Default)]
 struct DriverControlFallback {
     // The same lock sequences admission into the channel and these terminal slots.
     // It never covers response delivery, backend work, or a capacity wait.
-    terminals: Mutex<[Option<Request>; 3]>,
+    state: Mutex<DriverControlState>,
     ready: Notify,
 }
 
@@ -465,12 +529,16 @@ impl DriverControlFallback {
         const UNAVAILABLE: &str =
             "Backend control queue is unavailable or full; the requested action was not accepted";
         const SUPERSEDED: &str = "Backend control was superseded by a newer request";
-        let mut terminals = self.terminals.lock().unwrap_or_else(|e| e.into_inner());
-        let request = if terminals.iter().all(Option::is_none) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.rejected.rejects_terminal(&request) {
+            return Some((request, UNPAIRED_TERMINAL));
+        }
+        let request = if state.terminals.iter().all(Option::is_none) {
             match queue.try_send(request) {
                 Ok(()) => return None,
                 Err(async_channel::TrySendError::Full(request)) => request,
                 Err(async_channel::TrySendError::Closed(request)) => {
+                    state.rejected.remember_press(&request);
                     return Some((request, UNAVAILABLE));
                 }
             }
@@ -481,19 +549,24 @@ impl DriverControlFallback {
             "hotkey_released" => 0,
             "hotkey_reconcile_released" => 1,
             "cancel" => 2,
-            _ => return Some((request, UNAVAILABLE)),
+            _ => {
+                state.rejected.remember_press(&request);
+                return Some((request, UNAVAILABLE));
+            }
         };
         if queue.is_closed() {
             return Some((request, UNAVAILABLE));
         }
-        if terminals[slot]
-            .as_ref()
-            .is_some_and(|held| held.id > request.id)
-        {
-            return Some((request, SUPERSEDED));
+        if let Some(held) = &state.terminals[slot] {
+            if owns_terminal(held, &request) {
+                return Some((request, RETAINED_TERMINAL));
+            }
+            if held.id > request.id {
+                return Some((request, SUPERSEDED));
+            }
         }
-        let superseded = terminals[slot].replace(request);
-        drop(terminals);
+        let superseded = state.terminals[slot].replace(request);
+        drop(state);
         self.ready.notify_one();
         superseded.map(|request| (request, SUPERSEDED))
     }
@@ -501,7 +574,8 @@ impl DriverControlFallback {
     async fn recv(&self, queue: &async_channel::Receiver<Request>) -> Request {
         loop {
             self.ready.notified().await;
-            let mut terminals = self.terminals.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let terminals = &mut state.terminals;
             // A sender may have filled the channel after select polled it.
             // Recheck under the admission lock before taking a fallback slot.
             if let Ok(request) = queue.try_recv() {
@@ -523,9 +597,10 @@ impl DriverControlFallback {
     }
 
     fn clear(&self) {
-        self.terminals
+        self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .terminals
             .fill_with(|| None);
     }
 }
@@ -714,6 +789,7 @@ impl CommandSink {
         if checked {
             request.permit = RequestPermit::acquire(&self.shared.budget);
             if request.permit.is_none() {
+                self.remember_rejected_press(&request);
                 return Err(RequestError {
                     request: Box::new(request),
                     message: "Too many UI requests are awaiting completion; the requested action was not accepted",
@@ -749,6 +825,19 @@ impl CommandSink {
     ) -> std::result::Result<u64, RequestError> {
         let id = request.id;
         let fallback = &self.shared.control_fallback;
+        if is_terminal(&request)
+            && gesture_id(&request) != 0
+            && fallback
+                .rejected
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rejects_terminal(&request)
+        {
+            return Err(RequestError {
+                request: Box::new(request),
+                message: UNPAIRED_TERMINAL,
+            });
+        }
         let backlog_remains = fallback.pending() && !fallback.flush(&self.control_events);
         let event = ControlEvent::Intent(intent, request);
         let send = if !backlog_remains {
@@ -765,10 +854,14 @@ impl CommandSink {
         };
         let full = error.is_full();
         let ControlEvent::Intent(intent, request) = error.into_inner();
+        let incoming_gesture = gesture_id(&request);
         let rejected = if full {
             let rejected = self.retain_control_fallback(intent, request);
             match rejected {
                 Some(older) if older.id != id => {
+                    if gesture_id(&older) != incoming_gesture {
+                        self.remember_rejected_press(&older);
+                    }
                     self.retain_error(RequestError {
                         request: Box::new(older),
                     message: "UI control queue is full; a newer control superseded the requested action",
@@ -780,16 +873,28 @@ impl CommandSink {
         } else {
             Some(request)
         };
-        match rejected {
-            Some(request) => Err(RequestError {
+        if let Some(request) = rejected {
+            self.remember_rejected_press(&request);
+            return Err(RequestError {
                 request: Box::new(request),
                 message: if full {
                     "UI control queue is full; the requested action was not accepted"
                 } else {
                     "UI control queue is closed; the requested action was not accepted"
                 },
-            }),
-            None => Ok(id),
+            });
+        }
+        Ok(id)
+    }
+
+    fn remember_rejected_press(&self, request: &Request) {
+        if request.method == "hotkey_pressed" && gesture_id(request) != 0 {
+            self.shared
+                .control_fallback
+                .rejected
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remember_press(request);
         }
     }
 

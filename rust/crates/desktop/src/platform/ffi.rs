@@ -174,7 +174,7 @@ unsafe extern "C" {
     pub fn CGEventGetIntegerValueField(event: Ref, field: u32) -> i64;
     pub fn CGEventGetFlags(event: Ref) -> u64;
     pub fn CGEventGetTimestamp(event: Ref) -> u64;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "ui-test"))]
     pub fn CGEventSetTimestamp(event: Ref, timestamp: u64);
     pub fn CGEventKeyboardGetUnicodeString(
         event: Ref,

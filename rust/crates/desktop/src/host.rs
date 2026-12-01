@@ -367,6 +367,8 @@ pub struct DesktopHost {
     wake: async_channel::Sender<()>,
     closing: bool,
     shutdown_failed_requests: usize,
+    #[cfg(feature = "ui-test")]
+    fixture_quit_complete: Option<Box<dyn FnOnce()>>,
 }
 
 impl DesktopHost {
@@ -413,6 +415,8 @@ impl DesktopHost {
             wake,
             closing: false,
             shutdown_failed_requests: 0,
+            #[cfg(feature = "ui-test")]
+            fixture_quit_complete: None,
         })
     }
 
@@ -2142,6 +2146,10 @@ impl DesktopHost {
                 }
                 // All owned cleanup has finished. AppKit takes over on its next turn.
                 trace.complete();
+                #[cfg(feature = "ui-test")]
+                if let Some(complete) = host.fixture_quit_complete.take() {
+                    complete();
+                }
                 if let Err(error) = host.termination.finish() {
                     host.notify(&error.to_string());
                     cx.quit();
@@ -2323,11 +2331,46 @@ fn merge(target: &mut Value, source: &Value) {
     }
 }
 
+#[cfg(any(test, feature = "ui-test"))]
+async fn trace_provider(stream: tokio::net::TcpStream, transcript: &str) -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let mut stream = BufReader::new(stream);
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        anyhow::ensure!(stream.read_line(&mut line).await? > 0);
+        if line == "\r\n" {
+            break;
+        }
+        let line = line.to_ascii_lowercase();
+        anyhow::ensure!(!line.starts_with("authorization:"));
+        if let Some(value) = line.strip_prefix("content-length:") {
+            length = Some(value.trim().parse::<usize>()?);
+        }
+    }
+    let mut request = vec![0; length.context("provider request length")?];
+    stream.read_exact(&mut request).await?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&request)?["model"],
+        "qwen3.5-omni-plus"
+    );
+    let body = json!({"choices":[{"message":{"content":transcript},"finish_reason":"stop"}],
+                     "usage":{"input_tokens":1,"output_tokens":1}});
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.to_string().len(),
+    );
+    stream.get_mut().write_all(reply.as_bytes()).await?;
+    Ok(())
+}
+
 #[cfg(feature = "ui-test")]
 mod lifecycle_tests;
 #[cfg(feature = "ui-test")]
 #[doc(hidden)]
-pub use lifecycle_tests::run_host_lifecycle_checks;
+pub use lifecycle_tests::{
+    run_host_delivery_trace, run_host_lifecycle_checks, validate_host_delivery_trace,
+};
 
 #[cfg(test)]
 mod tests {
@@ -2491,38 +2534,6 @@ mod tests {
     const TRACE_TRANSCRIPT: &str = "trace fixture words";
     const TRACE_API_KEY: &str = "synthetic-key-must-not-appear-in-gesture-trace";
 
-    async fn trace_provider(stream: tokio::net::TcpStream) -> Result<()> {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        let mut stream = BufReader::new(stream);
-        let mut length = None;
-        loop {
-            let mut line = String::new();
-            anyhow::ensure!(stream.read_line(&mut line).await? > 0);
-            if line == "\r\n" {
-                break;
-            }
-            let line = line.to_ascii_lowercase();
-            anyhow::ensure!(!line.starts_with("authorization:"));
-            if let Some(value) = line.strip_prefix("content-length:") {
-                length = Some(value.trim().parse::<usize>()?);
-            }
-        }
-        let mut request = vec![0; length.context("provider request length")?];
-        stream.read_exact(&mut request).await?;
-        assert_eq!(
-            serde_json::from_slice::<Value>(&request)?["model"],
-            "qwen3.5-omni-plus"
-        );
-        let body = json!({"choices":[{"message":{"content":TRACE_TRANSCRIPT},"finish_reason":"stop"}],
-                         "usage":{"input_tokens":1,"output_tokens":1}});
-        let reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.to_string().len(),
-        );
-        stream.get_mut().write_all(reply.as_bytes()).await?;
-        Ok(())
-    }
-
     async fn trace_event(
         ui: &crate::bridge::UiReceivers,
         event: &str,
@@ -2584,8 +2595,9 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
-        let provider =
-            tokio::spawn(async move { trace_provider(listener.accept().await?.0).await });
+        let provider = tokio::spawn(async move {
+            trace_provider(listener.accept().await?.0, TRACE_TRANSCRIPT).await
+        });
         let mut options = Options::new(data.path().into());
         options.allow_test_sources = true;
         options.environment_key = Some(TRACE_API_KEY.into());

@@ -384,13 +384,13 @@ fn physical_edge_latency(callback_ns: u64, event_ns: u64) -> Duration {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "ui-test"))]
 pub(crate) struct QuartzReplay {
     context: TapContext,
     press_timestamp_ns: u64,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "ui-test"))]
 impl QuartzReplay {
     pub(crate) fn new(commands: CommandSink) -> Self {
         let mut state = State::default();

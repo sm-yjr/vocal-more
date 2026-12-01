@@ -180,7 +180,13 @@ impl Host {
 
 #[test]
 fn quit_reports_directory_sync_uncertainty_from_in_flight_and_replayed_edits() -> Result<()> {
-    for (replay, confirm_later) in [(false, false), (true, false), (false, true), (true, true)] {
+    for (replay, confirm_later, wait_for_receipt) in [
+        (false, false, true),
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+    ] {
         let data = tempfile::tempdir()?;
         let path = data.path().join("config.yaml");
         let mut options = Options::new(data.path().into());
@@ -229,18 +235,20 @@ fn quit_reports_directory_sync_uncertainty_from_in_flight_and_replayed_edits() -
             let snapshot_id = snapshot.id;
             host.driver.send(snapshot);
             assert_eq!(host.response(snapshot_id)?["config"]["audio"]["gain"], 23.0);
-            if !confirm_later {
+            if wait_for_receipt {
                 release.send(())?;
                 assert_eq!(host.response(id)?["durability"], "directory_sync_failed");
             }
             let edits = if confirm_later {
                 host.dirty_edit_handoff("set_config", confirmed())?
             } else {
+                host.sink.request("platform_quit", json!({}));
+                assert!(host.sink.take_quit_request());
                 Vec::new()
             };
             host.driver.close_with_requests(edits)?;
         }
-        if replay || confirm_later {
+        if !wait_for_receipt {
             release.send(())?;
         }
         host.await_finished()?;
@@ -346,16 +354,17 @@ fn each_terminal_control_ends_an_active_recording_with_the_driver_control_queue_
             json!({"gesture_id":1,"edge_ms":if terminal == "hotkey_reconcile_released" { 1_200 } else { 1_370 }}),
         )?;
         host.driver.send_control(host.take_control(id)?.1);
-        let mut second_release = None;
-        if terminal == "hotkey_reconcile_released" {
-            // Tap disable reconciles A. B's quick release follows in the
-            // other fallback slot while the driver is still parked.
-            let reconcile = id;
-            let b = host.sink.send_control(ControlIntent::HotkeyPressed {
-                gesture_id: 2,
-                edge_ms: 1_210,
-                admitted_at: Instant::now(),
-            });
+        if terminal != "cancel" {
+            // A owns the retained terminal. B presses and releases while
+            // the driver is still parked, so both must be rejected.
+            let b_press = if terminal == "hotkey_reconcile_released" {
+                1_210
+            } else {
+                1_380
+            };
+            let b = host
+                .sink
+                .request_checked("hotkey_pressed", json!({"gesture_id":2,"edge_ms":b_press}))?;
             host.driver.send_control(host.take_control(b)?.1);
             let rejected = host
                 .sink
@@ -363,29 +372,35 @@ fn each_terminal_control_ends_an_active_recording_with_the_driver_control_queue_
                 .context("B press was not rejected")?;
             assert_eq!(rejected["request_id"], b);
             assert!(rejected["message"].as_str().unwrap().contains("full"));
-            let b_release = host.sink.send_control(ControlIntent::HotkeyReleased {
-                gesture_id: 2,
-                edge_ms: 1_230,
-                admitted_at: Instant::now(),
-            });
-            let (_, request) = host.take_control(b_release)?;
-            assert_eq!(request.params["gesture_id"], 2);
-            assert!(reconcile < b_release);
-            host.driver.send_control(request);
-            second_release = Some(b_release);
+            for method in ["hotkey_released", "hotkey_reconcile_released"] {
+                let release = host
+                    .sink
+                    .request_checked(method, json!({"gesture_id":2,"edge_ms":b_press + 20}))?;
+                host.driver.send_control(host.take_control(release)?.1);
+                let rejected = host
+                    .sink
+                    .take_overflow()
+                    .context("B terminal was not rejected")?;
+                assert_eq!(rejected["request_id"], release);
+                assert_eq!(rejected["message"], "Hotkey press was not accepted");
+            }
+            let orphan = host
+                .sink
+                .request_checked(terminal, json!({"gesture_id":3,"edge_ms":1_410}))?;
+            host.driver.send_control(host.take_control(orphan)?.1);
+            let rejected = host
+                .sink
+                .take_overflow()
+                .context("A terminal lost its slot")?;
+            assert_eq!(rejected["request_id"], orphan);
         }
         assert!(host.sink.take_overflow().is_none());
         let deadline = Instant::now() + DEADLINE;
         let (mut replied, mut idle) = (false, false);
-        while !(replied && idle && second_release.is_none()) {
+        while !(replied && idle) {
             match host.events.try_recv() {
                 Ok(UiEvent::Backend { method, params, .. }) if method == "rpc_response" => {
                     replied |= params["request_id"] == id && params["result"]["ok"] == true;
-                    if params["request_id"].as_u64() == second_release && second_release.is_some() {
-                        assert!(replied, "B release overtook reconciliation");
-                        assert_eq!(params["result"], json!({"ok":true,"ignored":true}));
-                        second_release = None;
-                    }
                 }
                 Ok(UiEvent::Backend { method, params, .. }) if method == "state_changed" => {
                     idle |= params["state"] == "idle" && params["generation"] == generation;
@@ -408,6 +423,123 @@ fn each_terminal_control_ends_an_active_recording_with_the_driver_control_queue_
         host.await_clean_finish()?;
     }
     Ok(())
+}
+
+#[test]
+fn saturated_ui_keeps_the_admitted_gestures_hold_release() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    ConfigRepository::open(&data.path().join("config.yaml"))?
+        .update("asr.model", &json!("qwen3.5-omni-plus"))?;
+    let mut options = Options::new(data.path().into());
+    options.allow_test_sources = true;
+    options.environment_key = Some("fixture-only".into());
+    let host = Host::start_with(options)?;
+    let a = host.sink.request_checked(
+        "hotkey_pressed",
+        json!({"gesture_id":1,"edge_ms":1_000,"source":{"kind":"stream"}}),
+    )?;
+    host.driver.send_control(host.take_control(a)?.1);
+    let generation = host.response(a)?["generation"]
+        .as_u64()
+        .context("A was not accepted")?;
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        if matches!(host.events.try_recv(), Ok(UiEvent::Backend { method, params, .. })
+            if method == "state_changed" && params["state"] == "recording" && params["generation"] == generation)
+        {
+            break;
+        }
+        ensure!(Instant::now() < deadline, "A never reached recording");
+        thread::yield_now();
+    }
+
+    for _ in 0..CONTROL_EVENT_CAPACITY {
+        host.sink.request("hotkey_pressed", json!({}));
+    }
+    let a_release = host
+        .sink
+        .request_checked("hotkey_released", json!({"gesture_id":1,"edge_ms":1_370}))?;
+    host.sink
+        .request_checked("hotkey_pressed", json!({"gesture_id":2,"edge_ms":1_380}))
+        .unwrap_err();
+    for method in ["hotkey_released", "hotkey_reconcile_released"] {
+        let error = host
+            .sink
+            .request_checked(method, json!({"gesture_id":2,"edge_ms":1_400}))
+            .unwrap_err();
+        assert_eq!(error.message, "Hotkey press was not accepted");
+    }
+    host.sink
+        .request_checked("hotkey_released", json!({"gesture_id":3,"edge_ms":1_410}))
+        .unwrap_err();
+    // Exercise the wake-independent fallback drain once the queued controls
+    // have been consumed. They are untagged press fillers, inert during A.
+    for _ in 0..CONTROL_EVENT_CAPACITY {
+        host.controls.try_recv()?;
+    }
+    let controls: Vec<_> = host.sink.take_control_fallback().collect();
+    assert_eq!(controls.len(), 1);
+    let (_, request) = controls.into_iter().next().unwrap();
+    assert_eq!(request.id, a_release);
+    host.driver.send_control(request);
+
+    let (mut replied, mut idle) = (false, false);
+    while !(replied && idle) {
+        if let Ok(UiEvent::Backend { method, params, .. }) = host.events.try_recv() {
+            match method.as_str() {
+                "rpc_response" if params["request_id"] == a_release => {
+                    assert_eq!(params["result"], json!({"ok":true}));
+                    replied = true;
+                }
+                "state_changed" if params["generation"] == generation => {
+                    idle |= params["state"] == "idle";
+                }
+                "gesture_changed" => assert_ne!(params["latched"], true),
+                "rpc_error" => bail!("{params}"),
+                _ => {}
+            }
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "A was stranded after the UI drained"
+        );
+        thread::yield_now();
+    }
+    host.driver.close();
+    host.await_clean_finish()
+}
+
+#[test]
+fn ui_remembers_an_evicted_press_after_the_fallback_drains() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let host = Host::start(data.path())?;
+    for _ in 0..CONTROL_EVENT_CAPACITY {
+        host.sink.request("hotkey_pressed", json!({}));
+    }
+    let evicted = host
+        .sink
+        .request_checked("hotkey_pressed", json!({"gesture_id":1}))?;
+    let survivor = host
+        .sink
+        .request_checked("hotkey_pressed", json!({"gesture_id":2}))?;
+    assert_eq!(host.sink.take_overflow().unwrap()["request_id"], evicted);
+    for _ in 0..CONTROL_EVENT_CAPACITY {
+        host.controls.try_recv()?;
+    }
+    let survivors: Vec<_> = host
+        .sink
+        .take_control_fallback()
+        .map(|(_, request)| request.id)
+        .collect();
+    assert_eq!(survivors, [survivor]);
+    let error = host
+        .sink
+        .request_checked("hotkey_released", json!({"gesture_id":1}))
+        .unwrap_err();
+    assert_eq!(error.message, "Hotkey press was not accepted");
+    assert!(host.controls.is_empty());
+    host.driver.close();
+    host.await_clean_finish()
 }
 
 #[test]

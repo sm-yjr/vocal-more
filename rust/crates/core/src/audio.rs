@@ -914,6 +914,10 @@ fn capture(handle: &Handle<'_>, request: &worker::Capture, resume: bool) -> Resu
                     return Ok(false);
                 }
                 if first_pcm {
+                    crate::diagnostics::record(
+                        crate::diagnostics::Stage::NativeSample,
+                        started.elapsed(),
+                    );
                     let observation = symbols.snapshot(handle.raw);
                     if let Some(current) = &mut symbols.diagnostics.lock().unwrap().current {
                         current.observation = Some(observation);

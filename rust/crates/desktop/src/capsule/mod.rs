@@ -1205,6 +1205,16 @@ impl Capsule {
         self.panel.isVisible()
     }
     #[cfg(feature = "ui-test")]
+    pub(crate) fn has_presented_frame(&self) -> bool {
+        if !self.panel.isVisible() {
+            return false;
+        }
+        self.panel.displayIfNeeded();
+        CATransaction::flush();
+        crate::platform::screen::window_is_onscreen(self.panel.windowNumber() as i64)
+    }
+
+    #[cfg(feature = "ui-test")]
     pub(crate) fn recording_presentation(&self) -> (&str, bool) {
         (&self.renderer.mode, !self.renderer.finish_button.isHidden())
     }

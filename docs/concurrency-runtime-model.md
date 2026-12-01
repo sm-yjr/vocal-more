@@ -20,8 +20,11 @@ reconciliation, and cancel in three separate slots when its control queue
 fills. Both hops preserve the request ID, gesture ID, epoch, and timing
 metadata. A separate notification wakes the driver when it has fallen back
 to waiting for input. It selects queued controls first, then retained
-controls in request ID order, then bulk work. Both admission paths report
-superseded requests by ID. On a full driver control lane, nonterminal requests
+controls in request ID order, then bulk work. Each hop remembers recent
+rejected or evicted tagged presses and rejects their terminals before queue
+admission. A retained tagged terminal keeps its slot when a different
+gesture's terminal arrives. Both admission paths report superseded requests
+by ID. On a full driver control lane, nonterminal requests
 can be rejected. A send awaiting space in the shared UI event queue can delay
 the driver's next selection until the UI drains. Quit has an independent
 atomic admission flag.
@@ -87,8 +90,10 @@ can forward control work while waiting for those receipts and accounts for
 admitted durable writes during shutdown. A pending recording deletion retains
 concurrent transcript and status updates in its rollback row. If publication
 fails before rename, the publisher restores that row and persists the update.
-Registration checks the sealed file on the publisher outside the index mutex
-and applies the validation result to the corresponding in-memory registration.
+Registration checks the sealed file on the publisher outside the index mutex.
+Only validated registrations count toward the retention limit. The publisher
+applies the selected evictions to the live index and any queued snapshots
+that predate validation.
 Observation projection runs off the actor. AX `project_bounded` anchors the
 edit around the pasted span and enforces input and work limits on repetitive
 text. The separate, one-slot
@@ -127,7 +132,9 @@ automation isolates data and disables global hotkeys. Native focus, event-tap
 and cross-application paste acceptance require an active desktop session.
 The timing trace records Quartz press and release as `physical_edge`, and
 `quit_start` and `quit_complete` bracket cleanup up to the AppKit termination
-decision.
+decision. The native lifecycle fixture checks a WindowServer-visible capsule
+and native PCM ingress before following the host's guarded paste to a
+recipient on an isolated AppKit pasteboard.
 
 The domains below describe the Python reference implementation, retained for
 regression comparison and Windows support.

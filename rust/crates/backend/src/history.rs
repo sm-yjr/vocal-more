@@ -72,21 +72,34 @@ impl Index {
     }
 
     fn resolve_registrations(&mut self) {
-        let mut changed = false;
-        self.registrations.retain(|id, registration| {
-            let Some(valid) = registration.valid.get() else {
-                return true;
-            };
-            if !valid {
-                let before = self.recordings.len();
-                self.recordings
-                    .retain(|row| row["id"] != *id || row["filename"] != registration.filename);
-                changed |= before != self.recordings.len();
-                return self.pending_deletes.contains_key(id);
+        let mut rejected = Vec::new();
+        let mut evicted = Vec::new();
+        self.registrations
+            .retain(|id, registration| match registration.verdict.get() {
+                None => true,
+                Some(RegistrationVerdict::Rejected) => {
+                    rejected.push((id.clone(), registration.clone()));
+                    self.pending_deletes.contains_key(id)
+                }
+                Some(RegistrationVerdict::Validated(removed)) => {
+                    evicted.extend(removed.iter().cloned());
+                    false
+                }
+            });
+        if !rejected.is_empty() || !evicted.is_empty() {
+            self.recordings.retain(|row| {
+                !rejected.iter().any(|(id, registration)| {
+                    row["id"] == *id && row["filename"] == registration.filename
+                }) && !row["id"]
+                    .as_str()
+                    .is_some_and(|id| evicted.iter().any(|removed| removed == id))
+            });
+            for id in evicted {
+                // An explicit delete queued behind this registration cannot
+                // restore a row already evicted by the ordered publisher.
+                self.pending_deletes.remove(&id);
+                self.deleted.insert(id);
             }
-            false
-        });
-        if changed {
             self.refresh_storage();
         }
     }
@@ -101,17 +114,32 @@ impl Index {
         }
     }
 
-    fn trim(&mut self, pinned: &HashSet<String>) {
-        while self.recordings.len() > HISTORY_LIMIT {
-            let oldest = self.recordings.iter().position(|r| {
-                r["status"] != "pending" && r["id"].as_str().is_some_and(|id| !pinned.contains(id))
+    fn trim(&mut self, pinned: &HashSet<String>) -> Vec<String> {
+        let validated = |id: &str| !self.registrations.contains_key(id);
+        let mut retained = self
+            .recordings
+            .iter()
+            .filter(|row| row["id"].as_str().is_some_and(validated))
+            .count();
+        let mut evicted = Vec::new();
+        while retained > HISTORY_LIMIT {
+            let oldest = self.recordings.iter().position(|row| {
+                row["status"] != "pending"
+                    && row["id"]
+                        .as_str()
+                        .is_some_and(|id| validated(id) && !pinned.contains(id))
             });
             let Some(oldest) = oldest else { break };
-            if let Some(id) = self.recordings.remove(oldest)["id"].as_str() {
-                self.deleted.insert(id.into());
-            }
+            let id = self.recordings.remove(oldest)["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            self.deleted.insert(id.clone());
+            evicted.push(id);
+            retained -= 1;
         }
         self.refresh_storage();
+        evicted
     }
 }
 
@@ -129,7 +157,12 @@ type HistoryHook = Arc<dyn Fn() + Send + Sync>;
 
 struct PendingRegistration {
     filename: String,
-    valid: OnceLock<bool>,
+    verdict: OnceLock<RegistrationVerdict>,
+}
+
+enum RegistrationVerdict {
+    Rejected,
+    Validated(Vec<String>),
 }
 
 struct PendingDelete {
@@ -187,7 +220,7 @@ struct PublisherWorker {
 }
 
 impl Publisher {
-    fn new(state: Arc<Mutex<Arc<Index>>>) -> Result<Self> {
+    fn new(state: Arc<Mutex<Arc<Index>>>, pinned: Arc<Mutex<HashSet<String>>>) -> Result<Self> {
         let (sender, receiver) = mpsc::channel();
         let errors = Arc::new(Mutex::new(Vec::new()));
         let (failures, _) = broadcast::channel(128);
@@ -221,36 +254,71 @@ impl Publisher {
                             {
                                 Arc::make_mut(&mut index).restore_failed_deletes();
                             }
-                            // Registration admission is in-memory. The publisher probes
-                            // the exact sealed file outside the index mutex, then applies
-                            // the verdict only to snapshots still carrying that registration.
-                            let valid_registration = recording
-                                .as_ref()
-                                .and_then(|(_, id)| index.registrations.get(id))
-                                .map(|registration| {
-                                    *registration.valid.get_or_init(|| {
-                                        History::recording_path_candidate(
-                                            &store,
-                                            &registration.filename,
-                                        )
-                                        .and_then(|path| fs::symlink_metadata(path).ok())
-                                        .is_some_and(|metadata| metadata.is_file())
-                                    })
-                                });
-                            if valid_registration == Some(false) {
-                                Arc::make_mut(&mut state.lock().unwrap()).resolve_registrations();
-                            }
-                            if index
-                                .registrations
-                                .values()
-                                .any(|registration| registration.valid.get() == Some(&false))
-                            {
+                            let registration = recording.as_ref().and_then(|(_, id)| {
+                                index
+                                    .registrations
+                                    .get(id)
+                                    .map(|registration| (id, registration.clone()))
+                            });
+                            // Snapshots queued while validation was in flight carry
+                            // the same verdict, including the exact retention evictions.
+                            if index.registrations.values().any(|registration| {
+                                match registration.verdict.get() {
+                                    None => false,
+                                    Some(RegistrationVerdict::Validated(removed)) => {
+                                        !removed.is_empty()
+                                    }
+                                    Some(RegistrationVerdict::Rejected) => true,
+                                }
+                            }) {
                                 Arc::make_mut(&mut index).resolve_registrations();
+                            }
+                            let mut invalid_registration = false;
+                            if let Some((id, registration)) = registration {
+                                if registration.verdict.get().is_none() {
+                                    let valid = History::recording_path_candidate(
+                                        &store,
+                                        &registration.filename,
+                                    )
+                                    .and_then(|path| fs::symlink_metadata(path).ok())
+                                    .is_some_and(|metadata| metadata.is_file());
+                                    // Keep validation I/O outside the lock. Commit retention
+                                    // against this FIFO snapshot and replay the same IDs into live
+                                    // and later queued snapshots.
+                                    let mut live = state.lock().unwrap();
+                                    let verdict = if valid {
+                                        let evicted = if index.recordings.len() > HISTORY_LIMIT {
+                                            let current = Arc::make_mut(&mut index);
+                                            current.resolve_registrations();
+                                            current.registrations.remove(id);
+                                            current.trim(&pinned.lock().unwrap())
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        RegistrationVerdict::Validated(evicted)
+                                    } else {
+                                        RegistrationVerdict::Rejected
+                                    };
+                                    let apply_to_live = match &verdict {
+                                        RegistrationVerdict::Validated(evicted) => {
+                                            !evicted.is_empty()
+                                        }
+                                        RegistrationVerdict::Rejected => true,
+                                    };
+                                    assert!(registration.verdict.set(verdict).is_ok());
+                                    if apply_to_live {
+                                        Arc::make_mut(&mut live).resolve_registrations();
+                                    }
+                                }
+                                invalid_registration = matches!(
+                                    registration.verdict.get(),
+                                    Some(RegistrationVerdict::Rejected)
+                                );
                             }
                             let mut published = false;
                             let result = (|| -> Result<()> {
                                 ensure!(
-                                    valid_registration != Some(false),
+                                    !invalid_registration,
                                     "recording file is missing or unsafe"
                                 );
                                 if let Some(hook) = worker_hook.get() {
@@ -571,12 +639,13 @@ impl History {
         index.trim(&HashSet::new());
         let index = Arc::new(index);
         let state = Arc::new(Mutex::new(index.clone()));
+        let pinned = Arc::new(Mutex::new(HashSet::new()));
         let history = Self {
-            publisher: Arc::new(Publisher::new(state.clone())?),
+            publisher: Arc::new(Publisher::new(state.clone(), pinned.clone())?),
             store,
             state,
             archive: Arc::new(tokio::sync::Mutex::new(())),
-            pinned: Arc::new(Mutex::new(HashSet::new())),
+            pinned,
             #[cfg(test)]
             before_archive_rename: None,
         };
@@ -792,16 +861,12 @@ impl History {
         generation: Option<u64>,
     ) -> Result<Option<Receipt>> {
         let mut index = self.state.lock().unwrap();
-        let Some(mut next) = Self::registration(
-            &index,
-            &self.pinned.lock().unwrap(),
-            record,
-            mode,
-            language,
-            result,
-        ) else {
+        let mut next = index.as_ref().clone();
+        next.resolve_registrations();
+        if !Self::push_registration(&mut next, record, mode, language, result) {
             return Ok(None);
-        };
+        }
+        next.refresh_storage();
         let id = record.id.to_string();
         // Re-registering an archived recording updates its metadata while
         // leaving the current FLAC path in place.
@@ -811,34 +876,17 @@ impl History {
             .find(|row| row["id"] == id)
             .and_then(|row| row["filename"].as_str())
         {
-            next.registrations.insert(
-                id.clone(),
+            next.registrations.entry(id.clone()).or_insert_with(|| {
                 Arc::new(PendingRegistration {
                     filename: filename.to_owned(),
-                    valid: OnceLock::new(),
-                }),
-            );
+                    verdict: OnceLock::new(),
+                })
+            });
         }
         let next = Arc::new(next);
         let receipt = self.publish(next.clone(), Some((generation, id)), None)?;
         *index = next;
         Ok(Some(receipt))
-    }
-
-    fn registration(
-        index: &Index,
-        pinned: &HashSet<String>,
-        record: &Recording,
-        mode: &str,
-        language: &str,
-        result: Option<(&str, Value)>,
-    ) -> Option<Index> {
-        let mut next = index.clone();
-        next.resolve_registrations();
-        Self::push_registration(&mut next, record, mode, language, result).then(|| {
-            next.trim(pinned);
-            next
-        })
     }
 
     fn push_registration(
@@ -1248,6 +1296,7 @@ impl History {
             imported += 1;
         }
         if imported > 0 {
+            next.resolve_registrations();
             next.trim(&self.pinned.lock().unwrap());
             let next = Arc::new(next);
             let receipt = self.publish(next.clone(), None, None)?;
@@ -1395,18 +1444,25 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn publisher_rechecks_registration_path_without_blocking_admission() -> Result<()> {
+    async fn invalid_registration_at_capacity_never_evicts_history() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let history = History::open_directory(dir.path()).await?;
         let mut recordings = Vec::new();
-        for generation in 1..=2 {
+        for generation in 1..=HISTORY_LIMIT as u64 + 1 {
             let mut writer = history.store().create(generation, "fixture").await?;
             writer.append(&[1, 0, 2, 0]).await?;
             recordings.push(writer.finish("completed", String::new(), None).await?);
         }
-        let [first, second] = recordings.as_slice() else {
-            unreachable!("two fixture recordings");
-        };
+        let (candidate, original) = recordings.split_last().unwrap();
+        for record in original {
+            history.register_completed(record, "realtime_long", "auto", "original", Value::Null)?;
+        }
+        let oldest = &original[0];
+        let updated = &original[1];
+        let original_audio = original
+            .iter()
+            .map(|record| fs::read(dir.path().join(&record.filename)))
+            .collect::<std::io::Result<Vec<_>>>()?;
         let entered = Arc::new(tokio::sync::Notify::new());
         let (release, gate) = mpsc::channel();
         let gate = Mutex::new(Some(gate));
@@ -1417,18 +1473,34 @@ mod tests {
                 gate.recv_timeout(Duration::from_secs(5)).unwrap();
             }
         })));
-        history.queue_registration(first, "realtime_long", "auto", None, Some(1))?;
+        history.queue_update(
+            (None, &updated.id.to_string()),
+            "success",
+            Some("checkpoint"),
+            None,
+            None,
+        )?;
         tokio::time::timeout(Duration::from_secs(3), entered.notified()).await?;
         let rejected = history
-            .queue_registration(second, "realtime_long", "auto", None, Some(2))?
+            .queue_registration(
+                candidate,
+                "realtime_long",
+                "auto",
+                Some(("invalid", Value::Null)),
+                Some(31),
+            )?
             .context("registration was not queued")?;
-        assert!(history.get(&second.id.to_string()).is_some());
-        let swapped = dir.path().join(&second.filename);
+        assert_eq!(history.list().len(), HISTORY_LIMIT + 1);
+        assert!(
+            history.get(&oldest.id.to_string()).is_some(),
+            "provisional registration evicted the oldest row"
+        );
+        let swapped = dir.path().join(&candidate.filename);
         fs::remove_file(&swapped)?;
-        std::os::unix::fs::symlink(dir.path().join(&first.filename), &swapped)?;
+        std::os::unix::fs::symlink(dir.path().join(&oldest.filename), &swapped)?;
         let update = history
             .queue_update(
-                (Some(1), &first.id.to_string()),
+                (None, &updated.id.to_string()),
                 "success",
                 Some("valid transcript"),
                 None,
@@ -1441,16 +1513,36 @@ mod tests {
             wait_for_write(update)
         })
         .await??;
-        assert!(history.get(&second.id.to_string()).is_none());
+        assert!(history.get(&candidate.id.to_string()).is_none());
+        assert_eq!(history.list().len(), HISTORY_LIMIT);
         assert!(history.close().await.is_err());
         drop(history);
 
         let reopened = History::open_directory(dir.path()).await?;
-        assert!(reopened.get(&second.id.to_string()).is_none());
-        assert_eq!(
-            reopened.get(&first.id.to_string()).unwrap()["transcript"],
-            "valid transcript"
-        );
+        assert!(reopened.get(&candidate.id.to_string()).is_none());
+        assert_eq!(reopened.list().len(), HISTORY_LIMIT);
+        for (record, audio) in original.iter().zip(original_audio) {
+            let row = reopened
+                .get(&record.id.to_string())
+                .context("valid row was evicted")?;
+            assert_eq!(row["status"], "success");
+            assert_eq!(
+                row["transcript"],
+                if record.id == updated.id {
+                    "valid transcript"
+                } else {
+                    "original"
+                }
+            );
+            assert_eq!(
+                fs::read(
+                    reopened
+                        .path(&record.id.to_string())
+                        .context("original WAV missing")?
+                )?,
+                audio
+            );
+        }
         reopened.close().await
     }
 

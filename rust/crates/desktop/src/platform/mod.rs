@@ -7,7 +7,7 @@ mod hotkeys;
 #[cfg(any(test, feature = "perf-test", feature = "ui-test"))]
 #[doc(hidden)]
 pub use hotkeys::HotkeyReplay;
-#[cfg(test)]
+#[cfg(any(test, feature = "ui-test"))]
 pub(crate) use hotkeys::QuartzReplay;
 mod menu;
 mod paste;
@@ -411,6 +411,10 @@ impl Platform {
     }
     pub fn updater_channel(&self) -> Value {
         self.updater.status()["channel"].take()
+    }
+    #[cfg(feature = "ui-test")]
+    pub(crate) fn set_fixture_paste_recipient(&mut self, on_read: impl Fn(String) + 'static) {
+        self.clipboard.set_fixture_recipient(on_read);
     }
     pub fn paste_is_delivering(&self) -> bool {
         self.clipboard.is_delivering()
