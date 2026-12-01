@@ -161,7 +161,11 @@ def test_stdio_http_history_paste_retry_restart_and_cleanup(tmp_path):
             assert connection.call("claim_paste", {"token": paste["token"]})["text"] == result["text"]
             assert connection.call("claim_paste", {"token": paste["token"]})["cancelled"]
             record = connection.call("list_recordings")[0]
-            assert record["status"] == "success" and "rust" in record["transcript"]
+            assert (
+                record["status"] == "success"
+                and "Rust" in record["transcript"]
+                and "rust" in record["raw_text"]
+            )
             path = Path(connection.call("play_recording", {"id": record["id"]})["path"])
             with wave.open(str(path), "rb") as audio:
                 assert audio.readframes(audio.getnframes()) == pcm
