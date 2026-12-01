@@ -60,7 +60,9 @@ async fn repro_wave3_recovery_ignores_completed_sidecar_and_post_claim_paste_los
     drop(store);
     assert!(!dir.path().join("history.json").exists());
 
-    // The public startup entry point calls History::open_recovered.
+    // Wave 3 upgrades open_recovered to reconcile completed Core sidecar transcripts
+    // and updates the adjacent legacy test assertion. Wave 3 delivery work tests
+    // post-claim streaming paste sequencing.
     let history = History::open_directory(dir.path()).await?;
     let id = completed.id.to_string();
     let row = history.get(&id).expect("missing recovered history row");

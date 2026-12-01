@@ -781,7 +781,7 @@ async fn failed_commit(history_failure: bool) -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "Wave 1 target: enabled in Task 6"]
 async fn repro_wave1_actor_stall_flips_short_tap_into_hold_and_delays_cancel() -> Result<()> {
-    use vocal_more_core::{audio::NativeAudio, diagnostics::monotonic_ms};
+    use vocal_more_core::audio::NativeAudio;
 
     let temp = tempfile::tempdir()?;
     let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core");
@@ -836,10 +836,9 @@ int32_t vm_audio_list_devices(char *buffer, size_t capacity) {
         json!({"key":"asr.model","value":"qwen-audio-3.1-asr-flash-message"}),
     )
     .await?;
-    let press_ms = monotonic_ms();
     app.call(
         "hotkey_pressed",
-        json!({"source":{"kind":"stream"},"edge_ms":press_ms}),
+        json!({"source":{"kind":"stream"},"edge_ms":1_000}),
     )
     .await?;
     let before = app.call("status", json!({})).await?;
@@ -857,7 +856,7 @@ int32_t vm_audio_list_devices(char *buffer, size_t capacity) {
             app.call("refresh_devices", json!({})),
             async {
                 sleep(Duration::from_millis(200)).await;
-                app.call("hotkey_released", json!({"edge_ms":press_ms + 200}))
+                app.call("hotkey_released", json!({"edge_ms":1_200}))
                     .await?;
                 app.call("status", json!({})).await
             }
@@ -869,6 +868,7 @@ int32_t vm_audio_list_devices(char *buffer, size_t capacity) {
     app.call("cancel", json!({})).await?;
     app.close().await?;
 
+    // This repro pins 200 ms physical-tap latching. Task 10's Wave 1 gate pins loaded cancel p99.
     assert!(
         after["latched"] == true
             && matches!(after["state"].as_str(), Some("starting" | "recording")),
