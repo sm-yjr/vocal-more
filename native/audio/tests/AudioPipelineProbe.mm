@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
+#include <functional>
+#define VM_AUDIO_PIPELINE_PROBE
 #include "../src/VocalMoreAudio.mm"
 
 #include <cassert>
@@ -14,6 +16,23 @@
     if (self.failRemoval) {
         @throw [NSException exceptionWithName:@"ProbeTapRemoval" reason:nil userInfo:nil];
     }
+}
+@end
+
+@interface ProbeEngine : NSObject
+@property(nonatomic) BOOL failStop;
+- (void)stop;
+- (BOOL)isRunning;
+@end
+
+@implementation ProbeEngine
+- (void)stop {
+    if (self.failStop) {
+        @throw [NSException exceptionWithName:@"ProbeEngineStop" reason:nil userInfo:nil];
+    }
+}
+- (BOOL)isRunning {
+    return self.failStop;
 }
 @end
 
@@ -153,6 +172,7 @@ void verify_partial_cleanup_preserves_status() {
     auto *node = [ProbeInputNode new];
     node.failRemoval = YES;
     stream.input_node = (AVAudioInputNode *)node;
+    stream.tap_needs_removal = true;
     stream.raw_queue = std::make_unique<RawQueue>(4, 8);
     stream.tap_context = std::make_shared<RealtimeTapContext>(stream.raw_queue.get(), 0);
     stream.tap_context->accepting.store(true);
@@ -192,6 +212,81 @@ void verify_partial_cleanup_preserves_status() {
     assert(vm_audio_runtime_fault_count(&stream) == 1);
 }
 
+void verify_running_converter_drain_transition() {
+    constexpr uint32_t slots = 32;
+    constexpr uint32_t block_frames = 640;
+    vm_audio_stream stream(16000, block_frames, slots, false, 1, false, 0, false);
+    stream.raw_queue = std::make_unique<RawQueue>(slots, block_frames);
+    stream.tap_context = std::make_shared<RealtimeTapContext>(stream.raw_queue.get(), 0);
+    stream.tap_context->accepting.store(true);
+    AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:16000 channels:1];
+    stream.converter_input = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:block_frames];
+    stream.source_sample_rate.store(16000);
+    const float block[block_frames] = {};
+    for (uint32_t i = 0; i < slots; ++i) {
+        consume_converted(&stream, block, block_frames);
+    }
+    assert(stream.raw_queue->push(block, block_frames));
+    stream.started.store(true);
+    auto publish_blocked = dispatch_semaphore_create(0);
+    auto publish_continue = dispatch_semaphore_create(0);
+    stream.pcm_queue->before_full_wait_for_test = [&] {
+        dispatch_semaphore_signal(publish_blocked);
+        dispatch_semaphore_wait(publish_continue, DISPATCH_TIME_FOREVER);
+    };
+    stream.pcm_queue->before_tap_close_for_test = [&] {
+        // Admission must still be open on entry to the locked transition.
+        assert(stream.tap_context->accepting.load());
+        dispatch_semaphore_signal(publish_continue);
+    };
+    stream.worker = std::thread(worker_main, &stream, block_frames);
+    dispatch_semaphore_wait(publish_blocked, DISPATCH_TIME_FOREVER);
+    // The converter is already publishing into a full ring. Release it while
+    // begin owns the space mutex so its drop decision races with the transition.
+    assert(vm_audio_begin_drain(&stream, 1) == 0);
+    assert(!stream.tap_context->accepting.load());
+    int16_t pcm[block_frames] = {};
+    uint32_t total_frames = 0;
+    for (;;) {
+        uint32_t frames = 0;
+        float rms = 0.0F;
+        const auto state = vm_audio_read(&stream, pcm, block_frames, &frames, &rms, 50, nullptr, 0);
+        if (state == VM_AUDIO_READ_END) break;
+        if (state == VM_AUDIO_READ_TIMEOUT) continue;
+        assert(state == VM_AUDIO_READ_DATA && frames == block_frames);
+        total_frames += frames;
+    }
+    uint32_t flags = 0;
+    assert(vm_audio_finish_drain(&stream, 1, &flags) == 0 && flags == VM_AUDIO_CLEANUP_ALL);
+    vm_audio_frame_stats_t stats{};
+    assert(vm_audio_frame_stats(&stream, &stats) == 0);
+    assert(total_frames == (slots + 1) * block_frames && stats.drained_frames == total_frames);
+    assert(vm_audio_dropped_blocks(&stream) == 0 && stats.discarded_frames == 0);
+}
+
+void verify_checked_abort_and_legacy_stop() {
+    for (const bool checked : {true, false}) {
+        vm_audio_stream stream(16000, 8, 4, false, 1, false, 0, false);
+        auto *engine = [ProbeEngine new];
+        engine.failStop = YES;
+        stream.engine = (AVAudioEngine *)engine;
+        stream.raw_queue = std::make_unique<RawQueue>(4, 8);
+        stream.tap_context = std::make_shared<RealtimeTapContext>(stream.raw_queue.get(), 0);
+        stream.tap_context->accepting.store(true);
+        stream.started.store(true);
+        uint32_t flags = 0;
+        if (!checked) assert(vm_audio_stop(&stream, nullptr, 0) == 0);
+        assert(vm_audio_finish_drain(&stream, 0, &flags) != 0);
+        assert(flags == (VM_AUDIO_CLEANUP_ALL & ~VM_AUDIO_CLEANUP_ENGINE_STOPPED));
+        assert(vm_audio_runtime_fault_code(&stream) == VM_AUDIO_RUNTIME_FAULT_ENGINE_STOP_FAILED);
+        if (checked) {
+            assert(!stream.tap_context->accepting.load());
+            engine.failStop = NO;
+            assert(vm_audio_finish_drain(&stream, 0, &flags) == 0 && flags == VM_AUDIO_CLEANUP_ALL);
+        }
+    }
+}
+
 void verify_destroy_during_full_drain() {
     auto *stream = new vm_audio_stream(16000, 8, 4, false, 1, false, 0, false);
     stream->raw_queue = std::make_unique<RawQueue>(4, 8);
@@ -218,6 +313,8 @@ int main() {
         verify_dsp();
         verify_same_rate_and_wake();
         verify_partial_cleanup_preserves_status();
+        verify_running_converter_drain_transition();
+        verify_checked_abort_and_legacy_stop();
         verify_destroy_during_full_drain();
     }
 }

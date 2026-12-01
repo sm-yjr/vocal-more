@@ -209,20 +209,34 @@ impl Drop for WakeToken {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct SessionWake(Arc<Mutex<Option<WakeToken>>>);
+pub(crate) struct SessionWake(Arc<SourceState>);
+
+#[derive(Default)]
+struct SourceState {
+    wake: Mutex<Option<WakeToken>>,
+    deadline_exceeded: AtomicBool,
+}
 
 impl SessionWake {
     pub(crate) fn signal(&self) {
-        if let Some(wake) = self.0.lock().unwrap().as_ref() {
+        if let Some(wake) = self.0.wake.lock().unwrap().as_ref() {
             unsafe { (wake.api.signal)(wake.raw.as_ptr()) };
         }
+    }
+
+    pub(crate) fn mark_deadline_exceeded(&self) {
+        self.0.deadline_exceeded.store(true, Ordering::Release);
+    }
+
+    fn deadline_exceeded(&self) -> bool {
+        self.0.deadline_exceeded.load(Ordering::Acquire)
     }
 
     fn attach(&self, handle: &Handle<'_>) {
         if let Some(api) = handle.symbols.wake
             && let Some(raw) = NonNull::new(unsafe { (api.create)(handle.raw) })
         {
-            *self.0.lock().unwrap() = Some(WakeToken { raw, api });
+            *self.0.wake.lock().unwrap() = Some(WakeToken { raw, api });
         }
     }
 }
@@ -343,7 +357,6 @@ struct NativeSymbols {
     first_tap: Option<Counter>,
     first_pcm: Option<Counter>,
     prepare: Option<Lifecycle>,
-    pause: Option<Lifecycle>,
     resume: Option<Lifecycle>,
     begin_drain: Option<BeginDrain>,
     finish_drain: Option<FinishDrain>,
@@ -430,10 +443,6 @@ impl NativeAudio {
                     .map(|v| *v),
                 prepare: library
                     .get::<Lifecycle>(b"vm_audio_prepare\0")
-                    .ok()
-                    .map(|v| *v),
-                pause: library
-                    .get::<Lifecycle>(b"vm_audio_pause\0")
                     .ok()
                     .map(|v| *v),
                 resume: library
@@ -567,7 +576,8 @@ impl NativeSymbols {
     fn supports_reuse(&self) -> bool {
         self.prepare.is_some()
             && self.resume.is_some()
-            && (self.pause.is_some() || self.begin_drain.zip(self.finish_drain).is_some())
+            && self.begin_drain.is_some()
+            && self.finish_drain.is_some()
     }
     fn devices(&self) -> Result<Value> {
         let call = self
@@ -639,7 +649,7 @@ impl Drop for NativeLease {
     fn drop(&mut self) {
         let controls = std::mem::take(&mut *self.0.controls.lock().unwrap());
         if let Some(wake) = controls.wake {
-            wake.0.lock().unwrap().take();
+            wake.0.wake.lock().unwrap().take();
         }
         if !self.0.quarantined.load(Ordering::Acquire) {
             self.0.busy.store(false, Ordering::Release);
@@ -650,21 +660,38 @@ struct Handle<'a> {
     raw: *mut c_void,
     symbols: &'a NativeSymbols,
     session_success: Option<bool>,
+    terminal_cleanup_verified: bool,
+}
+impl Handle<'_> {
+    fn finish_drain(&mut self, finish: FinishDrain, keep_warm: bool) -> Result<()> {
+        let mut flags = 0;
+        // SAFETY: the owner thread serializes lifecycle and PCM reads.
+        let code = unsafe { finish(self.raw, i32::from(keep_warm), &mut flags) };
+        ensure!(
+            code == 0 && flags == VM_AUDIO_CLEANUP_ALL,
+            "native audio finish drain failed (status {code}, cleanup flags {flags:#04x})"
+        );
+        self.terminal_cleanup_verified = !keep_warm;
+        Ok(())
+    }
 }
 impl Drop for Handle<'_> {
     fn drop(&mut self) {
         // SAFETY: only this thread touches the handle. Prove callbacks stopped
         // before calling the void destroy ABI; otherwise keep the lease busy
         // and its code pinned until process exit, avoiding another active graph.
-        let mut error = [0 as c_char; 512];
-        let stopped = unsafe { (self.symbols.stop)(self.raw, error.as_mut_ptr(), error.len()) };
+        let stopped = if self.terminal_cleanup_verified {
+            true
+        } else if let Some(finish) = self.symbols.finish_drain {
+            self.finish_drain(finish, false).is_ok()
+        } else {
+            unsafe { (self.symbols.stop)(self.raw, std::ptr::null_mut(), 0) == 0 }
+        };
         if let Some(success) = self.session_success {
-            self.symbols.finish_session(
-                success && stopped == 0,
-                Some(self.symbols.snapshot(self.raw)),
-            );
+            self.symbols
+                .finish_session(success && stopped, Some(self.symbols.snapshot(self.raw)));
         }
-        if stopped == 0 {
+        if stopped {
             unsafe { (self.symbols.destroy)(self.raw) }
         } else {
             self.symbols.quarantined.store(true, Ordering::Release);
@@ -831,6 +858,7 @@ fn create_handle<'a>(
         raw,
         symbols,
         session_success: None,
+        terminal_cleanup_verified: false,
     })
 }
 
@@ -846,7 +874,7 @@ impl AsRef<[u8]> for NativePcm {
     }
 }
 
-fn capture(handle: &Handle<'_>, request: &worker::Capture, resume: bool) -> Result<bool> {
+fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> Result<bool> {
     let worker::Capture {
         dsp,
         device,
@@ -889,7 +917,10 @@ fn capture(handle: &Handle<'_>, request: &worker::Capture, resume: bool) -> Resu
         active: Some(active),
         observation: Some(observation),
     });
-    tx.blocking_send(Input::Ready).context("session closed")?;
+    if tx.blocking_send(Input::Ready).is_err() {
+        ensure!(cancel.is_cancelled(), "session closed");
+        return Ok(false);
+    }
     let mut stopping = false;
     let two_phase = symbols.begin_drain.zip(symbols.finish_drain);
     let mut drain = None;
@@ -918,20 +949,16 @@ fn capture(handle: &Handle<'_>, request: &worker::Capture, resume: bool) -> Resu
         }
         if stop.is_cancelled() && !stopping {
             if let Some((begin, finish)) = two_phase {
-                let keep_warm = i32::from(symbols.supports_reuse() && !dsp_changed);
+                let keep_warm = symbols.supports_reuse() && !dsp_changed;
                 ensure!(
-                    unsafe { begin(handle.raw, keep_warm) } == 0,
+                    unsafe { begin(handle.raw, i32::from(keep_warm)) } == 0,
                     "native audio begin drain failed"
                 );
                 drain = Some((finish, keep_warm));
             } else {
-                let stop = if symbols.supports_reuse() {
-                    symbols.pause.unwrap()
-                } else {
-                    symbols.stop
-                };
-                let code = unsafe { stop(handle.raw, error.as_mut_ptr(), error.len()) };
-                ensure!(code == 0, "native audio stop/pause failed");
+                let code = unsafe { (symbols.stop)(handle.raw, error.as_mut_ptr(), error.len()) };
+                ensure!(code == 0, "native audio stop failed");
+                handle.terminal_cleanup_verified = symbols.finish_drain.is_none();
             }
             stopping = true;
         }
@@ -990,27 +1017,27 @@ fn capture(handle: &Handle<'_>, request: &worker::Capture, resume: bool) -> Resu
                 .then_some(f64::from(rms));
                 for start in (0..bytes.len()).step_by(crate::BLOCK_BYTES) {
                     let chunk = bytes.slice(start..(start + crate::BLOCK_BYTES).min(bytes.len()));
-                    tx.blocking_send(Input::Pcm(chunk, rms))
-                        .context("session closed")?;
+                    if tx.blocking_send(Input::Pcm(chunk, rms)).is_err() {
+                        ensure!(cancel.is_cancelled(), "session closed");
+                        return Ok(false);
+                    }
                 }
             }
             2 => break,
             _ => bail!("native audio read failed"),
         }
     }
-    if let Some((finish, keep_warm)) = drain {
-        let mut flags = 0;
-        let code = unsafe { finish(handle.raw, keep_warm, &mut flags) };
-        ensure!(
-            code == 0 && flags == VM_AUDIO_CLEANUP_ALL,
-            "native audio finish drain failed (status {code}, cleanup flags {flags:#04x})"
-        );
-    }
+    let warm_finished = if let Some((finish, keep_warm)) = drain {
+        handle.finish_drain(finish, keep_warm)?;
+        keep_warm
+    } else {
+        false
+    };
     let drops = unsafe { (symbols.dropped)(handle.raw) };
     let faults = unsafe { (symbols.faults)(handle.raw) };
     ensure!(
         drops == 0 && faults == 0,
         "native audio reported {drops} dropped blocks and {faults} runtime faults"
     );
-    Ok(stopping && !dsp_changed)
+    Ok(warm_finished && !dsp_changed)
 }

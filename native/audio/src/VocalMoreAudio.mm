@@ -487,6 +487,14 @@ private:
     RealtimeTapContext *context_;
 };
 
+bool close_raw_if_quiet(RawQueue *raw, const RealtimeTapContext *tap) noexcept {
+    if (tap != nullptr && tap->callbacks_in_flight.load(std::memory_order_seq_cst) != 0) {
+        return false;
+    }
+    if (raw != nullptr) raw->end();
+    return true;
+}
+
 class PCMQueue final : public SPSCQueueBase<PCMSlot, int16_t> {
 public:
     PCMQueue(uint32_t blocks, uint32_t frames_per_slot)
@@ -510,18 +518,27 @@ public:
     std::atomic<uint64_t> drained{0};
     std::atomic<uint64_t> discarded{0};
 
-    void begin_drain() {
-        std::lock_guard lock(space_mutex_);
-        mode_.store(Mode::Draining, std::memory_order_release);
-        wake->signal();
-    }
+#ifdef VM_AUDIO_PIPELINE_PROBE
+    std::function<void()> before_full_wait_for_test;
+    std::function<void()> before_tap_close_for_test;
+#endif
 
-    void abort_drain() noexcept {
+    void close_input(RealtimeTapContext *tap, RawQueue *raw, bool abort) {
         {
             std::lock_guard lock(space_mutex_);
-            mode_.store(Mode::Aborted, std::memory_order_release);
+#ifdef VM_AUDIO_PIPELINE_PROBE
+            if (before_tap_close_for_test) before_tap_close_for_test();
+#endif
+            // The full-ring producer decides whether to drop under this same
+            // mutex. Once admission closes, its next decision sees the new mode.
+            if (tap != nullptr) tap->accepting.store(false, std::memory_order_seq_cst);
+            // An admitted callback may still publish. The drain worker closes
+            // raw input once that callback leaves without delaying begin.
+            close_raw_if_quiet(raw, tap);
+            mode_.store(abort ? Mode::Aborted : Mode::Draining, std::memory_order_release);
         }
-        space_available_.notify_one();
+        if (abort) space_available_.notify_one();
+        else wake->signal();
     }
 
     bool draining() const noexcept {
@@ -553,6 +570,9 @@ public:
         uint64_t position = 0;
         PCMSlot *slot = nullptr;
         if (aborted() || !reserve_write(position, slot)) {
+#ifdef VM_AUDIO_PIPELINE_PROBE
+            if (before_full_wait_for_test) before_full_wait_for_test();
+#endif
             std::unique_lock lock(space_mutex_);
             if (draining()) {
                 space_available_.wait(lock, [&] {
@@ -920,10 +940,12 @@ struct vm_audio_stream {
     bool pcm_rms = false;
     bool paused = false;
     bool stop_completed = false;
+    bool terminal_cleanup_ok = false;
+    uint32_t terminal_cleanup_flags = 0;
     bool drain_started = false;
     bool drain_keep_warm = false;
     bool drain_end_read = false;
-    bool drain_tap_removed = false;
+    bool tap_needs_removal = false;
 };
 
 namespace {
@@ -1057,15 +1079,6 @@ bool run_converter(
     return false;
 }
 
-bool close_raw_if_quiet(vm_audio_stream *stream) noexcept {
-    const auto &tap = stream->tap_context;
-    if (tap == nullptr || tap->callbacks_in_flight.load(std::memory_order_seq_cst) == 0) {
-        stream->raw_queue->end();
-        return true;
-    }
-    return false;
-}
-
 void worker_main(vm_audio_stream *stream, uint32_t raw_capacity) noexcept {
     @autoreleasepool {
         try {
@@ -1085,7 +1098,8 @@ void worker_main(vm_audio_stream *stream, uint32_t raw_capacity) noexcept {
                     const auto state = stream->raw_queue->pop(input, raw_capacity, frames);
                     if (state == RawQueue::ReadState::End) break;
                     if (state == RawQueue::ReadState::Timeout) {
-                        if (stream->pcm_queue->draining() && close_raw_if_quiet(stream)) {
+                        if (stream->pcm_queue->draining() &&
+                            close_raw_if_quiet(stream->raw_queue.get(), stream->tap_context.get())) {
                             continue;
                         }
                         std::this_thread::sleep_for(
@@ -1188,7 +1202,6 @@ bool install_session_locked(
     stream->pcm_queue->reset();
     stream->raw_queue->reset();
     stream->drain_end_read = false;
-    stream->drain_tap_removed = false;
     AVAudioFormat *tap_format = [input_node outputFormatForBus:0];
     const uint32_t capture_channels = std::min(stream->capture_channels, tap_format.channelCount);
     if (capture_channels != stream->tap_channels ||
@@ -1205,6 +1218,7 @@ bool install_session_locked(
         stream->tap_context;
     // Allow the pause path to clean up any partially installed tap or worker.
     stream->started.store(true, std::memory_order_release);
+    stream->tap_needs_removal = true;
     [input_node installTapOnBus:0
         bufferSize:stream->native_buffer_frames
         format:tap_format
@@ -1269,6 +1283,7 @@ bool pause_session_locked(vm_audio_stream *stream) noexcept {
     }
     @try {
         [stream->input_node removeTapOnBus:0];
+        stream->tap_needs_removal = false;
     } @catch (NSException *exception) {
         (void)exception;
         record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_REMOVE_TAP_FAILED);
@@ -1320,7 +1335,7 @@ bool disable_voice_processing(vm_audio_stream *stream) noexcept {
     return true;
 }
 
-void release_stopped_graph(vm_audio_stream *stream) noexcept {
+void release_stopped_graph(vm_audio_stream *stream, uint32_t flags, bool cleanup_ok) noexcept {
     stream->started.store(false, std::memory_order_release);
     stream->tap_context.reset();
     stream->converter_input = nil;
@@ -1329,7 +1344,14 @@ void release_stopped_graph(vm_audio_stream *stream) noexcept {
     stream->input_node = nil;
     stream->engine = nil;
     stream->paused = false;
+    stream->terminal_cleanup_flags = flags;
+    stream->terminal_cleanup_ok = cleanup_ok;
     stream->stop_completed = true;
+}
+
+void abort_drain_locked(vm_audio_stream *stream) {
+    stream->pcm_queue->close_input(stream->tap_context.get(), stream->raw_queue.get(), true);
+    stream->drain_started = true;
 }
 
 bool finish_drain_locked(vm_audio_stream *stream, bool keep_warm, uint32_t &flags) noexcept {
@@ -1343,16 +1365,16 @@ bool finish_drain_locked(vm_audio_stream *stream, bool keep_warm, uint32_t &flag
     } catch (...) {
         // Keep the graph allocated until teardown can prove the worker exited.
     }
-    if (!stream->drain_tap_removed) {
+    if (stream->tap_needs_removal) {
         @try {
             [stream->input_node removeTapOnBus:0];
-            stream->drain_tap_removed = true;
+            stream->tap_needs_removal = false;
         } @catch (NSException *exception) {
             (void)exception;
             record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_REMOVE_TAP_FAILED);
         }
     }
-    if (stream->drain_tap_removed) {
+    if (!stream->tap_needs_removal) {
         flags |= VM_AUDIO_CLEANUP_TAP_REMOVED;
     }
     @try {
@@ -1374,6 +1396,7 @@ bool finish_drain_locked(vm_audio_stream *stream, bool keep_warm, uint32_t &flag
     const auto callback_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
     if (stop_accepting_tap_callbacks(tap, callback_deadline)) {
         flags |= VM_AUDIO_CLEANUP_CALLBACKS_SILENT;
+        if (stream->raw_queue != nullptr) stream->raw_queue->end();
         if (tap != nullptr) {
             stream->first_tap_latency_ns.store(
                 tap->first_tap_latency_ns.load(std::memory_order_acquire), std::memory_order_release);
@@ -1394,17 +1417,17 @@ bool finish_drain_locked(vm_audio_stream *stream, bool keep_warm, uint32_t &flag
         stream->tap_context.reset();
         stream->paused = true;
     } else {
-        release_stopped_graph(stream);
+        release_stopped_graph(stream, flags, true);
     }
     return true;
 }
 
-bool stop_stream_locked(vm_audio_stream *stream) noexcept {
+bool stop_stream_locked(vm_audio_stream *stream) {
     if (stream->stop_completed) {
         return true;
     }
     if (stream->drain_started) {
-        stream->pcm_queue->abort_drain();
+        abort_drain_locked(stream);
         uint32_t flags = 0;
         return finish_drain_locked(stream, false, flags);
     }
@@ -1417,18 +1440,21 @@ bool stop_stream_locked(vm_audio_stream *stream) noexcept {
     if (input_node != nil && stream->started.load(std::memory_order_acquire)) {
         @try {
             [input_node removeTapOnBus:0];
+            stream->tap_needs_removal = false;
         } @catch (NSException *exception) {
             (void)exception;
             record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_REMOVE_TAP_FAILED);
         }
     }
-    if (engine != nil) {
-        @try {
-            [engine stop];
-        } @catch (NSException *exception) {
-            (void)exception;
-            record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_ENGINE_STOP_FAILED);
+    uint32_t flags = 0;
+    @try {
+        [engine stop];
+        if (!engine.isRunning) {
+            flags |= VM_AUDIO_CLEANUP_ENGINE_STOPPED;
         }
+    } @catch (NSException *exception) {
+        (void)exception;
+        record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_ENGINE_STOP_FAILED);
     }
     stop_accepting_tap_callbacks(tap_context);
     if (tap_context != nullptr) {
@@ -1452,8 +1478,12 @@ bool stop_stream_locked(vm_audio_stream *stream) noexcept {
         // detaching a worker that still references its state.
         return false;
     }
-    disable_voice_processing(stream);
-    release_stopped_graph(stream);
+    flags |= VM_AUDIO_CLEANUP_CALLBACKS_SILENT | VM_AUDIO_CLEANUP_WORKER_EXITED;
+    if (!stream->tap_needs_removal) flags |= VM_AUDIO_CLEANUP_TAP_REMOVED;
+    const bool voice_disabled = disable_voice_processing(stream);
+    // Preserve evidence for a later checked finish after a legacy startup
+    // failure, while retaining the legacy stop result.
+    release_stopped_graph(stream, flags, flags == VM_AUDIO_CLEANUP_ALL && voice_disabled);
     return true;
 }
 
@@ -1880,15 +1910,9 @@ int32_t vm_audio_begin_drain(vm_audio_stream_t *stream, int32_t keep_warm) {
         if (!stream->started.load(std::memory_order_acquire) || stream->drain_started) {
             return -1;
         }
-        if (stream->tap_context != nullptr) {
-            stream->tap_context->accepting.store(false, std::memory_order_seq_cst);
-        }
-        stream->pcm_queue->begin_drain();
+        stream->pcm_queue->close_input(stream->tap_context.get(), stream->raw_queue.get(), false);
         stream->drain_started = true;
         stream->drain_keep_warm = keep_warm != 0;
-        // An already-admitted tap may still publish. In that case the worker
-        // closes the raw input once the callback leaves, without blocking begin.
-        close_raw_if_quiet(stream);
         return 0;
     }, nullptr, 0);
 }
@@ -1900,13 +1924,21 @@ int32_t vm_audio_finish_drain(
     const int32_t result = run_abi_guarded([&]() -> int32_t {
         if (stream == nullptr) return -1;
         std::lock_guard lifecycle_guard(stream->lifecycle_mutex);
-        if (!stream->drain_started || !stream->drain_end_read ||
-            stream->drain_keep_warm != (keep_warm != 0) || stream->pcm_queue->aborted()) {
-            return -1;
+        if (keep_warm != 0) {
+            if (!stream->drain_started || !stream->drain_end_read ||
+                !stream->drain_keep_warm || stream->pcm_queue->aborted()) {
+                return -1;
+            }
+        } else {
+            if (stream->stop_completed) {
+                flags = stream->terminal_cleanup_flags;
+                return stream->terminal_cleanup_ok ? 0 : -1;
+            }
+            abort_drain_locked(stream);
         }
         if (!finish_drain_locked(stream, keep_warm != 0, flags)) {
-            // A partial cleanup can be retried by stop/destroy, with no reuse.
-            stream->pcm_queue->abort_drain();
+            // A partial cleanup can only be retried cold.
+            if (keep_warm != 0) abort_drain_locked(stream);
             return -1;
         }
         return 0;

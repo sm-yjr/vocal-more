@@ -23,6 +23,11 @@ static _Atomic int released = 0;
 static _Atomic int entered = 0;
 static _Atomic int creates = 0, destroys = 0, starts = 0, prepares = 0, reads = 0, route = 0;
 static _Atomic int enumerations = 0, channel_changes = 0;
+#if defined(VM_TEST_WARM) && !defined(VM_TEST_LEGACY_WARM)
+static _Atomic int checked_aborts = 0, drain_timeouts = 0;
+int vm_test_checked_aborts(void) { return atomic_load(&checked_aborts); }
+int vm_test_drain_timeouts(void) { return atomic_load(&drain_timeouts); }
+#endif
 void vm_test_release(void) { atomic_store(&released, 1); }
 int vm_test_entered(void) { return atomic_load(&entered); }
 int vm_test_creates(void) { return atomic_load(&creates); }
@@ -165,7 +170,9 @@ int32_t vm_audio_resume(vm_audio_stream *s, char *error, size_t size) {
 int32_t vm_audio_pause(vm_audio_stream *s, char *error, size_t size) {
     return vm_audio_stop(s, error, size);
 }
+#endif
 
+#if defined(VM_TEST_WARM) && !defined(VM_TEST_LEGACY_WARM)
 int32_t vm_audio_begin_drain(vm_audio_stream *s, int32_t keep_warm) {
     check(s);
     if (s->draining || s->stopped) abort();
@@ -176,15 +183,19 @@ int32_t vm_audio_begin_drain(vm_audio_stream *s, int32_t keep_warm) {
 
 int32_t vm_audio_finish_drain(vm_audio_stream *s, int32_t keep_warm, uint32_t *flags) {
     check(s);
-    if (!s->draining || !s->end_read || s->keep_warm != keep_warm) abort();
-    if (s->mode == 3) block_until_released();
-    bool partial = s->mode == 6 || s->mode == 11 || s->mode == 12;
+    const bool drained = s->draining && s->end_read && s->keep_warm == keep_warm;
+    if (keep_warm && !drained) abort();
+    if (s->mode == 3 && drained) block_until_released();
+    if (!drained) atomic_fetch_add(&checked_aborts, 1);
+    const bool partial = s->mode == 6 || s->mode == 13 ||
+                         (keep_warm && (s->mode == 11 || s->mode == 12));
     if (flags) {
         *flags = partial ? VM_AUDIO_CLEANUP_ALL & ~VM_AUDIO_CLEANUP_ENGINE_STOPPED
                          : VM_AUDIO_CLEANUP_ALL;
     }
     if (partial && s->mode != 12) return -1;
     s->draining = 0;
+    s->end_read = 0;
     s->stopped = 1;
     return 0;
 }
@@ -209,6 +220,13 @@ int32_t vm_audio_read(vm_audio_stream *s, int16_t *dst, uint32_t capacity,
     atomic_fetch_add(&reads, 1);
     if (capacity != s->frames) abort();
 #ifdef VM_TEST_WARM
+#ifndef VM_TEST_LEGACY_WARM
+    if (s->draining && s->mode == 14) {
+        atomic_fetch_add(&drain_timeouts, 1);
+        usleep(10000);
+        return VM_AUDIO_READ_TIMEOUT;
+    }
+#endif
     if (s->draining && (s->mode != 1 || s->tail_read)) {
         s->end_read = 1;
         return VM_AUDIO_READ_END;

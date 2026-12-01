@@ -240,18 +240,19 @@ fn run(
                         Some(warm) => warm.handle,
                         None => create_handle(symbols, &request.dsp, request.device.as_ref())?,
                     };
-                    handle.session_success = Some(true);
+                    handle.session_success = Some(!request.wake.deadline_exceeded());
                     if request.cancel.is_cancelled()
                         || request.stop.is_cancelled()
                         || closed.is_cancelled()
                     {
                         return Ok(());
                     }
-                    let captured = capture(&handle, &request, reused);
-                    handle.session_success = Some(captured.is_ok());
+                    let captured = capture(&mut handle, &request, reused);
+                    let success = captured.is_ok() && !request.wake.deadline_exceeded();
+                    handle.session_success = Some(success);
                     let reusable = captured?;
                     if reusable
-                        && symbols.supports_reuse()
+                        && success
                         && request.stop.is_cancelled()
                         && !request.cancel.is_cancelled()
                         && !closed.is_cancelled()
@@ -271,7 +272,7 @@ fn run(
                     }
                     Ok(())
                 })();
-                symbols.finish_session(result.is_ok(), None);
+                symbols.finish_session(result.is_ok() && !request.wake.deadline_exceeded(), None);
                 symbols.set_warm(warm.is_some());
                 drop(request.lease);
                 match result {

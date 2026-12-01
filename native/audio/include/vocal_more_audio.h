@@ -155,13 +155,14 @@ VM_AUDIO_EXPORT int32_t vm_audio_resume(
 // Begin closes tap admission immediately. Any callback already admitted can
 // finish its raw write before EOS. Begin never joins the converter. Read
 // until VM_AUDIO_READ_END, including timeout wakes and short blocks, then
-// finish with the same keep_warm value. Stop/destroy can instead abort the
-// drain without requiring any further reads.
+// finish with the same keep_warm value.
 VM_AUDIO_EXPORT int32_t vm_audio_begin_drain(vm_audio_stream_t *stream, int32_t keep_warm);
 
 // Reports independently completed cleanup phases, including on failure.
 // ENGINE_STOPPED includes a successfully paused engine if keep_warm != 0.
 // Resume is available only after successful warm cleanup with all bits set.
+// With keep_warm == 0, finish can also abort a stream before begin or before
+// END, discarding unread audio and performing checked terminal cleanup.
 // After a cleanup failure, use stop/destroy to retry terminal cleanup.
 VM_AUDIO_EXPORT int32_t vm_audio_finish_drain(
     vm_audio_stream_t *stream, int32_t keep_warm, uint32_t *cleanup_flags_out);

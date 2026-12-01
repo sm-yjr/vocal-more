@@ -916,14 +916,22 @@ impl Session {
             };
             match event {
                 Event::Cancel => bail!("session cancelled"),
-                Event::Stalled => bail!(
-                    "native audio produced no PCM for 3 seconds; capture cleanup remains isolated"
-                ),
-                Event::Timeout => bail!(if ready {
-                    "native drain deadline exceeded; capture cleanup remains isolated"
-                } else {
-                    "audio source startup deadline exceeded"
-                }),
+                Event::Stalled => {
+                    self.wake.mark_deadline_exceeded();
+                    bail!(
+                        "native audio produced no PCM for 3 seconds; capture cleanup remains isolated"
+                    );
+                }
+                Event::Timeout => {
+                    if native {
+                        self.wake.mark_deadline_exceeded();
+                    }
+                    bail!(if ready {
+                        "native drain deadline exceeded; capture cleanup remains isolated"
+                    } else {
+                        "audio source startup deadline exceeded"
+                    });
+                }
                 Event::Stop => {
                     stop_deadline = Some(Instant::now() + NATIVE_STOP_TIMEOUT);
                 }

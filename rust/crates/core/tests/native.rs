@@ -308,11 +308,104 @@ async fn native_read_failure_survives_clean_handle_teardown() -> Result<()> {
     assert_eq!(status.phase, Phase::Failed);
     assert!(status.error.unwrap().contains("native audio read failed"));
     assert_eq!(gate.count("vm_test_destroys"), 1);
+    assert_eq!(gate.count("vm_test_checked_aborts"), 1);
     assert!(!native.quarantined());
     let diagnostics = native.diagnostics();
     assert_eq!(diagnostics["phase"], "failed");
     assert_eq!(diagnostics["last_session"]["phase"], "failed");
     assert_eq!(diagnostics["frame_stats"]["drained_frames"], 640);
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_quarantines_a_failed_checked_engine_stop() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (native, gate) = fixture_mode(temp.path(), true)?;
+    let mut host = Host::new(
+        RecordingStore::open(temp.path().join("store")).await?,
+        Some(native.clone()),
+        None,
+    );
+    let generation = host.start(request(13.0)).await?.generation;
+    until(&host, |h| h.status().pcm_bytes > 0).await?;
+    host.cancel(generation)?;
+    assert_eq!(
+        wait_terminal(&host, Duration::from_secs(2)).await?.phase,
+        Phase::Cancelled
+    );
+    until(&host, |h| {
+        h.status().native_quarantined || !h.status().native_busy
+    })
+    .await?;
+    assert!(native.quarantined() && native.busy());
+    assert_eq!(gate.count("vm_test_checked_aborts"), 1);
+    assert_eq!(gate.count("vm_test_destroys"), 0);
+    assert_eq!(native.diagnostics()["phase"], "failed");
+    assert!(
+        host.start(request(1.0))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("restart host")
+    );
+    assert_eq!(gate.count("vm_test_creates"), 1);
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_warm_symbols_without_drain_pair_cold_start_each_capture() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (native, gate) =
+        fixture_with_flags(temp.path(), &["-DVM_TEST_WARM", "-DVM_TEST_LEGACY_WARM"])?;
+    let mut host = Host::new(
+        RecordingStore::open(temp.path().join("store")).await?,
+        Some(native.clone()),
+        None,
+    );
+    assert!(!native.prepare_idle(&request(1.0).source)?);
+    for attempt in 1..=2 {
+        let generation = host.start(request(1.0)).await?.generation;
+        until(&host, |h| h.status().pcm_bytes > 0).await?;
+        assert_eq!(native.diagnostics()["warm_reused"], false);
+        host.finish(generation)?;
+        assert_eq!(
+            wait_terminal(&host, Duration::from_secs(2)).await?.phase,
+            Phase::Completed
+        );
+        assert_eq!(native.diagnostics()["warm_prepared"], false);
+        assert_eq!(gate.count("vm_test_creates"), attempt);
+        assert_eq!(gate.count("vm_test_destroys"), attempt);
+    }
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_drain_read_timeouts_leave_failed_native_diagnostics_after_clean_abort()
+-> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (native, gate) = fixture_mode(temp.path(), true)?;
+    let mut host = Host::new(
+        RecordingStore::open(temp.path().join("store")).await?,
+        Some(native.clone()),
+        None,
+    );
+    let generation = host.start(request(14.0)).await?.generation;
+    until(&host, |h| h.status().pcm_bytes > 0).await?;
+    host.finish(generation)?;
+    let status = wait_terminal(&host, Duration::from_secs(2)).await?;
+    assert_eq!(status.phase, Phase::Failed);
+    assert!(status.error.unwrap().contains("drain deadline"));
+    until(&host, |h| !h.status().native_busy).await?;
+    assert!(gate.count("vm_test_drain_timeouts") >= 2);
+    assert_eq!(gate.count("vm_test_checked_aborts"), 1);
+    assert_eq!(gate.count("vm_test_destroys"), 1);
+    assert!(!native.quarantined());
+    assert_eq!(native.diagnostics()["phase"], "failed");
+    assert_eq!(native.diagnostics()["last_session"]["phase"], "failed");
+    assert_eq!(native.diagnostics()["warm_prepared"], false);
     host.shutdown().await?;
     Ok(())
 }
@@ -720,6 +813,7 @@ async fn preview_stop_and_cancel_wake_the_blocked_native_read() -> Result<()> {
     );
     until(&host, |h| !h.status().native_busy).await?;
     assert_eq!(gate.count("vm_test_wake_returns"), 3);
+    assert_eq!(native.diagnostics()["phase"], "inactive");
     host.shutdown().await?;
     Ok(())
 }
