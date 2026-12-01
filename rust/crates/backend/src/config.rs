@@ -622,6 +622,7 @@ pub(crate) struct ConfigWriteProgress {
     pub revision: u64,
     pub result: ConfigWriteResult,
     pub last_persisted_config: Arc<Config>,
+    durability_uncertain_writes: usize,
 }
 
 struct PendingConfig {
@@ -653,10 +654,12 @@ impl ConfigWriter {
         let (wake, mut ready) = mpsc::channel(1);
         // The initial effective config includes the launch credential overlay.
         let mut last_persisted_config = Arc::new(initial);
+        let mut durability_uncertain_writes = 0;
         let (completed_tx, completed) = watch::channel(ConfigWriteProgress {
             revision: 0,
             result: Ok(persistence::Durability::Confirmed),
             last_persisted_config: last_persisted_config.clone(),
+            durability_uncertain_writes,
         });
         tokio::spawn(async move {
             while ready.recv().await.is_some() {
@@ -696,8 +699,15 @@ impl ConfigWriter {
                     .map_err(anyhow::Error::from)
                     .and_then(|result| result)
                     .map_err(|error| Arc::from(format!("cannot save configuration: {error}")));
-                    if written.is_ok() {
+                    if let Ok(durability) = written {
                         last_persisted_config = candidate;
+                        match durability {
+                            persistence::Durability::Confirmed => durability_uncertain_writes = 0,
+                            persistence::Durability::DirectorySyncFailed => {
+                                durability_uncertain_writes =
+                                    durability_uncertain_writes.saturating_add(1);
+                            }
+                        }
                     }
                     for (_, result) in &mut replies {
                         if result.is_ok() {
@@ -710,6 +720,7 @@ impl ConfigWriter {
                     revision,
                     result: replies.last().unwrap().1.clone(),
                     last_persisted_config: last_persisted_config.clone(),
+                    durability_uncertain_writes,
                 });
                 for (reply, result) in replies {
                     let _ = reply.send(result);
@@ -752,15 +763,20 @@ impl ConfigWriter {
         self.completed.clone()
     }
 
-    pub(crate) async fn flush(&self) -> Result<()> {
+    pub(crate) async fn flush(&self) -> (usize, Result<()>) {
         let mut completed = self.completed.clone();
-        let result = completed
+        let waited = completed
             .wait_for(|completed| completed.revision >= self.revision)
-            .await?;
-        result
-            .result
-            .clone()
-            .map(|_| ())
-            .map_err(|error| anyhow::anyhow!("{error}"))
+            .await
+            .map(|_| ());
+        let progress = completed.borrow();
+        let result = waited.map_err(anyhow::Error::from).and_then(|()| {
+            progress
+                .result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|error| anyhow::anyhow!("{error}"))
+        });
+        (progress.durability_uncertain_writes, result)
     }
 }

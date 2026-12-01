@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Main-thread acceptance using real Host handlers and a native AppKit panel.
 use super::*;
-use crate::bridge::{CONTROL_COMMAND_CAPACITY, ControlIntent, UI_QUEUE_CAPACITY};
+use crate::{
+    bridge::{CONTROL_COMMAND_CAPACITY, ControlIntent, UI_QUEUE_CAPACITY},
+    platform::HotkeyReplay,
+};
 use anyhow::ensure;
 use std::path::Path;
 use vocal_more_backend::{application::Options, config::ConfigRepository};
@@ -88,12 +91,13 @@ fn reconcile_with_full_driver_queue_hides_capsule_and_releases_app_nap(
         matches!(event,
         UiEvent::Backend { method, .. } if method == "environment_changed")
     })?;
-    let press = host.commands.request_checked(
-        "hotkey_pressed",
-        json!({"edge_ms":1_000,"source":{"kind":"stream"}}),
-    )?;
-    let ControlEvent::Intent(_, request) = controls.try_recv()?;
-    ensure!(request.id == press);
+    let mut replay = HotkeyReplay::default();
+    let press = host
+        .commands
+        .send_control(replay.fn_edge(true, 1_000).context("A press")?);
+    let ControlEvent::Intent(_, mut request) = controls.try_recv()?;
+    ensure!(request.id == press && request.params["gesture_id"] == 1);
+    request.params["source"] = json!({"kind":"stream"});
     host.control(request, cx);
     pump_until(host, cx, |event| {
         matches!(event,
@@ -138,35 +142,58 @@ fn reconcile_with_full_driver_queue_hides_capsule_and_releases_app_nap(
             host,
             controls,
             ControlIntent::HotkeyPressed {
+                gesture_id: 1,
                 edge_ms: 1_001,
                 admitted_at: Instant::now(),
             },
             cx,
         )?;
     }
+    let (reconcile, _) = dispatch_control(
+        host,
+        controls,
+        replay.tap_disabled(1_200).context("A reconcile")?,
+        cx,
+    )?;
+    let (b, _) = dispatch_control(
+        host,
+        controls,
+        replay.fn_edge(true, 1_210).context("B press")?,
+        cx,
+    )?;
+    let rejected = host
+        .commands
+        .take_overflow()
+        .context("B press was not rejected")?;
+    ensure!(rejected["request_id"] == b);
     let (release, _) = dispatch_control(
         host,
         controls,
-        ControlIntent::HotkeyReconcileReleased {
-            edge_ms: 1_370,
-            admitted_at: Instant::now(),
-        },
+        replay.fn_edge(false, 1_230).context("B release")?,
         cx,
     )?;
     ensure!(host.commands.take_overflow().is_none());
-    let mut replied = false;
+    let mut reconciled = false;
+    let mut ignored_release = false;
+    let mut latched = false;
     let mut idle = false;
     pump_until(host, cx, |event| {
         if let UiEvent::Backend { method, params, .. } = event {
-            replied |= method == "rpc_response"
-                && params["request_id"] == release
+            reconciled |= method == "rpc_response"
+                && params["request_id"] == reconcile
                 && params["result"]["ok"] == true;
+            ignored_release |= reconciled
+                && method == "rpc_response"
+                && params["request_id"] == release
+                && params["result"] == json!({"ok":true,"ignored":true});
+            latched |= method == "gesture_changed" && params["latched"] == true;
             idle |= method == "state_changed"
                 && params["state"] == "idle"
                 && params["generation"] == generation;
         }
-        replied && idle
+        ignored_release && idle
     })?;
+    ensure!(!latched, "A latched hands-free");
     let capsule = host.capsule.as_mut().context("capsule was never created")?;
     let deadline = Instant::now() + Duration::from_secs(2);
     while capsule.is_visible() {
@@ -205,6 +232,7 @@ fn press(
         host,
         controls,
         ControlIntent::HotkeyPressed {
+            gesture_id: 1,
             edge_ms: 1,
             admitted_at: Instant::now(),
         },

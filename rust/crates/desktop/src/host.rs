@@ -7,8 +7,8 @@ use crate::bridge::ControlEvent;
 use crate::bridge::UiReceivers;
 use crate::{
     bridge::{
-        BackendDriver, CommandSink, Request, UiEvent, UiInput, config_revision, durable_request,
-        preserve_snapshot_config,
+        BackendDriver, CommandSink, Request, ShutdownFailures, UiEvent, UiInput, config_revision,
+        durable_request, preserve_snapshot_config,
     },
     capsule::Capsule,
     delivery::{Delivery, PasteLane},
@@ -2099,18 +2099,15 @@ impl DesktopHost {
                 while let Ok(event) = host.events.try_recv() {
                     host.retain_shutdown_error(&event);
                 }
-                let failures = host.driver.shutdown_failures();
-                if let Some(message) = shutdown_notice(
-                    language(&host.snapshot),
-                    failures
-                        .failed_durable_requests
-                        .saturating_add(host.shutdown_failed_requests),
-                    failures.cleanup_failed
-                        || host
-                            .platform
-                            .as_ref()
-                            .is_some_and(Platform::shutdown_failed),
-                ) {
+                let mut failures = host.driver.shutdown_failures();
+                failures.failed_durable_requests = failures
+                    .failed_durable_requests
+                    .saturating_add(host.shutdown_failed_requests);
+                failures.cleanup_failed |= host
+                    .platform
+                    .as_ref()
+                    .is_some_and(Platform::shutdown_failed);
+                if let Some(message) = shutdown_notice(language(&host.snapshot), failures) {
                     host.notify(&message);
                     host.show_capsule_failure(&message)
                 } else {
@@ -2154,11 +2151,12 @@ impl DesktopHost {
         .detach();
     }
 }
-fn shutdown_notice(language: &str, failed_requests: usize, cleanup_failed: bool) -> Option<String> {
-    if failed_requests == 0 && !cleanup_failed {
+fn shutdown_notice(language: &str, failures: ShutdownFailures) -> Option<String> {
+    if !failures.any() {
         return None;
     }
     let zh = language.to_lowercase().starts_with("zh");
+    let failed_requests = failures.failed_durable_requests;
     let mut message = if failed_requests > 0 {
         if zh {
             format!("退出前有 {failed_requests} 项更改未能保存。")
@@ -2168,7 +2166,17 @@ fn shutdown_notice(language: &str, failed_requests: usize, cleanup_failed: bool)
     } else {
         String::new()
     };
-    if cleanup_failed {
+    if failures.durability_uncertain_writes > 0 {
+        if !message.is_empty() {
+            message.push(' ');
+        }
+        message.push_str(if zh {
+            "设置已写入，但无法确认崩溃后仍能保留。"
+        } else {
+            "Settings were saved, but crash durability could not be confirmed."
+        });
+    }
+    if failures.cleanup_failed {
         if !message.is_empty() {
             message.push(' ');
         }
@@ -2362,6 +2370,7 @@ mod tests {
         let (_driver, commands, ui) = BackendDriver::start(Options::new(data.path().into()))?;
         for intent in [
             ControlIntent::HotkeyPressed {
+                gesture_id: 1,
                 edge_ms: 1,
                 admitted_at: Instant::now(),
             },
@@ -2479,34 +2488,231 @@ mod tests {
         }
     }
 
+    const TRACE_TRANSCRIPT: &str = "trace fixture words";
+    const TRACE_API_KEY: &str = "synthetic-key-must-not-appear-in-gesture-trace";
+
+    async fn trace_provider(stream: tokio::net::TcpStream) -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let mut stream = BufReader::new(stream);
+        let mut length = None;
+        loop {
+            let mut line = String::new();
+            anyhow::ensure!(stream.read_line(&mut line).await? > 0);
+            if line == "\r\n" {
+                break;
+            }
+            let line = line.to_ascii_lowercase();
+            anyhow::ensure!(!line.starts_with("authorization:"));
+            if let Some(value) = line.strip_prefix("content-length:") {
+                length = Some(value.trim().parse::<usize>()?);
+            }
+        }
+        let mut request = vec![0; length.context("provider request length")?];
+        stream.read_exact(&mut request).await?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&request)?["model"],
+            "qwen3.5-omni-plus"
+        );
+        let body = json!({"choices":[{"message":{"content":TRACE_TRANSCRIPT},"finish_reason":"stop"}],
+                         "usage":{"input_tokens":1,"output_tokens":1}});
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.to_string().len(),
+        );
+        stream.get_mut().write_all(reply.as_bytes()).await?;
+        Ok(())
+    }
+
+    async fn trace_event(
+        ui: &crate::bridge::UiReceivers,
+        event: &str,
+        matches: impl Fn(&Value) -> bool,
+    ) -> Result<Value> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let UiEvent::Backend { method, params, .. } = ui.events.recv().await? {
+                    anyhow::ensure!(
+                        !["rpc_error", "backend_disconnected", "error"].contains(&method.as_str()),
+                        "{method}: {params}"
+                    );
+                    if method == event && matches(&params) {
+                        return Ok(params);
+                    }
+                }
+            }
+        })
+        .await
+        .with_context(|| format!("waiting for {event}"))?
+    }
+
+    async fn trace_call(
+        driver: &BackendDriver,
+        commands: &CommandSink,
+        ui: &crate::bridge::UiReceivers,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        let id = commands.request_checked(method, params)?;
+        let request = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let UiEvent::Request(request) = ui.events.recv().await? {
+                    return Ok::<_, anyhow::Error>(request);
+                }
+            }
+        })
+        .await??;
+        assert_eq!(request.id, id);
+        driver.send(request);
+        Ok(
+            trace_event(ui, "rpc_response", |params| params["request_id"] == id).await?["result"]
+                .clone(),
+        )
+    }
+
+    async fn run_single_gesture_trace() -> Result<()> {
+        use vocal_more_backend::{config::ConfigRepository, provider::Endpoints};
+        diagnostics::init();
+        let data = tempfile::tempdir()?;
+        let mut config = ConfigRepository::open(&data.path().join("config.yaml"))?;
+        for (key, value) in [
+            ("asr.model", json!("qwen3.5-omni-plus")),
+            ("enable_polish", json!(false)),
+            ("dictionary_learning.enabled", json!(true)),
+        ] {
+            config.update(key, &value)?;
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let provider =
+            tokio::spawn(async move { trace_provider(listener.accept().await?.0).await });
+        let mut options = Options::new(data.path().into());
+        options.allow_test_sources = true;
+        options.environment_key = Some(TRACE_API_KEY.into());
+        options.endpoints =
+            Endpoints::loopback(&format!("http://{address}"), &format!("ws://{address}"))?;
+        let (driver, commands, ui) = BackendDriver::start(options)?;
+        trace_event(&ui, "initialized", |_| true).await?;
+        let mut quartz = platform::QuartzReplay::new(commands.clone());
+
+        quartz.edge(true)?;
+        let ControlEvent::Intent(ControlIntent::HotkeyPressed { gesture_id: 1, .. }, mut press) =
+            ui.controls.try_recv()?
+        else {
+            anyhow::bail!("missing Quartz press");
+        };
+        assert_eq!(press.params["gesture_id"], 1);
+        press.params["source"] = json!({"kind":"stream"});
+        let press_id = press.id;
+        driver.send_control(press);
+        let accepted = trace_event(&ui, "rpc_response", |params| {
+            params["request_id"] == press_id
+        })
+        .await?;
+        let generation = accepted["result"]["generation"]
+            .as_u64()
+            .context("accepted generation")?;
+        let call = |method, params| trace_call(&driver, &commands, &ui, method, params);
+        // Submit enough PCM for file ASR and wait for the recording event
+        // before emitting the physical release, regardless of host load.
+        let pcm = STANDARD.encode([1u8; 1280]);
+        for i in 0..5 {
+            call("append", json!({"generation":generation,"pcm_base64":pcm})).await?;
+            if i == 0 {
+                trace_event(&ui, "audio_level", |params| {
+                    params["generation"] == generation
+                })
+                .await?;
+            }
+        }
+
+        quartz.edge(false)?;
+        let ControlEvent::Intent(ControlIntent::HotkeyReleased { gesture_id: 1, .. }, release) =
+            ui.controls.try_recv()?
+        else {
+            anyhow::bail!("missing Quartz release");
+        };
+        assert_eq!(release.params["gesture_id"], 1);
+        driver.send_control(release);
+        let final_result = trace_event(&ui, "final_result", |params| {
+            params["generation"] == generation
+        })
+        .await?;
+        let paste = trace_event(&ui, "paste_requested", |params| {
+            params["generation"] == generation
+        })
+        .await?;
+        assert_eq!(final_result["text"], TRACE_TRANSCRIPT);
+        assert_eq!(paste["recording_id"], final_result["recording_id"]);
+        call("flush_recording_saves", json!({})).await?;
+        let history = call("list_recordings", json!({})).await?;
+        assert_eq!(history[0]["id"], final_result["recording_id"]);
+        assert_eq!(history[0]["transcript"], TRACE_TRANSCRIPT);
+        assert_eq!(history[0]["status"], "success");
+
+        let token = &paste["token"];
+        let claimed = call("claim_paste", json!({"token":token})).await?;
+        assert_eq!(claimed["generation"], generation);
+        let snapshot = |value| {
+            json!({
+                "pid":42,"target_id":"trace-editor","value":value,"app_bundle_id":"com.example.trace-editor",
+                "app_name":"Fixture Editor","is_secure":false,"selection_start":0,"selection_length":0
+            })
+        };
+        let prepared = call(
+            "prepare_paste_observation",
+            json!({"token":token,"snapshot":snapshot("")}),
+        )
+        .await?;
+        let observation = prepared["observation_id"]
+            .as_str()
+            .context("missing observation")?;
+        // The fixture recipient consumes the claimed payload. Its AX snapshots
+        // go through the real bounded observation projector.
+        let recipient = claimed["text"].as_str().context("missing paste text")?;
+        let poll = trace_event(&ui, "observation_poll", |params| {
+            params["observation_id"] == observation
+        })
+        .await?;
+        let observed = call(
+            "poll_observation",
+            json!({"observation_id":observation,
+            "poll_seq":poll["poll_seq"], "focused":snapshot(recipient)}),
+        )
+        .await?;
+        assert_ne!(observed["stale"], true);
+        call(
+            "finish_observation",
+            json!({"observation_id":observation,
+            "focused":snapshot("Trace fixture words")}),
+        )
+        .await?;
+        assert_eq!(recipient, TRACE_TRANSCRIPT);
+        diagnostics::record(Stage::RecipientRead, Duration::ZERO);
+        provider.await??;
+
+        let quit = QuitTrace::start();
+        driver.close();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !driver.finished() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await?;
+        assert!(!driver.shutdown_failures().any());
+        quit.complete();
+        Ok(())
+    }
+
     #[tokio::test]
-    async fn quartz_and_quit_boundaries_emit_ordered_content_free_trace() -> Result<()> {
+    async fn single_quartz_gesture_through_recipient_and_quit_has_content_free_trace() -> Result<()>
+    {
         use std::{io::Read, process::Stdio};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         const CHILD: &str = "VOCAL_MORE_DESKTOP_TRACE_CHILD";
         if std::env::var_os(CHILD).is_some() {
-            diagnostics::init();
-            let data = tempfile::tempdir()?;
-            let (driver, commands, ui) = BackendDriver::start(Options::new(data.path().into()))?;
-            platform::replay_quartz_edges_for_test(commands)?;
-            assert!(matches!(
-                ui.controls.try_recv()?,
-                ControlEvent::Intent(crate::bridge::ControlIntent::HotkeyPressed { .. }, _)
-            ));
-            assert!(matches!(
-                ui.controls.try_recv()?,
-                ControlEvent::Intent(crate::bridge::ControlIntent::HotkeyReleased { .. }, _)
-            ));
-            let trace = QuitTrace::start();
-            driver.close();
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while !driver.finished() {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            })
-            .await?;
-            trace.complete();
+            run_single_gesture_trace().await?;
             // Keep the trace worker alive until the parent has read its output.
             let mut ack = [0];
             std::io::stdin().read_exact(&mut ack)?;
@@ -2517,7 +2723,7 @@ mod tests {
         let mut child = tokio::process::Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
-                "host::tests::quartz_and_quit_boundaries_emit_ordered_content_free_trace",
+                "host::tests::single_quartz_gesture_through_recipient_and_quit_has_content_free_trace",
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -2529,18 +2735,32 @@ mod tests {
             .spawn()?;
         let mut ack = child.stdin.take().context("fixture stdin")?;
         let mut lines = BufReader::new(child.stderr.take().context("fixture stderr")?).lines();
-        let mut expected = [
+        let expected = [
             "physical_edge",
+            "accepted_generation",
+            "first_pcm",
             "physical_edge",
+            "stop_admitted",
+            "last_pcm",
+            "wav_sealed",
+            "provider_final",
+            "result_durable",
+            "paste_claim",
+            "ax_projection",
+            "recipient_read",
             "quit_start",
             "quit_complete",
-        ]
-        .into_iter()
-        .peekable();
+        ];
+        let mut index = 0;
         let mut last = 0;
-        tokio::time::timeout(Duration::from_secs(10), async {
+        let mut child_errors = Vec::new();
+        tokio::time::timeout(Duration::from_secs(20), async {
             while let Some(line) = lines.next_line().await? {
+                for secret in [TRACE_TRANSCRIPT, "Trace fixture words", TRACE_API_KEY] {
+                    assert!(!line.contains(secret), "trace leaked fixture content");
+                }
                 let Some(timing) = line.strip_prefix("vocal_more_timing stage=") else {
+                    child_errors.push(line);
                     continue;
                 };
                 let fields: Vec<_> = timing.split_ascii_whitespace().collect();
@@ -2558,19 +2778,40 @@ mod tests {
                     "{line}"
                 );
                 last = timestamp;
-                if matches!(fields[0], "physical_edge" | "quit_start" | "quit_complete") {
-                    assert_eq!(expected.next(), Some(fields[0]), "{line}");
-                    if expected.peek().is_none() {
+                if expected.contains(&fields[0]) {
+                    assert_eq!(expected.get(index), Some(&fields[0]), "{line}");
+                    if fields[0] == "physical_edge" {
+                        assert!(elapsed >= if index == 0 { 400.0 } else { 30.0 }, "{line}");
+                    }
+                    index += 1;
+                    if index == expected.len() {
                         ack.write_all(&[1]).await?;
                     }
                 }
             }
-            assert!(child.wait().await?.success(), "fixture child failed");
-            assert!(expected.next().is_none(), "trace ended early");
+            assert!(
+                child.wait().await?.success(),
+                "fixture child failed: {}",
+                child_errors.join("\n")
+            );
+            assert_eq!(index, expected.len());
             Ok::<_, anyhow::Error>(())
         })
-        .await??;
+        .await
+        .with_context(|| format!("waiting for trace stage {:?}", expected.get(index)))??;
         Ok(())
+    }
+
+    #[test]
+    fn shutdown_notice_distinguishes_directory_sync_uncertainty() {
+        let failures = ShutdownFailures {
+            durability_uncertain_writes: 1,
+            ..ShutdownFailures::default()
+        };
+        assert_eq!(
+            shutdown_notice("en", failures).as_deref(),
+            Some("Settings were saved, but crash durability could not be confirmed.")
+        );
     }
 
     #[test]

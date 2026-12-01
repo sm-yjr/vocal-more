@@ -4,11 +4,11 @@ mod accessibility;
 pub use accessibility::AX_CAPTURE_BUDGET;
 mod ffi;
 mod hotkeys;
-#[cfg(any(test, feature = "perf-test"))]
+#[cfg(any(test, feature = "perf-test", feature = "ui-test"))]
 #[doc(hidden)]
 pub use hotkeys::HotkeyReplay;
 #[cfg(test)]
-pub(crate) use hotkeys::replay_quartz_edges_for_test;
+pub(crate) use hotkeys::QuartzReplay;
 mod menu;
 mod paste;
 mod playback;

@@ -8,6 +8,12 @@ use std::{
 pub type Ref = *const c_void;
 pub type MutRef = *mut c_void;
 #[repr(C)]
+#[derive(Default)]
+pub struct MachTimebaseInfo {
+    pub numer: u32,
+    pub denom: u32,
+}
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Range {
     pub location: isize,
@@ -168,6 +174,8 @@ unsafe extern "C" {
     pub fn CGEventGetIntegerValueField(event: Ref, field: u32) -> i64;
     pub fn CGEventGetFlags(event: Ref) -> u64;
     pub fn CGEventGetTimestamp(event: Ref) -> u64;
+    #[cfg(test)]
+    pub fn CGEventSetTimestamp(event: Ref, timestamp: u64);
     pub fn CGEventKeyboardGetUnicodeString(
         event: Ref,
         max_length: std::ffi::c_ulong,
@@ -235,6 +243,8 @@ unsafe extern "C" {}
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {}
 unsafe extern "C" {
+    pub fn mach_absolute_time() -> u64;
+    pub fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
     pub fn dlopen(path: *const c_char, mode: i32) -> MutRef;
     pub fn dlsym(handle: MutRef, symbol: *const c_char) -> MutRef;
     pub fn dlclose(handle: MutRef) -> i32;

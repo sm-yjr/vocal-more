@@ -20,6 +20,10 @@ fn trace_sink() -> &'static TraceSink {
     TRACE_SINK.get_or_init(|| TraceSink::with_writer(256, io::stderr()))
 }
 
+pub fn enabled() -> bool {
+    *ENABLED
+}
+
 /// Starts the trace worker at startup when timing diagnostics are enabled.
 pub fn init() {
     if *ENABLED {
@@ -68,6 +72,8 @@ pub enum Stage {
     ConfigWrite,
     DeviceEnum,
     AxProjection,
+    PasteClaim,
+    RecipientRead,
     QuitStart,
     QuitComplete,
 }
@@ -102,6 +108,8 @@ impl Stage {
             Self::ConfigWrite => "config_write",
             Self::DeviceEnum => "device_enum",
             Self::AxProjection => "ax_projection",
+            Self::PasteClaim => "paste_claim",
+            Self::RecipientRead => "recipient_read",
             Self::QuitStart => "quit_start",
             Self::QuitComplete => "quit_complete",
         }

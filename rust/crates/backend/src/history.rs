@@ -37,6 +37,8 @@ struct Index {
     pending_deletes: HashMap<String, Arc<PendingDelete>>,
     #[serde(skip)]
     delete_sequence: u64,
+    #[serde(skip)]
+    registrations: HashMap<String, Arc<PendingRegistration>>,
 }
 
 #[derive(Clone, Default)]
@@ -62,8 +64,29 @@ impl Index {
             restored.sort_by_key(|edit| edit.sequence);
             for edit in restored {
                 let position = edit.position.min(self.recordings.len());
-                self.recordings.insert(position, edit.row.clone());
+                self.recordings
+                    .insert(position, edit.row.lock().unwrap().clone());
             }
+            self.refresh_storage();
+        }
+    }
+
+    fn resolve_registrations(&mut self) {
+        let mut changed = false;
+        self.registrations.retain(|id, registration| {
+            let Some(valid) = registration.valid.get() else {
+                return true;
+            };
+            if !valid {
+                let before = self.recordings.len();
+                self.recordings
+                    .retain(|row| row["id"] != *id || row["filename"] != registration.filename);
+                changed |= before != self.recordings.len();
+                return self.pending_deletes.contains_key(id);
+            }
+            false
+        });
+        if changed {
             self.refresh_storage();
         }
     }
@@ -104,8 +127,13 @@ type Receipt = mpsc::Receiver<WriteResult>;
 type PublishReply = Box<dyn FnOnce(WriteResult) + Send>;
 type HistoryHook = Arc<dyn Fn() + Send + Sync>;
 
+struct PendingRegistration {
+    filename: String,
+    valid: OnceLock<bool>,
+}
+
 struct PendingDelete {
-    row: Value,
+    row: Mutex<Value>,
     position: usize,
     sequence: u64,
     failed: AtomicBool,
@@ -193,8 +221,38 @@ impl Publisher {
                             {
                                 Arc::make_mut(&mut index).restore_failed_deletes();
                             }
+                            // Registration admission is in-memory. The publisher probes
+                            // the exact sealed file outside the index mutex, then applies
+                            // the verdict only to snapshots still carrying that registration.
+                            let valid_registration = recording
+                                .as_ref()
+                                .and_then(|(_, id)| index.registrations.get(id))
+                                .map(|registration| {
+                                    *registration.valid.get_or_init(|| {
+                                        History::recording_path_candidate(
+                                            &store,
+                                            &registration.filename,
+                                        )
+                                        .and_then(|path| fs::symlink_metadata(path).ok())
+                                        .is_some_and(|metadata| metadata.is_file())
+                                    })
+                                });
+                            if valid_registration == Some(false) {
+                                Arc::make_mut(&mut state.lock().unwrap()).resolve_registrations();
+                            }
+                            if index
+                                .registrations
+                                .values()
+                                .any(|registration| registration.valid.get() == Some(&false))
+                            {
+                                Arc::make_mut(&mut index).resolve_registrations();
+                            }
                             let mut published = false;
                             let result = (|| -> Result<()> {
+                                ensure!(
+                                    valid_registration != Some(false),
+                                    "recording file is missing or unsafe"
+                                );
                                 if let Some(hook) = worker_hook.get() {
                                     hook();
                                 }
@@ -265,6 +323,7 @@ impl Publisher {
                                     edit.failed.store(true, Ordering::Relaxed);
                                     live.restore_failed_deletes();
                                 }
+                                live.resolve_registrations();
                             }
                             if let Err(message) = &result {
                                 let (generation, recording_id) = recording
@@ -569,15 +628,19 @@ impl History {
     }
 
     fn recording_path(store: &RecordingStore, filename: &str) -> Option<PathBuf> {
-        if !safe_basename(filename) || !(filename.ends_with(".wav") || filename.ends_with(".flac"))
-        {
-            return None;
-        }
-        let path = store.directory().join(filename);
+        let path = Self::recording_path_candidate(store, filename)?;
         if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
             return None;
         }
         Some(path)
+    }
+
+    fn recording_path_candidate(store: &RecordingStore, filename: &str) -> Option<PathBuf> {
+        if !safe_basename(filename) || !(filename.ends_with(".wav") || filename.ends_with(".flac"))
+        {
+            return None;
+        }
+        Some(store.directory().join(filename))
     }
     pub fn path(&self, id: &str) -> Option<PathBuf> {
         let item = self.get(id)?;
@@ -686,6 +749,12 @@ impl History {
     }
 
     pub fn register(&self, record: &Recording, mode: &str, language: &str) -> Result<()> {
+        if !self
+            .path_for(&record.filename)
+            .is_some_and(|path| path.is_file())
+        {
+            return Ok(());
+        }
         if let Some(receipt) = self.queue_registration(record, mode, language, None, None)? {
             wait_for_write(receipt)?;
         }
@@ -700,6 +769,12 @@ impl History {
         transcript: &str,
         billing: Value,
     ) -> Result<()> {
+        if !self
+            .path_for(&record.filename)
+            .is_some_and(|path| path.is_file())
+        {
+            return Ok(());
+        }
         if let Some(receipt) =
             self.queue_registration(record, mode, language, Some((transcript, billing)), None)?
         {
@@ -717,13 +792,7 @@ impl History {
         generation: Option<u64>,
     ) -> Result<Option<Receipt>> {
         let mut index = self.state.lock().unwrap();
-        if !self
-            .path_for(&record.filename)
-            .is_some_and(|path| path.is_file())
-        {
-            return Ok(None);
-        }
-        let Some(next) = Self::registration(
+        let Some(mut next) = Self::registration(
             &index,
             &self.pinned.lock().unwrap(),
             record,
@@ -733,12 +802,25 @@ impl History {
         ) else {
             return Ok(None);
         };
+        let id = record.id.to_string();
+        // Re-registering an archived recording updates its metadata while
+        // leaving the current FLAC path in place.
+        if let Some(filename) = next
+            .recordings
+            .iter()
+            .find(|row| row["id"] == id)
+            .and_then(|row| row["filename"].as_str())
+        {
+            next.registrations.insert(
+                id.clone(),
+                Arc::new(PendingRegistration {
+                    filename: filename.to_owned(),
+                    valid: OnceLock::new(),
+                }),
+            );
+        }
         let next = Arc::new(next);
-        let receipt = self.publish(
-            next.clone(),
-            Some((generation, record.id.to_string())),
-            None,
-        )?;
+        let receipt = self.publish(next.clone(), Some((generation, id)), None)?;
         *index = next;
         Ok(Some(receipt))
     }
@@ -752,6 +834,7 @@ impl History {
         result: Option<(&str, Value)>,
     ) -> Option<Index> {
         let mut next = index.clone();
+        next.resolve_registrations();
         Self::push_registration(&mut next, record, mode, language, result).then(|| {
             next.trim(pinned);
             next
@@ -771,7 +854,7 @@ impl History {
             .with_timezone(&chrono::Local)
             .format("%Y-%m-%dT%H:%M:%S")
             .to_string();
-        if index.deleted.contains(&id) {
+        if index.deleted.contains(&id) || index.pending_deletes.contains_key(&id) {
             return false;
         }
         let record_size = record.pcm_bytes + 44;
@@ -829,23 +912,34 @@ impl History {
             "invalid history status"
         );
         let mut index = self.state.lock().unwrap();
-        let mut next = index.as_ref().clone();
-        let Some(item) = next.recordings.iter_mut().find(|r| r["id"] == id) else {
+        let apply = |item: &mut Value| {
+            item["status"] = json!(status);
+            if let Some(text) = transcript {
+                item["transcript"] = json!(text);
+            }
+            if status == "success" || error.is_some() {
+                item["error"] = json!(error);
+            }
+            if let Some(billing) = billing {
+                item["billing"] = billing;
+            }
+        };
+        if let Some(position) = index.recordings.iter().position(|row| row["id"] == id) {
+            let mut next = index.as_ref().clone();
+            apply(&mut next.recordings[position]);
+            let next = Arc::new(next);
+            let receipt = self.publish(next.clone(), Some((generation, id.into())), None)?;
+            *index = next;
+            return Ok(Some(receipt));
+        }
+        let Some(delete) = index.pending_deletes.get(id) else {
             return Ok(None);
         };
-        item["status"] = json!(status);
-        if let Some(text) = transcript {
-            item["transcript"] = json!(text);
-        }
-        if status == "success" || error.is_some() {
-            item["error"] = json!(error);
-        }
-        if let Some(billing) = billing {
-            item["billing"] = billing;
-        }
-        let next = Arc::new(next);
-        let receipt = self.publish(next.clone(), Some((generation, id.into())), None)?;
-        *index = next;
+        // Keep the update hidden unless deletion rolls back. The ordered
+        // snapshot publishes the updated row if the preceding delete fails.
+        let mut row = delete.row.lock().unwrap();
+        let receipt = self.publish(index.clone(), Some((generation, id.into())), None)?;
+        apply(&mut row);
         Ok(Some(receipt))
     }
 
@@ -880,7 +974,7 @@ impl History {
         let mut next = index.as_ref().clone();
         next.delete_sequence += 1;
         let edit = Arc::new(PendingDelete {
-            row: next.recordings.remove(pos),
+            row: Mutex::new(next.recordings.remove(pos)),
             position: pos,
             sequence: next.delete_sequence,
             failed: AtomicBool::new(false),
@@ -1299,6 +1393,134 @@ mod tests {
         reopened.close().await
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn publisher_rechecks_registration_path_without_blocking_admission() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let history = History::open_directory(dir.path()).await?;
+        let mut recordings = Vec::new();
+        for generation in 1..=2 {
+            let mut writer = history.store().create(generation, "fixture").await?;
+            writer.append(&[1, 0, 2, 0]).await?;
+            recordings.push(writer.finish("completed", String::new(), None).await?);
+        }
+        let [first, second] = recordings.as_slice() else {
+            unreachable!("two fixture recordings");
+        };
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release, gate) = mpsc::channel();
+        let gate = Mutex::new(Some(gate));
+        let started = entered.clone();
+        history.set_write_hook_for_test(Some(Arc::new(move || {
+            if let Some(gate) = gate.lock().unwrap().take() {
+                started.notify_one();
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        })));
+        history.queue_registration(first, "realtime_long", "auto", None, Some(1))?;
+        tokio::time::timeout(Duration::from_secs(3), entered.notified()).await?;
+        let rejected = history
+            .queue_registration(second, "realtime_long", "auto", None, Some(2))?
+            .context("registration was not queued")?;
+        assert!(history.get(&second.id.to_string()).is_some());
+        let swapped = dir.path().join(&second.filename);
+        fs::remove_file(&swapped)?;
+        std::os::unix::fs::symlink(dir.path().join(&first.filename), &swapped)?;
+        let update = history
+            .queue_update(
+                (Some(1), &first.id.to_string()),
+                "success",
+                Some("valid transcript"),
+                None,
+                None,
+            )?
+            .context("valid update was not queued")?;
+        release.send(())?;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            assert!(wait_for_write(rejected).is_err());
+            wait_for_write(update)
+        })
+        .await??;
+        assert!(history.get(&second.id.to_string()).is_none());
+        assert!(history.close().await.is_err());
+        drop(history);
+
+        let reopened = History::open_directory(dir.path()).await?;
+        assert!(reopened.get(&second.id.to_string()).is_none());
+        assert_eq!(
+            reopened.get(&first.id.to_string()).unwrap()["transcript"],
+            "valid transcript"
+        );
+        reopened.close().await
+    }
+
+    #[tokio::test]
+    async fn failed_delete_retains_final_update_live_and_on_reopen() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let history = History::open_directory(dir.path()).await?;
+        let mut writer = history.store().create(1, "fixture").await?;
+        writer.append(&[1, 0, 2, 0]).await?;
+        let record = writer.finish("completed", String::new(), None).await?;
+        let id = record.id.to_string();
+        history.register(&record, "realtime_long", "auto")?;
+        assert_eq!(history.get(&id).unwrap()["status"], "pending");
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release, gate) = mpsc::channel();
+        let gate = Mutex::new(gate);
+        let started = entered.clone();
+        history.set_write_hook_for_test(Some(Arc::new(move || {
+            started.notify_one();
+            gate.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        })));
+
+        let (reply, deletion) = oneshot::channel();
+        history.delete_deferred(&id, move |result| {
+            let _ = reply.send(result);
+        })?;
+        tokio::time::timeout(Duration::from_secs(3), entered.notified()).await?;
+        assert!(history.get(&id).is_none());
+        let update = history
+            .queue_update(
+                (Some(1), &id),
+                "success",
+                Some("completed fixture transcript"),
+                None,
+                Some(json!([7])),
+            )?
+            .context("final transcript update was dropped")?;
+
+        // Force only the deletion's rename to fail. The publisher pauses the
+        // next snapshot at the same boundary, after restoring the live row.
+        let path = dir.path().join("history.json");
+        let saved_index = dir.path().join("history.before-delete");
+        fs::rename(&path, &saved_index)?;
+        fs::create_dir(&path)?;
+        release.send(())?;
+        tokio::time::timeout(Duration::from_secs(3), entered.notified()).await?;
+        assert!(deletion.await?.is_err());
+        let live = history
+            .get(&id)
+            .context("rollback did not restore the row")?;
+        assert_eq!(live["status"], "success");
+        assert_eq!(live["transcript"], "completed fixture transcript");
+        assert_eq!(live["billing"], json!([7]));
+        fs::remove_dir(&path)?;
+        fs::rename(saved_index, &path)?;
+        release.send(())?;
+        tokio::task::spawn_blocking(move || wait_for_write(update)).await??;
+        assert!(history.close().await.is_err());
+        drop(history);
+
+        let reopened = History::open_directory(dir.path()).await?;
+        assert_eq!(reopened.get(&id), Some(live));
+        assert!(reopened.path(&id).is_some());
+        reopened.close().await
+    }
+
     #[tokio::test]
     async fn compaction_rename_does_not_hold_history_state_and_rechecks_deletion() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1368,11 +1590,7 @@ mod tests {
         assert_eq!(history.get(&id).unwrap()["status"], "pending");
         history.delete_deferred(&id, |_| {})?;
         assert!(history.get(&id).is_none());
-        assert!(
-            history
-                .queue_update((Some(1), &id), "success", Some("late"), None, None)?
-                .is_none()
-        );
+        history.queue_update((Some(1), &id), "success", Some("late"), None, None)?;
         history.close().await?;
         history.close().await?;
         assert!(!dir.path().join(&record.filename).exists());

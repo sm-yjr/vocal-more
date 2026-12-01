@@ -220,12 +220,32 @@ pub enum UiEvent {
 
 #[derive(Debug, Clone)]
 pub enum ControlIntent {
-    HotkeyPressed { edge_ms: u64, admitted_at: Instant },
-    HotkeyReleased { edge_ms: u64, admitted_at: Instant },
-    HotkeyReconcileReleased { edge_ms: u64, admitted_at: Instant },
-    ToggleRecording { edge_ms: u64, admitted_at: Instant },
-    Cancel { edge_ms: u64, admitted_at: Instant },
-    EndHotkeyCapture { lease_id: u64 },
+    HotkeyPressed {
+        gesture_id: u64,
+        edge_ms: u64,
+        admitted_at: Instant,
+    },
+    HotkeyReleased {
+        gesture_id: u64,
+        edge_ms: u64,
+        admitted_at: Instant,
+    },
+    HotkeyReconcileReleased {
+        gesture_id: u64,
+        edge_ms: u64,
+        admitted_at: Instant,
+    },
+    ToggleRecording {
+        edge_ms: u64,
+        admitted_at: Instant,
+    },
+    Cancel {
+        edge_ms: u64,
+        admitted_at: Instant,
+    },
+    EndHotkeyCapture {
+        lease_id: u64,
+    },
 }
 
 impl ControlIntent {
@@ -237,14 +257,17 @@ impl ControlIntent {
         };
         Some(match method {
             "hotkey_pressed" => Self::HotkeyPressed {
+                gesture_id: params["gesture_id"].as_u64().unwrap_or_default(),
                 edge_ms: edge_ms(),
                 admitted_at,
             },
             "hotkey_released" => Self::HotkeyReleased {
+                gesture_id: params["gesture_id"].as_u64().unwrap_or_default(),
                 edge_ms: edge_ms(),
                 admitted_at,
             },
             "hotkey_reconcile_released" => Self::HotkeyReconcileReleased {
+                gesture_id: params["gesture_id"].as_u64().unwrap_or_default(),
                 edge_ms: edge_ms(),
                 admitted_at,
             },
@@ -323,11 +346,12 @@ impl UiReceivers {
 }
 
 type QueuedControl = (ControlIntent, Request);
-const CONTROL_FALLBACK_CAPACITY: usize = 4;
+const CONTROL_FALLBACK_CAPACITY: usize = 5;
 
 #[derive(Default)]
 struct ControlFallback {
     control_cancel_pending: AtomicBool,
+    control_release_pending: AtomicBool,
     control_reconcile_pending: AtomicBool,
     control_capture_end_pending: AtomicBool,
     control_press_pending: AtomicBool,
@@ -340,6 +364,7 @@ impl ControlFallback {
     fn pending_flags(&self) -> [&AtomicBool; CONTROL_FALLBACK_CAPACITY] {
         [
             &self.control_cancel_pending,
+            &self.control_release_pending,
             &self.control_reconcile_pending,
             &self.control_capture_end_pending,
             &self.control_press_pending,
@@ -355,10 +380,10 @@ impl ControlFallback {
     fn retain(&self, intent: ControlIntent, request: Request) -> Option<Request> {
         let slot = match &intent {
             ControlIntent::Cancel { .. } => 0,
-            ControlIntent::HotkeyReleased { .. }
-            | ControlIntent::HotkeyReconcileReleased { .. } => 1,
-            ControlIntent::EndHotkeyCapture { .. } => 2,
-            ControlIntent::HotkeyPressed { .. } => 3,
+            ControlIntent::HotkeyReleased { .. } => 1,
+            ControlIntent::HotkeyReconcileReleased { .. } => 2,
+            ControlIntent::EndHotkeyCapture { .. } => 3,
+            ControlIntent::HotkeyPressed { .. } => 4,
             _ => return Some(request),
         };
         let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
@@ -425,9 +450,9 @@ struct Shared {
 
 #[derive(Default)]
 struct DriverControlFallback {
-    // The same lock sequences admission into the channel and these two slots.
+    // The same lock sequences admission into the channel and these terminal slots.
     // It never covers response delivery, backend work, or a capacity wait.
-    terminals: Mutex<[Option<Request>; 2]>,
+    terminals: Mutex<[Option<Request>; 3]>,
     ready: Notify,
 }
 
@@ -453,8 +478,9 @@ impl DriverControlFallback {
             request
         };
         let slot = match request.method.as_str() {
-            "hotkey_released" | "hotkey_reconcile_released" => 0,
-            "cancel" => 1,
+            "hotkey_released" => 0,
+            "hotkey_reconcile_released" => 1,
+            "cancel" => 2,
             _ => return Some((request, UNAVAILABLE)),
         };
         if queue.is_closed() {
@@ -542,19 +568,30 @@ impl CommandSink {
     ) -> Option<u64> {
         let (method, params, admitted_at) = match intent {
             ControlIntent::HotkeyPressed {
+                gesture_id,
                 edge_ms,
                 admitted_at,
-            } => ("hotkey_pressed", json!({"edge_ms":edge_ms}), admitted_at),
+            } => (
+                "hotkey_pressed",
+                json!({"gesture_id":gesture_id,"edge_ms":edge_ms}),
+                admitted_at,
+            ),
             ControlIntent::HotkeyReleased {
+                gesture_id,
                 edge_ms,
                 admitted_at,
-            } => ("hotkey_released", json!({"edge_ms":edge_ms}), admitted_at),
+            } => (
+                "hotkey_released",
+                json!({"gesture_id":gesture_id,"edge_ms":edge_ms}),
+                admitted_at,
+            ),
             ControlIntent::HotkeyReconcileReleased {
+                gesture_id,
                 edge_ms,
                 admitted_at,
             } => (
                 "hotkey_reconcile_released",
-                json!({"edge_ms":edge_ms}),
+                json!({"gesture_id":gesture_id,"edge_ms":edge_ms}),
                 admitted_at,
             ),
             ControlIntent::ToggleRecording {
@@ -899,9 +936,20 @@ impl CommandSink {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShutdownFailures {
     pub failed_durable_requests: usize,
+    pub durability_uncertain_writes: usize,
     pub cleanup_failed: bool,
 }
 impl ShutdownFailures {
+    pub fn any(&self) -> bool {
+        self.failed_durable_requests > 0
+            || self.durability_uncertain_writes > 0
+            || self.cleanup_failed
+    }
+
+    pub fn summary(&self) -> String {
+        format!("{self:?}")
+    }
+
     fn record_durable_failure(&mut self) {
         self.failed_durable_requests = self.failed_durable_requests.saturating_add(1);
     }
@@ -910,18 +958,22 @@ impl ShutdownFailures {
 #[derive(Default)]
 struct PublishedShutdownFailures {
     failed_durable_requests: AtomicUsize,
+    durability_uncertain_writes: AtomicUsize,
     cleanup_failed: AtomicBool,
 }
 impl PublishedShutdownFailures {
     fn publish(&self, failures: ShutdownFailures) {
         self.failed_durable_requests
             .store(failures.failed_durable_requests, Ordering::Relaxed);
+        self.durability_uncertain_writes
+            .store(failures.durability_uncertain_writes, Ordering::Relaxed);
         self.cleanup_failed
             .store(failures.cleanup_failed, Ordering::Relaxed);
     }
     fn snapshot(&self) -> ShutdownFailures {
         ShutdownFailures {
             failed_durable_requests: self.failed_durable_requests.load(Ordering::Relaxed),
+            durability_uncertain_writes: self.durability_uncertain_writes.load(Ordering::Relaxed),
             cleanup_failed: self.cleanup_failed.load(Ordering::Relaxed),
         }
     }
@@ -986,7 +1038,7 @@ impl BackendDriver {
                         params: json!({"message":error.to_string()}),
                     });
                 }
-                // The finished release publishes both fields as one final
+                // The finished release publishes the counters as one final
                 // snapshot; readers never need a lock or wait for the driver.
                 thread_failures.publish(failures);
                 thread_finished.store(true, Ordering::Release);
@@ -1384,12 +1436,14 @@ fn run_driver(
                 failures.record_durable_failure();
             }
         }
-        if let Err(error) = app.close().await
-            // Config calls already returned a durable receipt, and the
-            // driver delivered or counted each of those failures above.
-            && !error.downcast_ref::<CloseFailure>().is_some_and(CloseFailure::configuration_only)
-        {
-            failures.cleanup_failed = true;
+        if let Err(error) = app.close().await {
+            if let Some(close) = error.downcast_ref::<CloseFailure>() {
+                failures.durability_uncertain_writes = close.durability_uncertain_writes;
+                // Config RPC failures were already delivered or counted above.
+                failures.cleanup_failed |= !close.configuration_only();
+            } else {
+                failures.cleanup_failed = true;
+            }
         }
         fatal.map_or(Ok(()), Err)
     });
@@ -1417,6 +1471,7 @@ mod tests {
                 started.send(()).unwrap();
                 sink.send_control_guarded(
                     ControlIntent::HotkeyPressed {
+                        gesture_id: 1,
                         edge_ms: 1,
                         admitted_at: Instant::now(),
                     },
@@ -1661,6 +1716,7 @@ mod tests {
         let release = sink.request_checked("hotkey_released", json!({}))?;
         ui.controls.try_recv()?;
         let press = sink.send_control(ControlIntent::HotkeyPressed {
+            gesture_id: 1,
             edge_ms: 42,
             admitted_at: Instant::now(),
         });
@@ -1801,6 +1857,7 @@ mod tests {
             driver.shutdown_failures(),
             ShutdownFailures {
                 failed_durable_requests: 1,
+                durability_uncertain_writes: 0,
                 cleanup_failed: false,
             }
         );
@@ -1824,12 +1881,13 @@ mod tests {
             failures,
             ShutdownFailures {
                 failed_durable_requests: 0,
+                durability_uncertain_writes: 0,
                 cleanup_failed: true,
             }
         );
         assert_eq!(
             format!("{failures:?}"),
-            "ShutdownFailures { failed_durable_requests: 0, cleanup_failed: true }"
+            "ShutdownFailures { failed_durable_requests: 0, durability_uncertain_writes: 0, cleanup_failed: true }"
         );
         Ok(())
     }

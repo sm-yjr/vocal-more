@@ -11,7 +11,7 @@ use std::{
     collections::BTreeSet,
     ptr,
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -68,6 +68,8 @@ struct State {
     regular: BTreeSet<u16>,
     capture: Option<CaptureLease>,
     last_lease_id: u64,
+    last_gesture_id: u64,
+    active_gesture_id: Option<u64>,
     capture_modifiers: BTreeSet<u16>,
     double_cmd: bool,
     double_tap_threshold: std::time::Duration,
@@ -144,15 +146,14 @@ impl State {
         self.regular
             .retain(|key| self.bindings.iter().any(|b| !b.modifier && b.code == *key));
     }
-    fn clear_held(&mut self) -> bool {
-        let held = self.pressed();
+    fn clear_held(&mut self) -> Option<u64> {
         self.modifiers.clear();
         self.regular.clear();
         self.capture_modifiers.clear();
         self.cmd_down.clear();
         self.cmd_interrupted = false;
         self.last_cmd_up = None;
-        held
+        self.active_gesture_id.take()
     }
     fn begin_capture(&mut self, now: Instant) -> u64 {
         self.last_lease_id += 1;
@@ -194,8 +195,9 @@ impl State {
         };
         if kind >= 0xffff_fffe {
             self.disabled_count += 1;
-            if self.clear_held() {
+            if let Some(gesture_id) = self.clear_held() {
                 output.control = Some(ControlIntent::HotkeyReconcileReleased {
+                    gesture_id,
                     edge_ms,
                     admitted_at: now,
                 });
@@ -260,12 +262,19 @@ impl State {
             }
             let after = self.pressed();
             if !before && after {
+                self.last_gesture_id += 1;
+                self.active_gesture_id = Some(self.last_gesture_id);
                 output.control = Some(ControlIntent::HotkeyPressed {
+                    gesture_id: self.last_gesture_id,
                     edge_ms,
                     admitted_at: now,
                 });
-            } else if before && !after {
+            } else if before
+                && !after
+                && let Some(gesture_id) = self.active_gesture_id.take()
+            {
                 output.control = Some(ControlIntent::HotkeyReleased {
+                    gesture_id,
                     edge_ms,
                     admitted_at: now,
                 });
@@ -351,36 +360,78 @@ fn edge_ms_from_timestamp(timestamp_ns: u64) -> u64 {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn replay_quartz_edges_for_test(commands: CommandSink) -> anyhow::Result<()> {
-    use anyhow::Context as _;
+// Quartz timestamps use nanoseconds on the Mach absolute clock.
+fn mach_now_ns() -> u64 {
+    static TIMEBASE: LazyLock<ffi::MachTimebaseInfo> = LazyLock::new(|| {
+        let mut info = ffi::MachTimebaseInfo::default();
+        if unsafe { ffi::mach_timebase_info(&mut info) } == 0 && info.denom != 0 {
+            info
+        } else {
+            ffi::MachTimebaseInfo { numer: 0, denom: 1 }
+        }
+    });
+    let ticks = unsafe { ffi::mach_absolute_time() };
+    (u128::from(ticks) * u128::from(TIMEBASE.numer) / u128::from(TIMEBASE.denom))
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
 
-    let mut state = State::default();
-    state.configure(&json!({}));
-    let mut context = TapContext {
-        state: Arc::new(Mutex::new(state)),
-        running: Arc::new(AtomicBool::new(true)),
-        lifecycle_epoch: Arc::default(),
-        publish_lock: Arc::default(),
-        commands,
-    };
-    for (down, flags) in [(true, 0x800000), (false, 0)] {
-        // Invoke our callback with an owned synthetic Quartz event. Nothing
-        // is posted to a tap or to the system.
+fn physical_edge_latency(callback_ns: u64, event_ns: u64) -> Duration {
+    if event_ns == 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_nanos(callback_ns.saturating_sub(event_ns))
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct QuartzReplay {
+    context: TapContext,
+    press_timestamp_ns: u64,
+}
+
+#[cfg(test)]
+impl QuartzReplay {
+    pub(crate) fn new(commands: CommandSink) -> Self {
+        let mut state = State::default();
+        state.configure(&json!({}));
+        Self {
+            context: TapContext {
+                state: Arc::new(Mutex::new(state)),
+                running: Arc::new(AtomicBool::new(true)),
+                lifecycle_epoch: Arc::default(),
+                publish_lock: Arc::default(),
+                commands,
+            },
+            press_timestamp_ns: mach_now_ns().saturating_sub(400_000_000),
+        }
+    }
+
+    pub(crate) fn edge(&mut self, down: bool) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        // Invoke the production callback with a private Quartz event. The
+        // event timestamps model a 370 ms hold without depending on scheduling.
+        let (flags, timestamp) = if down {
+            (0x800000, self.press_timestamp_ns)
+        } else {
+            (0, self.press_timestamp_ns + 370_000_000)
+        };
         unsafe {
             let event =
                 ffi::Owned::from_create(ffi::CGEventCreateKeyboardEvent(ptr::null(), 63, down))
                     .context("could not create fixture keyboard event")?;
             ffi::CGEventSetFlags(event.as_ptr(), flags);
+            ffi::CGEventSetTimestamp(event.as_ptr(), timestamp);
             callback(
                 ptr::null_mut(),
                 12,
                 event.as_ptr().cast_mut(),
-                (&mut context as *mut TapContext).cast(),
+                (&mut self.context as *mut TapContext).cast(),
             );
         }
+        Ok(())
     }
-    Ok(())
 }
 
 fn event_character(event: ffi::Ref) -> Option<char> {
@@ -407,6 +458,11 @@ unsafe extern "C" fn callback(
             return event;
         }
         let now = Instant::now();
+        let callback_ns = if diagnostics::enabled() {
+            mach_now_ns()
+        } else {
+            0
+        };
         let disabled = kind >= 0xffff_fffe;
         // Disable notifications need no CGEvent. Ignore our own clipboard keys.
         let key = if disabled {
@@ -461,7 +517,10 @@ unsafe extern "C" fn callback(
                 intent,
                 ControlIntent::HotkeyPressed { .. } | ControlIntent::HotkeyReleased { .. }
             ) {
-                diagnostics::record(Stage::PhysicalEdge, now.elapsed());
+                diagnostics::record(
+                    Stage::PhysicalEdge,
+                    physical_edge_latency(callback_ns, timestamp_ns),
+                );
             }
             context.publish_control(intent, epoch);
         }
@@ -501,8 +560,9 @@ pub(super) fn invalidate_status(commands: &CommandSink, refresh_permissions: boo
     );
 }
 
-fn send_reconcile(commands: &CommandSink) {
+fn send_reconcile(commands: &CommandSink, gesture_id: u64) {
     commands.send_control(ControlIntent::HotkeyReconcileReleased {
+        gesture_id,
         edge_ms: monotonic_ms(),
         admitted_at: Instant::now(),
     });
@@ -653,10 +713,10 @@ impl Hotkeys {
                         running.store(false, Ordering::Release);
                         s.tap = 0;
                         s.run_loop = 0;
-                        s.clear_held() && !s.stopping
+                        s.clear_held().filter(|_| !s.stopping)
                     };
-                    if reconcile {
-                        send_reconcile(&context.commands);
+                    if let Some(gesture_id) = reconcile {
+                        send_reconcile(&context.commands, gesture_id);
                     }
                     unsafe {
                         ffi::CGEventTapEnable(tap.as_ptr(), false);
@@ -677,9 +737,13 @@ impl Hotkeys {
     }
     pub fn configure(&mut self, config: &Value) {
         self.reconcile_transition(|state| {
-            let before = state.pressed();
             state.configure(config);
-            ((), before && !state.pressed())
+            let reconcile = if state.pressed() {
+                None
+            } else {
+                state.active_gesture_id.take()
+            };
+            ((), reconcile)
         });
         self.sync_guard();
     }
@@ -696,7 +760,7 @@ impl Hotkeys {
         }
         let lease_id = self.reconcile_transition(|state| {
             if state.tap != tap.as_ptr() as usize {
-                return (None, false);
+                return (None, None);
             }
             let reconcile = state.clear_held();
             (Some(state.begin_capture(Instant::now())), reconcile)
@@ -704,20 +768,23 @@ impl Hotkeys {
         self.sync_guard();
         Some(lease_id)
     }
-    fn reconcile_transition<T>(&self, transition: impl FnOnce(&mut State) -> (T, bool)) -> T {
+    fn reconcile_transition<T>(
+        &self,
+        transition: impl FnOnce(&mut State) -> (T, Option<u64>),
+    ) -> T {
         // Sequence state invalidation and reconciliation against publication of
         // a callback that has parsed an edge and released the State lock.
         let _publication = self.publish_lock.lock().unwrap();
         let (result, reconcile) = {
             let mut state = self.state.lock().unwrap();
             let (result, reconcile) = transition(&mut state);
-            if reconcile {
+            if reconcile.is_some() {
                 self.lifecycle_epoch.fetch_add(1, Ordering::AcqRel);
             }
             (result, reconcile)
         };
-        if reconcile {
-            send_reconcile(&self.commands);
+        if let Some(gesture_id) = reconcile {
+            send_reconcile(&self.commands, gesture_id);
         }
         result
     }
@@ -1201,11 +1268,11 @@ pub fn key_definition(code: u16) -> Option<(&'static str, bool, u64)> {
 }
 
 /// Drives the native tap state machine with synthetic events and no active tap.
-#[cfg(any(test, feature = "perf-test"))]
+#[cfg(any(test, feature = "perf-test", feature = "ui-test"))]
 #[doc(hidden)]
 pub struct HotkeyReplay(State, crate::host::CaptureRequests);
 
-#[cfg(any(test, feature = "perf-test"))]
+#[cfg(any(test, feature = "perf-test", feature = "ui-test"))]
 impl Default for HotkeyReplay {
     fn default() -> Self {
         let mut state = State::default();
@@ -1214,7 +1281,7 @@ impl Default for HotkeyReplay {
     }
 }
 
-#[cfg(any(test, feature = "perf-test"))]
+#[cfg(any(test, feature = "perf-test", feature = "ui-test"))]
 impl HotkeyReplay {
     pub fn begin_capture(&mut self, now: Instant) -> u64 {
         self.0.begin_capture(now)
@@ -1242,6 +1309,19 @@ impl HotkeyReplay {
         };
         let outcome = self.0.event_at(event, now, edge_ms);
         (outcome.consume, outcome.ended)
+    }
+
+    pub fn tap_disabled(&mut self, edge_ms: u64) -> Option<ControlIntent> {
+        self.0
+            .event_at(
+                TapEvent {
+                    kind: 0xffff_fffe,
+                    ..TapEvent::default()
+                },
+                Instant::now(),
+                edge_ms,
+            )
+            .control
     }
 
     pub fn fn_edge(&mut self, down: bool, edge_ms: u64) -> Option<ControlIntent> {
@@ -1348,6 +1428,19 @@ mod tests {
     }
 
     #[test]
+    fn physical_edge_latency_uses_hardware_clock_and_handles_synthetic_events() {
+        assert_eq!(
+            physical_edge_latency(80_000_000, 50_000_000),
+            Duration::from_millis(30)
+        );
+        assert_eq!(physical_edge_latency(80_000_000, 0), Duration::ZERO);
+        assert_eq!(
+            physical_edge_latency(80_000_000, 90_000_000),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
     fn hardware_edge_interval_is_independent_of_asymmetric_callback_delay() {
         let hardware_start_ns = 10_000_500_000;
         let start = Instant::now();
@@ -1359,6 +1452,7 @@ mod tests {
             let Some(ControlIntent::HotkeyPressed {
                 edge_ms: press,
                 admitted_at,
+                ..
             }) = state
                 .event_at(
                     key_event(12, 63, 0x800000, false),
@@ -1373,6 +1467,7 @@ mod tests {
             let Some(ControlIntent::HotkeyReleased {
                 edge_ms: release,
                 admitted_at,
+                ..
             }) = state
                 .event_at(
                     key_event(12, 63, 0, false),
@@ -1607,7 +1702,7 @@ mod tests {
         let now = Instant::now();
         assert!(matches!(
             state.event_at(key_event(12, 63, 0x800000, false), now, 42).control,
-            Some(ControlIntent::HotkeyPressed { admitted_at, edge_ms: 42 }) if admitted_at == now
+            Some(ControlIntent::HotkeyPressed { admitted_at, edge_ms: 42, gesture_id: 1 }) if admitted_at == now
         ));
         assert!(matches!(
             state

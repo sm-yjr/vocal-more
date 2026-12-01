@@ -6,6 +6,11 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -87,6 +92,24 @@ impl Host {
             }
         }
     }
+    fn response(&self, id: u64) -> Result<Value> {
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            if let Ok(UiEvent::Backend { method, params, .. }) = self.events.try_recv() {
+                if method == "rpc_response" && params["request_id"] == id {
+                    return Ok(params["result"].clone());
+                }
+                if method == "backend_disconnected"
+                    || (method == "rpc_error" && params["request_id"] == id)
+                {
+                    bail!("{method}: {params}");
+                }
+            }
+            ensure!(Instant::now() < deadline, "request {id} did not reply");
+            thread::yield_now();
+        }
+    }
+
     fn admit_checkpoint(&self) -> Result<Request> {
         self.admit("status", json!({}), false)
     }
@@ -132,7 +155,7 @@ impl Host {
         assert_eq!(self.driver.shutdown_failures(), ShutdownFailures::default());
         Ok(())
     }
-    fn edit_then_quit(&self, method: &str, params: Value) -> Result<()> {
+    fn dirty_edit_handoff(&self, method: &str, params: Value) -> Result<Vec<Request>> {
         let id = self.sink.request_checked(method, params)?;
         self.sink.request("platform_quit", json!({}));
         assert!(self.sink.take_quit_request());
@@ -146,9 +169,101 @@ impl Host {
             handoff.iter().map(|request| request.id).collect::<Vec<_>>(),
             [id]
         );
-        self.driver.close_with_requests(handoff)?;
+        Ok(handoff)
+    }
+    fn edit_then_quit(&self, method: &str, params: Value) -> Result<()> {
+        self.driver
+            .close_with_requests(self.dirty_edit_handoff(method, params)?)?;
         self.await_clean_finish()
     }
+}
+
+#[test]
+fn quit_reports_directory_sync_uncertainty_from_in_flight_and_replayed_edits() -> Result<()> {
+    for (replay, confirm_later) in [(false, false), (true, false), (false, true), (true, true)] {
+        let data = tempfile::tempdir()?;
+        let path = data.path().join("config.yaml");
+        let mut options = Options::new(data.path().into());
+        options.allow_test_sources = true;
+        let (attempted, attempts) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let gate = Mutex::new(gate);
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        let config_path = path.clone();
+        options.set_config_directory_sync_hook_for_test(move || {
+            let attempt = calls.fetch_add(1, Ordering::Relaxed);
+            if attempt < 2 {
+                // The write has already renamed the YAML. Check the actual
+                // candidate while the writer is still handling this edit.
+                let config = ConfigRepository::open(&config_path).unwrap().config;
+                assert_eq!(config.get("audio.gain"), 23.0);
+                attempted.send(attempt).unwrap();
+                if attempt == 1 {
+                    gate.lock().unwrap().recv_timeout(DEADLINE).unwrap();
+                }
+                return Err(std::io::Error::other("fixture directory sync failure"));
+            }
+            Ok(())
+        });
+        let host = Host::start_with(options)?;
+        let first = json!({"key":"audio.gain","value":23});
+        let confirmed = || json!({"key":"ui.language","value":"zh"});
+        let mut in_flight_id = None;
+        if replay {
+            let mut edits = host.dirty_edit_handoff("set_config", first)?;
+            if confirm_later {
+                edits.push(host.admit("set_config", confirmed(), true)?);
+            }
+            host.driver.close_with_requests(edits)?;
+        } else {
+            let edit = host.admit("set_config", first, true)?;
+            in_flight_id = Some(edit.id);
+            host.driver.send(edit);
+        }
+
+        assert_eq!(attempts.recv_timeout(DEADLINE)?, 0);
+        assert_eq!(attempts.recv_timeout(DEADLINE)?, 1);
+        if let Some(id) = in_flight_id {
+            let snapshot = host.admit("snapshot", json!({}), true)?;
+            let snapshot_id = snapshot.id;
+            host.driver.send(snapshot);
+            assert_eq!(host.response(snapshot_id)?["config"]["audio"]["gain"], 23.0);
+            if !confirm_later {
+                release.send(())?;
+                assert_eq!(host.response(id)?["durability"], "directory_sync_failed");
+            }
+            let edits = if confirm_later {
+                host.dirty_edit_handoff("set_config", confirmed())?
+            } else {
+                Vec::new()
+            };
+            host.driver.close_with_requests(edits)?;
+        }
+        if replay || confirm_later {
+            release.send(())?;
+        }
+        host.await_finished()?;
+        let failures = host.driver.shutdown_failures();
+        assert_eq!(
+            failures.durability_uncertain_writes,
+            usize::from(!confirm_later)
+        );
+        assert_eq!(failures.any(), !confirm_later);
+        assert_eq!(failures.failed_durable_requests, 0);
+        assert!(!failures.cleanup_failed);
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            2 + usize::from(confirm_later)
+        );
+
+        let reopened = ConfigRepository::open(&path)?.config;
+        assert_eq!(reopened.get("audio.gain"), 23.0);
+        if confirm_later {
+            assert_eq!(reopened.get("ui.language"), "zh");
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -164,7 +279,7 @@ fn each_terminal_control_ends_an_active_recording_with_the_driver_control_queue_
         let host = Host::start_with(options)?;
         let press = host.sink.request_checked(
             "hotkey_pressed",
-            json!({"edge_ms":1_000,"source":{"kind":"stream"}}),
+            json!({"gesture_id":1,"edge_ms":1_000,"source":{"kind":"stream"}}),
         )?;
         host.driver.send_control(host.take_control(press)?.1);
         let deadline = Instant::now() + DEADLINE;
@@ -198,6 +313,27 @@ fn each_terminal_control_ends_an_active_recording_with_the_driver_control_queue_
             );
             thread::sleep(Duration::from_millis(1));
         }
+        if terminal == "hotkey_reconcile_released" {
+            // Independently exercise the actor matcher while A still owns
+            // the press. An unpaired short release must leave A untouched.
+            let unmatched = host.sink.send_control(ControlIntent::HotkeyReleased {
+                gesture_id: 99,
+                edge_ms: 1_100,
+                admitted_at: Instant::now(),
+            });
+            host.driver.send_control(host.take_control(unmatched)?.1);
+            loop {
+                if let Ok(UiEvent::Backend { method, params, .. }) = host.events.try_recv() {
+                    ensure!(method != "gesture_changed", "unmatched release latched A");
+                    if method == "rpc_response" && params["request_id"] == unmatched {
+                        assert_eq!(params["result"], json!({"ok":true,"ignored":true}));
+                        break;
+                    }
+                }
+                ensure!(Instant::now() < deadline, "unmatched release did not reply");
+                thread::yield_now();
+            }
+        }
         host.park_driver(host.admit_checkpoint()?)?;
         for _ in 0..CONTROL_COMMAND_CAPACITY {
             // A press during an unlatched recording is inert. Controls already
@@ -205,23 +341,60 @@ fn each_terminal_control_ends_an_active_recording_with_the_driver_control_queue_
             let id = host.sink.request_checked("hotkey_pressed", json!({}))?;
             host.driver.send_control(host.take_control(id)?.1);
         }
-        let id = host
-            .sink
-            .request_checked(terminal, json!({"edge_ms":1_370}))?;
+        let id = host.sink.request_checked(
+            terminal,
+            json!({"gesture_id":1,"edge_ms":if terminal == "hotkey_reconcile_released" { 1_200 } else { 1_370 }}),
+        )?;
         host.driver.send_control(host.take_control(id)?.1);
+        let mut second_release = None;
+        if terminal == "hotkey_reconcile_released" {
+            // Tap disable reconciles A. B's quick release follows in the
+            // other fallback slot while the driver is still parked.
+            let reconcile = id;
+            let b = host.sink.send_control(ControlIntent::HotkeyPressed {
+                gesture_id: 2,
+                edge_ms: 1_210,
+                admitted_at: Instant::now(),
+            });
+            host.driver.send_control(host.take_control(b)?.1);
+            let rejected = host
+                .sink
+                .take_overflow()
+                .context("B press was not rejected")?;
+            assert_eq!(rejected["request_id"], b);
+            assert!(rejected["message"].as_str().unwrap().contains("full"));
+            let b_release = host.sink.send_control(ControlIntent::HotkeyReleased {
+                gesture_id: 2,
+                edge_ms: 1_230,
+                admitted_at: Instant::now(),
+            });
+            let (_, request) = host.take_control(b_release)?;
+            assert_eq!(request.params["gesture_id"], 2);
+            assert!(reconcile < b_release);
+            host.driver.send_control(request);
+            second_release = Some(b_release);
+        }
         assert!(host.sink.take_overflow().is_none());
         let deadline = Instant::now() + DEADLINE;
         let (mut replied, mut idle) = (false, false);
-        while !(replied && idle) {
+        while !(replied && idle && second_release.is_none()) {
             match host.events.try_recv() {
                 Ok(UiEvent::Backend { method, params, .. }) if method == "rpc_response" => {
                     replied |= params["request_id"] == id && params["result"]["ok"] == true;
+                    if params["request_id"].as_u64() == second_release && second_release.is_some() {
+                        assert!(replied, "B release overtook reconciliation");
+                        assert_eq!(params["result"], json!({"ok":true,"ignored":true}));
+                        second_release = None;
+                    }
                 }
                 Ok(UiEvent::Backend { method, params, .. }) if method == "state_changed" => {
                     idle |= params["state"] == "idle" && params["generation"] == generation;
                 }
                 Ok(UiEvent::Backend { method, params, .. }) if method == "rpc_error" => {
                     bail!("{params}")
+                }
+                Ok(UiEvent::Backend { method, params, .. }) if method == "gesture_changed" => {
+                    assert_ne!(params["latched"], true, "A latched hands-free");
                 }
                 _ => {}
             }
@@ -262,6 +435,7 @@ fn repro_wave1_saturated_queue_drops_hotkey_release_and_capture_end() -> Result<
 
     let admitted_at = Instant::now();
     let release = host.sink.send_control(ControlIntent::HotkeyReleased {
+        gesture_id: 1,
         admitted_at,
         edge_ms: 123,
     });
@@ -322,7 +496,18 @@ fn saturated_ui_control_queue_preserves_fallback_requests_for_dispatch() -> Resu
         host.sink.request("hotkey_pressed", json!({}));
     }
     let cancel = host.sink.request_checked("cancel", json!({}))?;
-    let release = host.sink.request_checked("hotkey_released", json!({}))?;
+    let reconcile = host
+        .sink
+        .send_control(ControlIntent::HotkeyReconcileReleased {
+            gesture_id: 1,
+            edge_ms: 1_200,
+            admitted_at: Instant::now(),
+        });
+    let release = host.sink.send_control(ControlIntent::HotkeyReleased {
+        gesture_id: 2,
+        edge_ms: 1_230,
+        admitted_at: Instant::now(),
+    });
     let capture_end = host
         .sink
         .send_control(ControlIntent::EndHotkeyCapture { lease_id: 42 });
@@ -335,6 +520,15 @@ fn saturated_ui_control_queue_preserves_fallback_requests_for_dispatch() -> Resu
     let mut platform_capture_end = None;
     for (intent, request) in host.sink.take_control_fallback() {
         dispatched.push(request.id);
+        match &intent {
+            ControlIntent::HotkeyReconcileReleased { gesture_id: 1, .. } => {
+                assert_eq!(request.params["gesture_id"], 1);
+            }
+            ControlIntent::HotkeyReleased { gesture_id: 2, .. } => {
+                assert_eq!(request.params["gesture_id"], 2);
+            }
+            _ => {}
+        }
         if let ControlIntent::EndHotkeyCapture { lease_id } = intent {
             // The production Host keeps this action on the platform side.
             assert_eq!(request.method, "end_hotkey_capture");
@@ -344,12 +538,12 @@ fn saturated_ui_control_queue_preserves_fallback_requests_for_dispatch() -> Resu
             host.driver.send_control(request);
         }
     }
-    assert_eq!(dispatched, [cancel, release, capture_end]);
+    assert_eq!(dispatched, [cancel, reconcile, release, capture_end]);
     assert_eq!(platform_capture_end, Some((capture_end, 42)));
     assert_eq!(host.sink.take_control_fallback().count(), 0);
     let deadline = Instant::now() + DEADLINE;
     let mut responses = Vec::new();
-    while responses.len() < 2 {
+    while responses.len() < 3 {
         match host.events.try_recv() {
             Ok(UiEvent::Backend { method, params, .. }) if method == "rpc_response" => {
                 responses.push(params["request_id"].as_u64().unwrap());
@@ -367,7 +561,7 @@ fn saturated_ui_control_queue_preserves_fallback_requests_for_dispatch() -> Resu
             Err(error) => return Err(error.into()),
         }
     }
-    assert_eq!(responses, [cancel, release]);
+    assert_eq!(responses, [cancel, reconcile, release]);
     assert!(host.sink.take_overflow().is_none());
     host.driver.close();
     host.await_clean_finish()
@@ -420,7 +614,7 @@ fn saturated_backend_control_queue_retains_terminals_in_id_order() -> Result<()>
         host.driver.send_control(host.take_control(id)?.1);
         Ok(id)
     };
-    // These controls are inert while idle and let us exercise both slots.
+    // These controls are inert while idle and let us exercise all three slots.
     let mut expected = vec![checkpoint_id];
     for edge_ms in 0..CONTROL_COMMAND_CAPACITY {
         expected.push(forward("hotkey_released", json!({"edge_ms":edge_ms}))?);
@@ -429,8 +623,9 @@ fn saturated_backend_control_queue_retains_terminals_in_id_order() -> Result<()>
     let old_cancel = forward("cancel", json!({"edge_ms":41}))?;
     let cancel = forward("cancel", json!({"edge_ms":42}))?;
     let reconcile = forward("hotkey_reconcile_released", json!({"edge_ms":43}))?;
-    assert!(cancel < reconcile);
-    expected.extend([cancel, reconcile, bulk_id]);
+    let release = forward("hotkey_released", json!({"edge_ms":44}))?;
+    assert!(cancel < reconcile && reconcile < release);
+    expected.extend([cancel, reconcile, release, bulk_id]);
     host.driver.send(bulk);
     for id in [old_cancel, old_release] {
         let rejected = host.sink.take_overflow().context("missing superseded ID")?;
@@ -775,16 +970,17 @@ fn shutdown_reports_config_write_failures_and_continues_both_durable_queues() ->
         failures,
         ShutdownFailures {
             failed_durable_requests: 4,
+            durability_uncertain_writes: 0,
             cleanup_failed: false,
         }
     );
     // Exact aggregate output and fixed layout rule out requests, keys, API
     // credentials, prompts, file paths and error text leaking via this API.
     assert_eq!(
-        format!("{failures:?}"),
-        "ShutdownFailures { failed_durable_requests: 4, cleanup_failed: false }"
+        failures.summary(),
+        "ShutdownFailures { failed_durable_requests: 4, durability_uncertain_writes: 0, cleanup_failed: false }"
     );
-    assert!(std::mem::size_of::<ShutdownFailures>() <= 2 * std::mem::size_of::<usize>());
+    assert!(std::mem::size_of::<ShutdownFailures>() <= 3 * std::mem::size_of::<usize>());
     assert_eq!(host.driver.shutdown_failures(), failures);
     assert!(config.is_dir());
     let entries = Dictionary::open(&data.path().join("dictionary.yaml"))?.entries;

@@ -129,6 +129,7 @@ pub struct Application {
 pub struct CloseFailure {
     message: Arc<str>,
     configuration_only: bool,
+    pub durability_uncertain_writes: usize,
 }
 
 impl CloseFailure {
@@ -229,6 +230,7 @@ enum Internal {
 struct Active {
     generation: u64,
     core_generation: u64,
+    active_gesture_id: Option<u64>,
     cancel: CancellationToken,
     provider: Arc<Provider>,
     mode: String,
@@ -324,6 +326,10 @@ fn required<'a>(params: &'a Value, key: &str) -> Result<&'a str> {
         .as_str()
         .filter(|s| !s.is_empty())
         .with_context(|| format!("{key} is required"))
+}
+
+fn gesture_id(params: &Value) -> Option<u64> {
+    params["gesture_id"].as_u64().filter(|id| *id != 0)
 }
 
 fn rpc_method<'a>(method: &'a str, params: &Value) -> Result<&'a str> {
@@ -1142,6 +1148,7 @@ impl State {
         self.active = Some(Active {
             generation,
             core_generation: core.generation,
+            active_gesture_id: None,
             cancel: self.shutdown.child_token(),
             provider: Arc::new(provider),
             mode: self.mode.clone(),
@@ -1996,7 +2003,9 @@ impl State {
                     self.pressed_at = Some(Instant::now());
                     self.pressed_edge_ms = params["edge_ms"].as_u64();
                     let result = self.start(&params, false).await;
-                    if result.is_err() {
+                    if result.is_ok() {
+                        self.active.as_mut().unwrap().active_gesture_id = gesture_id(&params);
+                    } else {
                         self.pressed_at = None;
                         self.pressed_edge_ms = None;
                     }
@@ -2008,6 +2017,15 @@ impl State {
                 }
             }
             "hotkey_released" | "hotkey_reconcile_released" => {
+                if let Some(id) = gesture_id(&params)
+                    && self
+                        .active
+                        .as_ref()
+                        .and_then(|active| active.active_gesture_id)
+                        != Some(id)
+                {
+                    return Ok(json!({"ok":true,"ignored":true}));
+                }
                 let press_edge = self.pressed_edge_ms.take();
                 if let Some(pressed) = self.pressed_at.take()
                     && ["starting", "recording"].contains(&self.state.as_str())
@@ -2108,6 +2126,9 @@ impl State {
                     .remove(required(&params, "token")?)
                     .unwrap_or(json!({"cancelled":true}));
                 self.claimed_paste = (data["cancelled"] != true).then_some(data.clone());
+                if self.claimed_paste.is_some() {
+                    diagnostics::record(Stage::PasteClaim, Duration::ZERO);
+                }
                 Ok(data)
             }
             "prepare_paste_observation" => {
@@ -3219,7 +3240,7 @@ impl State {
         }
         let core = self.host.shutdown().await;
         let preview = self.preview.shutdown().await;
-        let config = self.config_writer.flush().await;
+        let (durability_uncertain_writes, config) = self.config_writer.flush().await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         let mut blocking_timed_out = false;
         if tokio::time::timeout_at(deadline, async {
@@ -3252,14 +3273,18 @@ impl State {
             .filter_map(Result::err)
             .map(|error| error.to_string())
             .collect::<Vec<_>>();
-        let configuration_only = failures.is_empty() && config.is_err();
+        let configuration_only = failures.is_empty();
         failures.extend(config.err().map(|error| error.to_string()));
+        if durability_uncertain_writes > 0 {
+            failures.push("configuration crash durability could not be confirmed".into());
+        }
         if failures.is_empty() {
             Ok(())
         } else {
             Err(CloseFailure {
                 message: Arc::from(failures.join("; ")),
                 configuration_only,
+                durability_uncertain_writes,
             })
         }
     }

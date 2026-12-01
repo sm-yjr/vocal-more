@@ -14,12 +14,12 @@ or error slots and report rejection before the UI creates pending state. The
 backend preserves checked error IDs even if the event channel is full.
 
 `ControlIntent` has separate priority queues of 64 UI events and 32 backend
-requests. UI overflow retains the latest press, release or reconciliation,
-cancel, and lease end in separate slots. At the backend driver, a full control
-queue retains the latest release or reconciliation and the latest cancel in
-two separate slots. Those slots keep the original request ID, epoch, edge and
-forwarding times. A separate notification wakes the driver when it has fallen
-back to waiting for input. It selects queued controls first, then retained
+requests. UI overflow retains the latest press, release, reconciliation,
+cancel, and lease end in separate slots. The backend driver retains release,
+reconciliation, and cancel in three separate slots when its control queue
+fills. Both hops preserve the request ID, gesture ID, epoch, and timing
+metadata. A separate notification wakes the driver when it has fallen back
+to waiting for input. It selects queued controls first, then retained
 controls in request ID order, then bulk work. Both admission paths report
 superseded requests by ID. On a full driver control lane, nonterminal requests
 can be rejected. A send awaiting space in the shared UI event queue can delay
@@ -29,7 +29,11 @@ atomic admission flag.
 Quartz derives physical `edge_ms` from `CGEventGetTimestamp` in nanoseconds,
 converted to milliseconds. A zero timestamp falls back to the process
 monotonic clock. The backend classifies the 350 ms tap/hold boundary from the
-edge interval. The callback's `Instant` measures queue latency. Shortcut
+edge interval. Every physical press starts a new `gesture_id`. Either release
+kind must match the active session's ID when it supplies a nonzero ID. Legacy
+calls may omit the ID or send zero. The callback's `Instant` measures queue
+latency. The `PhysicalEdge` trace uses the Mach absolute clock to measure
+delivery from the Quartz event timestamp to callback entry. Shortcut
 capture is a native 15-second lease. Escape, Settings close, app deactivation
 and expiry release the keyboard, and an end for an older lease cannot clear a
 newer one. Beginning capture or changing bindings in a way that clears the
@@ -66,9 +70,12 @@ Write failures before rename roll back to durable state, with later pending
 edits reapplied in order. After rename the writer retries a failed parent
 directory sync once. If it still fails, the published config stays live and
 the successful receipt includes `durability: directory_sync_failed` to report
-that crash durability is uncertain. Settings submits individual prompt edits
-and dirty-prompt quit flushes with `llm.prompt_overrides.<category>` keys,
-so replaying one category cannot restore a rejected edit to another.
+that crash durability is uncertain. The writer retains this uncertainty
+through quit until a later confirmed sync of the same directory. Shutdown
+reports it separately from unsaved edits and cleanup errors. Settings submits
+individual prompt edits and dirty-prompt quit flushes with
+`llm.prompt_overrides.<category>` keys, so replaying one category cannot
+restore a rejected edit to another.
 Device enumeration and diagnostics export run on bounded background owners.
 Startup begins with an empty device cache and schedules the first enumeration
 on the tracked native device thread. The direct `list_devices` RPC returns the
@@ -77,10 +84,14 @@ device list.
 The SQLite learning worker and history publisher admit dictionary and
 recording deletion mutations in order and send deferred receipts. The driver
 can forward control work while waiting for those receipts and accounts for
-admitted durable writes during shutdown.
-Observation projection runs off the
-actor. AX `project_bounded` anchors the edit around the pasted span and
-enforces input and work limits on repetitive text. The separate, one-slot
+admitted durable writes during shutdown. A pending recording deletion retains
+concurrent transcript and status updates in its rollback row. If publication
+fails before rename, the publisher restores that row and persists the update.
+Registration checks the sealed file on the publisher outside the index mutex
+and applies the validation result to the corresponding in-memory registration.
+Observation projection runs off the actor. AX `project_bounded` anchors the
+edit around the pasted span and enforces input and work limits on repetitive
+text. The separate, one-slot
 screen worker tags JPEGs by start request, epoch and generation. Its first
 image waits for that start's acceptance. PCM stays with the audio backend.
 
