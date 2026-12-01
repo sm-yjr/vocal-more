@@ -619,22 +619,47 @@ impl DesktopHost {
             }
             return;
         }
-        let durable = durable_request(&request);
-        let action = match request.method.as_str() {
-            "end_hotkey_capture" => {
+        if request.method == "end_hotkey_capture" {
+            let lease_id = request.params["lease_id"].as_u64().filter(|id| *id != 0);
+            if lease_id.is_none() {
+                // A priority end can overtake an earlier bulk begin.
                 self.capture_end_request = self.capture_end_request.max(request.id);
-                Some(self.platform.as_mut().map_or(Ok(true), |platform| {
-                    platform.action("end_hotkey_capture", &request.params)
-                }))
             }
-            // A priority end can overtake the earlier bulk begin. Do not
-            // reopen capture when that older request finally reaches AppKit.
-            "begin_hotkey_capture" if request.id < self.capture_end_request => Some(Ok(true)),
-            _ => self
-                .platform
-                .as_mut()
-                .map(|platform| platform.action(&request.method, &request.params)),
-        };
+            if let Some(platform) = &mut self.platform {
+                platform.end_hotkey_capture(lease_id);
+            }
+            let _ = self.wake.try_send(());
+            self.backend_event(
+                "hotkey_capture_ended",
+                json!({"lease_id":lease_id,"request_id":request.id}),
+                cx,
+            );
+            return;
+        }
+        if request.method == "begin_hotkey_capture" {
+            let lease_id = if request.id > self.capture_end_request && self.settings.is_some() {
+                self.platform
+                    .as_mut()
+                    .and_then(Platform::begin_hotkey_capture)
+            } else {
+                None
+            };
+            let _ = self.wake.try_send(());
+            self.backend_event(
+                "rpc_response",
+                json!({
+                    "request_id":request.id,"_ui_epoch":request.epoch,
+                    "method":request.method,"durable":false,"result":{"lease_id":lease_id}
+                }),
+                cx,
+            );
+            return;
+        }
+        let durable = durable_request(&request);
+        let action = self
+            .platform
+            .as_mut()
+            .map(|platform| platform.action(&request.method, &request.params));
         match action {
             Some(Ok(true)) => {
                 let _ = self.wake.try_send(());
@@ -980,6 +1005,18 @@ impl DesktopHost {
                 }
             }
             "screen_frame" => self.screen_frame(&mut params),
+            "platform_system_sleep" => {
+                if let Some(platform) = &mut self.platform {
+                    platform.invalidate_status(false);
+                    let _ = self.wake.try_send(());
+                }
+            }
+            "platform_system_wake" => {
+                if let Some(platform) = &mut self.platform {
+                    platform.system_wake();
+                    let _ = self.wake.try_send(());
+                }
+            }
             "platform_status_invalidated" => {
                 if let Some(platform) = &mut self.platform {
                     platform.invalidate_status(params["refresh_permissions"] == true);
@@ -1578,6 +1615,9 @@ impl DesktopHost {
             .is_some_and(|(window, _)| window.window_id() == id)
             && let Some((_, view)) = self.settings.take()
         {
+            if let Some(platform) = &mut self.platform {
+                platform.end_hotkey_capture(None);
+            }
             let flushed = view.update(cx, |settings, cx| {
                 let result = settings.flush(cx);
                 settings.close();
@@ -1714,6 +1754,9 @@ impl DesktopHost {
             return;
         }
         if let Some((_, view)) = self.settings.take() {
+            if let Some(platform) = &mut self.platform {
+                platform.end_hotkey_capture(None);
+            }
             let flushed = view.update(cx, |settings, cx| {
                 let result = settings.flush(cx);
                 settings.close();
@@ -1922,6 +1965,7 @@ fn settings_handles(method: &str) -> bool {
             | "model_check_started"
             | "model_check_complete"
             | "hotkey_capture"
+            | "hotkey_capture_ended"
             | "settings_focus"
             | "select_tab"
             | "backend_disconnected"

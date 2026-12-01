@@ -2791,6 +2791,7 @@ impl Settings {
                 .child(row_divider(cx));
         }
 
+        let capturing = self.capture.active || self.capture_begin_request.is_some();
         if self.capture.active {
             let capture_msg = if self.capture.pending.is_some() {
                 self.text(
@@ -2826,29 +2827,20 @@ impl Settings {
                         .small()
                         .primary()
                         .label(self.text(
-                            if self.capture.active {
+                            if capturing {
                                 "取消录入"
                             } else {
                                 "录制快捷键"
                             },
-                            if self.capture.active {
+                            if capturing {
                                 "Cancel capture"
                             } else {
                                 "Record Shortcut"
                             },
                         ))
-                        .disabled(!self.capture.active && keys.len() >= 8)
+                        .disabled(!capturing && keys.len() >= 8)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.capture.active = !this.capture.active;
-                            this.capture.pending = None;
-                            this.commands.request(
-                                if this.capture.active {
-                                    "begin_hotkey_capture"
-                                } else {
-                                    "end_hotkey_capture"
-                                },
-                                json!({}),
-                            );
+                            this.toggle_shortcut_capture();
                             cx.notify();
                         })),
                 ),

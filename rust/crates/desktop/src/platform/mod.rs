@@ -22,16 +22,23 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSImage, NSRunningApplication, NSWorkspace, NSWorkspaceApplicationKey,
-    NSWorkspaceDidDeactivateApplicationNotification,
+    NSWorkspaceDidDeactivateApplicationNotification, NSWorkspaceDidWakeNotification,
+    NSWorkspaceSessionDidBecomeActiveNotification, NSWorkspaceSessionDidResignActiveNotification,
+    NSWorkspaceWillSleepNotification,
 };
-use objc2_foundation::{NSData, NSNotification, NSNotificationCenter, NSObjectProtocol, NSString};
+use objc2_foundation::{
+    NSData, NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSString,
+};
 pub use screen::{MAX_JPEG_BYTES, capture_screen};
 use serde_json::{Value, json};
 use std::{
     ffi::CStr,
     path::Path,
     ptr,
-    sync::OnceLock,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 pub use termination::TerminationGate;
@@ -78,46 +85,124 @@ extern "C-unwind" fn reopen(
 
 const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
-struct PermissionObserver {
-    center: Retained<NSNotificationCenter>,
-    token: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+struct StatusPoll {
+    last_recovery_poll: Instant,
+    last_status_publish: Instant,
 }
-impl PermissionObserver {
-    fn new(commands: CommandSink) -> Self {
-        let center = NSWorkspace::sharedWorkspace().notificationCenter();
-        let callback = block2::RcBlock::new(move |notification: ptr::NonNull<NSNotification>| {
-            let settings_closed = unsafe { notification.as_ref() }
-                .userInfo()
-                .and_then(|info| info.objectForKey(unsafe { NSWorkspaceApplicationKey }))
-                .and_then(|app| app.downcast::<NSRunningApplication>().ok())
-                .and_then(|app| app.bundleIdentifier())
-                .is_some_and(|id| id.to_string() == "com.apple.systempreferences");
-            if settings_closed {
-                hotkeys::invalidate_status(&commands, true);
-                commands.request("refresh_environment", json!({}));
-            }
-        });
-        let token = unsafe {
-            center.addObserverForName_object_queue_usingBlock(
-                Some(NSWorkspaceDidDeactivateApplicationNotification),
-                None,
-                None,
-                &callback,
-            )
-        };
-        Self { center, token }
+impl StatusPoll {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_recovery_poll: now,
+            last_status_publish: now,
+        }
+    }
+    fn recovery_due(&self, now: Instant) -> bool {
+        now.duration_since(self.last_recovery_poll) >= STATUS_POLL_INTERVAL
+    }
+    fn publish_due(&self, now: Instant) -> bool {
+        now.duration_since(self.last_status_publish) >= STATUS_POLL_INTERVAL
+    }
+    fn record_status_publish(&mut self, now: Instant) {
+        self.last_status_publish = now;
+    }
+    fn next_delay(&self, now: Instant) -> Duration {
+        STATUS_POLL_INTERVAL.saturating_sub(
+            now.duration_since(self.last_recovery_poll.min(self.last_status_publish)),
+        )
     }
 }
-impl Drop for PermissionObserver {
+
+struct SystemLifecycleObserver {
+    center: Retained<NSNotificationCenter>,
+    tokens: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+}
+impl SystemLifecycleObserver {
+    fn new(
+        commands: CommandSink,
+        hotkeys: &Arc<Mutex<hotkeys::Hotkeys>>,
+        wake_pending: Arc<AtomicBool>,
+    ) -> Self {
+        let center = NSWorkspace::sharedWorkspace().notificationCenter();
+        let hotkeys = Arc::downgrade(hotkeys);
+        let callback = block2::RcBlock::new(move |notification: ptr::NonNull<NSNotification>| {
+            let Some(hotkeys) = hotkeys.upgrade() else {
+                return;
+            };
+            let notification = unsafe { notification.as_ref() };
+            let name = notification.name();
+            // Update tap-owned state on the main queue before publishing the
+            // lifecycle event. A saturated bulk queue cannot defer suspension.
+            let method = unsafe {
+                if name.isEqualToString(NSWorkspaceWillSleepNotification) {
+                    hotkeys.lock().unwrap().set_asleep(true);
+                    "platform_system_sleep"
+                } else if name.isEqualToString(NSWorkspaceSessionDidResignActiveNotification) {
+                    hotkeys.lock().unwrap().set_session_inactive(true);
+                    "platform_system_sleep"
+                } else if name.isEqualToString(NSWorkspaceDidWakeNotification) {
+                    hotkeys.lock().unwrap().set_asleep(false);
+                    "platform_system_wake"
+                } else if name.isEqualToString(NSWorkspaceSessionDidBecomeActiveNotification) {
+                    hotkeys.lock().unwrap().set_session_inactive(false);
+                    "platform_system_wake"
+                } else {
+                    if let Some(app) = notification
+                        .userInfo()
+                        .and_then(|info| info.objectForKey(NSWorkspaceApplicationKey))
+                        .and_then(|app| app.downcast::<NSRunningApplication>().ok())
+                    {
+                        if app.processIdentifier() == std::process::id() as i32 {
+                            hotkeys.lock().unwrap().handle_app_deactivated();
+                        } else if app.bundleIdentifier().is_some_and(|id| {
+                            id.isEqualToString(&ns("com.apple.systempreferences"))
+                        }) {
+                            hotkeys::invalidate_status(&commands, true);
+                            commands.request("refresh_environment", json!({}));
+                        }
+                    }
+                    return;
+                }
+            };
+            if method == "platform_system_wake" {
+                wake_pending.store(true, Ordering::Release);
+            }
+            commands.emit(method, json!({}));
+        });
+        let queue = NSOperationQueue::mainQueue();
+        let tokens = unsafe {
+            [
+                NSWorkspaceDidDeactivateApplicationNotification,
+                NSWorkspaceWillSleepNotification,
+                NSWorkspaceDidWakeNotification,
+                NSWorkspaceSessionDidResignActiveNotification,
+                NSWorkspaceSessionDidBecomeActiveNotification,
+            ]
+            .into_iter()
+            .map(|name| {
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(name),
+                    None,
+                    Some(&queue),
+                    &callback,
+                )
+            })
+            .collect()
+        };
+        Self { center, tokens }
+    }
+}
+impl Drop for SystemLifecycleObserver {
     fn drop(&mut self) {
-        unsafe { self.center.removeObserver(self.token.as_ref()) };
+        for token in &self.tokens {
+            unsafe { self.center.removeObserver(token.as_ref()) };
+        }
     }
 }
 
 pub struct Platform {
     _main_thread: MainThreadMarker,
     commands: CommandSink,
-    hotkeys: Option<hotkeys::Hotkeys>,
+    hotkeys: Option<Arc<Mutex<hotkeys::Hotkeys>>>,
     accessibility: Option<accessibility::AccessibilityWorker>,
     clipboard: paste::Clipboard,
     menu: menu::Menu,
@@ -126,11 +211,12 @@ pub struct Platform {
     applied_app_icon: Option<String>,
     applied_icon_visibility: Option<String>,
     config: Value,
-    last_status_poll: Instant,
+    status_poll: StatusPoll,
     last_status: Option<Value>,
     status_dirty: bool,
     refresh_permissions: bool,
-    permission_observer: Option<PermissionObserver>,
+    lifecycle_observer: Option<SystemLifecycleObserver>,
+    wake_pending: Arc<AtomicBool>,
     closed: bool,
 }
 impl Platform {
@@ -140,11 +226,17 @@ impl Platform {
         config: &Value,
         no_hotkeys: bool,
     ) -> Result<Self> {
-        let hotkeys = hotkeys::Hotkeys::new(commands.clone(), config, no_hotkeys);
+        let hotkeys = Arc::new(Mutex::new(hotkeys::Hotkeys::new(
+            commands.clone(),
+            config,
+            no_hotkeys,
+        )));
         let menu = menu::Menu::new(mtm, commands.clone(), !no_hotkeys);
         let playback = playback::Playback::new(commands.clone());
         let updater = updater::Updater::new(mtm, config);
-        let permission_observer = PermissionObserver::new(commands.clone());
+        let wake_pending = Arc::new(AtomicBool::new(false));
+        let lifecycle_observer =
+            SystemLifecycleObserver::new(commands.clone(), &hotkeys, wake_pending.clone());
         Ok(Self {
             _main_thread: mtm,
             commands,
@@ -157,11 +249,12 @@ impl Platform {
             applied_app_icon: None,
             applied_icon_visibility: None,
             config: config.clone(),
-            last_status_poll: Instant::now(),
+            status_poll: StatusPoll::new(Instant::now()),
             last_status: None,
             status_dirty: true,
             refresh_permissions: false,
-            permission_observer: Some(permission_observer),
+            lifecycle_observer: Some(lifecycle_observer),
+            wake_pending,
             closed: false,
         })
     }
@@ -220,7 +313,7 @@ impl Platform {
     pub fn update_config(&mut self, config: &Value) {
         self.config = config.clone();
         if let Some(hotkeys) = &mut self.hotkeys {
-            hotkeys.configure(config);
+            hotkeys.lock().unwrap().configure(config);
         }
         self.updater.update(config);
         self.invalidate_status(false);
@@ -253,7 +346,7 @@ impl Platform {
         let diagnostics = self
             .hotkeys
             .as_ref()
-            .map(|h| h.status())
+            .map(|h| h.lock().unwrap().status())
             .unwrap_or(Value::Null);
         json!({"accessibility":unsafe {ffi::AXIsProcessTrusted()},"hotkey_listener":diagnostics["running"]==true&&diagnostics["event_tap_enabled"]==true,"hotkeys":diagnostics,"updater":self.updater.status()})
     }
@@ -289,17 +382,32 @@ impl Platform {
             json!({"active":active,"running":running,"activation_policy":policy,"key_window":key.is_some(),"main_window":main.is_some(),"foreground_pid":pid,"self_pid":std::process::id(),"screen_locked":session_boolean("CGSSessionScreenIsLocked"),"on_console":session_boolean("kCGSessionOnConsoleKey")})
         }
     }
-    pub fn begin_hotkey_capture(&mut self) {
-        if let Some(h) = &mut self.hotkeys {
-            h.capture(true);
+    pub fn begin_hotkey_capture(&mut self) -> Option<u64> {
+        let mut hotkeys = self.hotkeys.as_ref()?.lock().unwrap();
+        if hotkeys.is_suspended() {
+            return None;
+        }
+        let lease_id = hotkeys.begin_capture();
+        drop(hotkeys);
+        self.invalidate_status(false);
+        Some(lease_id)
+    }
+    pub fn end_hotkey_capture(&mut self, lease_id: Option<u64>) {
+        if let Some(hotkeys) = &self.hotkeys {
+            hotkeys.lock().unwrap().end_capture(lease_id);
         }
         self.invalidate_status(false);
     }
-    pub fn end_hotkey_capture(&mut self) {
-        if let Some(h) = &mut self.hotkeys {
-            h.capture(false);
+    pub fn system_wake(&mut self) {
+        if !self.wake_pending.swap(false, Ordering::AcqRel) {
+            return;
         }
+        if let Some(hotkeys) = &self.hotkeys {
+            hotkeys.lock().unwrap().handle_wake();
+        }
+        self.status_poll.last_recovery_poll = Instant::now();
         self.invalidate_status(false);
+        self.commands.request("refresh_environment", json!({}));
     }
     pub fn capture_focused(&mut self, request_id: Value) -> Result<()> {
         self.ax()?.capture(request_id)
@@ -427,20 +535,26 @@ impl Platform {
         self.clipboard.tick();
         self.playback.tick();
         self.status_dirty |= idle && self.updater.tick();
-        let poll_due = self.last_status_poll.elapsed() >= STATUS_POLL_INTERVAL;
-        if poll_due || self.status_dirty {
-            if let Some(hotkeys) = &mut self.hotkeys {
-                if poll_due || self.refresh_permissions {
-                    hotkeys.tick();
-                } else {
-                    hotkeys.sync_guard();
-                }
+        self.system_wake();
+        let now = Instant::now();
+        let recover = self.status_poll.recovery_due(now) || self.refresh_permissions;
+        let publish = self.status_poll.publish_due(now);
+        if let Some(hotkeys) = &self.hotkeys {
+            let mut hotkeys = hotkeys.lock().unwrap();
+            self.status_dirty |= hotkeys.expire_capture(now);
+            if recover {
+                hotkeys.tick();
+                self.status_poll.last_recovery_poll = Instant::now();
+            } else if self.status_dirty {
+                hotkeys.sync_guard();
             }
-            self.last_status_poll = Instant::now();
+        }
+        if recover || publish || self.status_dirty {
             self.refresh_permissions = false;
             let status = self.status();
             self.status_dirty = false;
-            if (poll_due || self.last_status.as_ref() != Some(&status))
+            self.status_poll.record_status_publish(Instant::now());
+            if (publish || self.last_status.as_ref() != Some(&status))
                 && self
                     .commands
                     .request_checked("platform_status", status.clone())
@@ -455,13 +569,22 @@ impl Platform {
         self.refresh_permissions |= refresh_permissions;
     }
     pub fn next_tick_delay(&self, idle: bool) -> Duration {
-        let status = if self.status_dirty {
+        let now = Instant::now();
+        let status = if self.status_dirty || self.wake_pending.load(Ordering::Acquire) {
             Duration::from_millis(1)
         } else {
-            STATUS_POLL_INTERVAL.saturating_sub(self.last_status_poll.elapsed())
+            self.status_poll.next_delay(now)
         };
+        let capture = self.hotkeys.as_ref().and_then(|hotkeys| {
+            hotkeys
+                .lock()
+                .unwrap()
+                .capture_deadline()
+                .map(|deadline| deadline.saturating_duration_since(now))
+        });
         [
             Some(status),
+            capture,
             self.clipboard.next_tick_delay(),
             self.playback.next_tick_delay(),
             idle.then(|| self.updater.next_tick_delay()).flatten(),
@@ -519,8 +642,6 @@ impl Platform {
                     json!({"method":"copiedFeedback","params":{"id":data["id"]}}),
                 );
             }
-            "begin_hotkey_capture" => self.begin_hotkey_capture(),
-            "end_hotkey_capture" => self.end_hotkey_capture(),
             _ => return Ok(false),
         }
         Ok(true)
@@ -546,7 +667,7 @@ impl Platform {
         }
         self.playback.close();
         self.menu.close();
-        self.permission_observer.take();
+        self.lifecycle_observer.take();
         self.hotkeys.take();
         self.accessibility.take();
     }
@@ -651,4 +772,23 @@ pub fn measure_status_updates(mtm: MainThreadMarker, commands: CommandSink) -> V
         }
     }
     json!({"legacy_menu_rebuild":distribution(rebuild),"status_only":distribution(status)})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_dirty_does_not_reset_recovery_poll_deadline() {
+        let start = Instant::now();
+        let mut poll = StatusPoll::new(start);
+        let interval = Duration::from_secs(30);
+        assert!(!poll.recovery_due(start + interval - Duration::from_millis(1)));
+        poll.record_status_publish(start + interval - Duration::from_millis(1));
+        assert_eq!(
+            poll.next_delay(start + interval - Duration::from_millis(1)),
+            Duration::from_millis(1)
+        );
+        assert!(poll.recovery_due(start + interval));
+    }
 }

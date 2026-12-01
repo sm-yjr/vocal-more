@@ -11,7 +11,7 @@ mod shortcut;
 #[cfg(feature = "ui-test")]
 pub mod testing;
 
-use crate::bridge::CommandSink;
+use crate::bridge::{CommandSink, ControlIntent};
 use crate::theme::{self, UiPreferences};
 use gpui_kit::component::{
     IndexPath,
@@ -92,6 +92,9 @@ pub struct Settings {
     dict: dictionary::State,
     pub(super) filter: Entity<InputState>,
     pub(super) capture: shortcut::Capture,
+    capture_begin_request: Option<u64>,
+    capture_lease_id: Option<u64>,
+    _close_shortcut: Subscription,
     pub(super) show_key: bool,
     pub(super) model_checking: bool,
     pub(super) model_results: Value,
@@ -160,6 +163,18 @@ impl Settings {
     ) -> Self {
         let preferences = normalize_snapshot(&mut snapshot);
         let initial_tab = Tab::from_id(snapshot["initial_tab"].as_str().unwrap_or_default());
+        let window_id = window.window_handle().window_id();
+        let close_shortcut = cx.intercept_keystrokes(move |event, window, cx| {
+            let key = &event.keystroke;
+            if window.window_handle().window_id() == window_id
+                && key.key == "w"
+                && key.modifiers.platform
+                && key.modifiers.number_of_modifiers() == 1
+            {
+                cx.stop_propagation();
+                window.remove_window();
+            }
+        });
         let mut this = Self {
             committed_config: snapshot["config"].clone(),
             preferences,
@@ -188,6 +203,9 @@ impl Settings {
             dict: dictionary::State::new(window, cx),
             filter: cx.new(|cx| InputState::new(window, cx)),
             capture: Default::default(),
+            capture_begin_request: None,
+            capture_lease_id: None,
+            _close_shortcut: close_shortcut,
             show_key: false,
             model_checking: false,
             model_results: json!([]),
@@ -1265,9 +1283,8 @@ impl Settings {
                 }
                 self.close_calibration();
             }
-            if self.tab == Tab::Shortcuts && self.capture.active {
-                self.commands.request("end_hotkey_capture", json!({}));
-                self.capture = Default::default();
+            if self.tab == Tab::Shortcuts {
+                self.end_shortcut_capture();
             }
             if record_history {
                 self.nav_history.truncate(self.nav_index + 1);
@@ -1494,6 +1511,29 @@ impl Settings {
         })
         .detach();
     }
+    fn toggle_shortcut_capture(&mut self) {
+        if self.capture_begin_request.is_some() || self.capture_lease_id.is_some() {
+            self.end_shortcut_capture();
+        } else {
+            match self
+                .commands
+                .request_checked("begin_hotkey_capture", json!({}))
+            {
+                Ok(request_id) => self.capture_begin_request = Some(request_id),
+                Err(error) => self.error = Some(error.to_string()),
+            }
+        }
+    }
+    fn end_shortcut_capture(&mut self) {
+        let lease_id = self.capture_lease_id.take();
+        let pending = self.capture_begin_request.take().is_some();
+        self.capture = Default::default();
+        if lease_id.is_some() || pending {
+            self.commands.send_control(ControlIntent::EndHotkeyCapture {
+                lease_id: lease_id.unwrap_or_default(),
+            });
+        }
+    }
     /// Host forwards every backend event and correlated RPC completion here.
     pub fn on_event(
         &mut self,
@@ -1550,6 +1590,12 @@ impl Settings {
             "rpc_response" => {
                 let id = params["request_id"].as_u64().unwrap_or_default();
                 let mut changed = false;
+                if self.capture_begin_request == Some(id) {
+                    self.capture_begin_request = None;
+                    self.capture_lease_id = params["result"]["lease_id"].as_u64();
+                    self.capture.active = self.capture_lease_id.is_some();
+                    changed = true;
+                }
                 if let Some(action) = self.pending.remove(&id) {
                     if matches!(
                         action.as_str(),
@@ -1574,10 +1620,14 @@ impl Settings {
             }
             "rpc_error" | "request_failed" => {
                 let id = params["request_id"].as_u64().unwrap_or_default();
+                let capture_failed = self.capture_begin_request == Some(id);
+                if capture_failed {
+                    self.capture_begin_request = None;
+                }
                 let key = self.pending.remove(&id);
                 self.on_dictionary_rpc_error(id, key.as_deref());
                 let message = params["message"].as_str().unwrap_or("Request failed");
-                if key.is_none() && self.error.as_deref() == Some(message) {
+                if !capture_failed && key.is_none() && self.error.as_deref() == Some(message) {
                     return;
                 }
                 self.error = Some(message.to_owned());
@@ -1876,22 +1926,41 @@ impl Settings {
                     return;
                 }
             }
-            "hotkey_capture" => match self.capture.receive(params) {
-                shortcut::Outcome::Commit(key) => {
-                    if let Some(keys) = shortcut::append(&shortcut::custom_keys(self.config()), key)
-                    {
-                        self.set_config("hotkey.custom_keys", keys, window, cx);
-                        self.commands.request("end_hotkey_capture", json!({}));
+            "hotkey_capture" => {
+                if self.capture_lease_id.is_none()
+                    || self.capture_lease_id != params["lease_id"].as_u64()
+                {
+                    return;
+                }
+                match self.capture.receive(params) {
+                    shortcut::Outcome::Commit(key) => {
+                        self.end_shortcut_capture();
+                        if let Some(keys) =
+                            shortcut::append(&shortcut::custom_keys(self.config()), key)
+                        {
+                            self.set_config("hotkey.custom_keys", keys, window, cx);
+                            return;
+                        }
+                    }
+                    shortcut::Outcome::Cancel => self.end_shortcut_capture(),
+                    shortcut::Outcome::Waiting => {}
+                    shortcut::Outcome::Ignored => return,
+                }
+            }
+            "hotkey_capture_ended" => {
+                if let Some(lease_id) = params["lease_id"].as_u64() {
+                    if self.capture_lease_id != Some(lease_id) {
                         return;
                     }
-                    self.commands.request("end_hotkey_capture", json!({}));
+                } else if self.capture_begin_request.is_some_and(|begin| {
+                    params["request_id"].as_u64().is_some_and(|end| begin > end)
+                }) {
+                    return;
                 }
-                shortcut::Outcome::Cancel => {
-                    self.commands.request("end_hotkey_capture", json!({}));
-                }
-                shortcut::Outcome::Waiting => {}
-                shortcut::Outcome::Ignored => return,
-            },
+                self.capture_begin_request = None;
+                self.capture_lease_id = None;
+                self.capture = Default::default();
+            }
             "settings_focus" => {
                 if let Some(tab) = params["tab"].as_str().map(Tab::from_id) {
                     self.switch_tab(tab, window, cx);
@@ -2015,7 +2084,7 @@ impl Settings {
             self.action_request("stopRecording", json!({"id":id}));
         }
         self.commands.request("stop_mic_test_playback", json!({}));
-        self.commands.request("end_hotkey_capture", json!({}));
+        self.end_shortcut_capture();
         if let Some((id, _)) = self.pending_deletion.take() {
             self.action_request("deleteRecording", json!({"id":id}));
         }

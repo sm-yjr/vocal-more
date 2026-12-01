@@ -158,6 +158,13 @@ mod macos {
                         // Application RPC dispatcher. Coverage injects a
                         // synthetic key event through the real UI event route.
                         if request.method == "begin_hotkey_capture" {
+                            self.sink.emit(
+                                "rpc_response",
+                                json!({
+                                    "request_id":request.id,"method":request.method,
+                                    "result":{"lease_id":request.id}
+                                }),
+                            );
                             continue;
                         }
                         // The acceptance harness has no Sparkle / NSSavePanel controller.
@@ -1388,15 +1395,13 @@ mod macos {
         let mark = this.intents.len();
         this.click("capture-key")?;
         this.settle()?;
-        ensure!(
-            this.intents[mark..]
-                .iter()
-                .any(|(method, _)| method == "begin_hotkey_capture"),
-            "capture button did not request platform capture"
-        );
-        // A hardware-free event enters the same platform-to-Settings route.
-        // This verifies capture UI/persistence, not the global Quartz tap.
-        this.sink.emit("hotkey_capture", json!({"key_code":105,"display_name":"F13","is_modifier":false,"flag_mask":0,"repeat":false}));
+        let lease_id = this.intents[mark..]
+            .iter()
+            .zip(&this.intent_ids[mark..])
+            .find_map(|((method, _), id)| (method == "begin_hotkey_capture").then_some(*id))
+            .context("capture button did not request platform capture")?;
+        // A hardware-free event enters the same lease-aware Settings route.
+        this.sink.emit("hotkey_capture", json!({"lease_id":lease_id,"key_code":105,"display_name":"F13","is_modifier":false,"flag_mask":0,"repeat":false}));
         this.pump()?;
         this.settle()?;
         let keys = saved_value(this, "hotkey.custom_keys")?;
