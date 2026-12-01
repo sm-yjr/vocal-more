@@ -220,18 +220,18 @@ impl NetworkReporter {
         if self.ready.swap(true, Ordering::AcqRel) {
             return;
         }
+        let mut first_ready = None;
         self.state.send_modify(|s| {
             s.asr_ready = true;
             if s.startup_timing_ms.asr_ready_ms.is_none() {
-                crate::diagnostics::record(
-                    crate::diagnostics::Stage::AsrReady,
-                    self.started_at.elapsed(),
-                );
+                let elapsed = self.started_at.elapsed();
+                s.startup_timing_ms.asr_ready_ms = Some(elapsed.as_secs_f64() * 1000.0);
+                first_ready = Some(elapsed);
             }
-            s.startup_timing_ms
-                .asr_ready_ms
-                .get_or_insert(self.started_at.elapsed().as_secs_f64() * 1000.0);
         });
+        if let Some(elapsed) = first_ready {
+            crate::diagnostics::record(crate::diagnostics::Stage::AsrReady, elapsed);
+        }
     }
     pub fn segment(&self, epoch: usize) -> Self {
         self.active_epoch.store(epoch, Ordering::Release);
@@ -1000,6 +1000,7 @@ impl Session {
                     };
                     let queue_depth = crate::AUDIO_QUEUE_BLOCKS - network_tx.capacity();
                     self.writer.append(&pcm).await?;
+                    let mut first_pcm = false;
                     self.state.send_modify(|s| {
                         s.audio_rms = rms;
                         if rms >= SPEECH_RMS_THRESHOLD {
@@ -1008,17 +1009,20 @@ impl Session {
                         s.pcm_bytes = self.writer.pcm_bytes();
                         s.asr_queue_high_watermark = s.asr_queue_high_watermark.max(queue_depth);
                         if s.startup_timing_ms.first_pcm_ms.is_none() {
-                            crate::diagnostics::record(
-                                crate::diagnostics::Stage::FirstPcm,
-                                observed_elapsed,
-                            );
                             s.startup_timing_ms.first_pcm_ms =
                                 Some(observed_elapsed.as_secs_f64() * 1000.0);
+                            first_pcm = true;
                         }
                         if s.phase == Phase::Starting {
                             s.phase = Phase::Recording;
                         }
                     });
+                    if first_pcm {
+                        crate::diagnostics::record(
+                            crate::diagnostics::Stage::FirstPcm,
+                            observed_elapsed,
+                        );
+                    }
                     if let Err(mut error) = network_result {
                         if network_tx.is_closed()
                             && let Some(task) = network.take()
