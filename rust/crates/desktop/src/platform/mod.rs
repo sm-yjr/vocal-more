@@ -21,18 +21,21 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSImage, NSRunningApplication, NSWorkspace, NSWorkspaceApplicationKey,
-    NSWorkspaceDidDeactivateApplicationNotification, NSWorkspaceDidWakeNotification,
-    NSWorkspaceSessionDidBecomeActiveNotification, NSWorkspaceSessionDidResignActiveNotification,
-    NSWorkspaceWillSleepNotification,
+    NSApplication, NSImage, NSModalResponseOK, NSRunningApplication, NSSavePanel, NSWorkspace,
+    NSWorkspaceApplicationKey, NSWorkspaceDidDeactivateApplicationNotification,
+    NSWorkspaceDidWakeNotification, NSWorkspaceSessionDidBecomeActiveNotification,
+    NSWorkspaceSessionDidResignActiveNotification, NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
-    NSData, NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSString,
+    NSArray, NSData, NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue,
+    NSString,
 };
 pub use screen::{MAX_JPEG_BYTES, capture_screen};
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     ffi::CStr,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     ptr,
     sync::{
@@ -50,6 +53,15 @@ fn ns(value: &str) -> Retained<NSString> {
 fn class(name: &CStr) -> &'static AnyClass {
     AnyClass::get(name)
         .unwrap_or_else(|| panic!("native class {} unavailable", name.to_string_lossy()))
+}
+
+fn catch_callback_unwind(callback: impl FnOnce()) -> bool {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(callback)) {
+        // A custom panic payload can also panic in Drop.
+        std::mem::forget(payload);
+        return false;
+    }
+    true
 }
 
 type ReopenMethod = extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject, Bool) -> Bool;
@@ -260,6 +272,7 @@ impl Drop for SystemLifecycleObserver {
 pub struct Platform {
     _main_thread: MainThreadMarker,
     commands: CommandSink,
+    diagnostics_panel_open: Arc<AtomicBool>,
     hotkeys: Option<Arc<Mutex<hotkeys::Hotkeys>>>,
     accessibility: Option<accessibility::AccessibilityWorker>,
     clipboard: paste::Clipboard,
@@ -305,6 +318,7 @@ impl Platform {
         Ok(Self {
             _main_thread: mtm,
             commands,
+            diagnostics_panel_open: Arc::default(),
             hotkeys: Some(hotkeys),
             accessibility: None,
             clipboard: paste::Clipboard::default(),
@@ -577,6 +591,27 @@ impl Platform {
         }
         Ok(())
     }
+    pub fn begin_export_diagnostics(&mut self) -> bool {
+        if self.closed {
+            return false;
+        }
+        let Some(guard) = DiagnosticsPanelGuard::acquire(&self.diagnostics_panel_open) else {
+            return false;
+        };
+        let queued = Cell::new(Some(guard));
+        let commands = self.commands.clone();
+        let operation = block2::RcBlock::new(move || {
+            catch_callback_unwind(|| {
+                if let Some(guard) = queued.take() {
+                    show_diagnostics_panel(guard, commands.clone());
+                }
+            });
+        });
+        // SAFETY: the main queue runs the block on a later main run-loop turn,
+        // after the GPUI update that requested the panel has returned.
+        unsafe { NSOperationQueue::mainQueue().addOperationWithBlock(&operation) };
+        true
+    }
     pub fn tick(&mut self, idle: bool) {
         if self.closed {
             return;
@@ -679,10 +714,7 @@ impl Platform {
             },
             "platform_check_updates" | "check_updates" => self.check_updates()?,
             "platform_export_diagnostics" => {
-                if let Some(path) = choose_diagnostics_path()? {
-                    self.commands
-                        .request("export_diagnostics", json!({"path":path}));
-                }
+                self.begin_export_diagnostics();
             }
             "play_recording" => self.play(
                 data["id"].as_str().context("缺少录音 ID")?,
@@ -789,19 +821,34 @@ fn request_accessibility_permission() {
         }
     }
 }
-fn choose_diagnostics_path() -> Result<Option<String>> {
+fn show_diagnostics_panel(guard: DiagnosticsPanelGuard, commands: CommandSink) {
+    let mtm = MainThreadMarker::new().expect("diagnostics panel runs on the main queue");
+    let panel = NSSavePanel::savePanel(mtm);
+    panel.setNameFieldStringValue(&ns("vocal-more-diagnostics.json"));
+    panel.setAllowsOtherFileTypes(false);
     unsafe {
-        let panel: Retained<AnyObject> = msg_send![class(c"NSSavePanel"), savePanel];
-        let _: () = msg_send![&*panel,setNameFieldStringValue:&*ns("vocal-more-diagnostics.json")];
-        let result: isize = msg_send![&*panel, runModal];
-        if result != 1 {
-            return Ok(None);
-        }
-        let url: Option<Retained<AnyObject>> = msg_send![&*panel, URL];
-        let url = url.context("未选择诊断包路径")?;
-        let path: Option<Retained<NSString>> = msg_send![&*url, path];
-        Ok(path.map(|v| v.to_string()))
+        let json_type: Retained<AnyObject> =
+            msg_send![class(c"UTType"),typeWithIdentifier:&*ns("public.json")];
+        let content_types = NSArray::from_slice(&[&*json_type]);
+        let _: () = msg_send![&*panel, setAllowedContentTypes:&*content_types];
     }
+    // Keep the panel alive until completion and release the captured panel
+    // and gate even if AppKit keeps the block after invoking it.
+    let presented = Cell::new(Some((panel.clone(), guard)));
+    let completion = block2::RcBlock::new(move |response| {
+        catch_callback_unwind(|| {
+            let Some((panel, _guard)) = presented.take() else {
+                return;
+            };
+            if response == NSModalResponseOK
+                && let Some(path) = panel.URL().and_then(|url| url.path())
+            {
+                commands.request("export_diagnostics", json!({"path":path.to_string()}));
+            }
+        });
+    });
+    NSApplication::sharedApplication(mtm).activate();
+    panel.beginWithCompletionHandler(&completion);
 }
 
 /// Synthetic, nonactivating benchmark: no hotkeys, AX, clipboard or microphone.
@@ -833,11 +880,42 @@ pub fn measure_status_updates(mtm: MainThreadMarker, commands: CommandSink) -> V
     json!({"legacy_menu_rebuild":distribution(rebuild),"status_only":distribution(status)})
 }
 
+struct DiagnosticsPanelGuard(Arc<AtomicBool>);
+
+impl DiagnosticsPanelGuard {
+    fn acquire(panel_open: &Arc<AtomicBool>) -> Option<Self> {
+        panel_open
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(Arc::clone(panel_open)))
+    }
+}
+
+impl Drop for DiagnosticsPanelGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bridge::{BackendDriver, UiEvent};
     use vocal_more_backend::application::Options;
+
+    #[test]
+    fn duplicate_export_diagnostics_coalesces_while_panel_open() {
+        let panel_open = Arc::new(AtomicBool::new(false));
+        let completion = DiagnosticsPanelGuard::acquire(&panel_open).unwrap();
+        assert!(panel_open.load(Ordering::Acquire));
+        assert!(DiagnosticsPanelGuard::acquire(&panel_open).is_none());
+        drop(completion);
+        assert!(!panel_open.load(Ordering::Acquire));
+
+        let cancelled = DiagnosticsPanelGuard::acquire(&panel_open).unwrap();
+        drop(cancelled);
+        assert!(DiagnosticsPanelGuard::acquire(&panel_open).is_some());
+    }
 
     #[test]
     fn wake_refresh_retries_after_bulk_saturation_without_recovering_the_tap_again() {

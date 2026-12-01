@@ -477,10 +477,8 @@ impl DesktopHost {
                 return;
             };
             host.update(cx, |host, _| {
-                if let Some(platform) = &mut host.platform
-                    && let Err(error) = platform.action("platform_export_diagnostics", &json!({}))
-                {
-                    host.notify(&error.to_string());
+                if let Some(platform) = &mut host.platform {
+                    platform.begin_export_diagnostics();
                 }
             });
         });
