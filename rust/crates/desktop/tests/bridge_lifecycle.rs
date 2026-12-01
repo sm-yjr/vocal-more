@@ -19,8 +19,8 @@ use vocal_more_backend::{
 };
 use vocal_more_core::recording::RecordingStore;
 use vocal_more_desktop::bridge::{
-    BackendDriver, COMMAND_QUEUE_CAPACITY, CommandSink, ControlEvent, Request, UI_QUEUE_CAPACITY,
-    UiEvent, UiReceivers,
+    BackendDriver, COMMAND_QUEUE_CAPACITY, CommandSink, ControlEvent, DriverExit, Request,
+    UI_QUEUE_CAPACITY, UiEvent, UiReceivers,
 };
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -842,5 +842,40 @@ fn new_dictionary_writes_survive_immediate_shutdown() -> Result<()> {
         store.list(10)?.is_empty(),
         "queued clearDictionaryLearningHistory did not survive shutdown drain"
     );
+    Ok(())
+}
+
+#[test]
+fn driver_startup_failure_exposes_lost_exit_status_before_quit() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let path = data.path().join("not-a-directory");
+    fs::write(&path, "occupied")?;
+    let (driver, _, ui) = BackendDriver::start(Options::new(path))?;
+    let deadline = Instant::now() + DEADLINE;
+    while !driver.finished() {
+        ensure!(
+            Instant::now() < deadline,
+            "driver startup failure did not publish exit"
+        );
+        thread::yield_now();
+    }
+    assert!(
+        matches!(driver.exit_status(), Some(DriverExit::DriverLost(message)) if !message.is_empty())
+    );
+    let notice = loop {
+        if let Ok(UiEvent::Backend { method, params, .. }) = ui.events.try_recv()
+            && method == "backend_disconnected"
+        {
+            break params;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "driver failure did not wake the UI"
+        );
+        thread::yield_now();
+    };
+    assert!(notice["message"].is_string());
+    driver.close();
+    assert!(driver.finished());
     Ok(())
 }

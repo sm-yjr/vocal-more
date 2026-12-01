@@ -35,6 +35,7 @@ struct ActionIvars {
     cancel: Rc<Cell<bool>>,
     cancel_count: Cell<u64>,
     finish_count: Cell<u64>,
+    copy_result: Cell<bool>,
 }
 
 define_class!(
@@ -54,6 +55,10 @@ define_class!(
         }
         #[unsafe(method(finish:))]
         fn finish(&self, _sender: Option<&AnyObject>) {
+            if self.ivars().copy_result.get() {
+                self.ivars().commands.request("platform_copy_last", json!({}));
+                return;
+            }
             self.ivars().finish_count.set(self.ivars().finish_count.get().saturating_add(1));
             self.ivars().commands.request("finish", json!({}));
         }
@@ -200,6 +205,7 @@ impl Renderer {
             cancel,
             cancel_count: Cell::new(0),
             finish_count: Cell::new(0),
+            copy_result: Cell::new(false),
         });
         let target: Retained<CapsuleActionTarget> = unsafe { msg_send![super(target), init] };
         let make_button =
@@ -361,7 +367,24 @@ impl Renderer {
                 _ => translation(&self.language, &self.stage),
             }));
     }
+    fn set_copy_result(&self, copy: bool) {
+        self._action_target.ivars().copy_result.set(copy);
+        self.finish_button
+            .setTitle(&NSString::from_str(if copy { "⧉" } else { "✓" }));
+        self.finish_button.setToolTip(if copy {
+            Some(if self.language == "zh" {
+                objc2_foundation::ns_string!("复制转写")
+            } else {
+                objc2_foundation::ns_string!("Copy transcript")
+            })
+        } else {
+            None
+        });
+    }
     fn set_state(&mut self, state: State) {
+        if state != State::ConnectionError && self._action_target.ivars().copy_result.get() {
+            self.set_copy_result(false);
+        }
         if self.state == state {
             return;
         }
@@ -450,7 +473,8 @@ impl Renderer {
             self.shadow_size = Some(size);
         }
         self.cancel_button.setHidden(!l.cancel_visible);
-        self.finish_button.setHidden(!l.finish_visible);
+        self.finish_button
+            .setHidden(!l.finish_visible && !self._action_target.ivars().copy_result.get());
         self.recording_label.setHidden(!l.recording_label_visible);
         self.timer_label.setHidden(!l.timer_visible);
         self.thinking_label.setHidden(!l.thinking_label_visible);
@@ -999,6 +1023,7 @@ impl Capsule {
             Some(Instant::now() + std::time::Duration::from_secs_f64(FAILURE_DURATION));
         self.state = State::ConnectionError;
         self.renderer.set_notice_tone(NoticeTone::Danger);
+        self.renderer.set_copy_result(false);
         self.renderer.connection_title = translation(&self.renderer.language, "failure").into();
         let visible = visible_text(message);
         self.resize(!message.trim().is_empty(), &visible);
@@ -1016,6 +1041,16 @@ impl Capsule {
         if self.connection_notice.is_some() || self.failure_deadline.is_some() {
             return;
         }
+        let title = translation(&self.renderer.language, "polish_warning");
+        self.warning_notice(title, message, false);
+    }
+
+    pub fn show_result_notice(&mut self, title: &str, transcript: &str) {
+        self.connection_notice = None;
+        self.warning_notice(title, transcript, true);
+    }
+
+    fn warning_notice(&mut self, title: &str, message: &str, copy: bool) {
         self.hide_deadline = None;
         self.progress_active = false;
         self.recording_started = None;
@@ -1024,15 +1059,15 @@ impl Capsule {
             Some(Instant::now() + std::time::Duration::from_secs_f64(WARNING_DURATION));
         self.state = State::ConnectionError;
         self.renderer.set_notice_tone(NoticeTone::Warning);
-        self.renderer.connection_title =
-            translation(&self.renderer.language, "polish_warning").into();
+        self.renderer.connection_title = title.into();
+        self.renderer.set_copy_result(copy);
         let visible = visible_text(message);
         self.resize(!message.trim().is_empty(), &visible);
         self.renderer.set_state(State::ConnectionError);
         self.renderer.update_labels();
         self.renderer.set_text(&visible);
         self.renderer.relayout();
-        self.panel.setIgnoresMouseEvents(true);
+        self.panel.setIgnoresMouseEvents(!copy);
         self.panel.setMovableByWindowBackground(false);
         self.panel.orderFront(None);
     }

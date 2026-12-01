@@ -356,6 +356,34 @@ unsafe fn frontmost_window_bounds() -> Option<ffi::Rect> {
     fallback
 }
 
+/// Window Server lists windows from front to back. Only a normal window
+/// belonging to the foreground application may supply a paste identity.
+pub(super) fn front_window_id(pid: i32) -> Option<u32> {
+    let list = unsafe {
+        ffi::Owned::from_create(ffi::CGWindowListCopyWindowInfo(
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            0,
+        ))
+    }?;
+    let owner = ns("kCGWindowOwnerPID");
+    let layer = ns("kCGWindowLayer");
+    let number = ns("kCGWindowNumber");
+    let key =
+        |string: &objc2_foundation::NSString| (string as *const objc2_foundation::NSString).cast();
+    (0..unsafe { ffi::CFArrayGetCount(list.as_ptr()) }).find_map(|index| unsafe {
+        let window = ffi::CFArrayGetValueAtIndex(list.as_ptr(), index);
+        if window.is_null()
+            || dict_i64(window, key(&owner)) != Some(i64::from(pid))
+            || dict_i64(window, key(&layer)) != Some(0)
+        {
+            return None;
+        }
+        u32::try_from(dict_i64(window, key(&number))?)
+            .ok()
+            .filter(|id| *id != 0)
+    })
+}
+
 #[cfg(feature = "ui-test")]
 pub(crate) fn window_is_onscreen(window_number: i64) -> bool {
     let Some(list) = (unsafe {

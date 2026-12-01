@@ -1,14 +1,98 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! The backend and AX adapter each own one claimed paste. Keep the entire
-//! claim/capture/prepare/deliver transaction serial, including asynchronous AX.
+//! Serialize claim, AX capture, posting and observation handoff. Snapshots
+//! can replay unclaimed work while the final-paste fence survives resync.
+use serde_json::Value;
 use std::collections::VecDeque;
 
 pub const PASTE_QUEUE_CAPACITY: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Foreground {
+    pub pid: i32,
+    pub window_id: u32,
+}
+
+pub enum TargetBinding<E> {
+    Blocked(&'static str),
+    AxTextElement {
+        foreground: Foreground,
+        element_ref: E,
+    },
+    PidAndWindow(Foreground),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteTransport {
+    Directed(i32),
+    Global,
+}
+
+impl<E> TargetBinding<E> {
+    pub fn transport(
+        &self,
+        mut current: impl FnMut() -> Self,
+        equal: impl Fn(&E, &E) -> bool,
+        needs_global: impl FnOnce(i32) -> bool,
+    ) -> Result<PasteTransport, &'static str> {
+        let expected = match self {
+            Self::Blocked(reason) => return Err(reason),
+            Self::AxTextElement { foreground, .. } | Self::PidAndWindow(foreground) => *foreground,
+        };
+        let verify = |actual| match (self, actual) {
+            (_, Self::Blocked(reason)) => Err(reason),
+            (
+                Self::AxTextElement {
+                    foreground,
+                    element_ref,
+                },
+                Self::AxTextElement {
+                    foreground: actual,
+                    element_ref: focused,
+                },
+            ) if *foreground == actual && equal(element_ref, &focused) => Ok(()),
+            (Self::PidAndWindow(bound), Self::PidAndWindow(actual)) if *bound == actual => Ok(()),
+            _ => Err("Paste target changed"),
+        };
+        verify(current())?;
+        if needs_global(expected.pid) {
+            verify(current())?;
+            Ok(PasteTransport::Global)
+        } else {
+            Ok(PasteTransport::Directed(expected.pid))
+        }
+    }
+}
+
+pub fn ordered_pending_pastes(pastes: &Value) -> Vec<&Value> {
+    let mut ordered: Vec<_> = pastes.as_array().into_iter().flatten().collect();
+    ordered.sort_unstable_by(|a, b| {
+        let key = |value: &Value| value["paste_seq"].as_u64().unwrap_or(0);
+        key(a)
+            .cmp(&key(b))
+            .then_with(|| a["token"].as_str().cmp(&b["token"].as_str()))
+    });
+    ordered
+}
+
+/// Only one final delivery is admitted per backend generation. Keep the fence
+/// across resync and cancellation, including claims with a lost response.
+#[derive(Default)]
+pub struct FinalPasteFence(Option<u64>);
+impl FinalPasteFence {
+    pub fn claim(&mut self, generation: u64) -> bool {
+        if self.0.is_some_and(|last| generation <= last) {
+            return false;
+        }
+        self.0 = Some(generation);
+        true
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Delivery {
     pub token: String,
     pub epoch: u64,
     pub generation: u64,
+    pub final_paste: bool,
 }
 #[derive(Default)]
 pub struct PasteLane {
@@ -68,6 +152,7 @@ mod tests {
             token: token.into(),
             epoch,
             generation,
+            final_paste: true,
         }
     }
     #[test]

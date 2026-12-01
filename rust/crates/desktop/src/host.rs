@@ -7,11 +7,11 @@ use crate::bridge::ControlEvent;
 use crate::bridge::UiReceivers;
 use crate::{
     bridge::{
-        BackendDriver, CommandSink, Request, ShutdownFailures, UiEvent, UiInput, config_revision,
-        durable_request, preserve_snapshot_config,
+        BackendDriver, CommandSink, DriverExit, Request, ShutdownFailures, UiEvent, UiInput,
+        config_revision, durable_request, preserve_snapshot_config,
     },
     capsule::Capsule,
-    delivery::{Delivery, PasteLane},
+    delivery::{Delivery, FinalPasteFence, PasteLane, TargetBinding, ordered_pending_pastes},
     options::DesktopOptions,
     platform::{self, Platform},
     settings::{self, Settings},
@@ -136,6 +136,27 @@ fn sync_activity(
         activity.get_or_insert_with(acquire);
     } else {
         activity.take();
+    }
+}
+
+const CLOSED_SESSION_TARGET_LEASE: Duration = Duration::from_secs(2);
+const SESSION_TARGET_LEASE: Duration = Duration::from_secs(30 * 60);
+
+struct SessionPasteTarget {
+    request: u64,
+    epoch: u64,
+    previous_generation: u64,
+    generation: Option<u64>,
+    target: platform::PasteTarget,
+    expires: Instant,
+}
+
+impl SessionPasteTarget {
+    fn bind(&mut self, epoch: u64, generation: u64) {
+        if self.epoch == epoch && generation > self.previous_generation && self.generation.is_none()
+        {
+            self.generation = Some(generation);
+        }
     }
 }
 
@@ -352,6 +373,10 @@ pub struct DesktopHost {
     capture_requests: CaptureRequests,
     pastes: HashMap<String, PasteWork>,
     deliveries: PasteLane,
+    final_paste: FinalPasteFence,
+    session_paste_target: Option<SessionPasteTarget>,
+    legacy_stream_generation: Option<u64>,
+    final_paste_requested: Option<u64>,
     native_delivery: Option<Delivery>,
     activity: Option<ActivityGuard>,
     provisional_start: Option<ProvisionalStart>,
@@ -367,6 +392,7 @@ pub struct DesktopHost {
     wake: async_channel::Sender<()>,
     closing: bool,
     shutdown_failed_requests: usize,
+    driver_exit_reported: bool,
     #[cfg(feature = "ui-test")]
     fixture_quit_complete: Option<Box<dyn FnOnce()>>,
 }
@@ -401,6 +427,10 @@ impl DesktopHost {
             capture_requests: CaptureRequests::default(),
             pastes: HashMap::new(),
             deliveries: PasteLane::default(),
+            final_paste: FinalPasteFence::default(),
+            session_paste_target: None,
+            legacy_stream_generation: None,
+            final_paste_requested: None,
             native_delivery: None,
             activity: None,
             provisional_start: None,
@@ -415,6 +445,7 @@ impl DesktopHost {
             wake,
             closing: false,
             shutdown_failed_requests: 0,
+            driver_exit_reported: false,
             #[cfg(feature = "ui-test")]
             fixture_quit_complete: None,
         })
@@ -615,6 +646,7 @@ impl DesktopHost {
             self.begin_quit(cx);
             return;
         }
+        self.check_driver_exit(cx);
         if let Some(error) = self.commands.take_overflow() {
             self.backend_event("rpc_error", error, cx);
         }
@@ -784,7 +816,22 @@ impl DesktopHost {
             request.method.as_str(),
             "start" | "hotkey_pressed" | "toggle_recording"
         ) && self.snapshot["state"] == "idle"
+            && self.commands.can_start_in_epoch(request.epoch)
         {
+            let previous_generation =
+                session_generation(&self.snapshot).max(self.commands.generation());
+            if self.session_paste_target.as_ref().is_none_or(|target| {
+                target.epoch != request.epoch || target.previous_generation != previous_generation
+            }) {
+                self.session_paste_target = Some(SessionPasteTarget {
+                    request: request.id,
+                    epoch: request.epoch,
+                    previous_generation,
+                    generation: None,
+                    target: platform::capture_target(),
+                    expires: Instant::now() + SESSION_TARGET_LEASE,
+                });
+            }
             if self.snapshot["config"]["cursor_context_enabled"] == true
                 && self.commands.can_start_in_epoch(request.epoch)
                 && let Some(platform) = &mut self.platform
@@ -819,8 +866,7 @@ impl DesktopHost {
             {
                 self.screen = None;
             }
-            self.pastes.clear();
-            self.deliveries.clear();
+            self.clear_paste_work();
             match self.provisional_start {
                 Some(start) if start.cancelled_by(request.epoch) => {
                     self.rollback_reversible_capsule(start.request_id, None);
@@ -880,6 +926,7 @@ impl DesktopHost {
                     self.no_hotkeys,
                 ) {
                     Ok(mut platform) => {
+                        platform.set_paste_wake(self.wake.clone());
                         platform.set_has_result(!self.last_text.is_empty());
                         platform.update_menu(&self.snapshot);
                         self.platform = Some(platform);
@@ -900,6 +947,8 @@ impl DesktopHost {
             }
             "rpc_error" => {
                 let id = params["request_id"].as_u64().unwrap_or(0);
+                self.session_paste_target
+                    .take_if(|target| target.request == id && target.generation.is_none());
                 if self
                     .provisional_start
                     .is_some_and(|start| start.ended_by(&params, true))
@@ -957,6 +1006,7 @@ impl DesktopHost {
                     session_generation(&params) > session_generation(&self.snapshot);
                 merge(&mut self.snapshot, &params);
                 self.reconcile_session(&params, new_generation, cx);
+                self.finish_legacy_stream();
             }
             "gesture_changed" => {
                 if params["latched"] == true
@@ -1014,6 +1064,7 @@ impl DesktopHost {
             }
             "final_result" => {
                 if current(&self.snapshot, &params) && self.event_epoch(&params) {
+                    self.snapshot["last_result"] = params.clone();
                     self.last_text = params["text"].as_str().unwrap_or("").into();
                     if let Some(platform) = &mut self.platform {
                         platform.set_has_result(!self.last_text.is_empty());
@@ -1024,37 +1075,42 @@ impl DesktopHost {
                             params["_ui_epoch"].as_u64().unwrap_or(u64::MAX),
                             params["generation"].as_u64().unwrap_or(0),
                         )
+                        && let Some(platform) = &self.platform
                     {
-                        if let Some(platform) = &self.platform {
-                            let _ = platform.copy_text(&self.last_text);
-                        }
-                        self.notify(if language(&self.snapshot) == "zh" {
-                            "转写完成，已复制到剪贴板"
+                        if platform.paste_is_pending() {
+                            self.show_paste_fallback(
+                                "Previous paste is still reading the clipboard",
+                            );
+                        } else if let Err(error) = platform.copy_text(&self.last_text) {
+                            self.show_paste_fallback(&error.to_string());
                         } else {
-                            "Transcription copied to clipboard"
+                            self.notify(if language(&self.snapshot) == "zh" {
+                                "转写完成，已复制到剪贴板"
+                            } else {
+                                "Transcription copied to clipboard"
+                            });
+                        }
+                    }
+                }
+            }
+            "result_durable" => {
+                if params["durable"] == false {
+                    if self.matches_last_result(&params) {
+                        self.show_save_failure();
+                    } else {
+                        self.notify(if language(&self.snapshot) == "zh" {
+                            "此前的转写保存失败。"
+                        } else {
+                            "An earlier transcript could not be saved."
                         });
                     }
                 }
             }
             "paste_requested" => {
-                if current(&self.snapshot, &params) && self.event_epoch(&params) {
-                    let delivery = Delivery {
-                        token: params["token"].as_str().unwrap_or_default().into(),
-                        epoch: params["_ui_epoch"].as_u64().unwrap_or(u64::MAX),
-                        generation: params["generation"].as_u64().unwrap_or_default(),
-                    };
-                    if let Err(error) = self.deliveries.enqueue(delivery) {
-                        self.send("cancel", json!({}), None);
-                        self.deliveries.clear();
-                        self.pastes.clear();
-                        self.show_capsule_failure(error);
-                        let _ = self.wake.try_send(());
-                    } else {
-                        self.next_delivery();
-                    }
-                }
+                self.enqueue_paste(&params);
+                self.next_delivery();
             }
-            "platform_focused_snapshot" => self.focused_snapshot(&params),
+            "platform_focused_snapshot" => self.focused_snapshot(&params, cx),
             "platform_cursor_context" => self.cursor_context_captured(&params),
             "observation_poll" => {
                 if let Some(platform) = &mut self.platform
@@ -1232,7 +1288,13 @@ impl DesktopHost {
                     self.notify(&error.to_string());
                 }
             }
-            "resync" | "snapshot" => self.apply_snapshot(&mut params, cx),
+            "resync" => {
+                if let Some(platform) = &self.platform {
+                    platform.invalidate_ax_leases();
+                }
+                self.apply_snapshot(&mut params, cx);
+            }
+            "snapshot" => self.apply_snapshot(&mut params, cx),
             "error" | "warning" => {
                 let message = params["message"].as_str().unwrap_or("Operation failed");
                 if method == "error"
@@ -1244,6 +1306,11 @@ impl DesktopHost {
                         params["message"].as_str().unwrap_or("Dictation failed"),
                     );
                     let _ = self.wake.try_send(());
+                } else if method == "warning"
+                    && message.starts_with("Recording history save failed:")
+                    && self.matches_last_result(&params)
+                {
+                    self.show_save_failure();
                 } else if method == "warning"
                     && params.get("generation").is_some()
                     && current(&self.snapshot, &params)
@@ -1263,33 +1330,42 @@ impl DesktopHost {
                 self.notify(message);
             }
             "backend_disconnected" => {
-                if let Some(start) = self.provisional_start {
-                    self.rollback_reversible_capsule(start.request_id, None);
-                    self.update_activity(cx);
-                }
-                if let Some(capsule) = &mut self.capsule {
-                    capsule.hide();
-                }
-                self.screen = None;
-                self.pastes.clear();
-                self.deliveries.clear();
-                let prefix = self
-                    .platform
-                    .as_ref()
-                    .map(|platform| platform.localized("backend_disconnected"))
-                    .unwrap_or_default();
-                self.notify(&format!(
-                    "{prefix} {}",
-                    params["message"].as_str().unwrap_or("")
-                ));
-                if let Some(platform) = &mut self.platform {
-                    platform.close();
-                }
+                self.report_driver_loss(params["message"].as_str().unwrap_or("Driver stopped"), cx)
             }
             _ => {}
         }
         self.forward_settings(method, &params, cx);
     }
+    fn check_driver_exit(&mut self, cx: &mut Context<Self>) {
+        if !self.driver_exit_reported
+            && let Some(DriverExit::DriverLost(message)) = self.driver.exit_status()
+        {
+            self.report_driver_loss(&message, cx);
+        }
+    }
+
+    fn report_driver_loss(&mut self, message: &str, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.driver_exit_reported, true) {
+            return;
+        }
+        self.provisional_start = None;
+        self.screen = None;
+        self.clear_paste_work();
+        self.snapshot["state"] = json!("idle");
+        if let Some(platform) = &mut self.platform {
+            platform.close();
+        }
+        self.update_activity(cx);
+        self.initialize_capsule();
+        if let Some(capsule) = &mut self.capsule {
+            capsule.close();
+        }
+        let notice = driver_lost_notice(language(&self.snapshot), message);
+        self.notify(&notice);
+        self.show_capsule_failure(&notice);
+        let _ = self.wake.try_send(());
+    }
+
     fn accepts_session_state(&self, session: &Value) -> bool {
         let Some(state) = session["state"].as_str() else {
             return false;
@@ -1317,6 +1393,16 @@ impl DesktopHost {
         let state = session["state"].as_str().unwrap_or("idle");
         let generation = session_generation(session);
         self.commands.update_session(state, generation);
+        if state == "idle"
+            && let Some(target) = &mut self.session_paste_target
+            && target.generation == Some(generation)
+        {
+            target.expires = target
+                .expires
+                .min(Instant::now() + CLOSED_SESSION_TARGET_LEASE);
+        }
+        self.session_paste_target
+            .take_if(|target| target.generation.is_some_and(|bound| bound < generation));
         let resolved = self
             .provisional_start
             .take_if(|start| start.resolved_by(session))
@@ -1420,14 +1506,44 @@ impl DesktopHost {
         if config_current {
             self.backend_event("config_changed", params.clone(), cx);
         }
-        for paste in params["pending_pastes"].as_array().into_iter().flatten() {
-            self.backend_event("paste_requested", paste.clone(), cx);
+        for paste in ordered_pending_pastes(&params["pending_pastes"]) {
+            self.enqueue_paste(paste);
+        }
+        self.next_delivery();
+        self.finish_legacy_stream();
+    }
+
+    fn finish_legacy_stream(&mut self) {
+        let generation = session_generation(&self.snapshot);
+        if self.snapshot["state"] == "idle"
+            && self
+                .legacy_stream_generation
+                .take_if(|legacy| *legacy == generation)
+                .is_some()
+            && self.final_paste_requested != Some(generation)
+            && recovered_text(&self.snapshot, self.commands.paste_epoch()).is_some()
+        {
+            self.show_paste_fallback(
+                "The backend produced no final paste token; copy the full transcript",
+            );
         }
     }
 
     fn response(&mut self, response: &Value, cx: &mut Context<Self>) {
         let id = response["request_id"].as_u64().unwrap_or(0);
         let result = &response["result"];
+        if let Some(target) = &mut self.session_paste_target
+            && target.request == id
+            && result["recording_id"].is_string()
+            && let Some(generation) = result["generation"].as_u64()
+        {
+            target.bind(
+                response["_ui_epoch"].as_u64().unwrap_or(u64::MAX),
+                generation,
+            );
+        }
+        self.session_paste_target
+            .take_if(|target| target.request == id && target.generation.is_none());
         match self.pending.remove(&id) {
             Some(Pending::SnapshotForSettings(tab, open_calibration)) => {
                 self.open_settings(&tab, open_calibration, cx);
@@ -1444,29 +1560,65 @@ impl DesktopHost {
                     return;
                 }
                 let token = delivery.token.clone();
+                if !delivery.final_paste || result["streaming"] == true {
+                    // Drain interim tokens from older backends without writing
+                    // the clipboard; otherwise their pending queue can fill.
+                    self.send(
+                        "prepare_paste_observation",
+                        json!({"token":token,"snapshot":null}),
+                        Some(Pending::Prepare(delivery)),
+                    );
+                    return;
+                }
+                let mut data = result.clone();
+                // Older backends emitted interim chunks and put only a tail
+                // in the final token. Always use the matching full result.
+                if self.matches_last_result(result) {
+                    data["text"] = self.snapshot["last_result"]["text"].clone();
+                } else if result["paste_seq"].is_null()
+                    && self.snapshot["config"]["streaming_paste"] == true
+                {
+                    self.show_paste_fallback(
+                        "The complete transcript could not be verified for automatic paste",
+                    );
+                    self.send(
+                        "prepare_paste_observation",
+                        json!({"token":token,"snapshot":null}),
+                        None,
+                    );
+                    self.complete_delivery(&delivery);
+                    return;
+                }
+                let observe = data["observe_correction"] == true
+                    && self.session_paste_target.as_ref().is_some_and(|target| {
+                        target.generation == Some(generation)
+                            && matches!(&target.target, TargetBinding::AxTextElement { .. })
+                    });
                 self.pastes.insert(
                     token.clone(),
                     PasteWork {
-                        data: result.clone(),
+                        data,
                         epoch,
                         snapshot: Value::Null,
-                        waiting_for_ax: (result["observe_correction"] == true)
+                        waiting_for_ax: observe
                             .then(|| Instant::now() + platform::AX_CAPTURE_BUDGET),
                     },
                 );
                 let _ = self.wake.try_send(());
-                if result["observe_correction"] == true {
+                if observe {
                     let request = json!({"token":token,"epoch":epoch,"generation":generation});
-                    if let Some(platform) = &mut self.platform {
-                        if let Err(error) = platform.capture_focused(request) {
+                    if let Some(platform) = &mut self.platform
+                        && let Some(target) = &self.session_paste_target
+                    {
+                        if let Err(error) = platform.capture_paste_field(request, &target.target) {
                             self.notify(&error.to_string());
-                            self.prepare_paste(&token, Value::Null);
+                            self.deliver_paste(&token, Value::Null, cx);
                         }
                     } else {
-                        self.prepare_paste(&token, Value::Null);
+                        self.deliver_paste(&token, Value::Null, cx);
                     }
                 } else {
-                    self.prepare_paste(&token, Value::Null);
+                    self.deliver_paste(&token, Value::Null, cx);
                 }
             }
             Some(Pending::Prepare(delivery)) => {
@@ -1474,39 +1626,12 @@ impl DesktopHost {
                     self.complete_delivery(&delivery);
                     return;
                 };
-                let generation = work.data["generation"].as_u64().unwrap_or(0);
-                if result["cancelled"] == true || !self.commands.can_paste(work.epoch, generation) {
-                    self.complete_delivery(&delivery);
-                    return;
-                }
-                if let Some(platform) = &mut self.platform {
-                    if let Some(id) = result["observation_id"].as_str() {
-                        let _ = platform.retain_observation(id, &work.snapshot);
-                    }
-                    let deferred = match platform.paste_guarded(
-                        work.data["text"].as_str().unwrap_or(""),
-                        work.data["restore_clipboard"] == true,
-                        work.data["native_fast_paste"] == true,
-                        work.epoch,
-                        generation,
-                    ) {
-                        Ok(true) => platform.paste_is_delivering(),
-                        Ok(false) => {
-                            self.send("cancel_observation", json!({}), None);
-                            false
-                        }
-                        Err(error) => {
-                            self.send("cancel_observation", json!({}), None);
-                            self.notify(&error.to_string());
-                            false
-                        }
-                    };
-                    if deferred {
-                        self.native_delivery = Some(delivery);
-                        self.update_activity(cx);
-                        let _ = self.wake.try_send(());
-                        return;
-                    }
+                if let Some(id) = result["observation_id"].as_str()
+                    && !work.snapshot.is_null()
+                    && self.commands.can_paste(work.epoch, delivery.generation)
+                    && let Some(platform) = &mut self.platform
+                {
+                    let _ = platform.retain_observation(id, &work.snapshot);
                 }
                 self.complete_delivery(&delivery);
             }
@@ -1597,17 +1722,18 @@ impl DesktopHost {
             None,
         );
     }
-    fn focused_snapshot(&mut self, params: &Value) {
+    fn focused_snapshot(&mut self, params: &Value, cx: &mut Context<Self>) {
         if let Some(token) = params["request_id"]["token"].as_str()
             && self
                 .pastes
                 .get(token)
                 .is_some_and(|work| work.accepts_ax(&params["request_id"]))
         {
-            self.prepare_paste(token, params["snapshot"].clone());
+            self.deliver_paste(token, params["snapshot"].clone(), cx);
         }
     }
-    fn prepare_paste(&mut self, token: &str, snapshot: Value) {
+
+    fn deliver_paste(&mut self, token: &str, snapshot: Value, cx: &mut Context<Self>) {
         let Some(work) = self.pastes.get_mut(token) else {
             return;
         };
@@ -1615,32 +1741,128 @@ impl DesktopHost {
             token: token.into(),
             epoch: work.epoch,
             generation: work.data["generation"].as_u64().unwrap_or_default(),
+            final_paste: true,
         };
-        if !self.commands.can_paste(delivery.epoch, delivery.generation) {
-            self.pastes.remove(token);
-            self.complete_delivery(&delivery);
-            return;
-        }
-        work.snapshot = snapshot.clone();
         work.waiting_for_ax = None;
+        let target = self
+            .session_paste_target
+            .take_if(|target| {
+                target.epoch == delivery.epoch
+                    && target.generation == Some(delivery.generation)
+                    && Instant::now() < target.expires
+            })
+            .map(|target| target.target)
+            .unwrap_or(TargetBinding::Blocked(
+                "The original paste target could not be verified",
+            ));
+        work.snapshot = snapshot;
+        let result = self.platform.as_mut().map_or(Ok(false), |platform| {
+            platform.paste_bound(
+                work.data["text"].as_str().unwrap_or(""),
+                work.data["restore_clipboard"] == true,
+                work.data["native_fast_paste"] == true,
+                (delivery.epoch, delivery.generation),
+                target,
+            )
+        });
+        if matches!(result, Ok(true))
+            && self
+                .platform
+                .as_ref()
+                .is_some_and(Platform::paste_is_delivering)
+        {
+            self.native_delivery = Some(delivery);
+        } else {
+            self.finish_native_delivery(delivery, result);
+        }
+        self.update_activity(cx);
+    }
+
+    fn finish_native_delivery(&mut self, delivery: Delivery, result: Result<bool>) {
+        let Some(work) = self.pastes.get_mut(&delivery.token) else {
+            return;
+        };
+        if !matches!(result, Ok(true)) {
+            work.snapshot = Value::Null;
+            if self.commands.can_paste(delivery.epoch, delivery.generation) {
+                let message = result
+                    .as_ref()
+                    .err()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "Clipboard ownership changed before paste".into());
+                self.show_paste_fallback(&message);
+            }
+        }
+        // The backend may close the previous AX observation during prepare.
+        // Only ask it to do so after the actual clipboard post/rollback.
+        let snapshot = self.pastes[&delivery.token].snapshot.clone();
         self.send(
             "prepare_paste_observation",
-            json!({"token":token,"snapshot":snapshot}),
+            json!({"token":delivery.token,"snapshot":snapshot}),
             Some(Pending::Prepare(delivery)),
         );
     }
+
+    fn enqueue_paste(&mut self, params: &Value) {
+        if !current(&self.snapshot, params) || !self.event_epoch(params) {
+            return;
+        }
+        let Some(generation) = params["generation"].as_u64() else {
+            return;
+        };
+        let final_paste = params["streaming"] != true;
+        if final_paste {
+            self.final_paste_requested = Some(generation);
+        } else {
+            self.legacy_stream_generation = Some(generation);
+        }
+        let Some(token) = params["token"].as_str().filter(|token| !token.is_empty()) else {
+            return;
+        };
+        if let Err(error) = self.deliveries.enqueue(Delivery {
+            token: token.into(),
+            epoch: self.commands.paste_epoch(),
+            generation,
+            final_paste,
+        }) {
+            self.send("cancel", json!({}), None);
+            self.clear_paste_work();
+            self.show_paste_fallback(error);
+        }
+    }
+
+    fn clear_paste_work(&mut self) {
+        self.session_paste_target = None;
+        self.pastes.clear();
+        self.deliveries.clear();
+        self.native_delivery.take();
+        if let Some(platform) = &mut self.platform {
+            platform.invalidate_ax_leases();
+            if let Err(error) = platform.cancel_paste() {
+                self.notify(&error.to_string());
+            }
+        }
+    }
+
     fn event_epoch(&self, params: &Value) -> bool {
         params["_ui_epoch"].as_u64() == Some(self.commands.paste_epoch())
     }
     fn next_delivery(&mut self) {
-        if self.native_delivery.is_some() {
+        if self.native_delivery.is_some()
+            || self
+                .platform
+                .as_ref()
+                .is_some_and(Platform::paste_is_pending)
+        {
             return;
         }
         while let Some(delivery) = self
             .deliveries
             .next(self.commands.paste_epoch(), self.commands.generation())
         {
-            if self.commands.can_paste(delivery.epoch, delivery.generation) {
+            if self.commands.can_paste(delivery.epoch, delivery.generation)
+                && (!delivery.final_paste || self.final_paste.claim(delivery.generation))
+            {
                 self.send(
                     "claim_paste",
                     json!({"token":delivery.token}),
@@ -1913,6 +2135,45 @@ impl DesktopHost {
         }
     }
 
+    fn matches_last_result(&self, event: &Value) -> bool {
+        let last = &self.snapshot["last_result"];
+        current(&self.snapshot, event)
+            && self.event_epoch(last)
+            && last["generation"] == event["generation"]
+            && last["recording_id"].is_string()
+            && last["recording_id"] == event["recording_id"]
+    }
+
+    fn show_paste_fallback(&mut self, reason: &str) {
+        self.notify(reason);
+        let title = if language(&self.snapshot) == "zh" {
+            "自动粘贴已跳过"
+        } else {
+            "Automatic paste skipped"
+        };
+        self.show_transcript_notice(title);
+    }
+
+    fn show_save_failure(&mut self) {
+        let title = if language(&self.snapshot) == "zh" {
+            "转写保存失败"
+        } else {
+            "Transcript save failed"
+        };
+        self.show_transcript_notice(title);
+    }
+
+    fn show_transcript_notice(&mut self, title: &str) {
+        if self.last_text.is_empty() {
+            return;
+        }
+        self.initialize_capsule();
+        if let Some(capsule) = &mut self.capsule {
+            capsule.show_result_notice(title, &self.last_text);
+            let _ = self.wake.try_send(());
+        }
+    }
+
     fn initialize_capsule(&mut self) {
         if self.capsule.is_some() {
             return;
@@ -1947,6 +2208,13 @@ impl DesktopHost {
             .as_ref()
             .and_then(|capsule| capsule.next_tick_delay(now))
             .unwrap_or(Duration::from_secs(30));
+        if let Some(deadline) = self
+            .session_paste_target
+            .as_ref()
+            .map(|target| target.expires)
+        {
+            ui = ui.min(deadline.saturating_duration_since(now));
+        }
         if let Some(deadline) = self.screen_deadline(now) {
             ui = ui.min(deadline.saturating_duration_since(now));
         }
@@ -1968,6 +2236,8 @@ impl DesktopHost {
             return;
         }
         let now = Instant::now();
+        self.session_paste_target
+            .take_if(|target| now >= target.expires);
         let expired: Vec<_> = self
             .pastes
             .iter()
@@ -1975,23 +2245,18 @@ impl DesktopHost {
             .map(|(token, _)| token.clone())
             .collect();
         for token in expired {
-            self.prepare_paste(&token, Value::Null);
+            self.deliver_paste(&token, Value::Null, cx);
         }
         if let Some(capsule) = &mut self.capsule {
             capsule.tick();
         }
         let delivery = self.platform.as_mut().and_then(Platform::poll_paste);
-        if let Some(result) = delivery {
-            if !matches!(result, Ok(true)) {
-                self.send("cancel_observation", json!({}), None);
-            }
-            if let Err(error) = result {
-                self.notify(&error.to_string());
-            }
-            if let Some(delivery) = self.native_delivery.take() {
-                self.complete_delivery(&delivery);
-            }
+        if let Some(result) = delivery
+            && let Some(delivery) = self.native_delivery.take()
+        {
+            self.finish_native_delivery(delivery, result);
         }
+        self.next_delivery();
         self.update_activity(cx);
         if let Some(platform) = &mut self.platform {
             platform.tick(self.activity.is_none());
@@ -2004,6 +2269,7 @@ impl DesktopHost {
             screen.last_capture = now;
             self.capture_screen(false);
         }
+        self.check_driver_exit(cx);
         if let Some(error) = self.commands.take_overflow() {
             self.backend_event("rpc_error", error, cx);
         }
@@ -2048,12 +2314,10 @@ impl DesktopHost {
         self.closing = true;
         self.screen = None;
         self.screen_worker.take();
-        self.pastes.clear();
-        self.deliveries.clear();
+        self.clear_paste_work();
         if let Some(capsule) = &mut self.capsule {
             capsule.close();
         }
-        self.native_delivery.take();
         if let Err(error) = self.driver.close_with_requests(durable) {
             self.notify(&error.to_string());
             self.driver.close();
@@ -2079,13 +2343,30 @@ impl DesktopHost {
         let trace = QuitTrace::start();
         self.close(cx);
         cx.spawn(async move |host, cx| {
+            let mut waiting_notice = false;
             loop {
                 match host.update(cx, |host, _| {
                     let platform_done = host
                         .platform
                         .as_mut()
                         .is_none_or(Platform::shutdown_finished);
-                    host.driver.finished() && platform_done
+                    if platform_done {
+                        host.activity.take();
+                    }
+                    let driver_done = host.driver.finished();
+                    if !driver_done
+                        && !waiting_notice
+                        && trace.0.elapsed() >= Duration::from_secs(10)
+                    {
+                        waiting_notice = true;
+                        let message = if language(&host.snapshot) == "zh" {
+                            "仍在保存更改，保存结束后将退出。"
+                        } else {
+                            "Changes are still saving. Vocal More will quit when saving finishes."
+                        };
+                        host.notify(message);
+                    }
+                    driver_done && platform_done
                 }) {
                     Ok(true) => break,
                     Ok(false) => {
@@ -2111,7 +2392,14 @@ impl DesktopHost {
                     .platform
                     .as_ref()
                     .is_some_and(Platform::shutdown_failed);
-                if let Some(message) = shutdown_notice(language(&host.snapshot), failures) {
+                let language = language(&host.snapshot);
+                let notice = match host.driver.exit_status() {
+                    Some(DriverExit::DriverLost(message)) => {
+                        Some(driver_lost_notice(language, &message))
+                    }
+                    _ => shutdown_notice(language, failures),
+                };
+                if let Some(message) = notice {
                     host.notify(&message);
                     host.show_capsule_failure(&message)
                 } else {
@@ -2159,6 +2447,14 @@ impl DesktopHost {
         .detach();
     }
 }
+fn driver_lost_notice(language: &str, message: &str) -> String {
+    if language == "zh" {
+        format!("后台驱动意外退出，无法确认所有更改已保存。{message}")
+    } else {
+        format!("The backend driver stopped before all saves could be confirmed. {message}")
+    }
+}
+
 fn shutdown_notice(language: &str, failures: ShutdownFailures) -> Option<String> {
     if !failures.any() {
         return None;

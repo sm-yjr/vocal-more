@@ -7,9 +7,11 @@ use objc2::{
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 use serde_json::{Value, json};
+use std::cell::Cell;
 
 struct TargetIvars {
     commands: CommandSink,
+    audio_busy: Cell<bool>,
 }
 define_class!(
     #[unsafe(super=NSObject)] #[name="VMRustMenuTarget"] #[thread_kind=MainThreadOnly] #[ivars=TargetIvars]
@@ -23,7 +25,10 @@ define_class!(
             // reusing global numeric tags could invoke a different new action.
             let encoded:Option<Retained<NSString>>=unsafe {msg_send![sender,representedObject]};
             if let Some(encoded)=encoded.and_then(|v|serde_json::from_str::<Value>(&v.to_string()).ok()) && let Some(method)=encoded["method"].as_str() {
-                self.ivars().commands.request(method,encoded["params"].clone());
+                if method == "platform_apply_audio_preset" && self.ivars().audio_busy.get() {
+                    return;
+                }
+                self.ivars().commands.request_menu(method, encoded["params"].clone());
             }
         }
         #[unsafe(method(userNotificationCenter:shouldPresentNotification:))]
@@ -32,7 +37,10 @@ define_class!(
 );
 impl Target {
     fn new(mtm: MainThreadMarker, commands: CommandSink) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(TargetIvars { commands });
+        let this = Self::alloc(mtm).set_ivars(TargetIvars {
+            commands,
+            audio_busy: Cell::new(false),
+        });
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -521,6 +529,7 @@ impl Menu {
                 snapshot["audio_input_status"]["phase"].as_str(),
                 Some("starting" | "active" | "stopping")
             );
+        self.target.ivars().audio_busy.set(busy);
         if self.audio_busy != Some(busy) {
             self.audio_busy = Some(busy);
             for item in &self.audio_controls {

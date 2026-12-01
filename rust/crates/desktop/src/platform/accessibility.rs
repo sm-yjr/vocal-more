@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! One owned worker retains the exact AX object across focus changes.
 use super::{class, ffi, ns};
-use crate::bridge::CommandSink;
+use crate::{
+    bridge::CommandSink,
+    delivery::{Foreground, TargetBinding},
+};
 use anyhow::{Result, bail};
 use objc2::{msg_send, rc::autoreleasepool, runtime::AnyObject};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::VecDeque,
     ptr,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -31,6 +34,7 @@ struct Snapshot {
     value: Value,
 }
 const AX_ERROR_ATTRIBUTE_UNSUPPORTED: i32 = -25205;
+const AX_ERROR_NOT_IMPLEMENTED: i32 = -25208;
 const AX_ERROR_NO_VALUE: i32 = -25212;
 const AX_ERROR_PARAMETERIZED_ATTRIBUTE_UNSUPPORTED: i32 = -25213;
 const AX_VALUE_RANGE: u32 = 4;
@@ -63,10 +67,9 @@ fn batch<const N: usize>(
         ))
     }
     .ok_or(())?;
-    let timeout = remaining_timeout(deadline, Instant::now()).ok_or(())?;
+    set_timeout(element, deadline)?;
     let mut out = ptr::null();
     let error = unsafe {
-        ffi::AXUIElementSetMessagingTimeout(element, timeout);
         // Zero options preserves per-attribute errors in the returned array.
         ffi::AXUIElementCopyMultipleAttributeValues(element, names.as_ptr(), 0, &mut out)
     };
@@ -157,15 +160,23 @@ fn optional_metadata(value: Attribute) -> Result<Option<ffi::Owned>, ()> {
     }
 }
 
+fn set_timeout(element: ffi::Ref, deadline: Instant) -> Result<(), ()> {
+    check_timeout(deadline, |seconds| unsafe {
+        ffi::AXUIElementSetMessagingTimeout(element, seconds)
+    })
+}
+
+fn check_timeout(deadline: Instant, set: impl FnOnce(f32) -> i32) -> Result<(), ()> {
+    let seconds = remaining_timeout(deadline, Instant::now()).ok_or(())?;
+    (set(seconds) == 0).then_some(()).ok_or(())
+}
+
 fn attribute_checked(
     element: ffi::Ref,
     name: &str,
     deadline: Instant,
 ) -> Result<Option<ffi::Owned>, ()> {
-    let timeout = remaining_timeout(deadline, Instant::now()).ok_or(())?;
-    unsafe {
-        ffi::AXUIElementSetMessagingTimeout(element, timeout);
-    }
+    set_timeout(element, deadline)?;
     let mut out = ptr::null();
     let error = unsafe {
         ffi::AXUIElementCopyAttributeValue(
@@ -180,7 +191,10 @@ fn attribute_checked(
     }
     if error == 0 {
         Ok(value)
-    } else if error == AX_ERROR_ATTRIBUTE_UNSUPPORTED || error == AX_ERROR_NO_VALUE {
+    } else if matches!(
+        error,
+        AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_NO_VALUE | AX_ERROR_NOT_IMPLEMENTED
+    ) {
         Ok(None)
     } else {
         Err(())
@@ -192,13 +206,8 @@ fn attribute(element: ffi::Ref, name: &str, deadline: Instant) -> Option<ffi::Ow
 fn text_attribute(element: ffi::Ref, name: &str, deadline: Instant) -> Option<String> {
     attribute(element, name, deadline).and_then(|v| ffi::cf_string(v.as_ptr()))
 }
-fn is_attribute_settable(element: ffi::Ref, name: &str, deadline: Instant) -> bool {
-    let Some(timeout) = remaining_timeout(deadline, Instant::now()) else {
-        return false;
-    };
-    unsafe {
-        ffi::AXUIElementSetMessagingTimeout(element, timeout);
-    }
+fn is_attribute_settable(element: ffi::Ref, name: &str, deadline: Instant) -> Result<bool, ()> {
+    set_timeout(element, deadline)?;
     let mut settable = false;
     let error = unsafe {
         ffi::AXUIElementIsAttributeSettable(
@@ -207,7 +216,14 @@ fn is_attribute_settable(element: ffi::Ref, name: &str, deadline: Instant) -> bo
             &mut settable,
         )
     };
-    error == 0 && settable && Instant::now() < deadline
+    if Instant::now() >= deadline {
+        return Err(());
+    }
+    match error {
+        0 => Ok(settable),
+        AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_NO_VALUE => Ok(false),
+        _ => Err(()),
+    }
 }
 fn is_secure_field(
     role: &Result<Option<String>, ()>,
@@ -219,6 +235,14 @@ fn is_secure_field(
     let Ok(subrole) = subrole else {
         return true;
     };
+    if subrole.is_none()
+        && matches!(
+            role.as_str(),
+            "AXTextField" | "AXSearchField" | "AXComboBox"
+        )
+    {
+        return true;
+    }
     let marker = format!("{} {}", role, subrole.as_deref().unwrap_or("")).to_lowercase();
     marker.contains("secure") || marker.contains("password")
 }
@@ -272,6 +296,83 @@ impl Field {
     }
 }
 
+pub(super) fn classify_target(
+    foreground: Foreground,
+    deadline: Instant,
+) -> TargetBinding<ffi::Owned> {
+    const UNREADABLE: &str = "Could not verify the focused text control";
+    if !unsafe { ffi::AXIsProcessTrusted() } {
+        return TargetBinding::Blocked(UNREADABLE);
+    }
+    let Some(system) = (unsafe { ffi::Owned::from_create(ffi::AXUIElementCreateSystemWide()) })
+    else {
+        return TargetBinding::Blocked(UNREADABLE);
+    };
+    let element = match attribute_checked(system.as_ptr(), "AXFocusedUIElement", deadline) {
+        Ok(Some(element)) => element,
+        Ok(None) => return TargetBinding::PidAndWindow(foreground),
+        Err(()) => return TargetBinding::Blocked(UNREADABLE),
+    };
+    let mut pid = 0;
+    if unsafe { ffi::AXUIElementGetPid(element.as_ptr(), &mut pid) } != 0 || pid != foreground.pid {
+        return TargetBinding::Blocked("Paste target changed");
+    }
+    let field = Field::classify(element.as_ptr(), deadline);
+    if field.secure {
+        return TargetBinding::Blocked(
+            "The focused control is secure or its subrole could not be verified",
+        );
+    }
+    // Web areas include canvas/terminal surfaces that implement their own
+    // keyboard handling. Only treat them as text elements when editable.
+    let editable = if field.role == "AXWebArea" {
+        is_attribute_settable(element.as_ptr(), "AXValue", deadline).and_then(|value| {
+            if value {
+                Ok(true)
+            } else {
+                is_attribute_settable(element.as_ptr(), "AXSelectedText", deadline)
+            }
+        })
+    } else {
+        Ok(field.is_text_field())
+    };
+    match editable {
+        Ok(true) => TargetBinding::AxTextElement {
+            foreground,
+            element_ref: element,
+        },
+        Ok(false) => TargetBinding::PidAndWindow(foreground),
+        Err(()) => TargetBinding::Blocked(UNREADABLE),
+    }
+}
+
+fn full_value(
+    element: ffi::Ref,
+    units: Option<isize>,
+    limit: isize,
+    deadline: Instant,
+) -> Option<String> {
+    bounded_read(units, limit, || {
+        let value = attribute_checked(element, "AXValue", deadline).ok()??;
+        let ptr = value.as_ptr();
+        // The field can grow between IPC calls. Check again before decoding.
+        (unsafe {
+            ffi::CFGetTypeID(ptr) == ffi::CFStringGetTypeID()
+                && ffi::CFStringGetLength(ptr) <= limit
+        })
+        .then(|| ffi::cf_string(ptr))
+        .flatten()
+    })
+}
+
+fn bounded_read<T>(
+    units: Option<isize>,
+    limit: isize,
+    read: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    (0..=limit).contains(&units?).then(read).flatten()
+}
+
 fn snapshot(element: ffi::Owned, expected: Option<&Value>, deadline: Instant) -> Option<Snapshot> {
     remaining_timeout(deadline, Instant::now())?;
     let mut pid = 0;
@@ -294,18 +395,19 @@ fn snapshot(element: ffi::Owned, expected: Option<&Value>, deadline: Instant) ->
         field.read_text(|| {
             let element = element.as_ptr();
             if field.role == "AXWebArea"
-                && !is_attribute_settable(element, "AXValue", deadline)
-                && !is_attribute_settable(element, "AXSelectedText", deadline)
+                && !is_attribute_settable(element, "AXValue", deadline).ok()?
+                && !is_attribute_settable(element, "AXSelectedText", deadline).ok()?
             {
                 return None;
             }
             // Edit learning needs the full before/after value for its diff.
-            let [value, range] =
-                batch(element, ["AXValue", "AXSelectedTextRange"], deadline).ok()?;
-            let value = string_slot(value).ok()??;
-            if value.chars().take(8001).count() > 8000 {
-                return None;
-            }
+            let [length, range] = batch(
+                element,
+                ["AXNumberOfCharacters", "AXSelectedTextRange"],
+                deadline,
+            )
+            .ok()?;
+            let value = full_value(element, length_slot(length).ok()?, 8000, deadline)?;
             let range = range_slot(range)
                 .ok()
                 .flatten()
@@ -347,16 +449,29 @@ fn snapshot(element: ffi::Owned, expected: Option<&Value>, deadline: Instant) ->
         "selection_start":range.map(|v|v.0),"selection_length":range.map(|v|v.1)}),
     })
 }
-fn focused(deadline: Instant) -> Option<Snapshot> {
+// The worker only compares this retained proxy with CFEqual. AX messaging
+// and timeout changes use its own newly fetched proxy.
+pub(super) struct AxIdentity(ffi::Owned);
+// SAFETY: Retain/release and identity comparison of a Core Foundation proxy
+// can cross threads. This wrapper exposes no AX messaging or mutation.
+unsafe impl Send for AxIdentity {}
+
+impl AxIdentity {
+    pub(super) fn new(element: &ffi::Owned) -> Self {
+        Self(element.clone())
+    }
+}
+
+fn focused(deadline: Instant, expected: Option<&AxIdentity>) -> Option<Snapshot> {
     if !unsafe { ffi::AXIsProcessTrusted() } {
         return None;
     }
     let system = unsafe { ffi::Owned::from_create(ffi::AXUIElementCreateSystemWide()) }?;
-    snapshot(
-        attribute(system.as_ptr(), "AXFocusedUIElement", deadline)?,
-        None,
-        deadline,
-    )
+    let element = attribute(system.as_ptr(), "AXFocusedUIElement", deadline)?;
+    if expected.is_some_and(|expected| !same_element(&element, &expected.0)) {
+        return None;
+    }
+    snapshot(element, None, deadline)
 }
 fn cursor_context_snapshot(deadline: Instant) -> Value {
     if !unsafe { ffi::AXIsProcessTrusted() }
@@ -368,12 +483,17 @@ fn cursor_context_snapshot(deadline: Instant) -> Value {
     else {
         return Value::Null;
     };
-    let focused_app = attribute(system.as_ptr(), "AXFocusedApplication", deadline);
+    let Ok(focused_app) = attribute_checked(system.as_ptr(), "AXFocusedApplication", deadline)
+    else {
+        return Value::Null;
+    };
     let mut pid = 0;
     if let Some(app_el) = &focused_app {
         let _ = unsafe { ffi::AXUIElementGetPid(app_el.as_ptr(), &mut pid) };
     }
-    let focused_el = attribute(system.as_ptr(), "AXFocusedUIElement", deadline);
+    let Ok(focused_el) = attribute_checked(system.as_ptr(), "AXFocusedUIElement", deadline) else {
+        return Value::Null;
+    };
     if pid == 0
         && let Some(el) = &focused_el
     {
@@ -450,19 +570,17 @@ fn cursor_text(element: ffi::Ref, deadline: Instant) -> CursorText {
     let Ok(range) = range_slot(range) else {
         return CursorText::default();
     };
-    if let Some(range) = range {
-        match length_slot(length).and_then(|length| {
-            length.map_or(Ok(None), |length| {
-                cursor_window(element, range, length, deadline)
-            })
-        }) {
+    let Ok(length) = length_slot(length) else {
+        return CursorText::default();
+    };
+    if let Some((range, length)) = range.zip(length) {
+        match cursor_window(element, range, length, deadline) {
             Ok(Some(text)) => return text,
             Ok(None) => {}
             Err(()) => return CursorText::default(),
         }
     }
-    text_attribute(element, "AXValue", deadline)
-        .filter(|value| value.chars().take(32_001).count() <= 32_000)
+    full_value(element, length, 32_000, deadline)
         .map(|value| cursor_text_from_value(&value, range))
         .unwrap_or_default()
 }
@@ -583,10 +701,9 @@ fn string_for_range(
     }
     .ok_or(())?;
     let name = ns("AXStringForRange");
-    let timeout = remaining_timeout(deadline, Instant::now()).ok_or(())?;
+    set_timeout(element, deadline)?;
     let mut out = ptr::null();
     let error = unsafe {
-        ffi::AXUIElementSetMessagingTimeout(element, timeout);
         ffi::AXUIElementCopyParameterizedAttributeValue(
             element,
             objc2::rc::Retained::as_ptr(&name).cast(),
@@ -653,92 +770,243 @@ pub fn utf16_range(text: &str, start: isize, length: isize) -> Option<(usize, us
     Some((first?, last?.checked_sub(first?)?))
 }
 
+const AX_LEASE_CAPACITY: usize = 32;
+const AX_SNAPSHOT_LEASE: Duration = Duration::from_secs(2);
+const AX_OBSERVATION_LEASE: Duration = Duration::from_secs(30);
+
+struct Lease<T> {
+    id: String,
+    value: T,
+    expires: Instant,
+}
+
+struct Leases<T>(VecDeque<Lease<T>>);
+impl<T> Leases<T> {
+    fn insert(&mut self, id: String, value: T, expires: Instant) {
+        self.take(&id);
+        if self.0.len() == AX_LEASE_CAPACITY {
+            self.0.pop_front();
+        }
+        self.0.push_back(Lease { id, value, expires });
+    }
+
+    fn take(&mut self, id: &str) -> Option<T> {
+        let index = self.0.iter().position(|lease| lease.id == id)?;
+        self.0.remove(index).map(|lease| lease.value)
+    }
+
+    fn get(&self, id: &str) -> Option<&T> {
+        self.0
+            .iter()
+            .find(|lease| lease.id == id)
+            .map(|lease| &lease.value)
+    }
+
+    fn expire(&mut self, now: Instant) {
+        self.0.retain(|lease| lease.expires > now);
+    }
+}
+
+// No observation id is an empty string. It identifies the unclaimed snapshot
+// inside the same capacity budget as the retained observations.
+const PENDING_SNAPSHOT: &str = "";
+
 enum Command {
-    Capture(Value, Instant),
+    Capture(Value, Instant, Option<AxIdentity>),
     CaptureContext(Value, Instant),
     Retain(String, Value),
     Poll(String, Option<u64>),
     End(String),
+    Invalidate,
 }
+
 pub struct AccessibilityWorker {
-    sender: Option<SyncSender<Command>>,
+    sender: Option<SyncSender<(u64, Command)>>,
     closed: Arc<AtomicBool>,
+    lease_epoch: Arc<AtomicU64>,
     worker: Option<JoinHandle<()>>,
     exited: mpsc::Receiver<()>,
 }
+
 impl AccessibilityWorker {
     pub fn new(commands: CommandSink) -> Self {
-        let (sender, receiver) = mpsc::sync_channel(16);
+        let (sender, receiver) = mpsc::sync_channel::<(u64, Command)>(16);
         let closed = Arc::new(AtomicBool::new(false));
         let stopping = closed.clone();
+        let lease_epoch = Arc::new(AtomicU64::new(0));
+        let worker_epoch = lease_epoch.clone();
         let (exit, exited) = mpsc::channel();
-        let worker=thread::Builder::new().name("vocal-more-accessibility".into()).spawn(move || {
-            let _exit = exit;
-            let mut pending:HashMap<String,Snapshot>=HashMap::new(); let mut retained:HashMap<String,Snapshot>=HashMap::new();
-            while let Ok(command)=receiver.recv() {
-                if stopping.load(Ordering::Acquire) {break;}
-                autoreleasepool(|_|match command {
-                    Command::Capture(request_id,deadline)=>{
-                        let _span=vocal_more_core::diagnostics::Span::new(vocal_more_core::diagnostics::Stage::AxCapture);
-                        let captured=focused(deadline);let value=captured.as_ref().map(|s|s.value.clone()).unwrap_or(Value::Null);
-                        if let Some(captured)=captured {pending.clear();pending.insert(captured.value["target_id"].as_str().unwrap_or_default().into(),captured);}
-                        if !stopping.load(Ordering::Acquire) {commands.request("platform_event",json!({"method":"platform_focused_snapshot","params":{"request_id":request_id,"snapshot":value}}));}
-                    },
-                    Command::CaptureContext(request_id,deadline)=>{
-                        let value=cursor_context_snapshot(deadline);
-                        if !stopping.load(Ordering::Acquire) {commands.request("platform_event",json!({"method":"platform_cursor_context","params":{"request_id":request_id,"snapshot":value}}));}
-                    },
-                    Command::Retain(id,value)=>{if let Some(snapshot)=pending.remove(value["target_id"].as_str().unwrap_or_default()) && snapshot.value["pid"]==value["pid"] {retained.insert(id,snapshot);}},
-                    Command::Poll(id, poll_seq)=>{
-                        let deadline=Instant::now()+AX_CAPTURE_BUDGET;
-                        let current=focused(deadline);let original=retained.get(&id);
-                        let same=current.as_ref().zip(original).is_some_and(|(a,b)|a.value["target_id"]==b.value["target_id"]&&a.value["pid"]==b.value["pid"]);
-                        let final_read=if same {None} else {original.and_then(|old|snapshot(old.element.clone(),Some(&old.value),deadline))};
-                        if !stopping.load(Ordering::Acquire) {commands.request("poll_observation",json!({"observation_id":id,"poll_seq":poll_seq,"focused":current.map(|v|v.value),"retained":final_read.map(|v|v.value)}));}
-                    },
-                    // Ending the previous observation can arrive between a new
-                    // capture and its prepare RPC response. Do not discard that
-                    // pending target before the new observation retains it.
-                    Command::End(id)=>{retained.remove(&id);},
-                });
-            }
-        }).expect("create accessibility worker");
+        let worker = thread::Builder::new()
+            .name("vocal-more-accessibility".into())
+            .spawn(move || {
+                let _exit = exit;
+                let mut leases = Leases(VecDeque::new());
+                let mut epoch = 0;
+                while !stopping.load(Ordering::Acquire) {
+                    let current = worker_epoch.load(Ordering::Acquire);
+                    if epoch != current {
+                        leases.0.clear();
+                        epoch = current;
+                    }
+                    let now = Instant::now();
+                    leases.expire(now);
+                    let command = match leases.0.iter().map(|lease| lease.expires).min() {
+                        Some(at) => receiver.recv_timeout(at.saturating_duration_since(now)),
+                        None => receiver
+                            .recv()
+                            .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                    };
+                    match command {
+                        Ok((submitted, command))
+                            if submitted == epoch
+                                && worker_epoch.load(Ordering::Acquire) == epoch
+                                && !stopping.load(Ordering::Acquire) =>
+                        {
+                            autoreleasepool(|_| {
+                                handle_ax_command(&commands, &mut leases, command, || {
+                                    worker_epoch.load(Ordering::Acquire) == epoch
+                                        && !stopping.load(Ordering::Acquire)
+                                })
+                            });
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        _ => {}
+                    }
+                }
+            })
+            .expect("create accessibility worker");
         Self {
             sender: Some(sender),
             closed,
+            lease_epoch,
             worker: Some(worker),
             exited,
         }
     }
+
     fn submit(&self, command: Command) -> Result<()> {
         if self.closed.load(Ordering::Acquire) {
             bail!("平台读取服务已关闭");
         }
+        let epoch = self.lease_epoch.load(Ordering::Acquire);
         self.sender
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("平台读取服务已关闭"))?
-            .try_send(command)
+            .try_send((epoch, command))
             .map_err(|_| anyhow::anyhow!("系统操作繁忙，请稍后再试"))
     }
-    pub fn capture(&self, id: Value) -> Result<()> {
-        self.submit(Command::Capture(id, Instant::now() + AX_CAPTURE_BUDGET))
+
+    pub fn capture(&self, id: Value, expected: Option<AxIdentity>) -> Result<()> {
+        self.submit(Command::Capture(
+            id,
+            Instant::now() + AX_CAPTURE_BUDGET,
+            expected,
+        ))
     }
+
     pub fn capture_context(&self, id: Value) -> Result<()> {
         self.submit(Command::CaptureContext(
             id,
             Instant::now() + AX_CONTEXT_BUDGET,
         ))
     }
+
     pub fn retain(&self, id: &str, snapshot: &Value) -> Result<()> {
         self.submit(Command::Retain(id.into(), snapshot.clone()))
     }
+
     pub fn observe(&self, id: &str, poll_seq: Option<u64>) -> Result<()> {
         self.submit(Command::Poll(id.into(), poll_seq))
     }
+
     pub fn end(&self, id: &str) -> Result<()> {
-        self.submit(Command::End(id.into()))
+        self.submit(Command::End(id.into())).or_else(|_| {
+            // A saturated work queue must not keep an ended handle alive.
+            self.invalidate();
+            Ok(())
+        })
+    }
+
+    pub fn invalidate(&self) {
+        self.lease_epoch.fetch_add(1, Ordering::AcqRel);
+        // A full queue already guarantees a wake, and old commands carry the
+        // revoked epoch. In-flight IPC is discarded at its bounded return.
+        let _ = self.submit(Command::Invalidate);
     }
 }
+
+fn handle_ax_command(
+    commands: &CommandSink,
+    leases: &mut Leases<Snapshot>,
+    command: Command,
+    current_epoch: impl Fn() -> bool,
+) {
+    match command {
+        Command::Capture(request_id, deadline, expected) => {
+            let _span = vocal_more_core::diagnostics::Span::new(
+                vocal_more_core::diagnostics::Stage::AxCapture,
+            );
+            leases.take(PENDING_SNAPSHOT);
+            let captured = focused(deadline, expected.as_ref());
+            if current_epoch() {
+                let value = captured
+                    .as_ref()
+                    .map(|s| s.value.clone())
+                    .unwrap_or(Value::Null);
+                if let Some(captured) = captured {
+                    leases.insert(
+                        PENDING_SNAPSHOT.into(),
+                        captured,
+                        Instant::now() + AX_SNAPSHOT_LEASE,
+                    );
+                }
+                commands.request("platform_event", json!({"method":"platform_focused_snapshot","params":{"request_id":request_id,"snapshot":value}}));
+            }
+        }
+        Command::CaptureContext(request_id, deadline) => {
+            let value = cursor_context_snapshot(deadline);
+            if current_epoch() {
+                commands.request("platform_event", json!({"method":"platform_cursor_context","params":{"request_id":request_id,"snapshot":value}}));
+            }
+        }
+        Command::Retain(id, value) => {
+            if let Some(snapshot) = leases.take(PENDING_SNAPSHOT)
+                && snapshot.value == value
+            {
+                leases.insert(id, snapshot, Instant::now() + AX_OBSERVATION_LEASE);
+            }
+        }
+        Command::Poll(id, poll_seq) => {
+            let deadline = Instant::now() + AX_CAPTURE_BUDGET;
+            let (focused, retained) = if let Some(original) = leases.get(&id) {
+                let current = focused(deadline, None);
+                let same = current
+                    .as_ref()
+                    .is_some_and(|now| same_element(&now.element, &original.element));
+                let final_read = if same {
+                    None
+                } else {
+                    snapshot(original.element.clone(), Some(&original.value), deadline)
+                };
+                (current.map(|s| s.value), final_read.map(|s| s.value))
+            } else {
+                (None, None)
+            };
+            if current_epoch() {
+                commands.request("poll_observation", json!({"observation_id":id,"poll_seq":poll_seq,"focused":focused,"retained":retained}));
+            }
+        }
+        Command::End(id) => {
+            leases.take(&id);
+        }
+        Command::Invalidate => {}
+    }
+}
+
+pub(super) fn same_element(a: &ffi::Owned, b: &ffi::Owned) -> bool {
+    unsafe { ffi::CFEqual(a.as_ptr(), b.as_ptr()) }
+}
+
 impl Drop for AccessibilityWorker {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
@@ -824,6 +1092,62 @@ mod tests {
                 ["AXRole", "AXSubrole", "AXIdentifier"]
             );
         }
+    }
+
+    #[test]
+    fn length_metadata_prevents_unknown_or_oversized_ax_value_reads() {
+        for units in [None, Some(8001), Some(-1)] {
+            assert_eq!(
+                bounded_read(units, 8000, || panic!("unexpected AXValue read")),
+                None::<()>
+            );
+        }
+        assert_eq!(
+            bounded_read(Some(8000), 8000, || Some("bounded")),
+            Some("bounded")
+        );
+    }
+
+    #[test]
+    fn timeout_error_prevents_ax_requests() {
+        let deadline = Instant::now() + AX_CAPTURE_BUDGET;
+        let failed = check_timeout(deadline, |_| -25202).map(|()| panic!("unexpected AX read"));
+        assert_eq!(failed, Err(()));
+        assert_eq!(check_timeout(deadline, |_| 0), Ok(()));
+    }
+
+    #[test]
+    fn retaining_handles_evicts_at_capacity_and_releases_on_end_expiry_and_invalidation() {
+        struct Retained<'a>(&'a std::cell::Cell<usize>);
+        impl Drop for Retained<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let now = Instant::now();
+        let drops = std::cell::Cell::new(0);
+        let mut leases = Leases(VecDeque::new());
+        for n in 0..=AX_LEASE_CAPACITY {
+            leases.insert(n.to_string(), Retained(&drops), now + AX_SNAPSHOT_LEASE);
+        }
+        assert_eq!(drops.get(), 1);
+        assert!(leases.get("0").is_none());
+        drop(leases.take("1"));
+        assert_eq!(drops.get(), 2);
+        leases.expire(now + AX_SNAPSHOT_LEASE);
+        assert!(leases.0.is_empty());
+        assert_eq!(drops.get(), AX_LEASE_CAPACITY + 1);
+        for _ in 0..2 {
+            // cancel and resync share the same invalidation.
+            leases.insert(
+                PENDING_SNAPSHOT.into(),
+                Retained(&drops),
+                now + AX_SNAPSHOT_LEASE,
+            );
+            leases.0.clear();
+            assert!(leases.get(PENDING_SNAPSHOT).is_none());
+        }
+        assert_eq!(drops.get(), AX_LEASE_CAPACITY + 3);
     }
 
     #[test]

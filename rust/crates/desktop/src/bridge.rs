@@ -75,32 +75,40 @@ pub(crate) fn preserve_snapshot_config(cached: &Value, incoming: &mut Value) {
     }
 }
 
-impl Request {
-    fn prepare_for_backend(&mut self) {
-        if self.method == "platform_apply_audio_preset" {
-            let (gain, freq) = match self.params["preset"].as_str() {
+pub(crate) fn canonicalize_command(method: &str, params: Value) -> (&str, Value) {
+    match method {
+        "platform_apply_audio_preset" => {
+            let (gain, freq) = match params["preset"].as_str() {
                 Some("whisper") => (8.0, 220),
                 Some("noisy") => (6.0, 280),
                 _ => (4.0, 200),
             };
-            self.method = "set_config_batch".into();
-            self.params = json!({"updates":{
-                "audio.gain_mode":"manual",
-                "audio.gain":gain,
-                "audio.highpass_filter":true,
-                "audio.highpass_freq":freq,
-                "audio.soft_limiter":true
-            }});
-        } else if self.method == "rejectAllDictionaryLearning" {
-            self.method = "reject_all_dictionary_learning".into();
+            (
+                "set_config_batch",
+                json!({"updates":{
+                    "audio.gain_mode":"manual",
+                    "audio.gain":gain,
+                    "audio.highpass_filter":true,
+                    "audio.highpass_freq":freq,
+                    "audio.soft_limiter":true
+                }}),
+            )
         }
+        "rejectAllDictionaryLearning" => ("reject_all_dictionary_learning", params),
+        "ui_action" if params["action"] == "rejectAllDictionaryLearning" => {
+            ("reject_all_dictionary_learning", params)
+        }
+        _ => (method, params),
     }
+}
 
-    fn prepare_for_shutdown(&mut self) {
-        self.prepare_for_backend();
-        if self.method == "ui_action" && self.params["action"] == "rejectAllDictionaryLearning" {
-            self.method = "reject_all_dictionary_learning".into();
+impl Request {
+    fn canonicalize(&mut self) {
+        let (method, params) = canonicalize_command(&self.method, self.params.take());
+        if method != self.method {
+            self.method = method.into();
         }
+        self.params = params;
     }
 }
 
@@ -620,6 +628,12 @@ impl CommandSink {
         self.unchecked(self.enqueue(method, params, Instant::now(), false))
     }
 
+    /// Menu intents are canonical before entering the durable UI queue.
+    pub fn request_menu(&self, method: &str, params: Value) -> u64 {
+        let (method, params) = canonicalize_command(method, params);
+        self.request(method, params)
+    }
+
     pub fn send_control(&self, intent: ControlIntent) -> u64 {
         self.send_control_guarded(intent, || true).unwrap()
     }
@@ -1060,26 +1074,87 @@ impl ShutdownFailures {
     }
 }
 
-#[derive(Default)]
-struct PublishedShutdownFailures {
-    failed_durable_requests: AtomicUsize,
-    durability_uncertain_writes: AtomicUsize,
-    cleanup_failed: AtomicBool,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DriverExit {
+    Saved,
+    Failed(ShutdownFailures),
+    DriverLost(String),
 }
-impl PublishedShutdownFailures {
-    fn publish(&self, failures: ShutdownFailures) {
-        self.failed_durable_requests
-            .store(failures.failed_durable_requests, Ordering::Relaxed);
-        self.durability_uncertain_writes
-            .store(failures.durability_uncertain_writes, Ordering::Relaxed);
-        self.cleanup_failed
-            .store(failures.cleanup_failed, Ordering::Relaxed);
+
+#[derive(Default)]
+struct PublishedDriverExit(Mutex<Option<DriverExit>>);
+impl PublishedDriverExit {
+    fn status(&self) -> Option<DriverExit> {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
-    fn snapshot(&self) -> ShutdownFailures {
-        ShutdownFailures {
-            failed_durable_requests: self.failed_durable_requests.load(Ordering::Relaxed),
-            durability_uncertain_writes: self.durability_uncertain_writes.load(Ordering::Relaxed),
-            cleanup_failed: self.cleanup_failed.load(Ordering::Relaxed),
+}
+
+struct DriverSupervisor<'a> {
+    exit: &'a PublishedDriverExit,
+    sink: &'a CommandSink,
+    outcome: Option<DriverExit>,
+}
+
+impl Drop for DriverSupervisor<'_> {
+    fn drop(&mut self) {
+        let outcome = self.outcome.take().unwrap_or_else(|| {
+            DriverExit::DriverLost("Backend driver exited without a shutdown outcome".into())
+        });
+        let disconnected = match &outcome {
+            DriverExit::DriverLost(message) => Some(message.clone()),
+            _ => None,
+        };
+        *self
+            .exit
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(outcome);
+        if let Some(message) = disconnected {
+            // Quit and the host read the published outcome even if the UI
+            // queue is full/disconnected. Never block on failure notification.
+            let _ = self
+                .sink
+                .emit("backend_disconnected", json!({"message":message}));
+        }
+    }
+}
+
+fn supervise_driver(
+    exit: &PublishedDriverExit,
+    sink: &CommandSink,
+    run: impl FnOnce(&mut ShutdownFailures) -> Result<()>,
+) {
+    let mut supervisor = DriverSupervisor {
+        exit,
+        sink,
+        outcome: None,
+    };
+    let mut failures = ShutdownFailures::default();
+    supervisor.outcome = Some(
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut failures))) {
+            Err(_) => {
+                DriverExit::DriverLost("Backend driver panicked before saving finished".into())
+            }
+            Ok(Err(error)) => DriverExit::DriverLost(error.to_string()),
+            Ok(Ok(())) if !sink.shared.closing.load(Ordering::Acquire) => {
+                DriverExit::DriverLost("Backend driver stopped unexpectedly".into())
+            }
+            Ok(Ok(())) if failures.any() => DriverExit::Failed(failures),
+            Ok(Ok(())) => DriverExit::Saved,
+        },
+    );
+}
+
+// Tokio Runtime::drop can wait indefinitely for a blocking task. During
+// unwinding, detach that runtime so publishing DriverLost cannot wait on it.
+struct DriverRuntime(Option<tokio::runtime::Runtime>);
+impl Drop for DriverRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
         }
     }
 }
@@ -1089,8 +1164,7 @@ pub struct BackendDriver {
     control_commands: async_channel::Sender<Request>,
     control_fallback: Arc<DriverControlFallback>,
     sink: CommandSink,
-    finished: Arc<AtomicBool>,
-    shutdown_failures: Arc<PublishedShutdownFailures>,
+    exit: Arc<PublishedDriverExit>,
 }
 
 impl BackendDriver {
@@ -1117,36 +1191,23 @@ impl BackendDriver {
         let (commands, incoming) = async_channel::bounded(COMMAND_QUEUE_CAPACITY);
         let (control_commands, control_incoming) = async_channel::bounded(CONTROL_COMMAND_CAPACITY);
         let control_fallback = Arc::new(DriverControlFallback::default());
-        let finished = Arc::new(AtomicBool::new(false));
-        let shutdown_failures = Arc::new(PublishedShutdownFailures::default());
+        let exit = Arc::new(PublishedDriverExit::default());
         let thread_sink = sink.clone();
-        let thread_finished = finished.clone();
-        let thread_failures = shutdown_failures.clone();
+        let thread_exit = exit.clone();
         let thread_fallback = control_fallback.clone();
         std::thread::Builder::new()
             .name("vocal-more-backend-driver".into())
             .spawn(move || {
-                let mut failures = ShutdownFailures::default();
-                let result = run_driver(
-                    options,
-                    incoming,
-                    control_incoming,
-                    &thread_fallback,
-                    &thread_sink,
-                    &mut failures,
-                );
-                if let Err(error) = result {
-                    failures.cleanup_failed = true;
-                    let _ = thread_sink.events.send_blocking(UiEvent::Backend {
-                        queued_at: std::time::Instant::now(),
-                        method: "backend_disconnected".into(),
-                        params: json!({"message":error.to_string()}),
-                    });
-                }
-                // The finished release publishes the counters as one final
-                // snapshot; readers never need a lock or wait for the driver.
-                thread_failures.publish(failures);
-                thread_finished.store(true, Ordering::Release);
+                supervise_driver(&thread_exit, &thread_sink, |failures| {
+                    run_driver(
+                        options,
+                        incoming,
+                        control_incoming,
+                        &thread_fallback,
+                        &thread_sink,
+                        failures,
+                    )
+                });
             })
             .context("could not start the backend driver")?;
         Ok((
@@ -1155,8 +1216,7 @@ impl BackendDriver {
                 control_commands,
                 control_fallback,
                 sink: sink.clone(),
-                finished,
-                shutdown_failures,
+                exit,
             },
             sink,
             UiReceivers {
@@ -1167,7 +1227,7 @@ impl BackendDriver {
     }
 
     pub fn send(&self, mut request: Request) {
-        request.prepare_for_backend();
+        request.canonicalize();
         request.forwarded_at = Instant::now();
         if let Err(error) = self.commands.try_send(request) {
             self.reject(error.into_inner(),
@@ -1248,15 +1308,19 @@ impl BackendDriver {
         Ok(())
     }
     pub fn finished(&self) -> bool {
-        self.finished.load(Ordering::Acquire)
+        self.exit_status().is_some()
     }
-    /// Read after `finished()` is true. Before completion the outcome is not
-    /// known and this returns the default; no partial counts are published.
+    pub fn exit_status(&self) -> Option<DriverExit> {
+        self.exit.status()
+    }
     pub fn shutdown_failures(&self) -> ShutdownFailures {
-        if self.finished() {
-            self.shutdown_failures.snapshot()
-        } else {
-            ShutdownFailures::default()
+        match self.exit_status() {
+            Some(DriverExit::Failed(failures)) => failures,
+            Some(DriverExit::DriverLost(_)) => ShutdownFailures {
+                cleanup_failed: true,
+                ..Default::default()
+            },
+            _ => ShutdownFailures::default(),
         }
     }
 }
@@ -1382,13 +1446,15 @@ fn run_driver(
     sink: &CommandSink,
     failures: &mut ShutdownFailures,
 ) -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(4)
-        .thread_name("vocal-more-backend")
-        .enable_all()
-        .build()?;
-    let result = runtime.block_on(async {
+    let mut runtime = DriverRuntime(Some(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(4)
+            .thread_name("vocal-more-backend")
+            .enable_all()
+            .build()?,
+    ));
+    let result = runtime.0.as_ref().expect("driver runtime").block_on(async {
         let app = Application::open(options).await?;
         let mut events = app.subscribe();
         let mut epochs = SessionEpochs::default();
@@ -1406,7 +1472,12 @@ fn run_driver(
             let (request, completed) = match input {
                 DriverInput::Completed(Ok((request, result))) => (request, Some(result)),
                 DriverInput::Completed(Err(error)) => { fatal = Some(error.into()); break; }
-                DriverInput::Request(Err(_)) => break,
+                DriverInput::Request(Err(_)) => {
+                    if !sink.shared.closing.load(Ordering::Acquire) {
+                        fatal = Some(anyhow::anyhow!("Backend driver command channel closed unexpectedly"));
+                    }
+                    break;
+                },
                 DriverInput::Request(Ok(request)) => {
                     let dequeued_at = Instant::now();
                     diagnostics::record(diagnostics::Stage::MainToBackend, dequeued_at.duration_since(request.forwarded_at));
@@ -1456,9 +1527,15 @@ fn run_driver(
                             }
                             continue;
                         }
-                        Err(_) => break,
+                        Err(_) => {
+                            fatal = Some(anyhow::anyhow!("Backend event stream closed unexpectedly"));
+                            break;
+                        },
                     };
-                    if sink.events.send(event).await.is_err() && !sink.shared.closing.load(Ordering::Acquire) { break; }
+                    if sink.events.send(event).await.is_err() && !sink.shared.closing.load(Ordering::Acquire) {
+                        fatal = Some(anyhow::anyhow!("Desktop event receiver disconnected"));
+                        break;
+                    }
                     continue;
                 }
                 DriverInput::Resync(result) => {
@@ -1517,7 +1594,10 @@ fn run_driver(
                 // failure even though its rpc_error cannot be sent.
                 failures.record_durable_failure();
             }
-            if response_lost && !sink.shared.closing.load(Ordering::Acquire) { break; }
+            if response_lost && !sink.shared.closing.load(Ordering::Acquire) {
+                fatal = Some(anyhow::anyhow!("Desktop response receiver disconnected"));
+                break;
+            }
         }
         // Also reached when close wakes a pending commands.recv(). Draining
         // only at the top of the loop would lose the handoff on that path.
@@ -1536,7 +1616,7 @@ fn run_driver(
         }
         let requests = sink.shared.shutdown_requests.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
         for mut request in std::iter::from_fn(|| commands.try_recv().ok()).chain(requests) {
-            request.prepare_for_shutdown();
+            request.canonicalize();
             if durable_request(&request) && app.call(&request.method, request.params).await.is_err() {
                 failures.record_durable_failure();
             }
@@ -1552,7 +1632,11 @@ fn run_driver(
         }
         fatal.map_or(Ok(()), Err)
     });
-    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    runtime
+        .0
+        .take()
+        .expect("driver runtime")
+        .shutdown_timeout(std::time::Duration::from_secs(1));
     result
 }
 
@@ -2016,6 +2100,47 @@ mod tests {
             }),
         }
     }
+    #[test]
+    fn panicked_driver_publishes_loss_even_with_a_full_ui_queue() {
+        let (events, ui) = async_channel::bounded(1);
+        let sink = CommandSink { events, ..sink() };
+        assert!(sink.emit("fixture_full", json!({})));
+        let driver = BackendDriver {
+            commands: async_channel::bounded(1).0,
+            control_commands: async_channel::bounded(1).0,
+            control_fallback: Arc::new(DriverControlFallback::default()),
+            sink: sink.clone(),
+            exit: Arc::new(PublishedDriverExit::default()),
+        };
+        let exit = driver.exit.clone();
+        assert!(!driver.finished());
+        let (release, held) = std::sync::mpsc::channel();
+        let (started, running) = std::sync::mpsc::channel();
+        let (done, exited) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            supervise_driver(&exit, &sink, |_| {
+                let runtime = DriverRuntime(Some(tokio::runtime::Runtime::new().unwrap()));
+                runtime.0.as_ref().unwrap().spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    let _ = held.recv();
+                });
+                running.recv_timeout(Duration::from_secs(2)).unwrap();
+                panic!("simulated driver failure");
+            });
+            done.send(()).unwrap();
+        });
+        exited
+            .recv_timeout(Duration::from_secs(2))
+            .expect("panic must publish exit while a runtime worker is still blocked");
+        assert!(driver.finished());
+        assert!(
+            matches!(driver.exit_status(), Some(DriverExit::DriverLost(message)) if message.contains("panicked"))
+        );
+        assert_eq!(ui.len(), 1);
+        release.send(()).unwrap();
+        worker.join().unwrap();
+    }
+
     #[test]
     fn cancellation_revokes_platform_delivery_before_main_thread_dispatch() {
         let sink = sink();

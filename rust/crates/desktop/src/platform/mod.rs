@@ -11,6 +11,7 @@ pub use hotkeys::HotkeyReplay;
 pub(crate) use hotkeys::QuartzReplay;
 mod menu;
 mod paste;
+pub(crate) use paste::{PasteTarget, capture_target};
 mod playback;
 pub mod screen;
 mod termination;
@@ -416,6 +417,9 @@ impl Platform {
     pub(crate) fn set_fixture_paste_recipient(&mut self, on_read: impl Fn(String) + 'static) {
         self.clipboard.set_fixture_recipient(on_read);
     }
+    pub(crate) fn set_paste_wake(&mut self, wake: async_channel::Sender<()>) {
+        self.clipboard.set_wake(wake);
+    }
     pub fn paste_is_delivering(&self) -> bool {
         self.clipboard.is_delivering()
     }
@@ -423,10 +427,14 @@ impl Platform {
         self.clipboard.is_pending() || self.clipboard.is_delivering()
     }
     pub fn poll_paste(&mut self) -> Option<Result<bool>> {
+        self.clipboard.tick();
         match self.clipboard.poll_delivery() {
             Ok(value) => value.map(Ok),
             Err(error) => Some(Err(error)),
         }
+    }
+    pub(crate) fn cancel_paste(&mut self) -> Result<()> {
+        self.clipboard.cancel_delivery()
     }
     pub fn set_has_result(&mut self, has_result: bool) {
         self.menu.set_has_result(has_result);
@@ -482,7 +490,20 @@ impl Platform {
         self.wake_recovery.retry_refresh(&self.commands);
     }
     pub fn capture_focused(&mut self, request_id: Value) -> Result<()> {
-        self.ax()?.capture(request_id)
+        self.ax()?.capture(request_id, None)
+    }
+    pub(crate) fn capture_paste_field(
+        &mut self,
+        request_id: Value,
+        target: &PasteTarget,
+    ) -> Result<()> {
+        let crate::delivery::TargetBinding::AxTextElement { element_ref, .. } = target else {
+            bail!("No bound editable text control");
+        };
+        self.ax()?.capture(
+            request_id,
+            Some(accessibility::AxIdentity::new(element_ref)),
+        )
     }
     pub fn capture_context(&mut self, request_id: Value) -> Result<()> {
         self.ax()?.capture_context(request_id)
@@ -512,6 +533,26 @@ impl Platform {
             .accessibility
             .get_or_insert_with(|| accessibility::AccessibilityWorker::new(self.commands.clone())))
     }
+    pub(crate) fn invalidate_ax_leases(&self) {
+        if let Some(worker) = &self.accessibility {
+            worker.invalidate();
+        }
+    }
+
+    pub(crate) fn paste_bound(
+        &mut self,
+        text: &str,
+        restore: bool,
+        native_fast: bool,
+        session: (u64, u64),
+        target: PasteTarget,
+    ) -> Result<bool> {
+        if self.closed {
+            return Ok(false);
+        }
+        self.clipboard
+            .paste(&self.commands, text, restore, native_fast, session, target)
+    }
     pub fn paste_guarded(
         &mut self,
         text: &str,
@@ -520,16 +561,15 @@ impl Platform {
         epoch: u64,
         generation: u64,
     ) -> Result<bool> {
-        if self.closed {
+        if !self.commands.can_paste(epoch, generation) {
             return Ok(false);
         }
-        self.clipboard.paste(
-            &self.commands,
+        self.paste_bound(
             text,
             restore,
             native_fast,
-            epoch,
-            generation,
+            (epoch, generation),
+            capture_target(),
         )
     }
     pub fn paste(&mut self, text: &str, restore: bool, native_fast: bool) -> Result<()> {
@@ -612,7 +652,6 @@ impl Platform {
         if self.closed {
             return;
         }
-        self.clipboard.tick();
         self.playback.tick();
         self.status_dirty |= idle && self.updater.tick();
         self.system_wake();

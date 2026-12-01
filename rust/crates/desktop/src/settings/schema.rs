@@ -275,12 +275,12 @@ pub const FIELDS: &[Field] = &[
     field!(
         "streaming_paste",
         General,
-        "边说边输入",
-        "Streaming paste",
+        "流式粘贴偏好（保留）",
+        "Streaming paste preference (retained)",
         false,
         Kind::Toggle,
-        "在录音过程中输入实时识别结果。",
-        "Insert interim recognition while recording."
+        "保留此配置项。通用 Cmd-V 会校验原目标，并在转写完成后一次性粘贴。",
+        "This preference is retained. Generic Cmd-V verifies the original target and pastes the completed transcript once."
     ),
     field!(
         "native_fast_paste",

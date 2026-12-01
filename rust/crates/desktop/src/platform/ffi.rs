@@ -91,6 +91,7 @@ unsafe extern "C" {
     pub fn CFRelease(value: Ref);
     pub fn CFGetTypeID(value: Ref) -> usize;
     pub fn CFHash(value: Ref) -> usize;
+    pub fn CFEqual(a: Ref, b: Ref) -> bool;
     pub fn CFStringGetTypeID() -> usize;
     pub fn CFNumberGetTypeID() -> usize;
     pub fn CFNullGetTypeID() -> usize;
@@ -187,6 +188,8 @@ unsafe extern "C" {
     pub fn CGEventSetFlags(event: Ref, flags: u64);
     pub fn CGEventSetIntegerValueField(event: Ref, field: u32, value: i64);
     pub fn CGEventPost(location: u32, event: Ref);
+    pub fn CGEventPostToPid(pid: i32, event: Ref);
+    pub fn CGPreflightPostEventAccess() -> bool;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]

@@ -20,8 +20,8 @@ use vocal_more_backend::{
 };
 use vocal_more_desktop::bridge::{
     BackendDriver, COMMAND_QUEUE_CAPACITY, CONTROL_COMMAND_CAPACITY, CONTROL_EVENT_CAPACITY,
-    CommandSink, ControlEvent, ControlIntent, REQUEST_CAPACITY, Request, ShutdownFailures,
-    UI_QUEUE_CAPACITY, UiEvent, UiReceivers, durable_request,
+    CommandSink, ControlEvent, ControlIntent, DriverExit, REQUEST_CAPACITY, Request,
+    ShutdownFailures, UI_QUEUE_CAPACITY, UiEvent, UiReceivers, durable_request,
 };
 
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -1035,6 +1035,40 @@ fn platform_audio_preset_immediately_followed_by_quit_persists() -> Result<()> {
     assert_eq!(config.get("audio.highpass_filter"), true);
     assert_eq!(config.get("audio.highpass_freq"), 280);
     assert_eq!(config.get("audio.soft_limiter"), true);
+    Ok(())
+}
+
+#[test]
+fn menu_actions_enter_the_quit_handoff_as_canonical_durable_commands() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let host = Host::start(data.path())?;
+    let preset = host
+        .sink
+        .request_menu("platform_apply_audio_preset", json!({"preset":"whisper"}));
+    let mode = host
+        .sink
+        .request_menu("set_mode", json!({"mode":"realtime_long"}));
+    host.sink.request("platform_quit", json!({}));
+    assert!(host.sink.take_quit_request());
+    let requests: Vec<_> = std::iter::from_fn(|| host.events.try_recv().ok())
+        .filter_map(|event| match event {
+            UiEvent::Request(request) if durable_request(&request) => Some(request),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| (r.id, r.method.as_str()))
+            .collect::<Vec<_>>(),
+        [(preset, "set_config_batch"), (mode, "set_mode")]
+    );
+    host.driver.close_with_requests(requests)?;
+    host.await_clean_finish()?;
+    assert_eq!(host.driver.exit_status(), Some(DriverExit::Saved));
+    let config = ConfigRepository::open(&data.path().join("config.yaml"))?.config;
+    assert_eq!(config.get("audio.gain"), 8.0);
+    assert_eq!(config.get("default_mode"), "realtime_long");
     Ok(())
 }
 
