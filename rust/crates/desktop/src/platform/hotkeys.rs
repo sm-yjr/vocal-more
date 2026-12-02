@@ -21,6 +21,9 @@ use std::{
 use vocal_more_core::diagnostics::{self, Stage, monotonic_ms};
 
 pub const CAPTURE_LEASE_TTL: Duration = Duration::from_secs(15);
+const LEFT_MOUSE_DOWN: u32 = 1;
+const RIGHT_MOUSE_DOWN: u32 = 3;
+const OTHER_MOUSE_DOWN: u32 = 25;
 const COMMAND_MASK: u64 = 0x100000;
 const SHORTCUT_MODIFIER_MASK: u64 = 0x9e0000;
 
@@ -181,6 +184,11 @@ impl State {
             None
         }
     }
+    fn note_pointer_down(&mut self) {
+        self.cmd_interrupted = true;
+        self.last_cmd_up = None;
+    }
+
     fn event_at(&mut self, event: TapEvent, now: Instant, edge_ms: u64) -> EventOutcome {
         let TapEvent {
             kind,
@@ -457,6 +465,11 @@ unsafe extern "C" fn callback(
         if !context.running.load(Ordering::Acquire) {
             return event;
         }
+        if matches!(kind, LEFT_MOUSE_DOWN | RIGHT_MOUSE_DOWN | OTHER_MOUSE_DOWN) {
+            let mut state = context.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.note_pointer_down();
+            return event;
+        }
         let now = Instant::now();
         let callback_ns = if diagnostics::enabled() {
             mach_now_ns()
@@ -658,7 +671,12 @@ impl Hotkeys {
                         publish_lock,
                         commands,
                     });
-                    let mask = (1u64 << 10) | (1u64 << 11) | (1u64 << 12);
+                    let mask = (1u64 << 10)
+                        | (1u64 << 11)
+                        | (1u64 << 12)
+                        | (1u64 << LEFT_MOUSE_DOWN)
+                        | (1u64 << RIGHT_MOUSE_DOWN)
+                        | (1u64 << OTHER_MOUSE_DOWN);
                     let Some(tap) = (unsafe {
                         ffi::Owned::from_create(ffi::CGEventTapCreate(
                             0,
@@ -1996,6 +2014,39 @@ mod tests {
             std::time::Duration::from_millis(150)
         );
     }
+    #[test]
+    fn command_click_cannot_count_as_a_command_tap() {
+        let mut state = double_cmd_state(0.3);
+        let now = Instant::now();
+        assert!(
+            state
+                .event_at(key_event(12, 55, COMMAND_MASK, false), now, 42)
+                .control
+                .is_none()
+        );
+        state.note_pointer_down();
+        assert!(
+            state
+                .event_at(key_event(12, 55, 0, false), now, 42)
+                .control
+                .is_none()
+        );
+        assert!(command_tap(&mut state, 55, now + Duration::from_millis(30)).is_none());
+        assert!(matches!(
+            command_tap(&mut state, 55, now + Duration::from_millis(60)),
+            Some(ControlIntent::ToggleRecording { .. })
+        ));
+    }
+
+    #[test]
+    fn click_between_command_taps_clears_pending_sequence() {
+        let mut state = double_cmd_state(0.3);
+        let now = Instant::now();
+        assert!(command_tap(&mut state, 55, now).is_none());
+        state.note_pointer_down();
+        assert!(command_tap(&mut state, 55, now + Duration::from_millis(30)).is_none());
+    }
+
     #[test]
     fn command_shortcuts_and_overlapping_siblings_cannot_count_as_taps() {
         let mut state = double_cmd_state(0.3);

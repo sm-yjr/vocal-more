@@ -22,6 +22,7 @@ pub struct Outcome {
     pub raw_text: String,
     pub final_text: String,
     pub paste_text: Option<String>,
+    pub audio_discontinuity: bool,
     pub billing: Value,
     pub warnings: Vec<String>,
 }
@@ -69,7 +70,8 @@ pub fn finishes_locally(provider: &Provider, status: &Status, streamed: &str) ->
         && status.phase == Phase::Completed
         && status.pcm_bytes >= 3200
         && !status.transcript.trim().is_empty()
-        && !(provider.needs_second_stage_polish() && streamed.is_empty())
+        && !(provider.needs_second_stage_polish()
+            && (streamed.is_empty() || status.audio_discontinuity))
 }
 
 pub async fn finish(
@@ -104,7 +106,10 @@ pub(crate) async fn finish_until(
 ) -> Result<Outcome> {
     let _timing = vocal_more_core::diagnostics::Timing::new("workflow");
     ensure!(!cancel.is_cancelled(), "recording cancelled");
-    ensure!(status.pcm_bytes >= 3200, "Recording is too short");
+    ensure!(
+        status.pcm_bytes >= 3200 || (status.audio_discontinuity && status.pcm_bytes > 0),
+        "Recording is too short"
+    );
     let seconds = status.pcm_bytes as f64 / 32000.0;
     stage("transcribing");
     let mut warnings = vec![];
@@ -169,7 +174,7 @@ pub(crate) async fn finish_until(
         realtime && !realtime_completed && provider.config.get("enable_polish") == true;
     if !completion.inline_polished
         && (provider.needs_second_stage_polish() || fallback_needs_polish)
-        && streamed.is_empty()
+        && (streamed.is_empty() || status.audio_discontinuity)
     {
         let polished = if Instant::now() < deadline {
             stage("polishing");
@@ -206,7 +211,7 @@ pub(crate) async fn finish_until(
     {
         final_text = text::sanitize_prompt(&final_text);
     }
-    let paste_text = if provider.config.get("auto_paste") != true {
+    let paste_text = if status.audio_discontinuity || provider.config.get("auto_paste") != true {
         None
     } else if streamed.is_empty() {
         Some(final_text.clone())
@@ -226,6 +231,7 @@ pub(crate) async fn finish_until(
         raw_text: raw,
         final_text,
         paste_text,
+        audio_discontinuity: status.audio_discontinuity,
         billing: billing::merge(&bills),
         warnings,
     })
@@ -289,10 +295,13 @@ mod tests {
 
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("fixture.wav");
-        std::fs::write(&path, crate::wave::wav_bytes(&[1; 64_000])?)?;
         let cancel = CancellationToken::new();
-        let text = "This is the available original transcription.";
+        let text = "Captured.";
         for file_completes in [false, true] {
+            // An interrupted take can have a sealed prefix below the normal
+            // realtime minimum. File transcription should still try it.
+            let pcm_bytes = if file_completes { 2560 } else { 64_000 };
+            std::fs::write(&path, crate::wave::wav_bytes(&vec![1; pcm_bytes])?)?;
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let endpoints = Endpoints::loopback(
                 &format!("http://{}", listener.local_addr()?),
@@ -349,7 +358,8 @@ mod tests {
                     provider,
                     Status {
                         phase: Phase::Failed,
-                        pcm_bytes: 64_000,
+                        pcm_bytes: pcm_bytes as u64,
+                        audio_discontinuity: file_completes,
                         ..Default::default()
                     },
                     &path,
@@ -364,6 +374,8 @@ mod tests {
                 let outcome = result?;
                 assert_eq!(outcome.final_text, text);
                 assert_eq!(outcome.raw_text, text);
+                assert!(outcome.audio_discontinuity);
+                assert!(outcome.paste_text.is_none());
                 assert!(
                     outcome
                         .warnings

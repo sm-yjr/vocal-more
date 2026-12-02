@@ -60,14 +60,14 @@ pub struct RecentHistory {
 
 impl RecentHistory {
     pub fn record(&mut self, text: &str, app_bundle_id: &str, now: Instant) {
-        self.prune(now);
-        let text = normalized_tail(text, 350);
-        if text.is_empty() {
+        let bundle = app_bundle_id.trim();
+        if bundle.is_empty() || text.trim().is_empty() {
             return;
         }
+        self.prune(now);
         self.turns.push_back(RecentTurn {
-            text,
-            app_bundle_id: app_bundle_id.trim().to_string(),
+            text: normalized_tail(text, 350),
+            app_bundle_id: bundle.to_owned(),
             recorded_at: now,
         });
         while self.turns.len() > MAX_RECENT_TURNS * 2 {
@@ -77,13 +77,14 @@ impl RecentHistory {
 
     pub fn recent_for(&self, app_bundle_id: &str, now: Instant) -> Vec<String> {
         let bundle = app_bundle_id.trim();
+        if bundle.is_empty() {
+            return Vec::new();
+        }
         let mut matched: Vec<String> = self
             .turns
             .iter()
             .filter(|turn| now.saturating_duration_since(turn.recorded_at) <= RECENT_TURN_TTL)
-            .filter(|turn| {
-                bundle.is_empty() || turn.app_bundle_id.is_empty() || turn.app_bundle_id == bundle
-            })
+            .filter(|turn| !turn.app_bundle_id.is_empty() && turn.app_bundle_id == bundle)
             .map(|turn| turn.text.clone())
             .collect();
         if matched.len() > MAX_RECENT_TURNS {
@@ -97,11 +98,8 @@ impl RecentHistory {
     }
 
     pub fn purge_excluded(&mut self, excluded: &[String]) {
-        if excluded.is_empty() {
-            return;
-        }
         self.turns.retain(|turn| {
-            turn.app_bundle_id.is_empty() || !excluded.iter().any(|id| id == &turn.app_bundle_id)
+            !turn.app_bundle_id.is_empty() && !excluded.contains(&turn.app_bundle_id)
         });
     }
 
@@ -156,13 +154,29 @@ fn take_tail_chars(text: &str, limit: usize) -> String {
     text[start..].into()
 }
 
+pub(crate) fn snapshot_is_excluded(snapshot: &Value, excluded_bundle_ids: &[String]) -> bool {
+    snapshot["excluded"] == true
+        || snapshot["app_bundle_id"]
+            .as_str()
+            .map(str::trim)
+            .is_some_and(|bundle| {
+                !bundle.is_empty()
+                    && excluded_bundle_ids
+                        .iter()
+                        .any(|excluded| excluded == bundle)
+            })
+}
+
 /// Parse a pre-dictation Accessibility snapshot into a bounded `CursorContext`.
 /// Fails closed on secure fields or excluded bundle IDs.
 pub fn parse_cursor_context(
     snapshot: &Value,
     excluded_bundle_ids: &[String],
 ) -> Option<CursorContext> {
-    if !snapshot.is_object() || snapshot["is_secure"] == true {
+    if !snapshot.is_object()
+        || snapshot["is_secure"] == true
+        || snapshot_is_excluded(snapshot, excluded_bundle_ids)
+    {
         return None;
     }
     let app_bundle_id = snapshot["app_bundle_id"]
@@ -170,13 +184,6 @@ pub fn parse_cursor_context(
         .unwrap_or("")
         .trim()
         .to_string();
-    if !app_bundle_id.is_empty()
-        && excluded_bundle_ids
-            .iter()
-            .any(|excluded| excluded == &app_bundle_id)
-    {
-        return None;
-    }
     let app_name = take_head_chars(snapshot["app_name"].as_str().unwrap_or("").trim(), 80);
     let window_title = take_head_chars(
         &collapse_whitespace(snapshot["window_title"].as_str().unwrap_or("")),
@@ -464,6 +471,9 @@ mod tests {
             "selection_length": 0
         });
         assert!(parse_cursor_context(&excluded, &["com.1password.1password".into()]).is_none());
+        let mut flagged = excluded;
+        flagged["excluded"] = json!(true);
+        assert!(parse_cursor_context(&flagged, &[]).is_none());
     }
 
     #[test]
@@ -514,6 +524,35 @@ mod tests {
 
         let expired = history.recent_for("com.app.a", t0 + Duration::from_secs(400));
         assert!(expired.is_empty());
+    }
+
+    #[test]
+    fn recent_history_requires_a_bundle_and_purges_excluded_turns() {
+        let mut history = RecentHistory::default();
+        let now = Instant::now();
+        history.record("Unverified text", "", now);
+        history.record("Unverified text", "   ", now);
+        history.record("   ", "com.example.allowed", now);
+        assert!(history.turns.is_empty());
+
+        history.record("Allowed text", " com.example.allowed ", now);
+        history.record("Previously allowed text", "com.example.excluded", now);
+        history.turns.push_back(RecentTurn {
+            text: "Old unverified text".into(),
+            app_bundle_id: String::new(),
+            recorded_at: now,
+        });
+
+        assert!(history.recent_for(" ", now).is_empty());
+        assert_eq!(
+            history.recent_for("com.example.allowed", now),
+            ["Allowed text"]
+        );
+        history.purge_excluded(&[]);
+        assert_eq!(history.turns.len(), 2);
+        history.purge_excluded(&["com.example.excluded".into()]);
+        assert_eq!(history.turns.len(), 1);
+        assert!(history.recent_for("com.example.excluded", now).is_empty());
     }
 
     #[test]

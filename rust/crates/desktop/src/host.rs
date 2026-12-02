@@ -143,7 +143,6 @@ fn sync_activity(
 }
 
 const CLOSED_SESSION_TARGET_LEASE: Duration = Duration::from_secs(2);
-const SESSION_TARGET_LEASE: Duration = Duration::from_secs(30 * 60);
 
 struct SessionPasteTarget {
     request: u64,
@@ -151,7 +150,7 @@ struct SessionPasteTarget {
     previous_generation: u64,
     generation: Option<u64>,
     target: platform::PasteTarget,
-    expires: Instant,
+    expires: Option<Instant>,
 }
 
 impl SessionPasteTarget {
@@ -160,6 +159,15 @@ impl SessionPasteTarget {
         {
             self.generation = Some(generation);
         }
+    }
+
+    fn close_at(&mut self, now: Instant) {
+        self.expires
+            .get_or_insert_with(|| now + CLOSED_SESSION_TARGET_LEASE);
+    }
+
+    fn is_live_at(&self, now: Instant) -> bool {
+        self.expires.is_none_or(|deadline| now < deadline)
     }
 }
 
@@ -742,8 +750,17 @@ impl DesktopHost {
             }
         }
         if request.method == "platform_copy_last" {
-            if let Some(platform) = &self.platform {
-                let _ = platform.copy_text(&self.last_text);
+            if let Some(platform) = &self.platform
+                && let Err(error) = platform.copy_text(&self.last_text)
+            {
+                eprintln!("Vocal More: copy last transcript failed: {error}");
+                self.notify(&error.to_string());
+                let title = if language(&self.snapshot) == "zh" {
+                    "复制失败，请重试"
+                } else {
+                    "Copy failed — try again"
+                };
+                self.show_transcript_notice(title);
             }
             return;
         }
@@ -847,7 +864,7 @@ impl DesktopHost {
                     previous_generation,
                     generation: None,
                     target: platform::capture_target(),
-                    expires: Instant::now() + SESSION_TARGET_LEASE,
+                    expires: None,
                 });
             }
             if self.snapshot["config"]["cursor_context_enabled"] == true
@@ -1093,7 +1110,14 @@ impl DesktopHost {
                     if let Some(platform) = &mut self.platform {
                         platform.set_has_result(!self.last_text.is_empty());
                     }
-                    if self.snapshot["config"]["auto_paste"] != true
+                    if params["audio_discontinuity"] == true || params["partial"] == true {
+                        let title = if language(&self.snapshot) == "zh" {
+                            "麦克风已变更，录音已提前结束"
+                        } else {
+                            "Microphone changed — recording stopped"
+                        };
+                        self.show_transcript_notice(title);
+                    } else if self.snapshot["config"]["auto_paste"] != true
                         && !self.last_text.is_empty()
                         && self.commands.can_paste(
                             params["_ui_epoch"].as_u64().unwrap_or(u64::MAX),
@@ -1425,9 +1449,7 @@ impl DesktopHost {
             && let Some(target) = &mut self.session_paste_target
             && target.generation == Some(generation)
         {
-            target.expires = target
-                .expires
-                .min(Instant::now() + CLOSED_SESSION_TARGET_LEASE);
+            target.close_at(Instant::now());
         }
         self.session_paste_target
             .take_if(|target| target.generation.is_some_and(|bound| bound < generation));
@@ -1778,7 +1800,7 @@ impl DesktopHost {
             .take_if(|target| {
                 target.epoch == delivery.epoch
                     && target.generation == Some(delivery.generation)
-                    && Instant::now() < target.expires
+                    && target.is_live_at(Instant::now())
             })
             .map(|target| target.target)
             .unwrap_or(TargetBinding::Blocked(
@@ -2283,7 +2305,7 @@ impl DesktopHost {
         if let Some(deadline) = self
             .session_paste_target
             .as_ref()
-            .map(|target| target.expires)
+            .and_then(|target| target.expires)
         {
             ui = ui.min(deadline.saturating_duration_since(now));
         }
@@ -2309,7 +2331,7 @@ impl DesktopHost {
         }
         let now = Instant::now();
         self.session_paste_target
-            .take_if(|target| now >= target.expires);
+            .take_if(|target| !target.is_live_at(now));
         let expired: Vec<_> = self
             .pastes
             .iter()
@@ -2781,6 +2803,28 @@ mod tests {
     use super::*;
     use crate::bridge::ControlIntent;
     use vocal_more_backend::{application::Options, dictionary::Dictionary};
+
+    #[test]
+    fn paste_target_has_no_active_deadline_and_expires_once_closed() {
+        let mut target = SessionPasteTarget {
+            request: 1,
+            epoch: 2,
+            previous_generation: 3,
+            generation: None,
+            target: TargetBinding::Blocked("unused in lease test"),
+            expires: None,
+        };
+        target.bind(2, 4);
+        assert_eq!(target.generation, Some(4));
+        let idle_at = Instant::now() + Duration::from_secs(24 * 60 * 60);
+        assert!(target.is_live_at(idle_at));
+        target.close_at(idle_at);
+        target.close_at(idle_at + Duration::from_secs(1));
+        let deadline = idle_at + CLOSED_SESSION_TARGET_LEASE;
+        assert_eq!(target.expires, Some(deadline));
+        assert!(target.is_live_at(deadline - Duration::from_millis(1)));
+        assert!(!target.is_live_at(deadline));
+    }
 
     #[test]
     fn paste_skip_titles_explain_known_reasons_in_chinese_and_english() {

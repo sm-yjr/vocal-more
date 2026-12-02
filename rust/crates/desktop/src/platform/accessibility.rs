@@ -12,7 +12,7 @@ use std::{
     collections::VecDeque,
     ptr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
     },
@@ -539,75 +539,105 @@ fn bounded_read<T>(
     (0..=limit).contains(&units?).then(read).flatten()
 }
 
-fn snapshot(element: ffi::Owned, expected: Option<&Value>, deadline: Instant) -> Option<Snapshot> {
-    remaining_timeout(deadline, Instant::now())?;
+fn element_pid(element: &ffi::Owned) -> Option<i32> {
     let mut pid = 0;
-    if unsafe { ffi::AXUIElementGetPid(element.as_ptr(), &mut pid) } != 0 {
-        return None;
-    }
-    let field = Field::classify(element.as_ptr(), deadline);
-    let access = field.access_on(element.as_ptr(), deadline);
-    if access == FieldAccess::NonText {
-        return None;
-    }
-    let target_id = format!("{pid}:{}:{}", field.identifier, unsafe {
-        ffi::CFHash(element.as_ptr())
-    });
-    if expected.is_some_and(|v| v["target_id"] != target_id || v["pid"] != pid) {
-        return None;
-    }
-    let (value, range) = if access.is_blocked() {
-        (String::new(), None)
-    } else {
-        access.read_text(|| {
-            let element = element.as_ptr();
-            // Edit learning needs the full before/after value for its diff.
-            let [length, range] = batch(
-                element,
-                ["AXNumberOfCharacters", "AXSelectedTextRange"],
-                deadline,
+    (unsafe { ffi::AXUIElementGetPid(element.as_ptr(), &mut pid) } == 0 && pid > 0).then_some(pid)
+}
+
+fn app_identity(pid: i32) -> (String, String) {
+    unsafe {
+        let app: Option<objc2::rc::Retained<AnyObject>> =
+            msg_send![class(c"NSRunningApplication"), runningApplicationWithProcessIdentifier:pid];
+        app.map(|app| {
+            let bundle: Option<objc2::rc::Retained<objc2_foundation::NSString>> =
+                msg_send![&*app, bundleIdentifier];
+            let name: Option<objc2::rc::Retained<objc2_foundation::NSString>> =
+                msg_send![&*app, localizedName];
+            (
+                bundle.map(|v| v.to_string()).unwrap_or_default(),
+                name.map(|v| v.to_string()).unwrap_or_default(),
             )
-            .ok()?;
-            let value = full_value(element, length_slot(length).ok()?, 8000, deadline)?;
-            let range = range_slot(range)
-                .ok()
-                .flatten()
-                .and_then(|range| utf16_range(&value, range.location, range.length));
-            Some((value, range))
-        })??
-    };
-    let (bundle, name) = if let Some(expected) = expected {
-        (
-            expected["app_bundle_id"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-            expected["app_name"].as_str().unwrap_or_default().to_owned(),
-        )
-    } else {
-        unsafe {
-            let app: Option<objc2::rc::Retained<AnyObject>> = msg_send![class(c"NSRunningApplication"),runningApplicationWithProcessIdentifier:pid];
-            app.map(|app| {
-                let bundle: Option<objc2::rc::Retained<objc2_foundation::NSString>> =
-                    msg_send![&*app, bundleIdentifier];
-                let name: Option<objc2::rc::Retained<objc2_foundation::NSString>> =
-                    msg_send![&*app, localizedName];
+        })
+        .unwrap_or_default()
+    }
+}
+
+fn is_excluded_bundle(bundle: &str, excluded: &[String]) -> bool {
+    let bundle = bundle.trim();
+    !bundle.is_empty() && excluded.iter().any(|id| id.trim() == bundle)
+}
+
+fn observation_if_allowed<T>(
+    bundle: &str,
+    excluded: &[String],
+    read: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    (!is_excluded_bundle(bundle, excluded)).then(read).flatten()
+}
+
+fn snapshot(
+    element: ffi::Owned,
+    expected: Option<&Value>,
+    deadline: Instant,
+    excluded: &[String],
+) -> Option<Snapshot> {
+    remaining_timeout(deadline, Instant::now())?;
+    let pid = element_pid(&element)?;
+    if expected.is_some_and(|v| v["pid"] != pid) {
+        return None;
+    }
+    let (bundle, name) = expected
+        .and_then(|expected| {
+            let bundle = expected["app_bundle_id"].as_str()?;
+            (!bundle.trim().is_empty()).then(|| {
                 (
-                    bundle.map(|v| v.to_string()).unwrap_or_default(),
-                    name.map(|v| v.to_string()).unwrap_or_default(),
+                    bundle.to_owned(),
+                    expected["app_name"].as_str().unwrap_or_default().to_owned(),
                 )
             })
-            .unwrap_or_default()
+        })
+        .unwrap_or_else(|| app_identity(pid));
+    observation_if_allowed(&bundle, excluded, || {
+        let field = Field::classify(element.as_ptr(), deadline);
+        let access = field.access_on(element.as_ptr(), deadline);
+        if access == FieldAccess::NonText {
+            return None;
         }
-    };
-    if Instant::now() >= deadline {
-        return None;
-    }
-    Some(Snapshot {
-        element,
-        value: json!({"target_id":target_id,"pid":pid,"value":value,"role":field.role,"subrole":field.subrole.unwrap_or_default(),
-        "app_bundle_id":bundle,"app_name":name,"is_secure":access.is_blocked(),
-        "selection_start":range.map(|v|v.0),"selection_length":range.map(|v|v.1)}),
+        let target_id = format!("{pid}:{}:{}", field.identifier, unsafe {
+            ffi::CFHash(element.as_ptr())
+        });
+        if expected.is_some_and(|v| v["target_id"] != target_id) {
+            return None;
+        }
+        let (value, range) = if access.is_blocked() {
+            (String::new(), None)
+        } else {
+            access.read_text(|| {
+                let element = element.as_ptr();
+                // Edit learning needs the full before/after value for its diff.
+                let [length, range] = batch(
+                    element,
+                    ["AXNumberOfCharacters", "AXSelectedTextRange"],
+                    deadline,
+                )
+                .ok()?;
+                let value = full_value(element, length_slot(length).ok()?, 8000, deadline)?;
+                let range = range_slot(range)
+                    .ok()
+                    .flatten()
+                    .and_then(|range| utf16_range(&value, range.location, range.length));
+                Some((value, range))
+            })??
+        };
+        if Instant::now() >= deadline {
+            return None;
+        }
+        Some(Snapshot {
+            element,
+            value: json!({"target_id":target_id,"pid":pid,"value":value,"role":field.role,"subrole":field.subrole.unwrap_or_default(),
+            "app_bundle_id":bundle,"app_name":name,"is_secure":access.is_blocked(),
+            "selection_start":range.map(|v|v.0),"selection_length":range.map(|v|v.1)}),
+        })
     })
 }
 // The worker only compares this retained proxy with CFEqual. AX messaging
@@ -623,7 +653,11 @@ impl AxIdentity {
     }
 }
 
-fn focused(deadline: Instant, expected: Option<&AxIdentity>) -> Option<Snapshot> {
+fn focused(
+    deadline: Instant,
+    expected: Option<&AxIdentity>,
+    excluded: &[String],
+) -> Option<Snapshot> {
     if !unsafe { ffi::AXIsProcessTrusted() } {
         return None;
     }
@@ -632,9 +666,26 @@ fn focused(deadline: Instant, expected: Option<&AxIdentity>) -> Option<Snapshot>
     if expected.is_some_and(|expected| !same_element(&element, &expected.0)) {
         return None;
     }
-    snapshot(element, None, deadline)
+    snapshot(element, None, deadline, excluded)
 }
-fn cursor_context_snapshot(deadline: Instant) -> Value {
+fn cursor_context_if_allowed(
+    bundle: &str,
+    app_name: &str,
+    excluded: &[String],
+    read: impl FnOnce() -> Value,
+) -> Value {
+    if is_excluded_bundle(bundle, excluded) {
+        return json!({
+            "is_secure": false,
+            "excluded": true,
+            "app_bundle_id": bundle,
+            "app_name": app_name,
+        });
+    }
+    read()
+}
+
+fn cursor_context_snapshot(deadline: Instant, excluded: &[String]) -> Value {
     if !unsafe { ffi::AXIsProcessTrusted() }
         || remaining_timeout(deadline, Instant::now()).is_none()
     {
@@ -648,64 +699,63 @@ fn cursor_context_snapshot(deadline: Instant) -> Value {
     else {
         return Value::Null;
     };
-    let mut pid = 0;
-    if let Some(app_el) = &focused_app {
-        let _ = unsafe { ffi::AXUIElementGetPid(app_el.as_ptr(), &mut pid) };
-    }
-    let Ok(focused_el) = attribute_checked(system.as_ptr(), "AXFocusedUIElement", deadline) else {
-        return Value::Null;
+    let focused_element = || attribute_checked(system.as_ptr(), "AXFocusedUIElement", deadline);
+    let (pid, preloaded_element) = if let Some(pid) = focused_app.as_ref().and_then(element_pid) {
+        (pid, None)
+    } else {
+        let Ok(Some(element)) = focused_element() else {
+            return Value::Null;
+        };
+        let Some(pid) = element_pid(&element) else {
+            return Value::Null;
+        };
+        (pid, Some(element))
     };
-    if pid == 0
-        && let Some(el) = &focused_el
-    {
-        let _ = unsafe { ffi::AXUIElementGetPid(el.as_ptr(), &mut pid) };
-    }
-    if pid == 0 {
-        return Value::Null;
-    }
-    let (bundle, app_name) = unsafe {
-        let app: Option<objc2::rc::Retained<AnyObject>> =
-            msg_send![class(c"NSRunningApplication"), runningApplicationWithProcessIdentifier:pid];
-        app.map(|app| {
-            let bundle: Option<objc2::rc::Retained<objc2_foundation::NSString>> =
-                msg_send![&*app, bundleIdentifier];
-            let name: Option<objc2::rc::Retained<objc2_foundation::NSString>> =
-                msg_send![&*app, localizedName];
-            (
-                bundle.map(|v| v.to_string()).unwrap_or_default(),
-                name.map(|v| v.to_string()).unwrap_or_default(),
-            )
-        })
-        .unwrap_or_default()
-    };
-    let access = focused_el.as_ref().map_or(FieldAccess::NonText, |el| {
-        Field::classify(el.as_ptr(), deadline).access_on(el.as_ptr(), deadline)
-    });
-    if access.is_blocked() {
-        return json!({
-            "is_secure": true,
-            "app_bundle_id": bundle,
-            "app_name": app_name
+    let (bundle, app_name) = app_identity(pid);
+    cursor_context_if_allowed(&bundle, &app_name, excluded, || {
+        let focused_el = match preloaded_element {
+            Some(element) => Some(element),
+            None => match focused_element() {
+                Ok(element) => element,
+                Err(()) => return Value::Null,
+            },
+        };
+        // Focus can move between the application and element queries.
+        if focused_el
+            .as_ref()
+            .is_some_and(|el| element_pid(el) != Some(pid))
+        {
+            return Value::Null;
+        }
+        let access = focused_el.as_ref().map_or(FieldAccess::NonText, |el| {
+            Field::classify(el.as_ptr(), deadline).access_on(el.as_ptr(), deadline)
         });
-    }
+        if access.is_blocked() {
+            return json!({
+                "is_secure": true,
+                "app_bundle_id": bundle,
+                "app_name": app_name
+            });
+        }
 
-    let text = focused_el
-        .as_ref()
-        .and_then(|element| access.read_text(|| cursor_text(element.as_ptr(), deadline)))
-        .unwrap_or_default();
-    let window_title = focused_app
-        .as_ref()
-        .and_then(|app_el| attribute(app_el.as_ptr(), "AXFocusedWindow", deadline))
-        .and_then(|win| text_attribute(win.as_ptr(), "AXTitle", deadline))
-        .unwrap_or_default();
-    json!({
-        "is_secure": false,
-        "app_bundle_id": bundle,
-        "app_name": app_name,
-        "window_title": window_title,
-        "before_cursor": text.before,
-        "after_cursor": text.after,
-        "selected_text": text.selected,
+        let text = focused_el
+            .as_ref()
+            .and_then(|element| access.read_text(|| cursor_text(element.as_ptr(), deadline)))
+            .unwrap_or_default();
+        let window_title = focused_app
+            .as_ref()
+            .and_then(|app_el| attribute(app_el.as_ptr(), "AXFocusedWindow", deadline))
+            .and_then(|win| text_attribute(win.as_ptr(), "AXTitle", deadline))
+            .unwrap_or_default();
+        json!({
+            "is_secure": false,
+            "app_bundle_id": bundle,
+            "app_name": app_name,
+            "window_title": window_title,
+            "before_cursor": text.before,
+            "after_cursor": text.after,
+            "selected_text": text.selected,
+        })
     })
 }
 
@@ -984,6 +1034,7 @@ pub struct AccessibilityWorker {
     sender: Option<SyncSender<(u64, Command)>>,
     closed: Arc<AtomicBool>,
     lease_epoch: Arc<AtomicU64>,
+    excluded_bundles: Arc<Mutex<Vec<String>>>,
     worker: Option<JoinHandle<()>>,
     exited: mpsc::Receiver<()>,
 }
@@ -995,6 +1046,8 @@ impl AccessibilityWorker {
         let stopping = closed.clone();
         let lease_epoch = Arc::new(AtomicU64::new(0));
         let worker_epoch = lease_epoch.clone();
+        let excluded_bundles = Arc::new(Mutex::new(Vec::new()));
+        let worker_excluded = excluded_bundles.clone();
         let (exit, exited) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("vocal-more-accessibility".into())
@@ -1023,10 +1076,17 @@ impl AccessibilityWorker {
                                 && !stopping.load(Ordering::Acquire) =>
                         {
                             autoreleasepool(|_| {
-                                handle_ax_command(&commands, &mut leases, command, || {
-                                    worker_epoch.load(Ordering::Acquire) == epoch
-                                        && !stopping.load(Ordering::Acquire)
-                                })
+                                let excluded = worker_excluded.lock().unwrap().clone();
+                                handle_ax_command(
+                                    &commands,
+                                    &mut leases,
+                                    command,
+                                    &excluded,
+                                    || {
+                                        worker_epoch.load(Ordering::Acquire) == epoch
+                                            && !stopping.load(Ordering::Acquire)
+                                    },
+                                )
                             });
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1039,9 +1099,14 @@ impl AccessibilityWorker {
             sender: Some(sender),
             closed,
             lease_epoch,
+            excluded_bundles,
             worker: Some(worker),
             exited,
         })
+    }
+
+    pub fn set_excluded_bundle_ids(&self, ids: Vec<String>) {
+        *self.excluded_bundles.lock().unwrap() = ids;
     }
 
     fn submit(&self, command: Command) -> Result<()> {
@@ -1099,6 +1164,7 @@ fn handle_ax_command(
     commands: &CommandSink,
     leases: &mut Leases<Snapshot>,
     command: Command,
+    excluded: &[String],
     current_epoch: impl Fn() -> bool,
 ) {
     match command {
@@ -1107,7 +1173,7 @@ fn handle_ax_command(
                 vocal_more_core::diagnostics::Stage::AxCapture,
             );
             leases.take(PENDING_SNAPSHOT);
-            let captured = focused(deadline, expected.as_ref());
+            let captured = focused(deadline, expected.as_ref(), excluded);
             if current_epoch() {
                 let value = captured
                     .as_ref()
@@ -1124,7 +1190,7 @@ fn handle_ax_command(
             }
         }
         Command::CaptureContext(request_id, deadline) => {
-            let value = cursor_context_snapshot(deadline);
+            let value = cursor_context_snapshot(deadline, excluded);
             if current_epoch() {
                 commands.request("platform_event", json!({"method":"platform_cursor_context","params":{"request_id":request_id,"snapshot":value}}));
             }
@@ -1139,14 +1205,19 @@ fn handle_ax_command(
         Command::Poll(id, poll_seq) => {
             let deadline = Instant::now() + AX_CAPTURE_BUDGET;
             let (focused, retained) = if let Some(original) = leases.get(&id) {
-                let current = focused(deadline, None);
+                let current = focused(deadline, None, excluded);
                 let same = current
                     .as_ref()
                     .is_some_and(|now| same_element(&now.element, &original.element));
                 let final_read = if same {
                     None
                 } else {
-                    snapshot(original.element.clone(), Some(&original.value), deadline)
+                    snapshot(
+                        original.element.clone(),
+                        Some(&original.value),
+                        deadline,
+                        excluded,
+                    )
                 };
                 (current.map(|s| s.value), final_read.map(|s| s.value))
             } else {
@@ -1184,6 +1255,43 @@ impl Drop for AccessibilityWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn excluded_bundle_comparison_is_trimmed_and_exact() {
+        let excluded = [" com.example.private ".into(), " ".into()];
+        assert!(is_excluded_bundle(" com.example.private", &excluded));
+        assert!(!is_excluded_bundle("com.example.private.helper", &excluded));
+        assert!(!is_excluded_bundle("com.example.Private", &excluded));
+        assert!(!is_excluded_bundle(" ", &excluded));
+    }
+
+    #[test]
+    fn excluded_cursor_context_skips_ax_text_and_window_title() {
+        let bundle = "com.example.private";
+        let result = cursor_context_if_allowed(bundle, "Private", &[bundle.into()], || {
+            panic!("excluded cursor context reached its AX read")
+        });
+        assert_eq!(
+            result,
+            json!({"is_secure": false, "excluded": true, "app_bundle_id": bundle, "app_name": "Private"})
+        );
+        assert_eq!(
+            cursor_context_if_allowed(bundle, "Private", &[], || json!("allowed")),
+            json!("allowed")
+        );
+    }
+
+    #[test]
+    fn excluded_observation_skips_ax_value_and_selection() {
+        let bundle = "com.example.private";
+        assert_eq!(
+            observation_if_allowed::<()>(bundle, &[bundle.into()], || {
+                panic!("excluded observation reached its AX read")
+            }),
+            None
+        );
+        assert_eq!(observation_if_allowed(bundle, &[], || Some(42)), Some(42));
+    }
+
     fn ax_error(error: i32) -> ffi::Owned {
         unsafe {
             ffi::Owned::from_create(ffi::AXValueCreate(

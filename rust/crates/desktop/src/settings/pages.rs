@@ -172,6 +172,7 @@ pub(super) struct HistoryCache {
 struct HistorySearchRow {
     id: String,
     failed: bool,
+    partial: bool,
     meeting: bool,
     text: Vec<String>,
 }
@@ -205,6 +206,7 @@ impl HistorySearchRow {
         Self {
             id: record["id"].as_str().unwrap_or_default().to_owned(),
             failed: record["status"] == "failed",
+            partial: record["status"] == "partial",
             meeting: record["mode"] == "meeting" || record["meeting"].is_object(),
             text,
         }
@@ -239,6 +241,7 @@ impl HistoryCache {
             .extend(self.rows.iter().enumerate().filter_map(|(index, row)| {
                 let matches_filter = match filter {
                     "failed" => row.failed,
+                    "partial" => row.partial,
                     "meeting" => row.meeting,
                     _ => true,
                 };
@@ -1324,6 +1327,7 @@ impl Settings {
                     [
                         ("all", "全部", "All"),
                         ("failed", "失败", "Failed"),
+                        ("partial", "部分", "Partial"),
                         ("meeting", "会议", "Meetings"),
                     ]
                     .into_iter()
@@ -1487,7 +1491,14 @@ impl Settings {
                 .and_then(|model| model["display_name"].as_str())
                 .or(record["asr_model"].as_str())
                 .unwrap_or("—");
-            let (status_label, status_tone) = localized_status(status, self.english());
+            let (status_label, status_tone) = if status == "partial" {
+                (
+                    if self.english() { "Partial" } else { "部分" },
+                    Tone::Warning,
+                )
+            } else {
+                localized_status(status, self.english())
+            };
             let record_cost = number(&record["billing"]["total_cost_cny"]);
 
             let mut item = card(cx).id(("recording", index)).gap_2p5();
@@ -4285,6 +4296,24 @@ mod tests {
         }
         assert!(!row.matches("raw_text"));
         assert!(!row.matches("unknown phrase"));
+    }
+
+    #[test]
+    fn history_filters_partial_recordings_separately_from_failed() {
+        let mut cache = HistoryCache::default();
+        cache.rebuild(&[
+            json!({"id":"complete", "status":"success"}),
+            json!({"id":"incomplete", "status":"partial", "mode":"meeting"}),
+            json!({"id":"error", "status":"failed"}),
+        ]);
+        cache.update_indices("all", None);
+        assert_eq!(cache.indices, [0, 1, 2]);
+        cache.update_indices("failed", None);
+        assert_eq!(cache.indices, [2]);
+        cache.update_indices("partial", None);
+        assert_eq!(cache.indices, [1]);
+        cache.update_indices("meeting", None);
+        assert_eq!(cache.indices, [1]);
     }
 
     #[test]

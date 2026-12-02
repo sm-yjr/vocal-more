@@ -281,12 +281,19 @@ enum DictationOutcome {
     ArchiveFailed(String),
 }
 
+enum ContextOrigin {
+    Unverified,
+    Excluded,
+    Allowed(String),
+}
+
 struct Active {
     generation: u64,
     core_generation: u64,
     active_gesture_id: Option<u64>,
     cancel: CancellationToken,
     provider: Arc<Provider>,
+    context_origin: ContextOrigin,
     mode: String,
     microphone_test: bool,
     is_native: bool,
@@ -337,7 +344,7 @@ struct State {
     tasks: JoinSet<()>,
     blocking_jobs: TaskTracker,
     shutdown: CancellationToken,
-    retry: Option<(String, CancellationToken)>,
+    retry: Option<(String, CancellationToken, bool)>,
     compacting: bool,
     compact_again: bool,
     checking_models: bool,
@@ -1165,21 +1172,23 @@ impl State {
         if !microphone_test && let Some(scene) = provider.config.shared_scenes().active() {
             provider.scene = Arc::from(scene.description.as_str());
         }
-        if !microphone_test {
+        let mut context_origin = ContextOrigin::Unverified;
+        if !microphone_test && let Some(snapshot) = params.get("cursor_context") {
             let excluded = self.excluded_bundle_ids();
-            let initial_cursor = if provider.config.get("cursor_context_enabled") == true {
-                params
-                    .get("cursor_context")
-                    .and_then(|snapshot| context::parse_cursor_context(snapshot, &excluded))
-            } else {
-                None
-            };
-            let bundle = initial_cursor
-                .as_ref()
-                .map(|ctx| ctx.app_bundle_id.as_str())
-                .unwrap_or("");
-            provider.set_recent_turns(self.recent_history.recent_for(bundle, Instant::now()));
-            provider.set_cursor_context(initial_cursor);
+            if context::snapshot_is_excluded(snapshot, &excluded) {
+                context_origin = ContextOrigin::Excluded;
+            } else if provider.config.get("cursor_context_enabled") == true
+                && let Some(ctx) = context::parse_cursor_context(snapshot, &excluded)
+            {
+                if !ctx.app_bundle_id.is_empty() {
+                    provider.set_recent_turns(
+                        self.recent_history
+                            .recent_for(&ctx.app_bundle_id, Instant::now()),
+                    );
+                    context_origin = ContextOrigin::Allowed(ctx.app_bundle_id.clone());
+                }
+                provider.set_cursor_context(Some(ctx));
+            }
         }
         let screen_context = !microphone_test && params["screen_context"] == true;
         let initial_screen_frame = if screen_context {
@@ -1241,6 +1250,7 @@ impl State {
             active_gesture_id: None,
             cancel: self.shutdown.child_token(),
             provider: Arc::new(provider),
+            context_origin,
             mode: self.mode.clone(),
             microphone_test,
             is_native,
@@ -1599,9 +1609,10 @@ impl State {
                 .try_acquire_owned()
                 .context("storage edit queue is full")?;
             let evidence = if method == "submit_correction" {
-                let evidence = learning::evidence(params.get("evidence").unwrap_or(&params))?;
+                let payload = params.get("evidence").unwrap_or(&params);
+                let evidence = learning::evidence(payload)?;
                 ensure!(
-                    self.learning_allowed(&evidence),
+                    self.learning_allowed(payload),
                     "dictionary learning is disabled or this app is excluded"
                 );
                 Some(evidence)
@@ -1831,7 +1842,7 @@ impl State {
                     && self
                         .retry
                         .as_ref()
-                        .is_none_or(|(recording, _)| recording != id),
+                        .is_none_or(|(recording, _, _)| recording != id),
                 "Recording is still processing"
             );
             let permit = self
@@ -2202,22 +2213,32 @@ impl State {
                 {
                     return Ok(json!({"accepted":false}));
                 }
-                let Some(ctx) = context::parse_cursor_context(&params["snapshot"], &excluded)
-                else {
+                let snapshot = &params["snapshot"];
+                let (cursor, recent) = if context::snapshot_is_excluded(snapshot, &excluded) {
+                    active.context_origin = ContextOrigin::Excluded;
+                    (None, Vec::new())
+                } else if let Some(ctx) = context::parse_cursor_context(snapshot, &excluded)
+                    && !ctx.app_bundle_id.is_empty()
+                {
+                    active.context_origin = ContextOrigin::Allowed(ctx.app_bundle_id.clone());
+                    let recent = self
+                        .recent_history
+                        .recent_for(&ctx.app_bundle_id, Instant::now());
+                    (Some(ctx), recent)
+                } else {
                     return Ok(json!({"accepted":false}));
                 };
-                let recent = self
-                    .recent_history
-                    .recent_for(&ctx.app_bundle_id, Instant::now());
+                let accepted = cursor.is_some();
                 let provider = Arc::make_mut(&mut active.provider);
                 provider.set_recent_turns(recent.clone());
-                provider.set_cursor_context(Some(ctx.clone()));
+                provider.set_cursor_context(cursor.clone());
                 let core_generation = active.core_generation;
+                // The realtime provider accepts a cursor object as a replacement.
                 let _ = self.active_host().update_context(
                     core_generation,
-                    json!({"cursor": ctx, "recent_turns": recent}),
+                    json!({"cursor": cursor.unwrap_or_default(), "recent_turns": recent}),
                 );
-                Ok(json!({"accepted":true}))
+                Ok(json!({"accepted":accepted}))
             }
             "claim_paste" => {
                 let token = required(&params, "token")?;
@@ -2327,7 +2348,7 @@ impl State {
             }
             "retry_transcription" => self.start_retry(required(&params, "id")?),
             "cancel_retry" => {
-                if let Some((_, cancel)) = &self.retry {
+                if let Some((_, cancel, _)) = &self.retry {
                     cancel.cancel();
                 }
                 Ok(json!({"ok":true}))
@@ -2465,12 +2486,13 @@ impl State {
         if let Some(plan) = &recovery {
             plan.validate()?;
         }
+        let partial = record["audio_discontinuity"] == true || record["status"] == "partial";
         let deadline = tokio::time::Instant::now() + FINISH_OPERATION_BUDGET;
         self.history
             .queue_update((None, id), "pending", None, None, None)?;
         self.history.pin(id);
         let cancel = self.shutdown.child_token();
-        self.retry = Some((id.into(), cancel.clone()));
+        self.retry = Some((id.into(), cancel.clone(), partial));
         let history = self.history.clone();
         let internal = self.internal.clone();
         let id = id.to_owned();
@@ -2499,7 +2521,8 @@ impl State {
         Ok(json!({"ok":true,"status":"accepted"}))
     }
     fn finish_retry(&mut self, id: String, result: Result<Completion>) -> Result<()> {
-        let Some((_, cancel)) = self.retry.take_if(|(current, _)| *current == id) else {
+        let Some((_, cancel, partial)) = self.retry.take_if(|(current, _, _)| *current == id)
+        else {
             return Ok(());
         };
         let record = self.history.get(&id);
@@ -2509,7 +2532,7 @@ impl State {
             } else {
                 result
             };
-            self.save_retry_result(&id, &record, completion)
+            self.save_retry_result(&id, &record, partial, completion)
         } else {
             Ok(())
         };
@@ -2528,6 +2551,7 @@ impl State {
         &self,
         id: &str,
         record: &Value,
+        partial: bool,
         result: Result<Completion>,
     ) -> Result<()> {
         let result = result.and_then(|completed| {
@@ -2546,11 +2570,14 @@ impl State {
                     completed.text.trim()
                 };
                 let bill = billing::merge(&bills);
+                let is_partial = partial
+                    || record["audio_discontinuity"] == true
+                    || record["status"] == "partial";
                 let journal = CommitJournal {
                     recording_id: id.into(),
                     generation: self.generation,
                     commit_id: Some(Uuid::new_v4()),
-                    status: "success".into(),
+                    status: if is_partial { "partial" } else { "success" }.into(),
                     raw_text: text.into(),
                     final_text: text.into(),
                     billing: bill.clone(),
@@ -2642,8 +2669,16 @@ impl State {
         }));
     }
     fn learning_allowed(&self, evidence: &Value) -> bool {
+        let Some(bundle) = evidence["app_bundle_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|bundle| !bundle.is_empty())
+        else {
+            return false;
+        };
         self.config.config.get("dictionary_learning.enabled") == true
             && self.key_present()
+            && evidence["excluded"] != true
             && !self
                 .config
                 .config
@@ -2651,7 +2686,7 @@ impl State {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|id| id == &evidence["app_bundle_id"])
+                .any(|id| id == bundle)
     }
     fn learning_data(store: &LearningStore, id: Option<&str>, source: &str) -> Value {
         let job = id.and_then(|id| store.get(id).ok().flatten());
@@ -2793,16 +2828,23 @@ impl State {
         let journal = result
             .as_ref()
             .and_then(|result| result.as_ref().ok())
-            .map(|result| CommitJournal {
-                recording_id: id.clone(),
-                generation,
-                commit_id: Some(Uuid::new_v4()),
-                status: "success".into(),
-                raw_text: result.raw_text.clone(),
-                final_text: result.final_text.clone(),
-                billing: result.billing.clone(),
-                mode: mode.clone(),
-                language: language.into(),
+            .map(|result| {
+                let journal_status = if result.audio_discontinuity {
+                    "partial"
+                } else {
+                    "success"
+                };
+                CommitJournal {
+                    recording_id: id.clone(),
+                    generation,
+                    commit_id: Some(Uuid::new_v4()),
+                    status: journal_status.into(),
+                    raw_text: result.raw_text.clone(),
+                    final_text: result.final_text.clone(),
+                    billing: result.billing.clone(),
+                    mode: mode.clone(),
+                    language: language.into(),
+                }
             });
         let journal_save = journal
             .as_ref()
@@ -2820,22 +2862,20 @@ impl State {
                     start.elapsed(),
                 );
             }
-            self.last_result = json!({"text":result.final_text,"raw_text":result.raw_text,"recording_id":id,"generation":generation});
-            let bundle = provider
-                .cursor_context
-                .as_deref()
-                .map(|ctx| ctx.app_bundle_id.as_str())
-                .unwrap_or("");
-            if provider.config.get("cursor_context_enabled") == true
-                && !self
-                    .excluded_bundle_ids()
-                    .iter()
-                    .any(|excluded| !bundle.is_empty() && excluded == bundle)
+            if self.config.config.get("cursor_context_enabled") == true
+                && let ContextOrigin::Allowed(bundle) = &active.context_origin
+                && !bundle.is_empty()
+                && !self.excluded_bundle_ids().contains(bundle)
             {
                 self.recent_history
                     .record(&result.final_text, bundle, Instant::now());
             }
-            self.emit("final_result",json!({"text":result.final_text,"raw_text":result.raw_text,"recording_id":id,"billing":result.billing,"generation":generation}));
+            self.last_result = json!({
+                "text":result.final_text,"raw_text":result.raw_text,"recording_id":id,
+                "billing":result.billing,"generation":generation,
+                "audio_discontinuity":result.audio_discontinuity,"partial":result.audio_discontinuity
+            });
+            self.emit("final_result", self.last_result.clone());
             if let Some(text) = &result.paste_text {
                 self.paste(
                     text.clone(),
@@ -3048,8 +3088,8 @@ impl State {
                 }
                 if let Some(reply) = reply {
                     let _ = reply.send(result);
-                } else if let Err(error) = result {
-                    return Err(error);
+                } else {
+                    result?;
                 }
             }
             Internal::BackgroundError(error) => return Err(error),
@@ -3532,7 +3572,7 @@ impl State {
         if let Some(active) = &self.active {
             active.cancel.cancel();
         }
-        if let Some((_, cancel)) = &self.retry {
+        if let Some((_, cancel, _)) = &self.retry {
             cancel.cancel();
         }
         let core = self.host.shutdown().await;
@@ -3795,6 +3835,7 @@ mod tests {
                 active_gesture_id: None,
                 cancel: state.shutdown.child_token(),
                 provider: Arc::new(state.provider("")),
+                context_origin: ContextOrigin::Unverified,
                 mode: "realtime_long".into(),
                 microphone_test: false,
                 is_native: false,
@@ -3808,7 +3849,7 @@ mod tests {
                 last_coach_at: None,
                 screen_context: false,
             });
-            state.retry = Some((retry.clone(), state.shutdown.child_token()));
+            state.retry = Some((retry.clone(), state.shutdown.child_token(), false));
             state
                 .internal
                 .try_send(Internal::Finished(
@@ -3818,6 +3859,7 @@ mod tests {
                         raw_text: "dictated raw".into(),
                         final_text: "Finished dictation.".into(),
                         paste_text: Some("Finished dictation.".into()),
+                        audio_discontinuity: false,
                         billing: Value::Null,
                         warnings: Vec::new(),
                     }),

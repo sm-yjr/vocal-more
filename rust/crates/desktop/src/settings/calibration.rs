@@ -3,6 +3,8 @@
 use super::schema::get;
 use serde_json::{Value, json};
 
+const SILENCE_FLOOR_DBFS: f64 = -96.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     Quiet,
@@ -52,7 +54,7 @@ impl Calibration {
         };
     }
     pub fn sample(&mut self, rms: f64) {
-        if self.starting || self.stopping || !rms.is_finite() || rms <= 0. {
+        if self.starting || self.stopping || !rms.is_finite() || rms < 0. {
             return;
         }
         match self.phase {
@@ -101,8 +103,14 @@ pub fn percentile(samples: &[f64], percentile: f64) -> Option<f64> {
     let mut values = samples
         .iter()
         .copied()
-        .map(dbfs)
-        .filter(|v| v.is_finite())
+        .filter(|rms| rms.is_finite() && *rms >= 0.)
+        .map(|rms| {
+            if rms > 0. {
+                dbfs(rms).max(SILENCE_FLOOR_DBFS)
+            } else {
+                SILENCE_FLOOR_DBFS
+            }
+        })
         .collect::<Vec<_>>();
     values.sort_by(f64::total_cmp);
     if values.is_empty() {
@@ -165,6 +173,26 @@ mod tests {
         assert_eq!(result.ceiling, -12.);
         let boosted = recommend(&[0.002; 12], &[0.04; 12], 8.).unwrap();
         assert_eq!(result.gain, boosted.gain);
+    }
+    #[test]
+    fn hardware_gated_silence_counts_as_valid_quiet_samples() {
+        let mut calibration = Calibration::default();
+        calibration.begin(&json!({}));
+        calibration.starting = false;
+        for _ in 0..10 {
+            calibration.sample(0.);
+        }
+        assert!(calibration.complete());
+        calibration.starting = false;
+        for _ in 0..10 {
+            calibration.sample(0.01);
+        }
+        assert!(!calibration.complete());
+        let result = calibration.result.unwrap().unwrap();
+        assert_eq!(result.noise, SILENCE_FLOOR_DBFS);
+        assert_eq!(result.whisper, -40.);
+        assert!(result.gain.is_finite());
+        assert_eq!(waveform(0., -12.), 0.);
     }
     #[test]
     fn low_snr_and_missing_samples_cannot_apply() {

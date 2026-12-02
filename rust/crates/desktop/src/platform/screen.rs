@@ -32,14 +32,12 @@ pub struct CapturedFrame {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScreenSource {
     Window(u32),
-    WindowCrop(u32),
 }
 
 pub(crate) type ScreenFingerprint = (ScreenSource, [u8; FINGERPRINT_LEN]);
 
-/// Captures the active window at the target size. If the window can't be
-/// isolated, try the CoreGraphics crop on its containing display. Invoke
-/// from a worker: native enumeration and capture have a shared deadline.
+/// Captures the active window in isolation. Invoke from a worker because
+/// native enumeration and capture have a shared deadline.
 pub fn capture_screen(request_permission: bool) -> Result<CapturedFrame> {
     capture_changed_screen(request_permission, None)?.context("未能读取当前屏幕画面")
 }
@@ -82,10 +80,7 @@ fn capture_frame(
                 "需要屏幕录制权限；请在系统设置 → 隐私与安全性 → 屏幕录制中允许 Vocal More，然后重试"
             );
         }
-        let Some((image, source)) =
-            capture_focused(target, frontmost_window, capture_window, |bounds| {
-                capture_cropped_display(bounds)
-            })
+        let Some((image, source)) = capture_focused(target, frontmost_window, capture_window)
         else {
             return Ok(None);
         };
@@ -285,23 +280,14 @@ unsafe fn compute_fingerprint(image: ffi::Ref, space: ffi::Ref) -> Option<[u8; F
 
 fn capture_focused<T>(
     target: Option<FocusedWindow>,
-    mut focus: impl FnMut() -> Option<FocusedWindow>,
+    focus: impl FnOnce() -> Option<FocusedWindow>,
     capture_window: impl FnOnce(u32) -> Option<T>,
-    capture_crop: impl FnOnce(ffi::Rect) -> Option<T>,
 ) -> Option<(T, ScreenSource)> {
     let target = target?;
-    let image = capture_window(target.id);
-    // Enumeration and capture are asynchronous. Validate the target again
-    // before using its pixels or cropping the current visible window bounds.
-    let current = focus().filter(|window| window.id == target.id)?;
-    if let Some(image) = image {
-        return Some((image, ScreenSource::Window(target.id)));
-    }
-    let image = capture_crop(current.bounds)?;
-    // A composited crop is only valid for the same, unmoved focused window.
-    let after = focus()?;
-    (after.id == current.id && after.bounds == current.bounds)
-        .then_some((image, ScreenSource::WindowCrop(current.id)))
+    let image = capture_window(target.id)?;
+    // Revalidate focus after the asynchronous capture before using its pixels.
+    focus().filter(|window| window.id == target.id)?;
+    Some((image, ScreenSource::Window(target.id)))
 }
 
 // Keep the framework resident: ScreenCaptureKit can invoke a copied block
@@ -378,29 +364,6 @@ fn capture_window(id: u32) -> Option<ffi::Owned> {
     unsafe { ffi::Owned::retain(CFRetained::as_ptr(&image).as_ptr().cast()) }
 }
 
-unsafe fn capture_cropped_display(bounds: ffi::Rect) -> Option<ffi::Owned> {
-    let mut display_ids = [0u32; 8];
-    let mut count = 0u32;
-    let err = unsafe {
-        ffi::CGGetDisplaysWithRect(
-            bounds,
-            display_ids.len() as u32,
-            display_ids.as_mut_ptr(),
-            &mut count,
-        )
-    };
-    if err != 0 {
-        return None;
-    }
-    let displays: Vec<_> = display_ids
-        .iter()
-        .take(count as usize)
-        .map(|&id| (id, unsafe { ffi::CGDisplayBounds(id) }))
-        .collect();
-    let (display_id, crop) = select_capture_region(bounds, &displays)?;
-    unsafe { ffi::Owned::from_create(ffi::CGDisplayCreateImageForRect(display_id, crop)) }
-}
-
 #[derive(Clone, Copy)]
 struct FocusedWindow {
     id: u32,
@@ -423,6 +386,7 @@ fn frontmost_window() -> Option<FocusedWindow> {
             0,
         ))
     }?;
+    let front_id = front_window_id_in_list(&list, front_pid);
     let count = unsafe { ffi::CFArrayGetCount(list.as_ptr()) };
     let pid_key = ns("kCGWindowOwnerPID");
     let layer_key = ns("kCGWindowLayer");
@@ -488,16 +452,27 @@ fn frontmost_window() -> Option<FocusedWindow> {
             normal_windows.push(FocusedWindow { id, bounds: rect });
         }
     }
-    // CG supplies the window ID without a private AX SPI. Resolve an
-    // ambiguous stacking order with the app's actual focused AX window.
-    let front = *normal_windows.first()?;
+    focused_window(front_id, &normal_windows, || {
+        super::accessibility::focused_window_bounds(front_pid)
+    })
+}
+
+fn focused_window(
+    front_id: Option<u32>,
+    normal_windows: &[FocusedWindow],
+    focused_bounds: impl FnOnce() -> Option<ffi::Rect>,
+) -> Option<FocusedWindow> {
+    let front_id = front_id?;
+    // CG supplies the ID. AX bounds can resolve focus when several normal
+    // windows are present and the window list shows no ambiguous panel.
+    let front = *normal_windows.iter().find(|window| window.id == front_id)?;
     if normal_windows.len() > 1
-        && let Some(bounds) = super::accessibility::focused_window_bounds(front_pid)
+        && let Some(bounds) = focused_bounds()
         && let Some(focused) = normal_windows
-            .into_iter()
+            .iter()
             .find(|window| matching_bounds(window.bounds, bounds))
     {
-        return Some(focused);
+        return Some(*focused);
     }
     Some(front)
 }
@@ -547,6 +522,10 @@ pub(super) fn front_window_id(pid: i32) -> Option<u32> {
             0,
         ))
     }?;
+    front_window_id_in_list(&list, pid)
+}
+
+fn front_window_id_in_list(list: &ffi::Owned, pid: i32) -> Option<u32> {
     let owner = ns("kCGWindowOwnerPID");
     let layer = ns("kCGWindowLayer");
     let number = ns("kCGWindowNumber");
@@ -651,43 +630,6 @@ unsafe fn dict_i64(dict: ffi::Ref, key: ffi::Ref) -> Option<i64> {
     }
 }
 
-fn rect_intersection(a: ffi::Rect, b: ffi::Rect) -> Option<ffi::Rect> {
-    let x1 = a.origin.x.max(b.origin.x);
-    let y1 = a.origin.y.max(b.origin.y);
-    let x2 = (a.origin.x + a.size.width).min(b.origin.x + b.size.width);
-    let y2 = (a.origin.y + a.size.height).min(b.origin.y + b.size.height);
-    let width = x2 - x1;
-    let height = y2 - y1;
-    (width > 0.0 && height > 0.0).then_some(ffi::Rect {
-        origin: ffi::Point { x: x1, y: y1 },
-        size: ffi::Size { width, height },
-    })
-}
-
-/// Chooses the visible portion of the window on the display with the largest
-/// intersection. Convert the intersection to display-local coordinates.
-fn select_capture_region(
-    window: ffi::Rect,
-    displays: &[(u32, ffi::Rect)],
-) -> Option<(u32, ffi::Rect)> {
-    let (display_id, bounds, inter, _) = displays
-        .iter()
-        .filter_map(|&(id, bounds)| {
-            let inter = rect_intersection(window, bounds)?;
-            let area = inter.size.width * inter.size.height;
-            Some((id, bounds, inter, area))
-        })
-        .max_by(|a, b| a.3.total_cmp(&b.3))?;
-    let local = ffi::Rect {
-        origin: ffi::Point {
-            x: inter.origin.x - bounds.origin.x,
-            y: inter.origin.y - bounds.origin.y,
-        },
-        size: inter.size,
-    };
-    Some((display_id, local))
-}
-
 fn scaled_dimensions(width: usize, height: usize) -> Option<(usize, usize)> {
     if width == 0 || height == 0 {
         return None;
@@ -765,23 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn selects_secondary_display_and_local_crop_for_active_window() {
-        let displays = [
-            (1, rect(0.0, 0.0, 1920.0, 1080.0)),
-            (2, rect(1920.0, 0.0, 2560.0, 1440.0)),
-        ];
-        // Window sits mostly on the secondary display (id = 2)
-        let (display, crop) =
-            select_capture_region(rect(2100.0, 100.0, 1200.0, 900.0), &displays).unwrap();
-        assert_eq!(display, 2);
-        assert!((crop.origin.x - 180.0).abs() < 0.01);
-        assert!((crop.origin.y - 100.0).abs() < 0.01);
-        assert!((crop.size.width - 1200.0).abs() < 0.01);
-        assert!((crop.size.height - 900.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn small_popup_is_captured_by_id_or_as_a_window_crop() {
+    fn small_popup_is_captured_by_id() {
         let bounds = rect(2000.0, 100.0, 120.0, 80.0);
         let target = FocusedWindow { id: 42, bounds };
         assert!(valid_window_bounds(bounds));
@@ -791,35 +717,32 @@ mod tests {
         );
         assert_eq!(window_capture_dimensions(0.0, 80.0, 2.0), None);
         assert_eq!(
-            capture_focused(
-                Some(target),
-                || Some(target),
-                Some,
-                |_| panic!("a successful isolated capture needs no crop"),
-            ),
-            Some((42, ScreenSource::Window(42))),
-        );
-
-        let displays = [
-            (1, rect(0.0, 0.0, 1920.0, 1080.0)),
-            (2, rect(1920.0, 0.0, 2560.0, 1440.0)),
-        ];
-        assert_eq!(
-            capture_focused(
-                Some(target),
-                || Some(target),
-                |_| None,
-                |bounds| select_capture_region(bounds, &displays),
-            ),
-            Some((
-                (2, rect(80.0, 100.0, 120.0, 80.0)),
-                ScreenSource::WindowCrop(42)
-            )),
+            capture_focused(Some(target), || Some(target), Some),
+            Some((42, ScreenSource::Window(42)))
         );
     }
 
     #[test]
-    fn absent_or_own_foreground_target_skips_both_capture_paths() {
+    fn failed_isolated_capture_returns_no_frame() {
+        let target = FocusedWindow {
+            id: 42,
+            bounds: rect(0.0, 0.0, 120.0, 80.0),
+        };
+        assert_eq!(
+            capture_focused(
+                Some(target),
+                || Some(target),
+                |id| {
+                    assert_eq!(id, target.id);
+                    None::<()>
+                }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn absent_or_own_foreground_target_skips_capture() {
         for pid in [0, 7] {
             assert_eq!(
                 capture_focused(
@@ -828,8 +751,7 @@ mod tests {
                         bounds: rect(0.0, 0.0, 120.0, 80.0),
                     }),
                     || panic!("no initial target needs no focus recheck"),
-                    |_| panic!("no external target may not reach window capture"),
-                    |_| panic!("no external target may not reach display capture"),
+                    |_| panic!("no external target may reach window capture"),
                 ),
                 None::<((), _)>,
             );
@@ -837,42 +759,31 @@ mod tests {
     }
 
     #[test]
-    fn disappeared_target_or_failed_crop_skips_frame() {
+    fn focus_change_discards_captured_frame() {
         let target = FocusedWindow {
             id: 42,
             bounds: rect(0.0, 0.0, 120.0, 80.0),
         };
-        assert_eq!(
-            capture_focused(
-                Some(target),
-                || None,
-                |_| Some(()),
-                |_| panic!("a disappeared target may not reach display capture"),
-            ),
-            None
-        );
-        assert_eq!(
-            capture_focused(
-                Some(target),
-                || Some(target),
-                |_| None,
-                |bounds| select_capture_region(bounds, &[])
-            ),
-            None
-        );
-        let moved = FocusedWindow {
-            bounds: rect(160.0, 0.0, 120.0, 80.0),
-            ..target
+        for focused in [None, Some(FocusedWindow { id: 43, ..target })] {
+            assert_eq!(capture_focused(Some(target), || focused, Some), None);
+        }
+    }
+
+    #[test]
+    fn ambiguous_floating_panel_skips_capture_with_normal_window_behind_it() {
+        let normal = FocusedWindow {
+            id: 42,
+            bounds: rect(0.0, 0.0, 120.0, 80.0),
         };
-        let mut focus = [Some(target), Some(moved)].into_iter();
+        let front_id = unambiguous_front_window([(Some(43), Some(3)), (Some(42), Some(0))], &[]);
+        let target = focused_window(front_id, &[normal], || panic!("ambiguous focus reached AX"));
         assert_eq!(
             capture_focused(
-                Some(target),
-                || focus.next().unwrap(),
-                |_| None,
-                |_| Some(())
+                target,
+                || panic!("ambiguous focus reached recheck"),
+                |_| panic!("ambiguous focus reached capture"),
             ),
-            None
+            None::<((), _)>,
         );
     }
 

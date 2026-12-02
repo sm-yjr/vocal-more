@@ -62,7 +62,7 @@ impl CommitJournal {
     fn valid(&self, id: &str) -> bool {
         self.recording_id == id
             && safe_basename(id)
-            && self.status == "success"
+            && matches!(self.status.as_str(), "success" | "partial")
             && (!self.final_text.trim().is_empty() || !self.raw_text.trim().is_empty())
     }
 
@@ -76,6 +76,9 @@ impl CommitJournal {
     fn apply(&self, row: &mut Value) {
         row.as_object_mut().unwrap().remove("segment_recovery");
         row["status"] = json!(self.status);
+        if self.status == "partial" {
+            row["audio_discontinuity"] = json!(true);
+        }
         row["commit_generation"] = json!(self.generation);
         row["commit_id"] = json!(self.commit_id);
         let delivered = if self.final_text.trim().is_empty() {
@@ -1109,7 +1112,8 @@ impl History {
                 dirty = true;
             }
             if file.is_empty() {
-                return row["status"] == "success" && !delivered_transcript(row).trim().is_empty();
+                return matches!(row["status"].as_str(), Some("success" | "partial"))
+                    && !delivered_transcript(row).trim().is_empty();
             }
             let audio = dir.join(&file);
             let wav = audio.with_extension("wav");
@@ -1237,11 +1241,18 @@ impl History {
                 Self::push_registration(&mut index, &record, "realtime_long", "auto", None);
             }
             if let Some(row) = index.recordings.iter_mut().find(|row| row["id"] == id)
-                && row["status"] != "success"
+                && !matches!(row["status"].as_str(), Some("success" | "partial"))
             {
                 let row = Arc::make_mut(row);
+                if record.audio_discontinuity {
+                    row["audio_discontinuity"] = json!(true);
+                }
                 if completed {
-                    row["status"] = json!("success");
+                    row["status"] = json!(if record.audio_discontinuity {
+                        "partial"
+                    } else {
+                        "success"
+                    });
                     set_transcript(row, &record.transcript, &record.transcript);
                     row["error"] = Value::Null;
                 } else if let Some(recovery) = recovery
@@ -1759,12 +1770,19 @@ impl History {
             let item = Arc::make_mut(item);
             item["duration_seconds"] = json!((record.pcm_bytes as f64 / 3200.0).round() / 10.0);
             item["original_bytes"] = json!(record_size);
+            if record.audio_discontinuity {
+                item["audio_discontinuity"] = json!(true);
+            }
             if item["storage_format"] == "wav" {
                 item["stored_bytes"] = json!(record_size);
             }
         } else {
-            index.recordings.push(Arc::new(json!({"id":id,"filename":format!("{id}.wav"),"timestamp":timestamp,"duration_seconds":(record.pcm_bytes as f64/3200.0).round()/10.0,
-                "mode":mode,"asr_model":record.model,"language":language,"status":"pending","transcript":null,"error":null,"billing":null,"storage_format":"wav","original_bytes":record_size,"stored_bytes":record_size})));
+            let mut row = json!({"id":id,"filename":format!("{id}.wav"),"timestamp":timestamp,"duration_seconds":(record.pcm_bytes as f64/3200.0).round()/10.0,
+                "mode":mode,"asr_model":record.model,"language":language,"status":"pending","transcript":null,"error":null,"billing":null,"storage_format":"wav","original_bytes":record_size,"stored_bytes":record_size});
+            if record.audio_discontinuity {
+                row["audio_discontinuity"] = json!(true);
+            }
+            index.recordings.push(Arc::new(row));
         }
         if let Some((transcript, billing)) = result {
             let item = index
@@ -1773,7 +1791,11 @@ impl History {
                 .find(|item| item["id"] == id)
                 .unwrap();
             let item = Arc::make_mut(item);
-            item["status"] = json!("success");
+            item["status"] = json!(if record.audio_discontinuity {
+                "partial"
+            } else {
+                "success"
+            });
             set_transcript(item, transcript, transcript);
             item["billing"] = billing;
             item["error"] = Value::Null;
@@ -1807,20 +1829,24 @@ impl History {
     ) -> Result<Option<Receipt>> {
         let (generation, id) = recording;
         ensure!(
-            matches!(status, "pending" | "success" | "failed"),
+            matches!(status, "pending" | "success" | "partial" | "failed"),
             "invalid history status"
         );
         let mut index = self.state.lock().unwrap();
         let apply = |item: &mut Value| {
+            let has_result = matches!(status, "success" | "partial");
             item["status"] = json!(status);
+            if status == "partial" {
+                item["audio_discontinuity"] = json!(true);
+            }
             if let Some(text) = transcript {
-                if status == "success" {
+                if has_result {
                     set_transcript(item, text, text);
                 } else {
                     item["transcript"] = json!(text);
                 }
             }
-            if status == "success" || error.is_some() {
+            if has_result || error.is_some() {
                 item["error"] = json!(error);
             }
             if let Some(billing) = billing {
@@ -1957,7 +1983,7 @@ impl History {
             .into_iter()
             .skip(keep_recent)
             .filter(|r| {
-                matches!(r["status"].as_str(), Some("success" | "failed"))
+                matches!(r["status"].as_str(), Some("success" | "partial" | "failed"))
                     && r["storage_format"] == "wav"
             })
             .collect::<Vec<_>>();
@@ -2491,18 +2517,25 @@ mod tests {
 
     #[tokio::test]
     async fn commit_journal_restores_final_and_raw_text_across_two_opens() -> Result<()> {
+        for (status, sidecar_status) in [("success", "completed"), ("partial", "failed")] {
+            assert_commit_journal_recovery(status, sidecar_status).await?;
+        }
+        Ok(())
+    }
+
+    async fn assert_commit_journal_recovery(status: &str, sidecar_status: &str) -> Result<()> {
         let dir = tempfile::tempdir()?;
         let history = History::open_directory(dir.path()).await?;
         let mut writer = history.store().create(42, "fixture").await?;
         writer.append(&[1, 0, 2, 0]).await?;
         let record = writer
-            .finish("completed", "provider sidecar".into(), None)
+            .finish(sidecar_status, "provider sidecar".into(), None)
             .await?;
         let journal = CommitJournal {
             recording_id: record.id.to_string(),
             generation: 42,
             commit_id: None,
-            status: "success".into(),
+            status: status.into(),
             raw_text: "raw transcript".into(),
             final_text: "Final transcript.".into(),
             billing: json!({"total_cost_cny":0.25}),
@@ -2518,11 +2551,13 @@ mod tests {
             let history = History::open_directory(dir.path()).await?;
             let rows = history.list();
             assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["status"], status);
             assert_eq!(rows[0]["transcript"], journal.final_text);
             assert_eq!(rows[0]["raw_text"], journal.raw_text);
             assert_eq!(rows[0]["final_text"], journal.final_text);
             assert_eq!(rows[0]["billing"], journal.billing);
             assert_eq!(rows[0]["language"], "en");
+            assert_eq!(fs::metadata(dir.path().join(&record.filename))?.len(), 48);
             assert!(!journal_path(dir.path(), &journal.recording_id).exists());
             if let Some(previous) = previous {
                 assert_eq!(rows, previous);

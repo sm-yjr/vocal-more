@@ -2,6 +2,9 @@
 //! macOS services for the Rust desktop host. AppKit objects never cross threads.
 mod accessibility;
 pub use accessibility::AX_CAPTURE_BUDGET;
+// Keep the raw ABI declarations in ffi.rs, including the unused display-crop
+// declarations, outside the scope of changes to the capture implementation.
+#[allow(dead_code)]
 mod ffi;
 mod hotkeys;
 #[cfg(any(test, feature = "perf-test", feature = "ui-test"))]
@@ -275,6 +278,17 @@ impl Drop for SystemLifecycleObserver {
     }
 }
 
+fn excluded_bundle_ids(config: &Value) -> Vec<String> {
+    config
+        .pointer("/dictionary_learning/excluded_bundle_ids")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
 fn hotkey_config_changed(previous: &Value, config: &Value) -> bool {
     [
         "active_hotkeys",
@@ -321,6 +335,7 @@ pub struct Platform {
     diagnostics_panel_open: Arc<AtomicBool>,
     hotkeys: Option<Arc<Mutex<hotkeys::Hotkeys>>>,
     accessibility: Option<accessibility::AccessibilityWorker>,
+    excluded_bundles: Vec<String>,
     clipboard: paste::Clipboard,
     menu: menu::Menu,
     playback: playback::Playback,
@@ -372,6 +387,7 @@ impl Platform {
             diagnostics_panel_open: Arc::default(),
             hotkeys: Some(hotkeys),
             accessibility: None,
+            excluded_bundles: excluded_bundle_ids(config),
             clipboard: paste::Clipboard::default(),
             menu,
             playback,
@@ -442,6 +458,13 @@ impl Platform {
         self.applied_icon_visibility = Some(visibility.into());
     }
     pub fn update_config(&mut self, config: &Value) {
+        let excluded = excluded_bundle_ids(config);
+        if excluded != self.excluded_bundles {
+            if let Some(worker) = &self.accessibility {
+                worker.set_excluded_bundle_ids(excluded.clone());
+            }
+            self.excluded_bundles = excluded;
+        }
         let hotkeys_changed = hotkey_config_changed(&self.config, config);
         let channel_changed = self.config["update_channel"] != config["update_channel"];
         if hotkeys_changed && let Some(hotkeys) = &mut self.hotkeys {
@@ -583,9 +606,9 @@ impl Platform {
             bail!("平台读取服务已关闭");
         }
         if self.accessibility.is_none() {
-            self.accessibility = Some(accessibility::AccessibilityWorker::new(
-                self.commands.clone(),
-            )?);
+            let worker = accessibility::AccessibilityWorker::new(self.commands.clone())?;
+            worker.set_excluded_bundle_ids(self.excluded_bundles.clone());
+            self.accessibility = Some(worker);
         }
         Ok(self.accessibility.as_ref().unwrap())
     }

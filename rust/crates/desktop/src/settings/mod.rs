@@ -2173,10 +2173,11 @@ impl Settings {
                 {
                     return;
                 }
-                let rms = params["rms"].as_f64().unwrap_or_default();
-                self.calibration.sample(rms);
-                for meter in [&self.mic_meter, &self.calibration_meter] {
-                    meter.update(cx, |meter, cx| meter.set_rms(rms, cx));
+                if let Some(rms) = params["rms"].as_f64() {
+                    self.calibration.sample(rms);
+                    for meter in [&self.mic_meter, &self.calibration_meter] {
+                        meter.update(cx, |meter, cx| meter.set_rms(rms, cx));
+                    }
                 }
                 return;
             }

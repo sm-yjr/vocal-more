@@ -200,11 +200,20 @@ async fn audio(app: &Application) -> Result<Value> {
     let started = app
         .call("start", json!({"source":{"kind":"stream"}}))
         .await?;
+    finish_stream(app, &started["generation"]).await?;
+    Ok(started)
+}
+
+async fn finish_stream(app: &Application, generation: &Value) -> Result<()> {
     for _ in 0..5 {
-        app.call("append",json!({"generation":started["generation"],"pcm_base64":STANDARD.encode(vec![1u8;1280])})).await?;
+        app.call(
+            "append",
+            json!({"generation":generation,"pcm_base64":STANDARD.encode(vec![1u8;1280])}),
+        )
+        .await?;
     }
     app.call("finish", json!({})).await?;
-    Ok(started)
+    Ok(())
 }
 
 #[tokio::test]
@@ -221,6 +230,8 @@ async fn every_shipped_model_runs_through_application_dictionary_history_and_pas
         let started = audio(&app).await?;
         let result = event(&mut events, "final_result").await?;
         assert_eq!(result["generation"], started["generation"]);
+        assert_eq!(result["audio_discontinuity"], false);
+        assert_eq!(result["partial"], false);
         let text = result["text"].as_str().unwrap();
         assert!(text.contains("Rust"), "{model}: {result}");
         let paste = event(&mut events, "paste_requested").await?;
@@ -785,8 +796,8 @@ async fn settings_restart_model_check_and_learning_use_only_rust_services() -> R
     // Prefiltered edits (filler deletion & numeric version bump) must resolve
     // locally without sending any HTTP request to the classifier model.
     let requests_before_prefilter = fixture.requests.lock().unwrap().len();
-    app.call("submit_correction",json!({"evidence":{"raw_text":"嗯今天开会","pasted_text":"嗯今天开会","baseline_text":"嗯今天开会","edited_text":"今天开会","recording_id":"r-pre-1","observation_id":"o-pre-1","app_name":"Notes"}})).await?;
-    app.call("submit_correction",json!({"evidence":{"raw_text":"qwen3.5","pasted_text":"qwen3.5","baseline_text":"qwen3.5","edited_text":"qwen3.7","recording_id":"r-pre-2","observation_id":"o-pre-2","app_name":"Notes"}})).await?;
+    app.call("submit_correction",json!({"evidence":{"raw_text":"嗯今天开会","pasted_text":"嗯今天开会","baseline_text":"嗯今天开会","edited_text":"今天开会","recording_id":"r-pre-1","observation_id":"o-pre-1","app_name":"Notes","app_bundle_id":"com.apple.Notes"}})).await?;
+    app.call("submit_correction",json!({"evidence":{"raw_text":"qwen3.5","pasted_text":"qwen3.5","baseline_text":"qwen3.5","edited_text":"qwen3.7","recording_id":"r-pre-2","observation_id":"o-pre-2","app_name":"Notes","app_bundle_id":"com.apple.Notes"}})).await?;
     timeout(Duration::from_secs(4), async {
         loop {
             let records = app.call("get_dictionary_learning", json!({})).await?;
@@ -805,7 +816,7 @@ async fn settings_restart_model_check_and_learning_use_only_rust_services() -> R
         "prefiltered filler/version edits must not call the remote model"
     );
 
-    app.call("submit_correction",json!({"evidence":{"raw_text":"github","pasted_text":"github","baseline_text":"github","edited_text":"GitHub","recording_id":"r1","observation_id":"o1","app_name":"Cursor"}})).await?;
+    app.call("submit_correction",json!({"evidence":{"raw_text":"github","pasted_text":"github","baseline_text":"github","edited_text":"GitHub","recording_id":"r1","observation_id":"o1","app_name":"Cursor","app_bundle_id":"com.todesktop.230313mzl4w4u92"}})).await?;
     let summary = event(&mut events, "dictionary_learning_summary").await?;
     assert_eq!(
         summary["terms"],
@@ -1125,6 +1136,129 @@ fn native_device_fixture(dir: &Path, body: &str) -> Result<vocal_more_core::audi
         String::from_utf8_lossy(&output.stderr)
     );
     vocal_more_core::audio::NativeAudio::load(&library)
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn audio_route_change_preserves_partial_result_and_never_requests_paste() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let fixture = Fixture::new().await?;
+    let data = temp.path().join("data");
+    let mut options = fixture.options(&data)?;
+    options.native = Some(native_device_fixture(
+        temp.path(),
+        r#"
+#include "native_fixture.c"
+
+uint32_t vm_audio_take_discontinuity(vm_audio_stream *s) {
+    check(s);
+    return s->blocks == 5 ? VM_AUDIO_DISCONTINUITY_CONFIG_CHANGE : 0;
+}
+"#,
+    )?);
+    let app = Application::open(options).await?;
+    for (key, value) in [
+        ("asr.model", json!("qwen-audio-3.1-asr-flash-message")),
+        ("llm.level", json!("balanced")),
+        ("auto_paste", json!(true)),
+    ] {
+        app.call("set_config", json!({"key":key,"value":value}))
+            .await?;
+    }
+    let mut events = app.subscribe();
+    let started = app
+        .call("start", json!({"source":{"kind":"native"}}))
+        .await?;
+    let result = timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = events.recv().await?;
+            assert_ne!(frame["method"], "paste_requested");
+            assert_ne!(frame["method"], "error", "{frame}");
+            if frame["method"] == "final_result" {
+                break Ok::<_, anyhow::Error>(frame["params"].clone());
+            }
+        }
+    })
+    .await??;
+    assert_eq!(result["generation"], started["generation"]);
+    assert_eq!(result["recording_id"], started["recording_id"]);
+    assert_eq!(result["audio_discontinuity"], true);
+    assert_eq!(result["partial"], true);
+    assert_eq!(result["raw_text"], "原始的rust文本");
+    assert_eq!(result["text"], "润色后的 Rust 文本");
+    assert!(result["billing"].is_object());
+    let snapshot = app.call("snapshot", json!({})).await?;
+    assert_eq!(snapshot["last_result"], result);
+    assert_eq!(snapshot["pending_pastes"], json!([]));
+    app.call("flush_recording_saves", json!({})).await?;
+    let rows = app.call("list_recordings", json!({})).await?;
+    let row = &rows[0];
+    assert_eq!(row["status"], "partial");
+    assert_eq!(row["raw_text"], result["raw_text"]);
+    assert_eq!(row["final_text"], result["text"]);
+    assert_eq!(row["billing"], result["billing"]);
+    let filename = row["filename"].as_str().context("partial WAV filename")?;
+    assert_eq!(
+        std::fs::metadata(data.join("recordings").join(filename))?.len(),
+        6444
+    );
+    app.close().await?;
+    while let Ok(frame) = events.try_recv() {
+        assert_ne!(frame["method"], "paste_requested");
+    }
+
+    let reopened = fixture.app(&data).await?;
+    assert_eq!(reopened.call("list_recordings", json!({})).await?, rows);
+    assert_eq!(row["audio_discontinuity"], true);
+    let id = row["id"].as_str().context("partial recording ID")?;
+    let meta: Value = serde_json::from_str(&std::fs::read_to_string(
+        data.join("recordings").join(format!("{id}.json")),
+    )?)?;
+    assert_eq!(meta["audio_discontinuity"], true);
+    let copied = reopened.call("copy_transcript", json!({"id": id})).await?;
+    assert_eq!(copied["text"], result["text"]);
+
+    // Retrying a partial recording must never promote truncated audio to success.
+    let mut retry_events = reopened.subscribe();
+    reopened
+        .call("retry_transcription", json!({"id": id}))
+        .await?;
+    let retried = timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = retry_events.recv().await?;
+            assert_ne!(frame["method"], "retry_failed", "{frame}");
+            if frame["method"] == "retry_completed" {
+                break Ok::<_, anyhow::Error>(frame["params"].clone());
+            }
+        }
+    })
+    .await??;
+    assert_eq!(retried["id"], id);
+    reopened.call("flush_recording_saves", json!({})).await?;
+    let after_retry = reopened.call("list_recordings", json!({})).await?;
+    assert_eq!(after_retry[0]["status"], "partial");
+    assert_eq!(after_retry[0]["audio_discontinuity"], true);
+    reopened.close().await?;
+
+    // Rebuilding History solely from sealed core metadata (before any backend
+    // commit journal exists) must still recover an interrupted take as partial.
+    let _ = std::fs::remove_file(data.join("recordings").join("history.json"));
+    let _ = std::fs::remove_file(data.join("recordings").join(format!("{id}.commit.json")));
+    let mut raw_meta = meta;
+    raw_meta["status"] = json!("completed");
+    raw_meta["transcript"] = json!("原始的rust文本");
+    raw_meta["audio_discontinuity"] = json!(true);
+    std::fs::write(
+        data.join("recordings").join(format!("{id}.json")),
+        serde_json::to_vec(&raw_meta)?,
+    )?;
+    let recovered = fixture.app(&data).await?;
+    let recovered_rows = recovered.call("list_recordings", json!({})).await?;
+    assert_eq!(recovered_rows[0]["id"], id);
+    assert_eq!(recovered_rows[0]["status"], "partial");
+    assert_eq!(recovered_rows[0]["audio_discontinuity"], true);
+    assert_eq!(recovered_rows[0]["transcript"], "原始的rust文本");
+    recovered.close().await
 }
 
 #[cfg(target_os = "macos")]
@@ -2418,7 +2552,7 @@ async fn message_asr_dual_track_and_cross_turn_context_work_end_to_end() -> Resu
                 "source": {"kind": "stream"},
                 "cursor_context": {
                     "app_name": "Cursor",
-                    "bundle_id": "com.todesktop.230313mzl4w4u92",
+                    "app_bundle_id": "com.todesktop.230313mzl4w4u92",
                     "window_title": "provider.rs — vocal-more",
                     "before_cursor": "let route = needs_second_stage_polish(&config);",
                     "after_cursor": "",
@@ -2473,7 +2607,7 @@ async fn message_asr_dual_track_and_cross_turn_context_work_end_to_end() -> Resu
                 "source": {"kind": "stream"},
                 "cursor_context": {
                     "app_name": "Cursor",
-                    "bundle_id": "com.todesktop.230313mzl4w4u92",
+                    "app_bundle_id": "com.todesktop.230313mzl4w4u92",
                     "window_title": "provider.rs — vocal-more",
                     "before_cursor": "",
                     "after_cursor": "",
@@ -2549,6 +2683,152 @@ async fn message_asr_dual_track_and_cross_turn_context_work_end_to_end() -> Resu
 
     app.call("shutdown", json!({})).await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn excluded_and_unverified_dictations_do_not_enter_recent_context() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let app = fixture.app(temp.path()).await?;
+    let mut events = app.subscribe();
+    let allowed = "com.example.allowed";
+    let private = "com.example.private";
+    app.call(
+        "set_config",
+        json!({"key":"dictionary_learning.excluded_bundle_ids","value":[private]}),
+    )
+    .await?;
+    app.call("set_config", json!({"key":"llm.level","value":"balanced"}))
+        .await?;
+
+    let listed = json!({"app_bundle_id":private,"before_cursor":"ExcludedCursorToken"});
+    let flagged =
+        json!({"app_bundle_id":allowed,"excluded":true,"before_cursor":"ExcludedCursorToken"});
+    let initial_allowed = json!({"app_bundle_id":allowed,"before_cursor":"BeforeExclusionToken"});
+    let unverified = json!({"before_cursor":"UnverifiedCursorToken"});
+    let cases = [
+        (listed.clone(), None),
+        (flagged.clone(), None),
+        (initial_allowed.clone(), Some(listed)),
+        (initial_allowed, Some(flagged)),
+        (unverified, None),
+        (Value::Null, None),
+    ];
+    let mut previous_text = Value::Null;
+    for (initial, late) in cases {
+        let started = app
+            .call(
+                "start",
+                json!({"source":{"kind":"stream"},"cursor_context":initial}),
+            )
+            .await?;
+        if let Some(snapshot) = late {
+            let update = app
+                .call(
+                    "update_session_context",
+                    json!({"generation":started["generation"],"snapshot":snapshot}),
+                )
+                .await?;
+            assert_eq!(update["accepted"], false);
+        }
+        finish_stream(&app, &started["generation"]).await?;
+        let result = event(&mut events, "final_result").await?;
+        previous_text = result["text"].clone();
+        let prompt = fixture.requests.lock().unwrap().last().unwrap().to_string();
+        assert!(!prompt.contains("ExcludedCursorToken"), "{prompt}");
+        assert!(!prompt.contains("BeforeExclusionToken"), "{prompt}");
+        idle(&app).await?;
+    }
+
+    // Re-admit the private bundle to check whether any of its prior turns were saved.
+    app.call(
+        "set_config",
+        json!({"key":"dictionary_learning.excluded_bundle_ids","value":[]}),
+    )
+    .await?;
+    for bundle in [allowed, private] {
+        let started = app
+            .call(
+                "start",
+                json!({"source":{"kind":"stream"},"cursor_context":{
+                    "app_bundle_id":bundle,"window_title":"Allowed document"
+                }}),
+            )
+            .await?;
+        finish_stream(&app, &started["generation"]).await?;
+        let _ = event(&mut events, "final_result").await?;
+        let prompt = fixture.requests.lock().unwrap().last().unwrap().to_string();
+        assert!(
+            !prompt.contains(previous_text.as_str().unwrap()),
+            "{prompt}"
+        );
+        let session = fixture.sessions.lock().unwrap().last().unwrap().to_string();
+        assert!(
+            !session.contains(previous_text.as_str().unwrap()),
+            "{session}"
+        );
+        idle(&app).await?;
+    }
+
+    let started = app
+        .call("start", json!({"source":{"kind":"stream"}}))
+        .await?;
+    let update = app
+        .call(
+            "update_session_context",
+            json!({"generation":started["generation"],"snapshot":{
+                "app_bundle_id":allowed,"window_title":"Allowed document"
+            }}),
+        )
+        .await?;
+    assert_eq!(update["accepted"], true);
+    finish_stream(&app, &started["generation"]).await?;
+    let _ = event(&mut events, "final_result").await?;
+    let prompt = fixture.requests.lock().unwrap().last().unwrap().to_string();
+    assert!(prompt.contains(previous_text.as_str().unwrap()), "{prompt}");
+    app.close().await
+}
+
+#[tokio::test]
+async fn dictionary_learning_requires_a_nonexcluded_bundle() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let app = fixture.app(temp.path()).await?;
+    app.call(
+        "set_config",
+        json!({"key":"dictionary_learning.enabled","value":true}),
+    )
+    .await?;
+    app.call(
+        "set_config",
+        json!({"key":"dictionary_learning.excluded_bundle_ids","value":["com.example.private"]}),
+    )
+    .await?;
+    for origin in [
+        json!({}),
+        json!({"app_bundle_id":null}),
+        json!({"app_bundle_id":""}),
+        json!({"app_bundle_id":" "}),
+        json!({"app_bundle_id":" com.example.private "}),
+        json!({"app_bundle_id":"com.example.allowed","excluded":true}),
+    ] {
+        let mut evidence = origin;
+        evidence["raw_text"] = json!("github");
+        evidence["pasted_text"] = json!("github");
+        evidence["baseline_text"] = json!("github");
+        evidence["edited_text"] = json!("GitHub");
+        let error = app
+            .call("submit_correction", json!({"evidence":evidence}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("excluded"), "{error:#}");
+    }
+    assert_eq!(
+        app.call("get_dictionary_learning", json!({})).await?,
+        json!([])
+    );
+    assert!(fixture.requests.lock().unwrap().is_empty());
+    app.close().await
 }
 
 #[tokio::test]
@@ -2740,7 +3020,7 @@ async fn manual_rename_during_classification_does_not_recreate_the_old_term() ->
     let mut events = app.subscribe();
     app.call("submit_correction", json!({"evidence":{
         "raw_text":"github","pasted_text":"github","baseline_text":"github","edited_text":"GitHub",
-        "recording_id":"rename-r1","observation_id":"rename-o1"
+        "recording_id":"rename-r1","observation_id":"rename-o1","app_bundle_id":"com.example.editor"
     }})).await?;
     timeout(Duration::from_secs(5), fixture.arrived.notified()).await?;
     app.call(
@@ -2783,7 +3063,7 @@ async fn learning_wakes_again_after_structured_transient_http_failure() -> Resul
     let mut events = app.subscribe();
     app.call("submit_correction", json!({"evidence":{
         "raw_text":"github","pasted_text":"github","baseline_text":"github","edited_text":"GitHub",
-        "recording_id":"retry-r","observation_id":"retry-o"
+        "recording_id":"retry-r","observation_id":"retry-o","app_bundle_id":"com.example.editor"
     }})).await?;
     let (retry, applied) = timeout(Duration::from_secs(8), async {
         let mut saw_retry = false;

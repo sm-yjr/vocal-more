@@ -1270,7 +1270,7 @@ impl Session {
             self.cancel.is_cancelled()
         };
         self.cancel.cancel();
-        let writer = match seal {
+        let mut writer = match seal {
             Ok(writer) => writer,
             Err(error) => {
                 let message = match archive_error {
@@ -1287,6 +1287,7 @@ impl Session {
                 bail!(message);
             }
         };
+        writer.set_audio_discontinuity(self.state.borrow().audio_discontinuity);
         let mut record = writer.sealed_record().expect("sealed recording");
         let (phase, status, text, error) = if let Some(error) = &archive_error {
             (Phase::Failed, "failed", String::new(), Some(error.clone()))

@@ -25,6 +25,10 @@ const STORE_MARKER: &str = ".vocal-more-rust-store.json";
 const ARCHIVE_BYTE_BUDGET: u32 = 8 * 1024 * 1024;
 const PCM_BUFFER_BYTES: usize = 64 * 1024;
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Recording {
     pub schema_version: u32,
@@ -39,6 +43,8 @@ pub struct Recording {
     pub model: String,
     pub transcript: String,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub audio_discontinuity: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -212,6 +218,7 @@ impl RecordingStore {
             model: model.into(),
             transcript: String::new(),
             error: None,
+            audio_discontinuity: false,
         };
         Ok(RecordingWriter {
             store: self.clone(),
@@ -592,6 +599,7 @@ impl RecordingStore {
             model: String::new(),
             transcript: String::new(),
             error: None,
+            audio_discontinuity: false,
         })
     }
 }
@@ -788,6 +796,10 @@ impl RecordingWriter {
     }
     pub fn pcm_bytes(&self) -> u64 {
         self.record.pcm_bytes
+    }
+
+    pub(crate) fn set_audio_discontinuity(&mut self, value: bool) {
+        self.record.audio_discontinuity = value;
     }
 
     pub(crate) fn sealed_record(&self) -> Option<Recording> {

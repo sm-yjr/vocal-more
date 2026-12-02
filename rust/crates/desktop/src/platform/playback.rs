@@ -4,32 +4,58 @@ use crate::bridge::CommandSink;
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send, rc::Retained, runtime::AnyObject};
-use objc2_foundation::{NSData, NSNotificationCenter, NSObject};
+use objc2_foundation::{
+    NSData, NSError, NSKeyValueObservingOptions, NSNotification, NSNotificationCenter, NSObject,
+    NSString,
+};
 use serde_json::json;
 use std::{
     path::Path,
     ptr,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
-#[derive(Clone)]
+const RECORDING_PLAYBACK_FAILED: &str = "录音解码或播放失败";
+const AV_PLAYER_ITEM_STATUS_FAILED: isize = 2;
+
+#[link(name = "AVFoundation", kind = "framework")]
+unsafe extern "C" {
+    static AVPlayerItemFailedToPlayToEndTimeErrorKey: &'static NSString;
+}
+
+#[derive(Clone, Default)]
 struct Completion {
-    ended: Arc<AtomicBool>,
+    state: Arc<Mutex<Option<Result<(), String>>>>,
     wake: Option<async_channel::Sender<()>>,
 }
 
 impl Completion {
-    fn signal(&self) {
-        self.ended.store(true, Ordering::Release);
+    fn signal_ok(&self) {
+        self.signal(Ok(()));
+    }
+
+    fn signal_err(&self, message: String) {
+        self.signal(Err(message));
+    }
+
+    fn signal(&self, result: Result<(), String>) {
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.is_none() || (matches!(*state, Some(Ok(()))) && result.is_err()) {
+                *state = Some(result);
+            }
+        }
+        self.wake();
+    }
+
+    fn take_result(&self) -> Option<Result<(), String>> {
+        self.state.lock().unwrap().take()
+    }
+
+    fn wake(&self) {
         if let Some(wake) = &self.wake {
             let _ = wake.try_send(());
         }
-    }
-    fn ended(&self) -> bool {
-        self.ended.load(Ordering::Acquire)
     }
 }
 
@@ -40,21 +66,70 @@ define_class!(
 
     impl PreviewDelegate {
         #[unsafe(method(audioPlayerDidFinishPlaying:successfully:))]
-        fn finished(&self, _player: &AnyObject, _success: bool) {
-            self.ivars().signal();
+        fn finished(&self, _player: &AnyObject, success: bool) {
+            if success {
+                self.ivars().signal_ok();
+            } else {
+                self.ivars().signal_err("麦克风试听播放失败".into());
+            }
         }
         #[unsafe(method(audioPlayerDecodeErrorDidOccur:error:))]
         fn decode_failed(&self, _player: &AnyObject, _error: Option<&AnyObject>) {
-            self.ivars().signal();
+            self.ivars().signal_err("麦克风试听解码失败".into());
+        }
+    }
+);
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[ivars = Completion]
+    struct RecordingStatusObserver;
+
+    impl RecordingStatusObserver {
+        #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+        fn status_changed(
+            &self,
+            _key_path: Option<&NSString>,
+            _item: Option<&AnyObject>,
+            _change: Option<&AnyObject>,
+            _context: ffi::MutRef,
+        ) {
+            // Status can fail before AVPlayer sends an end notification.
+            // Wake the host so it reads the item and tears down on the main thread.
+            self.ivars().wake();
         }
     }
 );
 
 struct Recording {
     player: Retained<AnyObject>,
+    item: Retained<AnyObject>,
     observers: [Retained<AnyObject>; 2],
+    status_observer: Retained<RecordingStatusObserver>,
     id: String,
     completion: Completion,
+}
+
+impl Recording {
+    fn terminal_result(&self) -> Option<Result<(), String>> {
+        let completion = self.completion.take_result();
+        if matches!(completion, Some(Err(_))) {
+            return completion;
+        }
+        let status: isize = unsafe { msg_send![&*self.item, status] };
+        if status == AV_PLAYER_ITEM_STATUS_FAILED {
+            let error: Option<Retained<NSError>> = unsafe { msg_send![&*self.item, error] };
+            return Some(Err(recording_error(error.as_deref())));
+        }
+        completion
+    }
+}
+
+fn recording_error(error: Option<&NSError>) -> String {
+    error
+        .map(|error| error.localizedDescription().to_string())
+        .filter(|description| !description.trim().is_empty())
+        .unwrap_or_else(|| RECORDING_PLAYBACK_FAILED.into())
 }
 
 struct Preview {
@@ -144,7 +219,7 @@ impl Playback {
 
     fn completion(&self) -> Completion {
         Completion {
-            ended: Arc::default(),
+            state: Arc::default(),
             wake: self.wake.clone(),
         }
     }
@@ -165,23 +240,41 @@ impl Playback {
         let item: Option<Retained<AnyObject>> = unsafe { msg_send![&*player, currentItem] };
         let item = item.context("无法读取录音播放项目")?;
         let completion = self.completion();
-        let signal = completion.clone();
-        let block = block2::RcBlock::new(move |_: *mut AnyObject| signal.signal());
+        let ended = completion.clone();
+        let ended_block = block2::RcBlock::new(move |_: *mut NSNotification| ended.signal_ok());
+        let failed = completion.clone();
+        let failed_block = block2::RcBlock::new(move |notification: *mut NSNotification| {
+            let error = unsafe { notification.as_ref() }
+                .and_then(NSNotification::userInfo)
+                .and_then(|info| {
+                    info.objectForKey(unsafe { &**AVPlayerItemFailedToPlayToEndTimeErrorKey })
+                })
+                .and_then(|error| error.downcast::<NSError>().ok());
+            failed.signal_err(recording_error(error.as_deref()));
+        });
         let center = NSNotificationCenter::defaultCenter();
         let observers = unsafe {
             [
-                ffi::AVPlayerItemDidPlayToEndTimeNotification,
-                ffi::AVPlayerItemFailedToPlayToEndTimeNotification,
+                msg_send![&*center, addObserverForName: ffi::AVPlayerItemDidPlayToEndTimeNotification,
+                    object: &*item, queue: ptr::null::<AnyObject>(), usingBlock: &*ended_block],
+                msg_send![&*center, addObserverForName: ffi::AVPlayerItemFailedToPlayToEndTimeNotification,
+                    object: &*item, queue: ptr::null::<AnyObject>(), usingBlock: &*failed_block],
             ]
-            .map(|name| {
-                msg_send![&*center, addObserverForName: name, object: &*item,
-                    queue: ptr::null::<AnyObject>(), usingBlock: &*block]
-            })
         };
+        let status_observer: Retained<RecordingStatusObserver> = unsafe {
+            let allocated = RecordingStatusObserver::alloc().set_ivars(completion.clone());
+            msg_send![super(allocated), init]
+        };
+        unsafe {
+            let _: () = msg_send![&*item, addObserver: &*status_observer, forKeyPath: &*ns("status"),
+                options: NSKeyValueObservingOptions::Initial, context: ptr::null_mut::<std::ffi::c_void>()];
+        }
         self.recording = Some(Recording {
             player,
+            item,
             id: id.into(),
             observers,
+            status_observer,
             completion,
         });
         self.emit("recordingPlaybackStarted", json!({"id":id}));
@@ -199,16 +292,28 @@ impl Playback {
         }) {
             return;
         }
+        self.finish_recording(Ok(()));
+    }
+
+    fn finish_recording(&mut self, result: Result<(), String>) {
         if let Some(recording) = self.recording.take() {
             let center = NSNotificationCenter::defaultCenter();
             unsafe {
                 for observer in &recording.observers {
                     center.removeObserver(observer);
                 }
+                let _: () = msg_send![&*recording.item, removeObserver: &*recording.status_observer,
+                    forKeyPath: &*ns("status"), context: ptr::null_mut::<std::ffi::c_void>()];
                 let _: () = msg_send![&*recording.player, pause];
                 let _: () = msg_send![&*recording.player, replaceCurrentItemWithPlayerItem: ptr::null::<AnyObject>()];
             }
-            self.emit("recordingPlaybackEnded", json!({"id": recording.id}));
+            match result {
+                Ok(()) => self.emit("recordingPlaybackEnded", json!({"id": recording.id})),
+                Err(message) => self.emit(
+                    "recording_playback_error",
+                    json!({"id": recording.id, "message": message}),
+                ),
+            }
         }
     }
 
@@ -263,6 +368,10 @@ impl Playback {
     }
 
     pub fn stop_preview(&mut self) {
+        self.finish_preview(Ok(()));
+    }
+
+    fn finish_preview(&mut self, result: Result<(), String>) {
         if let Some(preview) = self.preview.take() {
             unsafe {
                 let _: () = msg_send![&*preview.player, setDelegate: ptr::null::<AnyObject>()];
@@ -270,40 +379,38 @@ impl Playback {
             }
         }
         if let Some((_, generation)) = self.pending.take() {
-            self.emit("micTestPlaybackEnded", json!({"generation":generation}));
+            match result {
+                Ok(()) => self.emit("micTestPlaybackEnded", json!({"generation":generation})),
+                Err(message) => self.emit(
+                    "mic_test_playback_error",
+                    json!({"generation":generation,"message":message}),
+                ),
+            }
         }
     }
 
-    // The host wakes for native completion or decoded input. No periodic
-    // playback deadline is registered.
+    // Native completion, status changes, and decoded input wake the host.
     pub fn tick(&mut self) {
-        if self
-            .recording
-            .as_ref()
-            .is_some_and(|recording| recording.completion.ended())
-        {
-            self.stop(None);
+        if let Some(result) = self.recording.as_ref().and_then(Recording::terminal_result) {
+            self.finish_recording(result);
         }
-        if self
+        if let Some(result) = self
             .preview
             .as_ref()
-            .is_some_and(|preview| preview.delegate.ivars().ended())
+            .and_then(|preview| preview.delegate.ivars().take_result())
         {
-            self.stop_preview();
+            self.finish_preview(result);
         }
         if let Some(decoded) = self
             .decoder
             .as_ref()
             .and_then(|decoder| decoder.results.try_recv().ok())
-            && let Some((_, generation)) =
-                self.pending.filter(|(serial, _)| *serial == decoded.serial)
+            && self
+                .pending
+                .is_some_and(|(serial, _)| serial == decoded.serial)
             && let Err(error) = decoded.bytes.and_then(|bytes| self.start_preview(&bytes))
         {
-            self.pending = None;
-            self.emit(
-                "mic_test_playback_error",
-                json!({"generation":generation,"message":error.to_string()}),
-            );
+            self.finish_preview(Err(error.to_string()));
         }
     }
 
@@ -323,5 +430,90 @@ impl Playback {
 impl Drop for Playback {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avplayer_failure_notification_reports_native_error() -> Result<()> {
+        use crate::bridge::{BackendDriver, UiEvent};
+        use objc2::rc::autoreleasepool;
+        use objc2_foundation::NSDictionary;
+        use vocal_more_backend::application::Options;
+
+        let data = tempfile::tempdir()?;
+        let path = data.path().join("input.wav");
+        std::fs::write(&path, b"test audio")?;
+        let (_driver, commands, ui) = BackendDriver::start(Options::new(data.path().into()))?;
+        let (wake, wakes) = async_channel::bounded(1);
+        let mut playback = Playback::new(commands);
+        playback.set_wake(wake);
+        let message = autoreleasepool(|_| -> Result<_> {
+            playback.play("input", &path)?;
+            wakes.try_recv()?; // Initial KVO notification.
+            let item = &playback.recording.as_ref().unwrap().item;
+            let error =
+                unsafe { NSError::errorWithDomain_code_userInfo(&ns("Playback test"), 1, None) };
+            let message = error.localizedDescription().to_string();
+            let info = NSDictionary::from_slices(
+                &[unsafe { AVPlayerItemFailedToPlayToEndTimeErrorKey }],
+                &[&*error],
+            );
+            let center = NSNotificationCenter::defaultCenter();
+            unsafe {
+                let _: () = msg_send![&*center,
+                    postNotificationName: ffi::AVPlayerItemFailedToPlayToEndTimeNotification,
+                    object: &**item,
+                    userInfo: &*info];
+            }
+            wakes.try_recv()?;
+            playback.tick();
+            Ok(message)
+        })?;
+        assert!(playback.recording.is_none());
+        let events = std::iter::from_fn(|| ui.events.try_recv().ok())
+            .filter_map(|event| match event {
+                UiEvent::Request(request) if request.method == "platform_event" => {
+                    Some(request.params)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events,
+            [
+                json!({"method":"recordingPlaybackStarted","params":{"id":"input"}}),
+                json!({"method":"recording_playback_error","params":{"id":"input","message":message}}),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn completion_wakes_the_host_and_returns_success_once() {
+        let (wake, wakes) = async_channel::bounded(1);
+        let completion = Completion {
+            wake: Some(wake),
+            ..Completion::default()
+        };
+        assert_eq!(completion.take_result(), None);
+        completion.clone().signal_ok();
+        assert_eq!(wakes.try_recv(), Ok(()));
+        assert_eq!(completion.take_result(), Some(Ok(())));
+        assert_eq!(completion.take_result(), None);
+    }
+
+    #[test]
+    fn completion_preserves_reported_errors() {
+        let completion = Completion::default();
+        completion.signal_ok();
+        completion.clone().signal_err("decode failed".into());
+        completion.signal_ok();
+        completion.signal_err("playback failed".into());
+        assert_eq!(completion.take_result(), Some(Err("decode failed".into())));
+        assert_eq!(completion.take_result(), None);
     }
 }

@@ -1480,8 +1480,10 @@ mod tests {
             assert_eq!(bytes.len(), frames * 2);
             assert!(
                 bytes
-                    .chunks_exact(2)
-                    .all(|pair| pair == sample.to_le_bytes())
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .all(|pair| *pair == sample.to_le_bytes())
             );
         };
         check(complete, 17, 8192, 0.5);
