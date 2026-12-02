@@ -12,6 +12,7 @@
 
 @interface ProbeInputNode : NSObject
 @property(nonatomic) BOOL failRemoval;
+@property(nonatomic) BOOL voiceProcessingDisabled;
 @property(nonatomic, strong) AVAudioFormat *format;
 @property(nonatomic, copy) AVAudioNodeTapBlock tap;
 - (void)installTapOnBus:(AVAudioNodeBus)bus bufferSize:(AVAudioFrameCount)size
@@ -27,7 +28,7 @@
     assert(bus == 0 && size > 0 && format == self.format);
     self.tap = block;
 }
-- (BOOL)isVoiceProcessingEnabled { return YES; }
+- (BOOL)isVoiceProcessingEnabled { return !self.voiceProcessingDisabled; }
 - (void)removeTapOnBus:(AVAudioNodeBus)bus {
     assert(bus == 0);
     if (self.failRemoval) {
@@ -46,12 +47,14 @@
 @property(nonatomic, copy) void (^startHook)(void);
 - (void)prepare;
 - (BOOL)startAndReturnError:(NSError **)error;
+- (void)pause;
 - (void)stop;
 - (BOOL)isRunning;
 @end
 
 @implementation ProbeEngine
 - (void)prepare {}
+- (void)pause {}
 - (BOOL)startAndReturnError:(NSError **)error {
     (void)error;
     if (self.startHook) self.startHook();
@@ -992,6 +995,61 @@ void verify_configuration_change_drains_and_clears() {
     assert(vm_audio_take_discontinuity(nullptr) == 0);
 }
 
+void verify_prepare_device_change_settles_before_resume() {
+    vm_audio_stream stream(16000, 8, 4, false, 1, false, 0, false);
+    auto *engine = [ProbeEngine new];
+    auto *input = [ProbeInputNode new];
+    stream.engine = (AVAudioEngine *)engine;
+    stream.input_node = (AVAudioInputNode *)input;
+    stream.voice_processing = false;
+    input.voiceProcessingDisabled = YES;
+    input.format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:48000 channels:1];
+
+    AudioDeviceID route_device = 106;
+    assert(select_input_device(&stream, 106, route_device, [](AudioDeviceID) -> OSStatus {
+        return kAudioUnitErr_InvalidProperty;
+    }));
+    assert(stream.selected_device == kAudioObjectUnknown && route_device == 106);
+
+    auto *center = [NSNotificationCenter defaultCenter];
+    stream.configuration->changed.store(true);
+    stream.configuration->discontinuities.store(VM_AUDIO_DISCONTINUITY_CONFIG_CHANGE);
+    assert(select_input_device(&stream, 107, route_device, [&](AudioDeviceID selected) -> OSStatus {
+        assert(selected == 107);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC),
+            dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                input.format = [[AVAudioFormat alloc]
+                    initStandardFormatWithSampleRate:16000 channels:1];
+                [center postNotificationName:AVAudioEngineConfigurationChangeNotification object:engine];
+            });
+        return noErr;
+    }));
+    assert(stream.selected_device == 107 && route_device == 107);
+    observe_configuration_changes(&stream);
+    stream.prepared_tap_format = [input outputFormatForBus:0];
+    assert(stream.prepared_tap_format.sampleRate == 16000);
+    assert(vm_audio_take_discontinuity(&stream) == 0);
+
+    stream.paused = true;
+    stream.tap_channels = 1;
+    stream.raw_capacity = stream.native_buffer_frames = 8;
+    stream.raw_queue = std::make_unique<RawQueue>(4, 8);
+    stream.tap_access.emplace();
+    stream.converter_input = [[AVAudioPCMBuffer alloc]
+        initWithPCMFormat:stream.prepared_tap_format frameCapacity:8];
+    stream.source_sample_rate.store(stream.prepared_tap_format.sampleRate);
+    assert(vm_audio_resume(&stream, nullptr, 0) == 0);
+    assert(vm_audio_take_discontinuity(&stream) == 0);
+
+    [center postNotificationName:AVAudioEngineConfigurationChangeNotification object:engine];
+    assert(vm_audio_take_discontinuity(&stream) == VM_AUDIO_DISCONTINUITY_CONFIG_CHANGE);
+    assert(vm_audio_pause(&stream, nullptr, 0) == 0);
+    assert(vm_audio_resume(&stream, nullptr, 0) != 0);
+    assert(vm_audio_runtime_fault_code(&stream) == VM_AUDIO_RUNTIME_FAULT_CONFIG_CHANGE);
+    assert(vm_audio_stop(&stream, nullptr, 0) == 0);
+    std::puts("prepare-time input change settled before resume; later change invalidated the graph");
+}
+
 void verify_warm_resume_fault_codes() {
     vm_audio_stream stream(16000, 8, 4, false, 1, false, 0, false);
     auto *engine = [ProbeEngine new];
@@ -1113,6 +1171,7 @@ int main() {
         verify_checked_abort_and_legacy_stop();
         verify_destroy_during_full_drain();
         verify_configuration_change_drains_and_clears();
+        verify_prepare_device_change_settles_before_resume();
         verify_warm_resume_fault_codes();
         verify_late_resume_failure_drains_full_ring();
     }

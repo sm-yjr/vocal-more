@@ -1047,6 +1047,12 @@ impl Host {
     }
 }
 
+enum CaptureCompletion {
+    Finished,
+    RunnerFailed(anyhow::Error),
+    ForwardingFailed(anyhow::Error),
+}
+
 struct Session {
     started_at: Instant,
     last_pcm: Option<Duration>,
@@ -1217,8 +1223,10 @@ impl Session {
             }
         };
         let archive_error = archive_error.or_else(|| self.archive.failure());
-        let outcome = match (outcome, network) {
-            (Ok(()), Some(task)) if seal.is_ok() && archive_error.is_none() => {
+        let (outcome, from_runner) = match (outcome, network) {
+            (Ok(CaptureCompletion::Finished), Some(task))
+                if seal.is_ok() && archive_error.is_none() =>
+            {
                 let budget = *finish_budget.lock().unwrap();
                 let deadline = operation_deadline.min(finish_at + budget);
                 let record = seal
@@ -1230,22 +1238,30 @@ impl Session {
                     path: self.store.directory().join(record.filename),
                     deadline,
                 });
-                self.complete_network(
-                    &network_tx,
-                    task,
-                    &network_cancel,
-                    finish_at,
-                    deadline,
-                    recover_network_failure,
-                )
-                .await
+                let result = self
+                    .complete_network(
+                        &network_tx,
+                        task,
+                        &network_cancel,
+                        finish_at,
+                        deadline,
+                        recover_network_failure,
+                    )
+                    .await;
+                (result, true)
             }
             (outcome, task) => {
                 network_cancel.cancel();
                 if let Some(task) = task {
                     Self::join_cancelled_network(task, recover_network_failure).await;
                 }
-                outcome.map(|()| String::new())
+                match outcome {
+                    Ok(CaptureCompletion::Finished) => (Ok(String::new()), false),
+                    Ok(CaptureCompletion::RunnerFailed(error)) => (Err(error), true),
+                    Ok(CaptureCompletion::ForwardingFailed(error)) | Err(error) => {
+                        (Err(error), false)
+                    }
+                }
             }
         };
         let cancelled = {
@@ -1271,6 +1287,7 @@ impl Session {
                 bail!(message);
             }
         };
+        let mut record = writer.sealed_record().expect("sealed recording");
         let (phase, status, text, error) = if let Some(error) = &archive_error {
             (Phase::Failed, "failed", String::new(), Some(error.clone()))
         } else if cancelled {
@@ -1282,15 +1299,19 @@ impl Session {
                     Phase::Failed,
                     "failed",
                     String::new(),
-                    Some(if owns_archive_recovery.load(Ordering::Acquire) {
-                        format!("{ARCHIVE_RECOVERY_FAILURE}: {error:#}")
-                    } else {
-                        error.to_string()
-                    }),
+                    Some(
+                        if from_runner
+                            && record.pcm_bytes > 0
+                            && owns_archive_recovery.load(Ordering::Acquire)
+                        {
+                            format!("{ARCHIVE_RECOVERY_FAILURE}: {error:#}")
+                        } else {
+                            error.to_string()
+                        },
+                    ),
                 ),
             }
         };
-        let mut record = writer.sealed_record().expect("sealed recording");
         record.status = status.into();
         record.transcript.clone_from(&text);
         record.error.clone_from(&error);
@@ -1410,7 +1431,7 @@ impl Session {
         cloud_audio_limit: Option<u64>,
         recover_network_failure: bool,
         source_terminal: &mut bool,
-    ) -> Result<()> {
+    ) -> Result<CaptureCompletion> {
         let native = self.source.is_native();
         let supervised = self.helper_handoff_budget().is_some();
         let mut network_error = None;
@@ -1488,7 +1509,7 @@ impl Session {
                     network_cancel.cancel();
                     self.state
                         .send_modify(|s| s.error = Some(format!("realtime degraded: {error}")));
-                    network_error = Some(error);
+                    network_error = Some(CaptureCompletion::RunnerFailed(error));
                 }
                 Event::Input(Some(Input::Ready)) => {
                     if !ready {
@@ -1544,7 +1565,7 @@ impl Session {
                         self.state.send_modify(|s| {
                             s.error = Some(format!("realtime degraded: {error}"));
                         });
-                        network_error = Some(error);
+                        network_error = Some(CaptureCompletion::ForwardingFailed(error));
                     }
                 }
                 Event::Input(Some(Input::Discontinuity)) => self.mark_discontinuity(),
@@ -1556,7 +1577,7 @@ impl Session {
                             "realtime recording must contain at least 100 ms of audio"
                         );
                     }
-                    return network_error.map_or(Ok(()), Err);
+                    return Ok(network_error.unwrap_or(CaptureCompletion::Finished));
                 }
                 Event::Input(Some(Input::Fault(error))) => {
                     *source_terminal = true;

@@ -1170,6 +1170,50 @@ struct vm_audio_stream {
 
 namespace {
 
+template <typename SetDevice>
+bool select_input_device(
+    vm_audio_stream *stream, AudioDeviceID selected, AudioDeviceID &route_device,
+    SetDevice set_device
+) {
+    if (selected == kAudioObjectUnknown) return false;
+    // The engine may use an internal aggregate for the system default input.
+    // Keep that binding so warm route validation continues to follow the default.
+    if (selected == route_device) return true;
+
+    struct SettleState {
+        std::mutex mutex;
+        std::condition_variable notified;
+        bool changed = false;
+    };
+    const auto settle = std::make_shared<SettleState>();
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    id observer = [center
+        addObserverForName:AVAudioEngineConfigurationChangeNotification
+        object:stream->engine
+        queue:nil
+        usingBlock:^(NSNotification *) {
+            std::lock_guard lock(settle->mutex);
+            settle->changed = true;
+            settle->notified.notify_one();
+        }];
+    @try {
+        if (set_device(selected) != noErr) return false;
+        // Device binding can trigger an asynchronous engine reconfiguration.
+        // Let it settle before observing runtime changes or reading the tap format.
+        std::unique_lock lock(settle->mutex);
+        settle->notified.wait_for(lock, std::chrono::milliseconds(250), [&] {
+            return settle->changed;
+        });
+    } @finally {
+        [center removeObserver:observer];
+    }
+    stream->selected_device = selected;
+    route_device = selected;
+    stream->configuration->changed.store(false, std::memory_order_release);
+    stream->configuration->discontinuities.store(0, std::memory_order_release);
+    return true;
+}
+
 void observe_configuration_changes(vm_audio_stream *stream) {
     const auto configuration = stream->configuration;
     const auto wake = stream->pcm_queue->wake;
@@ -2008,15 +2052,14 @@ int32_t vm_audio_prepare(
                                         break;
                                     }
                                 }
-                                if (selected == kAudioObjectUnknown ||
-                                    AudioUnitSetProperty(input_node.audioUnit,
+                                if (!select_input_device(stream, selected, route_device, [&](AudioDeviceID device) {
+                                    return AudioUnitSetProperty(input_node.audioUnit,
                                         kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global,
-                                        0, &selected, sizeof(selected)) != noErr) {
+                                        0, &device, sizeof(device));
+                                })) {
                                     write_error(error_buffer, error_capacity, "Selected input device is unavailable");
                                     return -1;
                                 }
-                                stream->selected_device = selected;
-                                route_device = selected;
                             }
                             if (route_device != kAudioObjectUnknown) {
                                 stream->route_uid = device_string(route_device, kAudioDevicePropertyDeviceUID);

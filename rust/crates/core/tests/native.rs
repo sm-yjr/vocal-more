@@ -475,6 +475,50 @@ async fn configuration_change_before_pcm_has_only_one_cold_retry() -> Result<()>
 }
 
 #[tokio::test]
+async fn cold_rebuild_failure_keeps_native_error_with_segmented_runner() -> Result<()> {
+    use vocal_more_core::runtime::{ARCHIVE_RECOVERY_FAILURE, ExternalAsr};
+
+    let temp = tempfile::tempdir()?;
+    let (native, gate) = route_change_fixture(temp.path())?;
+    let mut host = Host::new(
+        RecordingStore::open(temp.path().join("store")).await?,
+        Some(native),
+        None,
+    );
+    let (claimed, mut recovery_claimed) = tokio::sync::oneshot::channel();
+    let asr = ExternalAsr {
+        model: "segmented-fixture".into(),
+        audio_limit_bytes: None,
+        run: Box::new(move |_input, cancel, reporter| {
+            Box::pin(async move {
+                reporter.own_archive_recovery();
+                let _ = claimed.send(());
+                cancel.cancelled().await;
+                Ok(String::new())
+            })
+        }),
+    };
+    host.start_external(request(22.0).source, asr).await?;
+    let done = wait_terminal(&host, Duration::from_secs(2)).await?;
+    recovery_claimed.try_recv()?;
+    assert_eq!(gate.count("vm_test_creates"), 2);
+    assert_eq!(done.phase, Phase::Failed);
+    assert_eq!(done.pcm_bytes, 0);
+    let error = done.error.context("native startup error missing")?;
+    assert!(!error.starts_with(ARCHIVE_RECOVERY_FAILURE), "{error}");
+    assert!(
+        error.contains("native audio route changed during cold rebuild"),
+        "{error}"
+    );
+    assert_eq!(
+        done.recording.context("sealed recording")?.error.as_deref(),
+        Some(error.as_str())
+    );
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn mid_session_configuration_change_preserves_tail_and_discards_graph() -> Result<()> {
     use vocal_more_core::BLOCK_FRAMES;
 
