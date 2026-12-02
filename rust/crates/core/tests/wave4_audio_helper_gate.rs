@@ -8,10 +8,10 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use vocal_more_core::{
-    BLOCK_FRAMES,
+    AUDIO_QUEUE_BLOCKS, BLOCK_FRAMES,
     audio::{Dsp, HelperTimeouts, NativeAudio, Source},
     recording::RecordingStore,
     runtime::{Host, Phase, StartRequest, Status, wait_terminal},
@@ -21,6 +21,7 @@ const HELPER: &str = env!("CARGO_BIN_EXE_vocal-more-audio-helper");
 const WAIT: Duration = Duration::from_secs(3);
 const PREFIX: usize = 4 * BLOCK_FRAMES;
 const WITH_TAIL: usize = PREFIX + 123;
+const BUFFERED_PAUSE_FRAMES: usize = (4 + AUDIO_QUEUE_BLOCKS + 8) * BLOCK_FRAMES;
 
 struct Fixture {
     temp: tempfile::TempDir,
@@ -29,6 +30,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Result<Self> {
+        Self::with_flags(&[])
+    }
+
+    fn with_flags(flags: &[&str]) -> Result<Self> {
         let temp = tempfile::tempdir()?;
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
         let library = temp.path().join("wave4_fixture.dylib");
@@ -41,6 +46,7 @@ impl Fixture {
             .args(["-fPIC", "-pthread", "-O1", "-I"])
             .arg(manifest.join("../../../native/audio/include"))
             .arg(format!("-DFIXTURE_DIR=\"{}\"", temp.path().display()))
+            .args(flags)
             .arg(manifest.join("tests/wave4_audio_helper_fixture.c"))
             .arg("-o")
             .arg(&library)
@@ -63,20 +69,14 @@ impl Fixture {
     }
 
     fn audio(&self) -> Result<NativeAudio> {
-        let wedged_call = Duration::from_millis(45);
+        self.audio_with(fixture_timeouts())
+    }
+
+    fn audio_with(&self, timeouts: HelperTimeouts) -> Result<NativeAudio> {
         NativeAudio::load_helper_with_timeouts(
             PathBuf::from(HELPER),
             self.library.clone(),
-            HelperTimeouts {
-                handshake: WAIT,
-                prepare: wedged_call,
-                startup: Duration::from_millis(50),
-                drain: wedged_call,
-                finish: wedged_call,
-                destroy: wedged_call,
-                query: wedged_call,
-                shutdown: Duration::from_millis(100),
-            },
+            timeouts,
         )
     }
 
@@ -102,6 +102,20 @@ impl Fixture {
         let contention = FileExt::try_lock_exclusive(&lock).expect_err("expected a live graph");
         assert_eq!(contention.kind(), std::io::ErrorKind::WouldBlock);
         Ok(())
+    }
+}
+
+fn fixture_timeouts() -> HelperTimeouts {
+    let wedged_call = Duration::from_millis(45);
+    HelperTimeouts {
+        handshake: WAIT,
+        prepare: wedged_call,
+        startup: Duration::from_millis(50),
+        drain: wedged_call,
+        finish: wedged_call,
+        destroy: wedged_call,
+        query: wedged_call,
+        shutdown: Duration::from_millis(100),
     }
 }
 
@@ -176,6 +190,8 @@ fn verify_wav(store: &RecordingStore, status: &Status, frames: usize, marker: u3
 async fn wave4_five_site_500_hang_gate() -> Result<()> {
     let fixture = Fixture::new()?;
     let native = fixture.audio()?;
+    // Establish a healthy generation before the fault matrix.
+    native.list_devices()?;
     let store = RecordingStore::open(fixture.path("recordings")).await?;
     let mut host = Host::new(store.clone(), Some(native.clone()), None);
     let mut latencies = Vec::with_capacity(500);
@@ -283,9 +299,9 @@ async fn wave4_five_site_500_hang_gate() -> Result<()> {
 async fn last_owner_drop_reaps_a_warm_graph() -> Result<()> {
     let fixture = Fixture::new()?;
     let audio = fixture.audio()?;
-    let child_pid = pid(&audio);
     assert!(audio.prepare_idle(&request(1.0).source)?);
     until(|| audio.diagnostics()["warm_prepared"] == true).await?;
+    let child_pid = pid(&audio);
     fixture.assert_held()?;
     let other = audio.clone();
     drop(audio);
@@ -340,6 +356,7 @@ async fn control_reader_wakes_a_blocked_native_read_for_dsp_stop_and_cancel() ->
 async fn query_hang_and_unexpected_process_exit_self_heal() -> Result<()> {
     let fixture = Fixture::new()?;
     let audio = fixture.audio()?;
+    audio.list_devices()?;
     let prev = pid(&audio);
     fixture.mode(b'L')?;
     assert!(
@@ -381,7 +398,7 @@ async fn query_hang_and_unexpected_process_exit_self_heal() -> Result<()> {
 #[tokio::test]
 async fn stdin_eof_exits_even_during_a_wedged_prepare() -> Result<()> {
     let fixture = Fixture::new()?;
-    fixture.mode(b'P')?;
+    fixture.mode(b'V')?;
     let mut child = Command::new(HELPER)
         .arg("--library")
         .arg(&fixture.library)
@@ -414,6 +431,10 @@ async fn stdin_eof_exits_even_during_a_wedged_prepare() -> Result<()> {
         tokio::time::sleep(Duration::from_millis(2)).await;
     };
     assert!(status.success(), "{status}");
+    assert_eq!(
+        fs::read_to_string(fixture.path("hangs"))?,
+        format!("V {}\n", child.id())
+    );
     assert_pid_gone(child.id());
     fixture.assert_free()?;
     Ok(())
@@ -429,9 +450,10 @@ fn real_dylib_device_round_trip_without_starting_capture() -> Result<()> {
         return Ok(());
     }
     let audio = NativeAudio::load_helper(PathBuf::from(HELPER), library)?;
+    assert_eq!(audio.diagnostics()["helper_pid"], serde_json::Value::Null);
+    let devices = audio.list_devices()?;
     let child_pid = pid(&audio);
     assert_eq!(audio.diagnostics()["abi_version"], 2);
-    let devices = audio.list_devices()?;
     let authorization = audio.microphone_authorization()?;
     assert!(devices.is_array(), "{devices}");
     assert!((0..=3).contains(&authorization));
@@ -442,5 +464,159 @@ fn real_dylib_device_round_trip_without_starting_capture() -> Result<()> {
     );
     audio.shutdown();
     assert_pid_gone(child_pid);
+    Ok(())
+}
+
+fn until_synchronous(predicate: impl Fn() -> bool) -> Result<()> {
+    let deadline = Instant::now() + WAIT;
+    while !predicate() {
+        ensure!(Instant::now() < deadline, "fixture barrier timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+async fn verify_buffered_pause_cancellation(quit: bool) -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.mode(b'B')?;
+    let audio = fixture.audio()?;
+    let store = RecordingStore::open(fixture.path("recordings")).await?;
+    let mut host = Host::new(store.clone(), Some(audio.clone()), None);
+    let session = host.start(request(1.0)).await?.generation;
+    until(|| host.status().pcm_bytes == (PREFIX * 2) as u64).await?;
+    let child_pid = pid(&audio);
+
+    // Freeze Core's current-thread runtime, but let the native owner and IPC
+    // threads fill the Core FIFO and place the remaining complete blocks in IPC.
+    fs::write(fixture.path("release-burst"), [])?;
+    until_synchronous(|| fixture.path("hangs").exists())?;
+    assert_eq!(
+        fs::read_to_string(fixture.path("hangs"))?,
+        format!("B {child_pid}\n")
+    );
+    host.finish(session)?;
+    until_synchronous(|| audio.diagnostics()["helper_restart_count"] == 1)?;
+    assert_pid_gone(child_pid);
+    let relayed = audio.diagnostics()["helper_received_pcm"]["end_sample"]
+        .as_u64()
+        .unwrap();
+    assert!(relayed >= ((4 + AUDIO_QUEUE_BLOCKS) * BLOCK_FRAMES) as u64);
+    assert!(
+        relayed < BUFFERED_PAUSE_FRAMES as u64,
+        "expected PCM still buffered in IPC"
+    );
+
+    let status = if quit {
+        let status = host.subscribe().context("missing active status")?;
+        tokio::time::timeout(WAIT, host.shutdown()).await??;
+        status.borrow().clone()
+    } else {
+        host.cancel(session)?;
+        wait_terminal(&host, WAIT).await?
+    };
+    assert_eq!(status.phase, Phase::Cancelled, "{:?}", status.error);
+    assert!(status.transcript.is_empty());
+    verify_wav(&store, &status, BUFFERED_PAUSE_FRAMES, child_pid)?;
+    let diagnostics = audio.diagnostics();
+    assert_eq!(
+        diagnostics["helper_last_fault_pcm"]["end_sample"],
+        BUFFERED_PAUSE_FRAMES
+    );
+    assert_eq!(diagnostics["helper_handoff_error"], serde_json::Value::Null);
+    fixture.assert_free()?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancel_during_pause_recovery_seals_every_ipc_buffered_sample() -> Result<()> {
+    verify_buffered_pause_cancellation(false).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn quit_during_pause_recovery_seals_every_ipc_buffered_sample() -> Result<()> {
+    verify_buffered_pause_cancellation(true).await
+}
+
+#[tokio::test]
+async fn first_handshake_hang_does_not_fail_load_and_next_capture_recovers() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.mode(b'I')?;
+    let audio = fixture.audio_with(HelperTimeouts {
+        handshake: Duration::from_millis(500),
+        ..fixture_timeouts()
+    })?;
+    assert_eq!(audio.diagnostics()["helper_generation"], 0);
+    assert_eq!(audio.diagnostics()["helper_pid"], serde_json::Value::Null);
+    assert!(!fixture.path("hangs").exists());
+    assert_eq!(audio.microphone_authorization()?, 3);
+
+    let store = RecordingStore::open(fixture.path("recordings")).await?;
+    let mut host = Host::new(store.clone(), Some(audio.clone()), None);
+    host.start(request(1.0)).await?;
+    until(|| fixture.path("hangs").exists()).await?;
+    let failed_pid = pid(&audio);
+    let failed = wait_terminal(&host, WAIT).await?;
+    assert_eq!(failed.phase, Phase::Failed);
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("startup handshake")
+    );
+    assert_pid_gone(failed_pid);
+    assert!(!audio.busy());
+    assert!(!audio.quarantined());
+
+    fixture.mode(b'H')?;
+    let session = host.start(request(1.0)).await?.generation;
+    until(|| host.status().pcm_bytes == (PREFIX * 2) as u64).await?;
+    host.finish(session)?;
+    let recovered = wait_terminal(&host, WAIT).await?;
+    assert_eq!(recovered.phase, Phase::Completed);
+    assert_eq!(audio.diagnostics()["helper_generation"], 2);
+    verify_wav(&store, &recovered, WITH_TAIL, pid(&audio))?;
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn permission_lookup_never_waits_behind_wedged_enumeration() -> Result<()> {
+    for (flags, expected) in [(&[][..], Some(3)), (&["-DWITHOUT_AUTH"][..], None)] {
+        let fixture = Fixture::with_flags(flags)?;
+        fixture.mode(b'L')?;
+        let audio = fixture.audio_with(HelperTimeouts {
+            query: Duration::from_millis(700),
+            ..fixture_timeouts()
+        })?;
+        let query_audio = audio.clone();
+        let enumeration = tokio::task::spawn_blocking(move || query_audio.list_devices());
+        until(|| fixture.path("hangs").exists()).await?;
+        let wedged_pid = pid(&audio);
+
+        let start = Instant::now();
+        let result = audio.microphone_authorization();
+        let elapsed = start.elapsed();
+        eprintln!(
+            "TCC status with wedged enumeration (symbol available={}): {elapsed:?}",
+            expected.is_some()
+        );
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "permission lookup blocked: {elapsed:?}"
+        );
+        assert!(
+            !enumeration.is_finished(),
+            "enumeration must still be wedged"
+        );
+        assert_eq!(result.ok(), expected);
+
+        let error = enumeration.await?.unwrap_err();
+        assert!(error.to_string().contains("list_devices"));
+        assert_pid_gone(wedged_pid);
+        fixture.mode(b'H')?;
+        assert_eq!(audio.list_devices()?[0]["name"], "Wave 4 fixture");
+        assert_eq!(audio.diagnostics()["helper_generation"], 2);
+    }
     Ok(())
 }

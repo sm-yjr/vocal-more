@@ -462,8 +462,8 @@ trait AudioBackend: Send + Sync {
     fn quarantined(&self) -> bool;
     fn path(&self) -> &Path;
     fn capture(&self, request: worker::Capture, tx: mpsc::Sender<Input>) -> Result<()>;
-    fn supervised(&self) -> bool {
-        false
+    fn cancel_handoff_budget(&self) -> Option<Duration> {
+        None
     }
     fn shutdown(&self) {}
 }
@@ -557,8 +557,8 @@ impl NativeAudio {
     pub fn shutdown(&self) {
         self.0.shutdown();
     }
-    pub(crate) fn supervised(&self) -> bool {
-        self.0.supervised()
+    pub(crate) fn cancel_handoff_budget(&self) -> Option<Duration> {
+        self.0.cancel_handoff_budget()
     }
 }
 
@@ -732,14 +732,18 @@ impl NativeSymbols {
         let call = self
             .authorization
             .context("native permission extension unavailable")?;
-        // SAFETY: read-only OS status call, with no stream or permission prompt.
-        let status = unsafe { call() };
-        ensure!(
-            (0..=3).contains(&status),
-            "cannot query microphone permission"
-        );
-        Ok(status)
+        read_authorization(call)
     }
+}
+
+fn read_authorization(call: Authorization) -> Result<i32> {
+    // SAFETY: the read-only TCC status call does not contact HAL or open a stream.
+    let status = unsafe { call() };
+    ensure!(
+        (0..=3).contains(&status),
+        "cannot query microphone permission"
+    );
+    Ok(status)
 }
 
 fn transliterate(call: Transliterate, text: &str) -> Option<String> {

@@ -6,6 +6,21 @@ use std::io::{BufReader, Stdout};
 use std::sync::mpsc::{self as std_mpsc, RecvTimeoutError, SyncSender};
 use std::{io, thread};
 
+// The native graph or a HAL listener can be wedged when IPC dies. Unix
+// _exit releases process resources without running native static destructors.
+fn exit_on_ipc_loss(status: std::ffi::c_int) -> ! {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn _exit(status: std::ffi::c_int) -> !;
+        }
+        // SAFETY: _exit only terminates the current process and never returns.
+        unsafe { _exit(status) }
+    }
+    #[cfg(not(unix))]
+    std::process::exit(status)
+}
+
 struct Output {
     id: Mutex<Id>,
     writer: Mutex<Stdout>,
@@ -13,10 +28,8 @@ struct Output {
 
 impl Output {
     fn send(&self, message: Message) {
-        if let Err(error) = protocol::write(&mut self.writer.lock().unwrap().lock(), message) {
-            eprintln!("vocal-more-audio-helper: {error:#}");
-            // A broken pipe cannot be allowed to leave the microphone running.
-            std::process::exit(1);
+        if protocol::write(&mut self.writer.lock().unwrap().lock(), message).is_err() {
+            exit_on_ipc_loss(1);
         }
     }
 
@@ -231,21 +244,14 @@ pub fn run_audio_helper(library: &Path, generation: u64) -> Result<()> {
     thread::Builder::new()
         .name("audio-helper-control".into())
         .spawn(move || {
-            let code = match read_commands(
+            let result = read_commands(
                 generation,
                 tx,
                 &reader_symbols,
                 &reader_active,
                 &reader_output,
-            ) {
-                Ok(()) => 0,
-                Err(error) => {
-                    eprintln!("vocal-more-audio-helper: {error:#}");
-                    1
-                }
-            };
-            // Parent EOF must terminate even an owner wedged in a synchronous native call.
-            std::process::exit(code);
+            );
+            exit_on_ipc_loss(i32::from(result.is_err()));
         })?;
     output.event(
         idle,

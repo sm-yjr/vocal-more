@@ -9,6 +9,9 @@
 #include <sys/file.h>
 #include <unistd.h>
 
+// Four initial blocks, the 160-block Core FIFO, and eight IPC-buffered blocks.
+#define BUFFERED_PAUSE_BLOCKS 172
+
 struct vm_audio_wake {
     int pipe_fds[2];
     atomic_uint references;
@@ -48,8 +51,17 @@ static void *join_target(void *unused) {
     return NULL;
 }
 
-uint32_t vm_audio_abi_version(void) { return 2; }
+__attribute__((destructor)) static void cleanup_fixture(void) {
+    if (mode() == 'V') hang('Z');
+}
+
+uint32_t vm_audio_abi_version(void) {
+    if (mode() == 'I') hang('I');
+    return 2;
+}
+#ifndef WITHOUT_AUTH
 int32_t vm_audio_microphone_authorization(void) { return 3; }
+#endif
 uint64_t vm_audio_route_epoch(void) { return 1; }
 bool vm_audio_route_matches(vm_audio_stream *s) { return true; }
 
@@ -105,7 +117,8 @@ void vm_audio_wake_destroy(vm_audio_wake *wake) {
 }
 
 int32_t vm_audio_prepare(vm_audio_stream *s, char *error, size_t capacity) {
-    if (mode() == 'P') hang('P');
+    const char selected = mode();
+    if (selected == 'P' || selected == 'V') hang(selected);
     return 0;
 }
 
@@ -130,8 +143,12 @@ int32_t vm_audio_read(
     vm_audio_stream *s, int16_t *samples, uint32_t capacity, uint32_t *count,
     float *rms, uint32_t wait_ms, char *error, size_t error_capacity
 ) {
-    if (s->block >= 4 && !s->draining) {
-        bool wake_test = mode() == 'W';
+    const char selected = mode();
+    if (selected == 'B' && s->block == 4) {
+        while (access(FIXTURE_DIR "/release-burst", F_OK) != 0) usleep(1000);
+    }
+    if (selected != 'B' && s->block >= 4 && !s->draining) {
+        bool wake_test = selected == 'W';
         if (wake_test) note(FIXTURE_DIR "/reading", 'W');
         struct pollfd fd = {s->wake->pipe_fds[0], POLLIN, 0};
         if (poll(&fd, 1, wake_test ? 3000 : (int)wait_ms) > 0) {
@@ -140,8 +157,8 @@ int32_t vm_audio_read(
         }
         return VM_AUDIO_READ_TIMEOUT;
     }
-    if (s->block >= 5) return VM_AUDIO_READ_END;
-    *count = s->block < 4 ? 640 : 3 + 120;
+    if (s->block >= (selected == 'B' ? BUFFERED_PAUSE_BLOCKS : 5)) return VM_AUDIO_READ_END;
+    *count = selected == 'B' || s->block < 4 ? 640 : 123;
     if (capacity < *count) return VM_AUDIO_READ_ERROR;
     const uint32_t marker = (uint32_t)getpid();
     for (uint32_t i = 0; i < *count; ++i) {
@@ -159,7 +176,9 @@ int32_t vm_audio_read(
 }
 
 uint32_t vm_audio_take_discontinuity(vm_audio_stream *s) {
-    if (s->block == 4 && !s->discontinuity && mode() == 'D') {
+    const char selected = mode();
+    if (!s->discontinuity && ((s->block == 4 && selected == 'D') ||
+        (s->block == BUFFERED_PAUSE_BLOCKS && selected == 'B'))) {
         s->discontinuity = true;
         return 1;
     }
@@ -167,7 +186,8 @@ uint32_t vm_audio_take_discontinuity(vm_audio_stream *s) {
 }
 
 int32_t vm_audio_begin_drain(vm_audio_stream *s, int32_t keep_warm) {
-    if (mode() == 'A') hang('A');
+    const char selected = mode();
+    if (selected == 'A' || selected == 'B') hang(selected);
     s->draining = true;
     return 0;
 }

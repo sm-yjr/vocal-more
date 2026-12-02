@@ -120,6 +120,27 @@ from `stop_admitted_at`, and a 3 s tap-progress watchdog covers live capture.
 Core runs WAV sealing on every exit before waiting for bounded external ASR
 cancellation or aborting the runner.
 
+Packaged macOS `.app` builds isolate native `AVAudioEngine` / CoreAudio graphs
+and device enumeration inside a supervised `Contents/MacOS/vocal-more-audio-helper`
+child process signed with the same Team ID, Hardened Runtime, and
+`com.apple.security.device.audio-input` entitlement, while retaining the
+in-process `libvocal_more_audio.dylib` adapter for `cargo test`, unpackaged
+development runs, and the standalone `vocal-more-backend` CLI. Each helper
+instance carries a strictly monotonic helper generation and owns at most one
+live audio graph, streaming length-prefixed sequenced PCM blocks with exact
+sample ranges over dedicated stdin/stdout pipes while a dedicated helper reader
+wakes blocked native reads immediately for `Stop`, `Cancel`, and `SetDsp`. The
+supervisor starts lazily on its owner thread, enforces bounded timeouts across
+`prepare`, `start`/`resume`, `pause`/`drain`, `join`, `destroy`, and device
+enumeration, and on any hang or unexpected exit preserves already-received PCM
+(including draining buffered IPC frames into the archive before sealing on
+Cancel/Quit), terminates the wedged helper with `SIGKILL`, and confirms exit
+via `waitpid` before spawning any replacement (`helper_generation + 1`). On
+Unix, parent `stdin` EOF or broken IPC terminates the helper via `_exit` so
+CoreAudio static destructors cannot wedge orphan helpers; read-only
+`microphone_authorization` queries bypass serialized CoreAudio enumeration so
+a wedged `list_devices` cannot stall the dictation actor.
+
 Completed recordings persist a per-record commit journal (`sync_data()`) before
 emitting `result_durable` and unlocking paste, while the shared history index
 updates asynchronously with `F_FULLFSYNC`. Startup isolates corrupt sidecars

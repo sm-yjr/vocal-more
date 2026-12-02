@@ -1131,67 +1131,62 @@ impl Session {
         // Queue admission is synchronous; connection readiness is not capture
         // admission. Start both now and retain the beginning in the bounded
         // sender queue/archive while the provider performs its handshake.
-        let outcome = async {
-            audio::spawn(
-                self.source.clone(),
-                self.input_tx.clone(),
-                self.stop.clone(),
-                source_cancel.clone(),
-                self.native.clone(),
-                self.wake.clone(),
-                self.started_at + SOURCE_START_TIMEOUT,
-            )?;
-            self.drive(
-                &network_tx,
-                &mut network,
-                &network_cancel,
-                cloud_audio_limit,
-                recover_network_failure,
-            )
-            .await
-        }
-        .await;
+        let admission = audio::spawn(
+            self.source.clone(),
+            self.input_tx.clone(),
+            self.stop.clone(),
+            source_cancel.clone(),
+            self.native.clone(),
+            self.wake.clone(),
+            self.started_at + SOURCE_START_TIMEOUT,
+        );
+        let mut source_terminal = false;
+        let handoff_budget = admission
+            .is_ok()
+            .then(|| self.helper_handoff_budget())
+            .flatten();
+        let outcome = match admission {
+            Ok(()) => {
+                self.drive(
+                    &network_tx,
+                    &mut network,
+                    &network_cancel,
+                    cloud_audio_limit,
+                    recover_network_failure,
+                    &mut source_terminal,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
         let finish_at = Instant::now();
         let operation_deadline = *self
             .operation_deadline
             .get_or_init(|| finish_at + FINISH_OPERATION_BUDGET);
-        // Stop admissions and wake any producer waiting on the bounded queue.
+        // Revoke recognition and wake capture immediately. The supervised
+        // source still owns its FIFO prefix through its terminal message.
         source_cancel.cancel();
         self.stop.cancel();
         self.wake.signal();
-        self.input_rx.close();
         if outcome.is_err() {
             network_cancel.cancel();
         }
-
-        // Retain queued input after transport failure or cancellation, up to
-        // the archive budget. Once the archive fails, preserve its FIFO prefix.
-        let mut archive_error = self.archive.failure();
-        while let Ok(input) = self.input_rx.try_recv() {
-            match input {
-                Input::Pcm {
-                    bytes,
-                    rms,
-                    produced_at,
-                } if Self::valid_pcm(&bytes) => {
-                    self.observe_pcm(&bytes, rms, produced_at);
-                    if archive_error.is_none()
-                        && let Err(error) = self.archive.try_append(bytes)
-                    {
-                        archive_error = Some(error.to_string());
-                    }
-                }
-                Input::Discontinuity => self.mark_discontinuity(),
-                _ => {}
+        self.state.send_modify(|s| s.phase = Phase::Finishing);
+        let handoff_deadline = handoff_budget.filter(|_| !source_terminal).map(|budget| {
+            let mut deadline_base = finish_at;
+            if self.wake.last_producer_pcm_at().is_none() {
+                // Capture may still be queued or in the helper handshake.
+                deadline_base = deadline_base.max(self.started_at + SOURCE_START_TIMEOUT);
             }
-        }
-        self.state.send_modify(|s| {
-            s.phase = Phase::Finishing;
-            if let Some(error) = &archive_error {
+            deadline_base + budget
+        });
+        let mut archive_error = self.finish_audio_input(handoff_deadline).await;
+        if let Some(error) = &archive_error {
+            self.state.send_modify(|s| {
                 s.error = Some(error.clone());
                 s.archive_error = Some(error.clone());
-            }
-        });
+            });
+        }
         self.close_archive();
         let mut archive_failure = self.archive.subscribe_failure();
         let finish_notice_at = Instant::now() + ARCHIVE_STALL_NOTICE;
@@ -1356,6 +1351,57 @@ impl Session {
         Ok(())
     }
 
+    fn helper_handoff_budget(&self) -> Option<Duration> {
+        self.native
+            .as_ref()
+            .filter(|_| self.source.is_native())
+            .and_then(NativeAudio::cancel_handoff_budget)
+    }
+
+    async fn finish_audio_input(&mut self, handoff_deadline: Option<Instant>) -> Option<String> {
+        let mut archive_error = self.archive.failure();
+        if let Some(deadline) = handoff_deadline {
+            loop {
+                match timeout_at(deadline, self.input_rx.recv()).await {
+                    Ok(Some(Input::Finish | Input::Fault(_))) => break,
+                    Ok(Some(input)) => self.retain_archive_input(input, &mut archive_error),
+                    Ok(None) | Err(_) => {
+                        archive_error.get_or_insert_with(|| {
+                            "audio helper archive handoff ended without a terminal event".into()
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+
+        // In-process and replay sources may still have an admitted FIFO prefix.
+        self.input_rx.close();
+        while let Ok(input) = self.input_rx.try_recv() {
+            self.retain_archive_input(input, &mut archive_error);
+        }
+        archive_error
+    }
+
+    fn retain_archive_input(&mut self, input: Input, archive_error: &mut Option<String>) {
+        match input {
+            Input::Pcm {
+                bytes,
+                rms,
+                produced_at,
+            } if Self::valid_pcm(&bytes) => {
+                self.observe_pcm(&bytes, rms, produced_at);
+                if archive_error.is_none()
+                    && let Err(error) = self.archive.try_append(bytes)
+                {
+                    *archive_error = Some(error.to_string());
+                }
+            }
+            Input::Discontinuity => self.mark_discontinuity(),
+            _ => {}
+        }
+    }
+
     async fn drive(
         &mut self,
         network_tx: &PcmSender,
@@ -1363,9 +1409,10 @@ impl Session {
         network_cancel: &CancellationToken,
         cloud_audio_limit: Option<u64>,
         recover_network_failure: bool,
+        source_terminal: &mut bool,
     ) -> Result<()> {
         let native = self.source.is_native();
-        let supervised = native && self.native.as_ref().is_some_and(NativeAudio::supervised);
+        let supervised = self.helper_handoff_budget().is_some();
         let mut network_error = None;
         let mut ready = matches!(self.source, Source::Stream);
         let start_deadline = self.started_at + SOURCE_START_TIMEOUT;
@@ -1502,6 +1549,7 @@ impl Session {
                 }
                 Event::Input(Some(Input::Discontinuity)) => self.mark_discontinuity(),
                 Event::Input(Some(Input::Finish)) => {
+                    *source_terminal = true;
                     if network.is_some() && network_error.is_none() {
                         ensure!(
                             self.observed_pcm_bytes >= 3_200,
@@ -1510,8 +1558,14 @@ impl Session {
                     }
                     return network_error.map_or(Ok(()), Err);
                 }
-                Event::Input(Some(Input::Fault(error))) => bail!(error),
-                Event::Input(None) => bail!("audio source closed without finish"),
+                Event::Input(Some(Input::Fault(error))) => {
+                    *source_terminal = true;
+                    bail!(error);
+                }
+                Event::Input(None) => {
+                    *source_terminal = true;
+                    bail!("audio source closed without finish");
+                }
             }
         }
     }
@@ -1600,7 +1654,9 @@ impl Session {
             }
             if first {
                 s.startup_timing_ms.first_pcm_ms = Some(elapsed.as_secs_f64() * 1000.0);
-                s.phase = Phase::Recording;
+                if s.phase == Phase::Starting {
+                    s.phase = Phase::Recording;
+                }
             }
         });
     }

@@ -11,7 +11,6 @@ use std::{
     io::BufReader,
     process::{Child, Command as ProcessCommand, Stdio},
     sync::{
-        OnceLock,
         atomic::AtomicU64,
         mpsc::{self as std_mpsc, Receiver, RecvTimeoutError, SyncSender},
     },
@@ -22,6 +21,7 @@ use std::{
 const STARTUP_BUDGET: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(5);
 const IDLE_POLL: Duration = Duration::from_millis(50);
+const REAP_AND_IPC_GRACE: Duration = Duration::from_secs(1);
 
 /// Per-call budgets for the helper watchdog. Startup is also capped by Core's
 /// absolute session deadline, even if this configuration permits more time.
@@ -225,7 +225,6 @@ struct ReceivedPcm {
 struct Health {
     native: Value,
     capabilities: Option<Capabilities>,
-    authorization: Option<i32>,
     devices: Option<Value>,
     generation: u64,
     pid: Option<u32>,
@@ -236,6 +235,7 @@ struct Health {
     last_session: Option<Value>,
     received: ReceivedPcm,
     fault_pcm: Option<ReceivedPcm>,
+    handoff_error: Option<String>,
     stale_frames: u64,
 }
 
@@ -272,6 +272,7 @@ impl Health {
             ),
             ("helper_received_pcm".into(), json!(self.received)),
             ("helper_last_fault_pcm".into(), json!(self.fault_pcm)),
+            ("helper_handoff_error".into(), json!(self.handoff_error)),
             (
                 "helper_stale_frames_dropped".into(),
                 json!(self.stale_frames),
@@ -301,55 +302,55 @@ impl Drop for Lease {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Query {
-    Devices,
-    Authorization,
-}
-
-impl Query {
-    fn cached(self, health: &Health) -> Option<Value> {
-        match self {
-            Self::Devices => health.devices.clone(),
-            Self::Authorization => health.authorization.map(|status| json!(status)),
-        }
-    }
-
-    fn command(self) -> Command {
-        match self {
-            Self::Devices => Command::Devices,
-            Self::Authorization => Command::Authorization,
-        }
-    }
-}
-
 enum Work {
     Prepare(Dsp, Option<DeviceOptions>),
     Capture(worker::Capture, mpsc::Sender<Input>, Lease),
-    Query(Query, SyncSender<Result<Value>>),
+    Devices(SyncSender<Result<Value>>),
     Close,
 }
 
-/// The application only resolves the independent CFStringTransform bridge.
-/// The library stays loaded while that one function pointer is held.
-struct Transliterator {
+/// These platform calls are independent of the helper and its CoreAudio owner.
+struct PlatformSymbols {
     _library: Library,
-    call: Transliterate,
+    authorization: Option<Authorization>,
+    transliterate: Option<Transliterate>,
+}
+
+impl PlatformSymbols {
+    fn load(path: &Path) -> Option<Self> {
+        // SAFETY: the caller selected this trusted dylib. Resolve only the TCC
+        // status and CFStringTransform bridges and retain the loaded library.
+        unsafe {
+            let library = Library::new(path).ok()?;
+            Some(Self {
+                authorization: library
+                    .get(b"vm_audio_microphone_authorization\0")
+                    .ok()
+                    .map(|v| *v),
+                transliterate: library.get(b"vm_platform_transliterate\0").ok().map(|v| *v),
+                _library: library,
+            })
+        }
+    }
 }
 
 pub(super) struct Supervisor {
     path: PathBuf,
-    transliterator: OnceLock<Option<Transliterator>>,
+    platform: Option<PlatformSymbols>,
     shared: Arc<Shared>,
     queue: SyncSender<Work>,
     owner: Mutex<Option<JoinHandle<()>>>,
     query_wait: Duration,
+    cancel_handoff_budget: Duration,
 }
 
 impl Supervisor {
     pub(super) fn new(binary: PathBuf, path: PathBuf, timeouts: HelperTimeouts) -> Result<Self> {
         let binary = std::fs::canonicalize(binary).context("audio helper executable not found")?;
         let path = std::fs::canonicalize(path).context("native audio library not found")?;
+        ensure!(binary.is_file(), "audio helper path is not a file");
+        ensure!(path.is_file(), "native audio library path is not a file");
+        let platform = PlatformSymbols::load(&path);
         let shared = Arc::new(Shared::default());
         let (queue, work) = std_mpsc::sync_channel(4);
         let mut owner = Owner {
@@ -362,13 +363,12 @@ impl Supervisor {
             next_request: 0,
             idle_stage: None,
         };
-        owner.ensure_process(Clock::now() + timeouts.handshake)?;
         let owner = thread::Builder::new()
             .name("audio-helper-supervisor".into())
             .spawn(move || owner.run(&work))?;
         Ok(Self {
             path,
-            transliterator: OnceLock::new(),
+            platform,
             shared,
             queue,
             owner: Mutex::new(Some(owner)),
@@ -378,6 +378,10 @@ impl Supervisor {
                 + timeouts.finish
                 + timeouts.destroy
                 + IDLE_POLL,
+            cancel_handoff_budget: timeouts.drain
+                + timeouts.finish
+                + timeouts.destroy
+                + REAP_AND_IPC_GRACE,
         })
     }
 
@@ -395,22 +399,14 @@ impl Supervisor {
             .context("audio helper supervisor is unavailable or busy")
     }
 
-    fn query(&self, query: Query) -> Result<Value> {
-        ensure!(
-            !self.shared.closed.is_cancelled(),
-            "audio helper is shut down"
-        );
-        if self.busy() || self.shared.preparing.load(Ordering::Acquire) {
-            // The application polls permission while recording. Serve the
-            // snapshot without queueing a native call behind the live owner.
-            return query
-                .cached(&self.shared.health.lock().unwrap())
-                .context("audio helper query unavailable during capture or preparation");
-        }
-        let (tx, rx) = std_mpsc::sync_channel(1);
-        self.submit(Work::Query(query, tx))?;
-        rx.recv_timeout(self.query_wait)
-            .context("audio helper query timed out")?
+    fn cached_devices(&self) -> Result<Value> {
+        self.shared
+            .health
+            .lock()
+            .unwrap()
+            .devices
+            .clone()
+            .context("audio helper devices unavailable during capture or preparation")
     }
 
     fn close(&self) {
@@ -437,7 +433,7 @@ impl AudioBackend for Supervisor {
             .lock()
             .unwrap()
             .capabilities
-            .is_some_and(|c| c.reuse);
+            .is_none_or(|c| c.reuse);
         Ok(reuse
             && !self.shared.preparing.load(Ordering::Acquire)
             && self.microphone_authorization()? == 3)
@@ -467,7 +463,7 @@ impl AudioBackend for Supervisor {
                 .lock()
                 .unwrap()
                 .capabilities
-                .is_some_and(|c| c.dsp),
+                .is_none_or(|c| c.dsp),
             "native DSP extension unavailable"
         );
         let mut pending = self.shared.pending_dsp.lock().unwrap();
@@ -477,33 +473,28 @@ impl AudioBackend for Supervisor {
         Ok(())
     }
     fn list_devices(&self) -> Result<Value> {
-        self.query(Query::Devices)
+        ensure!(
+            !self.shared.closed.is_cancelled(),
+            "audio helper is shut down"
+        );
+        if self.busy() || self.shared.preparing.load(Ordering::Acquire) {
+            return self.cached_devices();
+        }
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        self.submit(Work::Devices(tx))?;
+        rx.recv_timeout(self.query_wait)
+            .context("audio helper query timed out")?
     }
     fn microphone_authorization(&self) -> Result<i32> {
-        self.query(Query::Authorization)?
-            .as_i64()
-            .map(|status| status as i32)
-            .context("invalid audio helper authorization")
+        let call = self
+            .platform
+            .as_ref()
+            .and_then(|symbols| symbols.authorization)
+            .context("native permission extension unavailable")?;
+        read_authorization(call)
     }
     fn transliterate(&self, text: &str) -> Option<String> {
-        let bridge = self
-            .transliterator
-            .get_or_init(|| {
-                // SAFETY: same trusted library selected by the caller. This resolves
-                // only the string bridge; all capture ABI symbols are used by the child.
-                unsafe {
-                    let library = Library::new(&self.path).ok()?;
-                    let call = *library
-                        .get::<Transliterate>(b"vm_platform_transliterate\0")
-                        .ok()?;
-                    Some(Transliterator {
-                        _library: library,
-                        call,
-                    })
-                }
-            })
-            .as_ref()?;
-        transliterate(bridge.call, text)
+        transliterate(self.platform.as_ref()?.transliterate?, text)
     }
     fn quarantined(&self) -> bool {
         self.shared.quarantined.load(Ordering::Acquire)
@@ -520,8 +511,8 @@ impl AudioBackend for Supervisor {
             })?;
         self.submit(Work::Capture(request, tx, Lease(self.shared.clone())))
     }
-    fn supervised(&self) -> bool {
-        true
+    fn cancel_handoff_budget(&self) -> Option<Duration> {
+        Some(self.cancel_handoff_budget)
     }
     fn shutdown(&self) {
         self.close();
@@ -700,31 +691,12 @@ impl Owner {
         }
     }
 
-    fn query(&mut self, query: Query) -> Result<std::result::Result<Value, String>> {
-        let command = query.command();
-        let site = match query {
-            Query::Devices => "list_devices",
-            Query::Authorization => "microphone_authorization",
-        };
-        let value = match self.call(command, self.timeouts.query, site)? {
-            Ok(value) => value,
-            Err(error) => return Ok(Err(error)),
-        };
-        let mut health = self.shared.health.lock().unwrap();
-        match query {
-            Query::Devices => health.devices = Some(value.clone()),
-            Query::Authorization => {
-                let status = value
-                    .as_i64()
-                    .context("invalid audio helper permission response")?;
-                ensure!(
-                    (0..=3).contains(&status),
-                    "invalid audio helper permission status"
-                );
-                health.authorization = Some(status as i32);
-            }
+    fn list_devices(&mut self) -> Result<std::result::Result<Value, String>> {
+        let result = self.call(Command::Devices, self.timeouts.query, "list_devices")?;
+        if let Ok(value) = &result {
+            self.shared.health.lock().unwrap().devices = Some(value.clone());
         }
-        Ok(Ok(value))
+        Ok(result)
     }
 
     /// Detect and reap in one owner operation. Retaining the returned transport
@@ -801,8 +773,8 @@ impl Owner {
                     }
                     self.shared.preparing.store(false, Ordering::Release);
                 }
-                Ok(Work::Query(query, output)) => {
-                    let result = self.query(query);
+                Ok(Work::Devices(output)) => {
+                    let result = self.list_devices();
                     if let Err(error) = &result
                         && !self.shared.closed.is_cancelled()
                     {
@@ -822,10 +794,15 @@ impl Owner {
 
     fn service_active(&self, work: &Receiver<Work>) {
         match work.try_recv() {
-            Ok(Work::Query(query, output)) => {
-                let result = query
-                    .cached(&self.shared.health.lock().unwrap())
-                    .context("audio helper query unavailable during capture");
+            Ok(Work::Devices(output)) => {
+                let result = self
+                    .shared
+                    .health
+                    .lock()
+                    .unwrap()
+                    .devices
+                    .clone()
+                    .context("audio helper devices unavailable during capture");
                 let _ = output.send(result);
             }
             // This prepare raced capture admission. There is already a graph
@@ -845,22 +822,16 @@ impl Owner {
     ) {
         let mut capture = CaptureRelay::new(request, input);
         let outcome = self.capture(&mut capture, work);
+        let mut handoff = Ok(());
         if let Err(error) = &outcome
             && !self.shared.closed.is_cancelled()
         {
             let transport = self.recover(&error.to_string());
-            capture.flush_pending(&self.shared.closed);
-            if let Some(transport) = transport {
-                // A successful wait makes EOF inevitable. Keep every complete
-                // PCM frame transferred before SIGKILL in original pipe order.
-                while let Ok(event) = transport.output.recv() {
-                    if let Ok((Message::Pcm(id, pcm), at)) = event
-                        && let Ok(Some(input)) = capture.pcm(id, pcm, at, &self.shared)
-                    {
-                        capture.pending = Some(input);
-                        capture.flush_pending(&self.shared.closed);
-                    }
-                }
+            handoff = capture.flush_pending(&self.shared.closed);
+            if let Some(transport) = transport
+                && handoff.is_ok()
+            {
+                handoff = self.forward_recovered_pcm(transport, &mut capture);
             }
             if capture.id.session != 0 {
                 let mut health = self.shared.health.lock().unwrap();
@@ -874,13 +845,39 @@ impl Owner {
             }
         }
         drop(lease);
-        capture.pending = Some(match outcome {
-            Ok(Terminal::Completed | Terminal::Discontinuity) => Input::Finish,
-            Ok(Terminal::Cancelled) => Input::Fault("audio helper session cancelled".into()),
-            Ok(Terminal::Error(error)) => Input::Fault(error),
-            Err(error) => Input::Fault(error.to_string()),
-        });
-        capture.flush_pending(&self.shared.closed);
+        if handoff.is_ok() {
+            capture.pending = Some(match outcome {
+                Ok(Terminal::Completed | Terminal::Discontinuity) => Input::Finish,
+                Ok(Terminal::Cancelled) => Input::Fault("audio helper session cancelled".into()),
+                Ok(Terminal::Error(error)) => Input::Fault(error),
+                Err(error) => Input::Fault(error.to_string()),
+            });
+            handoff = capture.flush_pending(&self.shared.closed);
+        }
+        if let Err(error) = handoff {
+            self.shared.health.lock().unwrap().handoff_error = Some(error.to_string());
+        }
+    }
+
+    fn forward_recovered_pcm(&self, transport: Process, capture: &mut CaptureRelay) -> Result<()> {
+        // A successful wait makes EOF inevitable. Keep every complete PCM
+        // frame transferred before SIGKILL in original pipe order.
+        while let Ok(event) = transport.output.recv() {
+            let input = match event {
+                Ok((Message::Pcm(id, pcm), at)) => {
+                    capture.pcm(id, pcm, at, &self.shared).ok().flatten()
+                }
+                Ok((Message::Event(id, Event::Discontinuity(_)), _)) if id == capture.id => {
+                    Some(Input::Discontinuity)
+                }
+                _ => None,
+            };
+            if let Some(input) = input {
+                capture.pending = Some(input);
+                capture.flush_pending(&self.shared.closed)?;
+            }
+        }
+        Ok(())
     }
 
     fn capture(&mut self, relay: &mut CaptureRelay, work: &Receiver<Work>) -> Result<Terminal> {
@@ -946,7 +943,7 @@ impl Owner {
             }
             let (deadline, stage) = watchdog.deadline(relay.range.last_seq.is_some());
             self.check_deadline(deadline, stage.detail())?;
-            if !relay.try_deliver() {
+            if !relay.try_deliver()? {
                 thread::sleep(POLL);
                 continue;
             }
@@ -1081,20 +1078,31 @@ impl CaptureRelay {
         }
     }
 
-    fn try_deliver(&mut self) -> bool {
-        if let Some(input) = self.pending.take()
-            && let Err(mpsc::error::TrySendError::Full(input)) = self.input.try_send(input)
-        {
-            self.pending = Some(input);
-            return false;
+    fn try_deliver(&mut self) -> Result<bool> {
+        let Some(input) = self.pending.take() else {
+            return Ok(true);
+        };
+        match self.input.try_send(input) {
+            Ok(()) => Ok(true),
+            Err(mpsc::error::TrySendError::Full(input)) => {
+                self.pending = Some(input);
+                Ok(false)
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                bail!("Core archive receiver closed before audio helper handoff");
+            }
         }
-        true
     }
 
-    fn flush_pending(&mut self, closed: &CancellationToken) {
-        while !self.try_deliver() && !closed.is_cancelled() {
+    fn flush_pending(&mut self, closed: &CancellationToken) -> Result<()> {
+        while !self.try_deliver()? {
+            ensure!(
+                !closed.is_cancelled(),
+                "audio helper shut down during archive handoff"
+            );
             thread::sleep(POLL);
         }
+        Ok(())
     }
 
     fn pcm(&mut self, id: Id, pcm: Pcm, at: Clock, shared: &Shared) -> Result<Option<Input>> {
@@ -1140,11 +1148,8 @@ impl CaptureRelay {
 mod tests {
     use super::*;
 
-    #[test]
-    fn relay_drops_stale_identifiers_without_advancing_the_pcm_cursor() -> Result<()> {
-        let (input, _output) = mpsc::channel(1);
-        let shared = Shared::default();
-        let mut relay = CaptureRelay::new(
+    fn relay(input: mpsc::Sender<Input>) -> CaptureRelay {
+        CaptureRelay::new(
             worker::Capture {
                 wake: SessionWake::default(),
                 dsp: Dsp::default(),
@@ -1154,7 +1159,41 @@ mod tests {
                 startup_deadline: Instant::now(),
             },
             input,
-        );
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_helper_does_not_spawn_an_unexecutable_file() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let audio = NativeAudio::load_helper(file.path().into(), file.path().into())?;
+        assert_eq!(audio.diagnostics()["helper_generation"], 0);
+        assert_eq!(audio.diagnostics()["helper_pid"], Value::Null);
+        let error = audio.list_devices().unwrap_err();
+        assert!(error.to_string().contains("spawn audio helper"));
+        assert!(!audio.quarantined());
+        Ok(())
+    }
+
+    #[test]
+    fn relay_reports_closed_core_receiver() {
+        let (input, output) = mpsc::channel(1);
+        let mut relay = relay(input);
+        relay.pending = Some(Input::Pcm {
+            bytes: Bytes::from_static(&[0, 0]),
+            rms: None,
+            produced_at: Instant::now(),
+        });
+        drop(output);
+        let error = relay.try_deliver().unwrap_err();
+        assert!(error.to_string().contains("archive receiver closed"));
+    }
+
+    #[test]
+    fn relay_drops_stale_identifiers_without_advancing_the_pcm_cursor() -> Result<()> {
+        let (input, _output) = mpsc::channel(1);
+        let shared = Shared::default();
+        let mut relay = relay(input);
         let id = Id {
             generation: 2,
             session: 3,
