@@ -8,18 +8,16 @@ const IDLE_RETENTION: Duration = Duration::from_secs(30 * 60);
 const VOICE_PROCESSING_RETENTION: Duration = Duration::from_secs(5 * 60);
 
 pub(super) struct Capture {
-    pub lease: NativeLease,
     pub wake: SessionWake,
     pub dsp: Dsp,
     pub device: Option<DeviceOptions>,
-    pub tx: mpsc::Sender<Input>,
     pub stop: CancellationToken,
     pub cancel: CancellationToken,
     pub startup_deadline: tokio::time::Instant,
 }
 enum Command {
     Prepare(Dsp, Option<DeviceOptions>),
-    Capture(Capture),
+    Capture(Capture, NativeLease, mpsc::Sender<Input>),
 }
 pub(super) struct Worker {
     tx: SyncSender<Command>,
@@ -54,9 +52,14 @@ impl Worker {
         }
         Ok(true)
     }
-    pub fn capture(&self, request: Capture) -> Result<()> {
+    pub fn capture(
+        &self,
+        request: Capture,
+        lease: NativeLease,
+        tx: mpsc::Sender<Input>,
+    ) -> Result<()> {
         self.tx
-            .try_send(Command::Capture(request))
+            .try_send(Command::Capture(request, lease, tx))
             .map_err(|_| anyhow::anyhow!("native owner is unavailable or busy"))
     }
 }
@@ -130,20 +133,225 @@ impl Warm<'_> {
     }
 }
 
+pub(super) struct Engine<'a> {
+    symbols: &'a NativeSymbols,
+    warm: Option<Warm<'a>>,
+}
+
+impl<'a> Engine<'a> {
+    pub fn new(symbols: &'a NativeSymbols) -> Self {
+        Self {
+            symbols,
+            warm: None,
+        }
+    }
+
+    pub fn idle_wait(&self) -> Option<Duration> {
+        self.warm.as_ref().map(Warm::remaining)
+    }
+
+    pub fn evict(&mut self) {
+        self.warm = None;
+        self.symbols.set_warm(false);
+    }
+
+    pub fn prepare(
+        &mut self,
+        dsp: Dsp,
+        device: Option<DeviceOptions>,
+        closed: &CancellationToken,
+    ) -> bool {
+        let symbols = self.symbols;
+        symbols.stage(Stage::Prepare);
+        let mut route = Route::read(symbols);
+        if self
+            .warm
+            .as_ref()
+            .is_none_or(|w| !w.matches(&dsp, &device, &route))
+        {
+            if self.warm.take().is_some() {
+                symbols.stage(Stage::Prepare);
+                route = Route::read(symbols);
+            }
+            let result = (|| -> Result<Warm<'_>> {
+                ensure!(
+                    !symbols.quarantined.load(Ordering::Acquire),
+                    "native cleanup failed"
+                );
+                ensure!(
+                    symbols
+                        .authorization
+                        .is_some_and(|call| unsafe { call() } == 3),
+                    "microphone is not authorized"
+                );
+                symbols.stage(Stage::Prepare);
+                let handle = create_handle(symbols, &dsp, device.as_ref())?;
+                if closed.is_cancelled() {
+                    bail!("audio owner closed");
+                }
+                let mut error = [0 as c_char; 512];
+                let code = unsafe {
+                    symbols.prepare.unwrap()(handle.raw, error.as_mut_ptr(), error.len())
+                };
+                ensure!(code == 0, "native graph preparation failed");
+                Ok(Warm {
+                    handle,
+                    dsp,
+                    device,
+                    route,
+                    retained_at: Instant::now(),
+                })
+            })();
+            if let Ok(prepared) = result
+                && !closed.is_cancelled()
+            {
+                self.warm = Some(prepared);
+            }
+        }
+        symbols.set_warm(self.warm.is_some());
+        self.warm.is_some()
+    }
+
+    pub fn record(
+        &mut self,
+        request: &Capture,
+        closed: &CancellationToken,
+        mut emit: impl FnMut(Input) -> bool,
+    ) -> Result<()> {
+        let symbols = self.symbols;
+        let result = (|| {
+            if request.cancel.is_cancelled() {
+                return Ok(());
+            }
+            if request.stop.is_cancelled() {
+                return Ok(());
+            }
+            symbols.stage(Stage::Prepare);
+            let mut route = if symbols.supports_reuse() {
+                Route::read(symbols)
+            } else {
+                Route::Unknown
+            };
+            if self
+                .warm
+                .as_ref()
+                .is_some_and(|w| !w.matches(&request.dsp, &request.device, &route))
+            {
+                self.evict();
+                symbols.stage(Stage::Prepare);
+                route = Route::read(symbols);
+            }
+            symbols.begin_session();
+            ensure!(
+                !symbols.quarantined.load(Ordering::Acquire),
+                "native cleanup failed; restart host"
+            );
+            if request.cancel.is_cancelled() || request.stop.is_cancelled() {
+                return Ok(());
+            }
+            let mut reused = self.warm.is_some();
+            let mut handle = match self.warm.take() {
+                Some(warm) => warm.handle,
+                None => create_handle(symbols, &request.dsp, request.device.as_ref())?,
+            };
+            handle.session_success = Some(!request.wake.deadline_exceeded());
+            if request.cancel.is_cancelled() || request.stop.is_cancelled() || closed.is_cancelled()
+            {
+                return handle.close_cold(symbols.finish_drain);
+            }
+            let reusable = {
+                let mut retried = false;
+                loop {
+                    let captured = capture(&mut handle, request, reused, &mut emit);
+                    handle.session_success =
+                        Some(captured.is_ok() && !request.wake.deadline_exceeded());
+                    match captured? {
+                        CaptureEnd::Closed => break false,
+                        CaptureEnd::Warm => break true,
+                        CaptureEnd::RetryRoute => {
+                            handle.session_success = Some(false);
+                            ensure!(!retried, "native audio route changed during cold rebuild");
+                            handle.close_cold(symbols.finish_drain)?;
+                            drop(handle);
+                            if request.cancel.is_cancelled()
+                                || request.stop.is_cancelled()
+                                || closed.is_cancelled()
+                            {
+                                return Ok(());
+                            }
+                            ensure!(
+                                tokio::time::Instant::now() < request.startup_deadline,
+                                "native audio route changed after the startup budget"
+                            );
+                            symbols.stage(Stage::Prepare);
+                            route = if symbols.supports_reuse() {
+                                Route::read(symbols)
+                            } else {
+                                Route::Unknown
+                            };
+                            ensure!(
+                                tokio::time::Instant::now() < request.startup_deadline,
+                                "native audio route changed after the startup budget"
+                            );
+                            symbols.begin_session();
+                            handle = create_handle(symbols, &request.dsp, request.device.as_ref())?;
+                            handle.session_success = Some(false);
+                            if tokio::time::Instant::now() >= request.startup_deadline
+                                || request.cancel.is_cancelled()
+                                || request.stop.is_cancelled()
+                                || closed.is_cancelled()
+                            {
+                                return handle.close_cold(symbols.finish_drain);
+                            }
+                            reused = false;
+                            retried = true;
+                        }
+                    }
+                }
+            };
+            let success = !request.wake.deadline_exceeded();
+            if reusable
+                && success
+                && request.stop.is_cancelled()
+                && !request.cancel.is_cancelled()
+                && !closed.is_cancelled()
+                && symbols.controls.lock().unwrap().dsp.is_none()
+            {
+                // Drain reached EOS and removed the tap. A resumed
+                // session resets queues, converter and stateful DSP.
+                symbols.finish_session(true, Some(symbols.snapshot(handle.raw)));
+                handle.session_success = None;
+                self.warm = Some(Warm {
+                    handle,
+                    dsp: request.dsp.clone(),
+                    device: request.device.clone(),
+                    route,
+                    retained_at: Instant::now(),
+                });
+            } else {
+                handle.close_cold(symbols.finish_drain)?;
+            }
+            Ok(())
+        })();
+        symbols.finish_session(result.is_ok() && !request.wake.deadline_exceeded(), None);
+        symbols.set_warm(self.warm.is_some());
+        result
+    }
+}
+
 fn run(
     symbols: &NativeSymbols,
     rx: Receiver<Command>,
     preparing: &AtomicBool,
     closed: &CancellationToken,
 ) {
-    let mut warm: Option<Warm<'_>> = None;
+    let mut engine = Engine::new(symbols);
     loop {
-        let wait = warm.as_ref().map_or(IDLE_RETENTION, Warm::remaining);
+        let wait = engine.idle_wait().unwrap_or(IDLE_RETENTION);
         let command = match rx.recv_timeout(wait) {
             Ok(command) => command,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                warm = None;
-                symbols.set_warm(false);
+                engine.evict();
                 continue;
             }
             Err(_) => break,
@@ -156,189 +364,19 @@ fn run(
                 if !symbols.busy.load(Ordering::Acquire)
                     && !symbols.quarantined.load(Ordering::Acquire)
                 {
-                    let mut route = Route::read(symbols);
-                    if warm
-                        .as_ref()
-                        .is_none_or(|w| !w.matches(&dsp, &device, &route))
-                    {
-                        if warm.take().is_some() {
-                            route = Route::read(symbols);
-                        }
-                        let result = (|| -> Result<Warm<'_>> {
-                            ensure!(
-                                !symbols.quarantined.load(Ordering::Acquire),
-                                "native cleanup failed"
-                            );
-                            ensure!(
-                                symbols
-                                    .authorization
-                                    .is_some_and(|call| unsafe { call() } == 3),
-                                "microphone is not authorized"
-                            );
-                            let handle = create_handle(symbols, &dsp, device.as_ref())?;
-                            if closed.is_cancelled() {
-                                bail!("audio owner closed");
-                            }
-                            let mut error = [0 as c_char; 512];
-                            let code = unsafe {
-                                symbols.prepare.unwrap()(
-                                    handle.raw,
-                                    error.as_mut_ptr(),
-                                    error.len(),
-                                )
-                            };
-                            ensure!(code == 0, "native graph preparation failed");
-                            Ok(Warm {
-                                handle,
-                                dsp,
-                                device,
-                                route,
-                                retained_at: Instant::now(),
-                            })
-                        })();
-                        if let Ok(prepared) = result
-                            && !closed.is_cancelled()
-                        {
-                            warm = Some(prepared);
-                        }
-                    }
+                    engine.prepare(dsp, device, closed);
                 }
-                symbols.set_warm(warm.is_some());
                 preparing.store(false, Ordering::Release);
             }
-            Command::Capture(request) => {
-                // The lease remains owned until capture AND teardown finish.
-                // A caller timing out only cancels; it never destroys our handle.
-                let result = (|| -> Result<()> {
-                    if request.cancel.is_cancelled() {
-                        return Ok(());
-                    }
-                    if request.stop.is_cancelled() {
-                        return Ok(());
-                    }
-                    let mut route = if symbols.supports_reuse() {
-                        Route::read(symbols)
-                    } else {
-                        Route::Unknown
-                    };
-                    if warm
-                        .as_ref()
-                        .is_some_and(|w| !w.matches(&request.dsp, &request.device, &route))
-                    {
-                        warm = None;
-                        route = Route::read(symbols);
-                    }
-                    symbols.begin_session();
-                    ensure!(
-                        !symbols.quarantined.load(Ordering::Acquire),
-                        "native cleanup failed; restart host"
-                    );
-                    if request.cancel.is_cancelled() || request.stop.is_cancelled() {
-                        return Ok(());
-                    }
-                    let mut reused = warm.is_some();
-                    let mut handle = match warm.take() {
-                        Some(warm) => warm.handle,
-                        None => create_handle(symbols, &request.dsp, request.device.as_ref())?,
-                    };
-                    handle.session_success = Some(!request.wake.deadline_exceeded());
-                    if request.cancel.is_cancelled()
-                        || request.stop.is_cancelled()
-                        || closed.is_cancelled()
-                    {
-                        return handle.close_cold(symbols.finish_drain);
-                    }
-                    let reusable = {
-                        let mut retried = false;
-                        loop {
-                            let captured = capture(&mut handle, &request, reused);
-                            handle.session_success =
-                                Some(captured.is_ok() && !request.wake.deadline_exceeded());
-                            match captured? {
-                                CaptureEnd::Closed => break false,
-                                CaptureEnd::Warm => break true,
-                                CaptureEnd::RetryRoute => {
-                                    handle.session_success = Some(false);
-                                    ensure!(
-                                        !retried,
-                                        "native audio route changed during cold rebuild"
-                                    );
-                                    handle.close_cold(symbols.finish_drain)?;
-                                    drop(handle);
-                                    if request.cancel.is_cancelled()
-                                        || request.stop.is_cancelled()
-                                        || closed.is_cancelled()
-                                    {
-                                        return Ok(());
-                                    }
-                                    ensure!(
-                                        tokio::time::Instant::now() < request.startup_deadline,
-                                        "native audio route changed after the startup budget"
-                                    );
-                                    route = if symbols.supports_reuse() {
-                                        Route::read(symbols)
-                                    } else {
-                                        Route::Unknown
-                                    };
-                                    ensure!(
-                                        tokio::time::Instant::now() < request.startup_deadline,
-                                        "native audio route changed after the startup budget"
-                                    );
-                                    symbols.begin_session();
-                                    handle = create_handle(
-                                        symbols,
-                                        &request.dsp,
-                                        request.device.as_ref(),
-                                    )?;
-                                    handle.session_success = Some(false);
-                                    if tokio::time::Instant::now() >= request.startup_deadline
-                                        || request.cancel.is_cancelled()
-                                        || request.stop.is_cancelled()
-                                        || closed.is_cancelled()
-                                    {
-                                        return handle.close_cold(symbols.finish_drain);
-                                    }
-                                    reused = false;
-                                    retried = true;
-                                }
-                            }
-                        }
-                    };
-                    let success = !request.wake.deadline_exceeded();
-                    if reusable
-                        && success
-                        && request.stop.is_cancelled()
-                        && !request.cancel.is_cancelled()
-                        && !closed.is_cancelled()
-                        && symbols.controls.lock().unwrap().dsp.is_none()
-                    {
-                        // Drain reached EOS and removed the tap. A resumed
-                        // session resets queues, converter and stateful DSP.
-                        symbols.finish_session(true, Some(symbols.snapshot(handle.raw)));
-                        handle.session_success = None;
-                        warm = Some(Warm {
-                            handle,
-                            dsp: request.dsp.clone(),
-                            device: request.device.clone(),
-                            route,
-                            retained_at: Instant::now(),
-                        });
-                    } else {
-                        handle.close_cold(symbols.finish_drain)?;
-                    }
-                    Ok(())
-                })();
-                symbols.finish_session(result.is_ok() && !request.wake.deadline_exceeded(), None);
-                symbols.set_warm(warm.is_some());
-                drop(request.lease);
-                match result {
-                    Ok(()) => {
-                        let _ = request.tx.blocking_send(Input::Finish);
-                    }
-                    Err(error) => {
-                        let _ = request.tx.blocking_send(Input::Fault(error.to_string()));
-                    }
-                }
+            Command::Capture(request, lease, tx) => {
+                let result =
+                    engine.record(&request, closed, |input| tx.blocking_send(input).is_ok());
+                drop(lease);
+                let terminal = match result {
+                    Ok(()) => Input::Finish,
+                    Err(error) => Input::Fault(error.to_string()),
+                };
+                let _ = tx.blocking_send(terminal);
             }
         }
     }

@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! File/native sources run on ordinary threads, never a Tokio worker.
+mod helper;
 mod worker;
+
 use crate::runtime::Input;
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
+use helper::Stage;
+pub use helper::{HelperTimeouts, run_audio_helper};
 use libloading::Library;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -12,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     ptr::NonNull,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -253,6 +257,7 @@ pub(crate) struct SessionWake(Arc<SourceState>);
 struct SourceState {
     wake: Mutex<Option<WakeToken>>,
     deadline_exceeded: AtomicBool,
+    stop_admitted_at: OnceLock<Instant>,
     last_producer_pcm_at: Mutex<Option<Instant>>,
 }
 
@@ -261,6 +266,14 @@ impl SessionWake {
         if let Some(wake) = self.0.wake.lock().unwrap().as_ref() {
             unsafe { (wake.api.signal)(wake.raw.as_ptr()) };
         }
+    }
+
+    pub(crate) fn record_stop_admitted(&self, at: Instant) {
+        let _ = self.0.stop_admitted_at.set(at);
+    }
+
+    fn stop_admitted_at(&self) -> Option<Instant> {
+        self.0.stop_admitted_at.get().copied()
     }
 
     pub(crate) fn mark_deadline_exceeded(&self) {
@@ -311,6 +324,7 @@ struct NativeObservation {
     first_tap: Option<u64>,
     first_pcm: Option<u64>,
     frame_stats: Option<NativeFrameStats>,
+    fault_code: Option<i32>,
 }
 
 #[derive(Clone, Copy)]
@@ -326,6 +340,7 @@ struct SessionDiagnostics {
     phase: &'static str,
     active: Option<ActiveDiagnostics>,
     observation: Option<NativeObservation>,
+    discontinuity_flags: u32,
 }
 
 impl SessionDiagnostics {
@@ -345,9 +360,11 @@ impl SessionDiagnostics {
                 "requested_gain_mode": if active.automatic_gain { "automatic" } else { "manual" },
             });
         }
+        value["discontinuity_flags"] = json!(self.discontinuity_flags);
         if let Some(observation) = self.observation {
             value["queue_dropped_blocks"] = json!(observation.dropped);
             value["runtime_fault_count"] = json!(observation.faults);
+            value["runtime_fault_code"] = json!(observation.fault_code);
             if let Some(frame_stats) = observation.frame_stats {
                 value["frame_stats"] = json!(frame_stats);
             }
@@ -391,7 +408,10 @@ impl NativeDiagnostics {
     }
 }
 
+type StageObserver = Box<dyn Fn(Stage, Value) + Send + Sync>;
+
 struct NativeSymbols {
+    observer: Option<StageObserver>,
     // ABI destroy can intentionally retain a handle if callbacks cannot stop.
     // Pin its code for the process lifetime, including after Host is dropped.
     _library: &'static Library,
@@ -430,12 +450,164 @@ struct NativeSymbols {
     path: PathBuf,
 }
 
+trait AudioBackend: Send + Sync {
+    fn can_prepare(&self) -> Result<bool>;
+    fn prepare(&self, dsp: Dsp, device: Option<DeviceOptions>) -> Result<bool>;
+    fn diagnostics(&self) -> Value;
+    fn busy(&self) -> bool;
+    fn preview_dsp(&self, dsp: Dsp) -> Result<()>;
+    fn list_devices(&self) -> Result<Value>;
+    fn microphone_authorization(&self) -> Result<i32>;
+    fn transliterate(&self, text: &str) -> Option<String>;
+    fn quarantined(&self) -> bool;
+    fn path(&self) -> &Path;
+    fn capture(&self, request: worker::Capture, tx: mpsc::Sender<Input>) -> Result<()>;
+    fn supervised(&self) -> bool {
+        false
+    }
+    fn shutdown(&self) {}
+}
+
 #[derive(Clone)]
-pub struct NativeAudio(Arc<NativeSymbols>, Arc<worker::Worker>);
+pub struct NativeAudio(Arc<dyn AudioBackend>);
 
 impl NativeAudio {
     /// Load only a caller-selected build of the project's native C ABI library.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let symbols = NativeSymbols::load(path.as_ref(), None)?;
+        let worker = worker::Worker::new(symbols.clone())?;
+        Ok(Self(Arc::new(InProcess { symbols, worker })))
+    }
+
+    pub fn load_helper(helper_binary: PathBuf, library_path: PathBuf) -> Result<Self> {
+        Self::load_helper_with_timeouts(helper_binary, library_path, HelperTimeouts::default())
+    }
+
+    pub fn load_helper_with_timeouts(
+        helper_binary: PathBuf,
+        library_path: PathBuf,
+        timeouts: HelperTimeouts,
+    ) -> Result<Self> {
+        Ok(Self(Arc::new(helper::Supervisor::new(
+            helper_binary,
+            library_path,
+            timeouts,
+        )?)))
+    }
+
+    pub fn load_with_optional_helper(
+        library_path: PathBuf,
+        helper_binary: Option<PathBuf>,
+    ) -> Result<Self> {
+        match helper_binary {
+            Some(binary) => Self::load_helper(binary, library_path),
+            None => Self::load(library_path),
+        }
+    }
+
+    /// Admit preparation of a stopped graph. An explicit capture request starts the tap.
+    pub fn prepare_idle(&self, source: &Source) -> Result<bool> {
+        if self.busy() || self.quarantined() || !self.0.can_prepare()? {
+            return Ok(false);
+        }
+        let (dsp, device) = match source {
+            Source::Native { dsp } => (dsp.clone(), None),
+            Source::ConfiguredNative { dsp, device } => {
+                device.validate()?;
+                (dsp.clone(), Some(device.clone()))
+            }
+            _ => return Ok(false),
+        };
+        dsp.validate()?;
+        self.0.prepare(dsp, device)
+    }
+
+    pub fn diagnostics(&self) -> Value {
+        self.0.diagnostics()
+    }
+    pub fn busy(&self) -> bool {
+        self.0.busy()
+    }
+    pub fn preview_dsp(&self, dsp: Dsp) -> Result<()> {
+        dsp.validate()?;
+        self.0.preview_dsp(dsp)
+    }
+    pub fn list_devices(&self) -> Result<Value> {
+        self.0.list_devices()
+    }
+    pub fn microphone_authorization(&self) -> Result<i32> {
+        self.0.microphone_authorization()
+    }
+    pub fn transliterate(&self, text: &str) -> Option<String> {
+        if text.is_ascii() {
+            return Some(text.to_owned());
+        }
+        if text.len() > 4096 {
+            return None;
+        }
+        self.0.transliterate(text)
+    }
+    pub fn quarantined(&self) -> bool {
+        self.0.quarantined()
+    }
+    pub fn path(&self) -> &Path {
+        self.0.path()
+    }
+    /// Close the shared helper, including its idle graph. Last-owner drop also closes it.
+    pub fn shutdown(&self) {
+        self.0.shutdown();
+    }
+    pub(crate) fn supervised(&self) -> bool {
+        self.0.supervised()
+    }
+}
+
+struct InProcess {
+    symbols: Arc<NativeSymbols>,
+    worker: worker::Worker,
+}
+
+impl AudioBackend for InProcess {
+    fn can_prepare(&self) -> Result<bool> {
+        Ok(self.symbols.supports_reuse() && self.microphone_authorization()? == 3)
+    }
+
+    fn prepare(&self, dsp: Dsp, device: Option<DeviceOptions>) -> Result<bool> {
+        self.worker.prepare(dsp, device)
+    }
+
+    fn diagnostics(&self) -> Value {
+        self.symbols.diagnostic_value()
+    }
+    fn busy(&self) -> bool {
+        self.symbols.busy.load(Ordering::Acquire)
+    }
+    fn preview_dsp(&self, dsp: Dsp) -> Result<()> {
+        self.symbols.preview(dsp)
+    }
+    fn list_devices(&self) -> Result<Value> {
+        self.symbols.devices()
+    }
+    fn microphone_authorization(&self) -> Result<i32> {
+        self.symbols.authorization()
+    }
+    fn transliterate(&self, text: &str) -> Option<String> {
+        transliterate(self.symbols.transliterate?, text)
+    }
+    fn quarantined(&self) -> bool {
+        self.symbols.quarantined.load(Ordering::Acquire)
+    }
+    fn path(&self) -> &Path {
+        &self.symbols.path
+    }
+    fn capture(&self, request: worker::Capture, tx: mpsc::Sender<Input>) -> Result<()> {
+        let lease = self.symbols.claim(request.wake.clone())?;
+        self.worker.capture(request, lease, tx)
+    }
+}
+
+impl NativeSymbols {
+    fn load(path: &Path, observer: Option<StageObserver>) -> Result<Arc<Self>> {
         let path = std::fs::canonicalize(path).context("native audio library not found")?;
         // SAFETY: the explicit library path is trusted application code. ABI is
         // checked before use; all opaque handles stay on their owning thread.
@@ -447,7 +619,8 @@ impl NativeAudio {
                 version() == 2,
                 "unsupported native audio ABI; rebuild from native/audio"
             );
-            let symbols = Arc::new(NativeSymbols {
+            Ok(Arc::new(NativeSymbols {
+                observer,
                 create: *library.get(b"vm_audio_create\0")?,
                 create_configured: library
                     .get::<CreateConfigured>(b"vm_audio_create_configured\0")
@@ -530,62 +703,36 @@ impl NativeAudio {
                 busy: AtomicBool::new(false),
                 quarantined: AtomicBool::new(false),
                 path,
-            });
-            let worker = worker::Worker::new(symbols.clone())?;
-            Ok(Self(symbols, Arc::new(worker)))
+            }))
         }
     }
 
-    /// Prepare a stopped graph only. No tap, consumer, or microphone capture
-    /// starts here; an explicit capture request is still required.
-    pub fn prepare_idle(&self, source: &Source) -> Result<bool> {
-        if self.busy()
-            || self.quarantined()
-            || !self.0.supports_reuse()
-            || self.microphone_authorization()? != 3
-        {
-            return Ok(false);
+    fn stage(&self, stage: Stage) {
+        if let Some(report) = &self.observer {
+            report(stage, self.diagnostic_value());
         }
-        let (dsp, device) = match source {
-            Source::Native { dsp } => (dsp.clone(), None),
-            Source::ConfiguredNative { dsp, device } => {
-                device.validate()?;
-                (dsp.clone(), Some(device.clone()))
-            }
-            _ => return Ok(false),
-        };
-        dsp.validate()?;
-        self.1.prepare(dsp, device)
     }
 
-    pub fn diagnostics(&self) -> Value {
-        let snapshot = *self.0.diagnostics.lock().unwrap();
+    fn diagnostic_value(&self) -> Value {
+        let snapshot = *self.diagnostics.lock().unwrap();
         snapshot.value()
     }
-    pub fn busy(&self) -> bool {
-        self.0.busy.load(Ordering::Acquire)
-    }
-    /// Only the application microphone-preview lane calls this. The audio
-    /// owner consumes updates between reads, never inside the render callback.
-    pub fn preview_dsp(&self, dsp: Dsp) -> Result<()> {
-        dsp.validate()?;
-        ensure!(self.0.set_dsp.is_some(), "native DSP extension unavailable");
-        let mut controls = self.0.controls.lock().unwrap();
+
+    fn preview(&self, dsp: Dsp) -> Result<()> {
+        ensure!(self.set_dsp.is_some(), "native DSP extension unavailable");
+        let mut controls = self.controls.lock().unwrap();
         controls.dsp = Some(dsp);
         if let Some(wake) = &controls.wake {
             wake.signal();
         }
         Ok(())
     }
-    pub fn list_devices(&self) -> Result<serde_json::Value> {
-        self.0.devices()
-    }
-    pub fn microphone_authorization(&self) -> Result<i32> {
+
+    fn authorization(&self) -> Result<i32> {
         let call = self
-            .0
             .authorization
             .context("native permission extension unavailable")?;
-        // SAFETY: read-only OS status call, no stream or permission prompt.
+        // SAFETY: read-only OS status call, with no stream or permission prompt.
         let status = unsafe { call() };
         ensure!(
             (0..=3).contains(&status),
@@ -593,54 +740,41 @@ impl NativeAudio {
         );
         Ok(status)
     }
-    pub fn transliterate(&self, text: &str) -> Option<String> {
-        if text.is_ascii() {
-            return Some(text.to_owned());
-        }
-        if text.len() > 4096 {
-            return None;
-        }
-        let call = self.0.transliterate?;
-        let input = CString::new(text).ok()?;
-        let mut stack = [0u8; 512];
-        // The native ABI uses the same failure code for insufficient capacity
-        // and transform errors, so retry once with the original capacity.
-        let transform = |output: &mut [u8]| {
-            // SAFETY: input and the writable output buffer live through the call.
-            (unsafe { call(input.as_ptr(), output.as_mut_ptr().cast(), output.len()) } == 0)
-                .then(|| output.iter().position(|b| *b == 0))
-                .flatten()
-        };
-        if let Some(end) = transform(&mut stack) {
-            return std::str::from_utf8(&stack[..end]).ok().map(str::to_owned);
-        }
-        let mut output = vec![0u8; 32 * 1024];
-        let end = transform(&mut output)?;
-        output.truncate(end);
-        String::from_utf8(output).ok()
-    }
-    pub fn quarantined(&self) -> bool {
-        self.0.quarantined.load(Ordering::Acquire)
-    }
-    pub fn path(&self) -> &Path {
-        &self.0.path
-    }
+}
 
-    fn claim(&self, wake: SessionWake) -> Result<NativeLease> {
-        self.0
-            .busy
+fn transliterate(call: Transliterate, text: &str) -> Option<String> {
+    let input = CString::new(text).ok()?;
+    let mut stack = [0u8; 512];
+    // The native ABI uses the same failure code for insufficient capacity
+    // and transform errors, so retry once with the original capacity.
+    let transform = |output: &mut [u8]| {
+        // SAFETY: input and the writable output buffer live through the call.
+        (unsafe { call(input.as_ptr(), output.as_mut_ptr().cast(), output.len()) } == 0)
+            .then(|| output.iter().position(|b| *b == 0))
+            .flatten()
+    };
+    if let Some(end) = transform(&mut stack) {
+        return std::str::from_utf8(&stack[..end]).ok().map(str::to_owned);
+    }
+    let mut output = vec![0u8; 32 * 1024];
+    let end = transform(&mut output)?;
+    output.truncate(end);
+    String::from_utf8(output).ok()
+}
+impl NativeSymbols {
+    fn claim(self: &Arc<Self>, wake: SessionWake) -> Result<NativeLease> {
+        self.busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| {
                 anyhow::anyhow!("previous native audio call or cleanup is still in flight")
             })?;
-        *self.0.controls.lock().unwrap() = Controls {
+        *self.controls.lock().unwrap() = Controls {
             dsp: None,
             wake: Some(wake),
         };
-        Ok(NativeLease(self.0.clone()))
+        Ok(NativeLease(self.clone()))
     }
-}
-impl NativeSymbols {
+
     fn supports_reuse(&self) -> bool {
         self.prepare.is_some()
             && self.resume.is_some()
@@ -669,6 +803,7 @@ impl NativeSymbols {
             phase: "starting",
             active: None,
             observation: None,
+            discontinuity_flags: 0,
         });
         state.warm_prepared = None;
     }
@@ -696,6 +831,7 @@ impl NativeSymbols {
                 first_tap: self.first_tap.map(|read| read(raw)),
                 first_pcm: self.first_pcm.map(|read| read(raw)),
                 frame_stats: self.read_frame_stats(raw),
+                fault_code: self.fault_code.map(|read| read(raw)),
             }
         }
     }
@@ -743,12 +879,20 @@ struct Handle<'a> {
 }
 impl Handle<'_> {
     fn take_discontinuity(&self) -> bool {
-        self.symbols
+        let flags = self
+            .symbols
             .take_discontinuity
-            .is_some_and(|take| unsafe { take(self.raw) != 0 })
+            .map_or(0, |take| unsafe { take(self.raw) });
+        if flags != 0
+            && let Some(current) = &mut self.symbols.diagnostics.lock().unwrap().current
+        {
+            current.discontinuity_flags |= flags;
+        }
+        flags != 0
     }
 
     fn stop_legacy(&self) -> Result<()> {
+        self.symbols.stage(Stage::Join);
         // Legacy stop can return zero after recording a cleanup fault.
         // SAFETY: the stream and its counters are owned by this thread.
         let (code, before, after, fault_code) = unsafe {
@@ -768,6 +912,7 @@ impl Handle<'_> {
     }
 
     fn finish_drain(&self, finish: FinishDrain, keep_warm: bool) -> Result<()> {
+        self.symbols.stage(Stage::Join);
         let mut flags = 0;
         // SAFETY: the owner thread serializes lifecycle and PCM reads.
         let code = unsafe { finish(self.raw, i32::from(keep_warm), &mut flags) };
@@ -821,6 +966,7 @@ impl Drop for Handle<'_> {
                 .finish_session(success && stopped, Some(self.symbols.snapshot(self.raw)));
         }
         if stopped {
+            self.symbols.stage(Stage::Destroy);
             unsafe { (self.symbols.destroy)(self.raw) }
         } else {
             self.symbols.quarantined.store(true, Ordering::Release);
@@ -862,17 +1008,17 @@ pub(crate) fn spawn(
             };
             dsp.validate()?;
             let native = native.context("native input requires --native-library")?;
-            let lease = native.claim(wake.clone())?;
-            native.1.capture(worker::Capture {
-                lease,
-                wake,
-                dsp,
-                device,
+            native.0.capture(
+                worker::Capture {
+                    wake,
+                    dsp,
+                    device,
+                    stop,
+                    cancel,
+                    startup_deadline,
+                },
                 tx,
-                stop,
-                cancel,
-                startup_deadline,
-            })?;
+            )?;
         }
     }
     Ok(())
@@ -1045,11 +1191,15 @@ enum CaptureEnd {
     RetryRoute,
 }
 
-fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> Result<CaptureEnd> {
+fn capture(
+    handle: &mut Handle<'_>,
+    request: &worker::Capture,
+    resume: bool,
+    emit: &mut impl FnMut(Input) -> bool,
+) -> Result<CaptureEnd> {
     let worker::Capture {
         dsp,
         device,
-        tx,
         stop,
         cancel,
         wake,
@@ -1076,13 +1226,14 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
     {
         unsafe { enable(handle.raw) };
     }
+    symbols.stage(Stage::Start);
     let started = std::time::Instant::now();
     let code = unsafe { start(handle.raw, error.as_mut_ptr(), error.len()) };
     let mut discontinuity_reported = false;
-    let mut report_discontinuity = |observed| {
+    let mut report_discontinuity = |observed, sink: &mut dyn FnMut(Input) -> bool| {
         if observed && !discontinuity_reported {
             discontinuity_reported = true;
-            let _ = tx.blocking_send(Input::Discontinuity);
+            sink(Input::Discontinuity);
         }
     };
     let failed_start = code != 0;
@@ -1104,7 +1255,7 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
         );
         // The failed start already closed admission. Read the queued prefix
         // through END before closing the handle or reporting failure.
-        report_discontinuity(route_changed);
+        report_discontinuity(route_changed, emit);
     }
     if cancel.is_cancelled() {
         return Ok(CaptureEnd::Closed);
@@ -1126,12 +1277,19 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
         native_start_ms: started.elapsed().as_secs_f64() * 1000.0,
     };
     let observation = symbols.snapshot(handle.raw);
-    symbols.diagnostics.lock().unwrap().current = Some(SessionDiagnostics {
-        phase: "active",
-        active: Some(active),
-        observation: Some(observation),
-    });
-    if !failed_start && tx.blocking_send(Input::Ready).is_err() {
+    {
+        let mut diagnostics = symbols.diagnostics.lock().unwrap();
+        diagnostics.current = Some(SessionDiagnostics {
+            phase: "active",
+            discontinuity_flags: diagnostics
+                .current
+                .map_or(0, |current| current.discontinuity_flags),
+            active: Some(active),
+            observation: Some(observation),
+        });
+    }
+    symbols.stage(Stage::Capture);
+    if !failed_start && !emit(Input::Ready) {
         ensure!(cancel.is_cancelled(), "session closed");
         return Ok(CaptureEnd::Closed);
     }
@@ -1146,8 +1304,12 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
             return Ok(CaptureEnd::Closed);
         }
         route_changed |= handle.take_discontinuity();
-        report_discontinuity(route_changed && (!first_pcm || clock.last_stats.has_pcm()));
-        if let Some(dsp) = symbols.controls.lock().unwrap().dsp.take()
+        report_discontinuity(
+            route_changed && (!first_pcm || clock.last_stats.has_pcm()),
+            emit,
+        );
+        let pending_dsp = symbols.controls.lock().unwrap().dsp.take();
+        if let Some(dsp) = pending_dsp
             && let Some(update) = symbols.set_dsp
         {
             dsp_changed = true;
@@ -1163,6 +1325,7 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
             };
         }
         if (stop.is_cancelled() || route_changed) && !stopping {
+            symbols.stage(Stage::Drain);
             if let Some((begin, finish)) = two_phase {
                 let keep_warm = symbols.supports_reuse() && !dsp_changed && !route_changed;
                 ensure!(
@@ -1191,7 +1354,10 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
         };
         clock.sample(wake, symbols.read_frame_stats(handle.raw), code == 1);
         route_changed |= handle.take_discontinuity();
-        report_discontinuity(route_changed && (!first_pcm || clock.last_stats.has_pcm()));
+        report_discontinuity(
+            route_changed && (!first_pcm || clock.last_stats.has_pcm()),
+            emit,
+        );
         match code {
             0 => continue,
             1 => {
@@ -1213,11 +1379,11 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
                         current.observation = Some(observation);
                     }
                     first_pcm = false;
-                    report_discontinuity(route_changed);
+                    report_discontinuity(route_changed, emit);
                 }
                 let read_rms = symbols.enable_pcm_rms.is_some().then_some(rms);
                 for chunk in native_pcm_chunks(&read_buf[..frames], read_rms, clock.produced_at) {
-                    if tx.blocking_send(chunk).is_err() {
+                    if !emit(chunk) {
                         ensure!(cancel.is_cancelled(), "session closed");
                         return Ok(CaptureEnd::Closed);
                     }
@@ -1253,7 +1419,10 @@ fn capture(handle: &mut Handle<'_>, request: &worker::Capture, resume: bool) -> 
         false
     };
     route_changed |= handle.take_discontinuity();
-    report_discontinuity(route_changed && (!first_pcm || clock.last_stats.has_pcm()));
+    report_discontinuity(
+        route_changed && (!first_pcm || clock.last_stats.has_pcm()),
+        emit,
+    );
     let drops = unsafe { (symbols.dropped)(handle.raw) };
     let faults = unsafe { (symbols.faults)(handle.raw) };
     let drained_route_fault = route_changed

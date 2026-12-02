@@ -960,6 +960,7 @@ impl Host {
             .operation_deadline
             .set(deadline.min(stop_admitted_at + FINISH_OPERATION_BUDGET));
         crate::diagnostics::record(crate::diagnostics::Stage::StopAdmitted, Duration::ZERO);
+        active.wake.record_stop_admitted(stop_admitted_at);
         active.stop.cancel();
         active.wake.signal();
         if let Some(slot) = stream_finish {
@@ -1364,6 +1365,7 @@ impl Session {
         recover_network_failure: bool,
     ) -> Result<()> {
         let native = self.source.is_native();
+        let supervised = native && self.native.as_ref().is_some_and(NativeAudio::supervised);
         let mut network_error = None;
         let mut ready = matches!(self.source, Source::Stream);
         let start_deadline = self.started_at + SOURCE_START_TIMEOUT;
@@ -1388,9 +1390,11 @@ impl Session {
                 Ok(error) = archive_failure.wait_for(|error| error.is_some()) => {
                     Event::ArchiveFailed(error.as_ref().unwrap().clone())
                 },
-                _ = stop_deadline(&self.stop, &self.stop_admitted_at) => Event::DrainTimeout,
+                // The helper supervisor publishes the FIFO prefix before its
+                // terminal, including frames already in the pipe at kill.
+                _ = stop_deadline(&self.stop, &self.stop_admitted_at), if !supervised => Event::DrainTimeout,
                 _ = deadline_elapsed(start_deadline), if !native && !ready => Event::StartupTimeout,
-                _ = deadline_elapsed(audio_deadline), if native && self.stop_admitted_at.get().is_none() => Event::CheckProducer,
+                _ = deadline_elapsed(audio_deadline), if native && !supervised && self.stop_admitted_at.get().is_none() => Event::CheckProducer,
                 value = async {
                     network.as_mut().expect("active network").await.context("realtime worker failed")?
                 }, if network.is_some() && network_error.is_none() => Event::Network(value),
