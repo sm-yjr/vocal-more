@@ -106,16 +106,17 @@ impl Fixture {
 }
 
 fn fixture_timeouts() -> HelperTimeouts {
-    let wedged_call = Duration::from_millis(45);
+    let ci = std::env::var_os("CI").is_some();
+    let wedged_call = Duration::from_millis(if ci { 150 } else { 80 });
     HelperTimeouts {
         handshake: WAIT,
         prepare: wedged_call,
-        startup: Duration::from_millis(50),
+        startup: Duration::from_millis(if ci { 300 } else { 100 }),
         drain: wedged_call,
         finish: wedged_call,
         destroy: wedged_call,
         query: wedged_call,
-        shutdown: Duration::from_millis(100),
+        shutdown: Duration::from_millis(if ci { 250 } else { 150 }),
     }
 }
 
@@ -489,11 +490,11 @@ async fn verify_buffered_pause_cancellation(quit: bool) -> Result<()> {
     // Freeze Core's current-thread runtime, but let the native owner and IPC
     // threads fill the Core FIFO and place the remaining complete blocks in IPC.
     fs::write(fixture.path("release-burst"), [])?;
-    until_synchronous(|| fixture.path("hangs").exists())?;
-    assert_eq!(
-        fs::read_to_string(fixture.path("hangs"))?,
-        format!("B {child_pid}\n")
-    );
+    let expected_hang = format!("B {child_pid}\n");
+    until_synchronous(|| {
+        fs::read_to_string(fixture.path("hangs")).is_ok_and(|text| text == expected_hang)
+    })?;
+    assert_eq!(fs::read_to_string(fixture.path("hangs"))?, expected_hang);
     host.finish(session)?;
     until_synchronous(|| audio.diagnostics()["helper_restart_count"] == 1)?;
     assert_pid_gone(child_pid);
