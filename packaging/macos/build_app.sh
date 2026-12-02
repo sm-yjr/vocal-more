@@ -11,12 +11,13 @@ fi
 export MACOSX_DEPLOYMENT_TARGET=14.0
 CARGO_TARGET_DIR="$ROOT/rust/target" cargo "+$TOOLCHAIN" build --locked --release \
   --manifest-path "$ROOT/rust/Cargo.toml" -p vocal-more-desktop \
-  --bin vocal-more-desktop
+  --bin vocal-more-desktop -p vocal-more-core --bin vocal-more-audio-helper
 NATIVE_LIBRARY="$ROOT/.build/native/libvocal_more_audio.dylib"
 "$ROOT/scripts/build_native_audio.sh" --output "$NATIVE_LIBRARY"
 APP="$ROOT/dist/Vocal More.app"
 "$BUILD_PYTHON" "$ROOT/packaging/macos/stage_rust_app.py" --app "$APP" \
   --binary "$ROOT/rust/target/release/vocal-more-desktop" \
+  --helper "$ROOT/rust/target/release/vocal-more-audio-helper" \
   --native "$NATIVE_LIBRARY"
 "$BUILD_PYTHON" "$ROOT/packaging/macos/rust_notices.py" --toolchain "$TOOLCHAIN" \
   --output "$APP/Contents/Resources/Rust-Third-Party-Notices.txt"
@@ -30,7 +31,11 @@ ditto "$SPARKLE_ROOT/LICENSE" "$APP/Contents/Resources/Sparkle-LICENSE.txt"
 if [[ "${VOCAL_MORE_SKIP_ADHOC_SIGN:-0}" != "1" ]]; then
   "$ROOT/packaging/macos/sign_sparkle.sh" "$SPARKLE_FRAMEWORK" - 0
   while IFS= read -r file; do
-    codesign --force --sign - "$file" >/dev/null
+    if [[ "$file" == "$APP/Contents/MacOS/vocal-more-audio-helper" ]]; then
+      codesign --force --entitlements "$ROOT/packaging/macos/entitlements.plist" --sign - "$file" >/dev/null
+    else
+      codesign --force --sign - "$file" >/dev/null
+    fi
   done < <(
     find "$APP/Contents" -path "$SPARKLE_FRAMEWORK/*" -prune -o -type f -print0 |
       xargs -0 file |
@@ -42,6 +47,7 @@ if [[ "${VOCAL_MORE_SKIP_ADHOC_SIGN:-0}" != "1" ]]; then
   codesign --force \
     --entitlements "$ROOT/packaging/macos/entitlements.plist" --sign - "$APP"
 fi
-# Exercise the actual launcher with its embedded product version.
+# Exercise both staged executables.
 "$APP/Contents/MacOS/Vocal More" --version
+"$APP/Contents/MacOS/vocal-more-audio-helper" --version
 echo "Built dist/Vocal More.app (Rust desktop)"

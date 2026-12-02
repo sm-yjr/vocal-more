@@ -22,13 +22,17 @@ while read -r pid; do
   fi
 done < <(pgrep -f "^$APP/Contents/MacOS/Vocal More( |$)" || true)
 export MACOSX_DEPLOYMENT_TARGET=14.0
-cargo "+$TOOLCHAIN" build --locked --manifest-path "$ROOT/rust/Cargo.toml" -p vocal-more-desktop \
-  --bin vocal-more-desktop
+CARGO_TARGET_DIR="$ROOT/rust/target" cargo "+$TOOLCHAIN" build --locked \
+  --manifest-path "$ROOT/rust/Cargo.toml" -p vocal-more-desktop \
+  --bin vocal-more-desktop -p vocal-more-core --bin vocal-more-audio-helper
 "$ROOT/scripts/build_native_audio.sh" --output "$ROOT/.build/rust-desktop/libvocal_more_audio.dylib"
 python3 "$ROOT/packaging/macos/stage_rust_app.py" --development --app "$APP" \
   --binary "$ROOT/rust/target/debug/vocal-more-desktop" \
+  --helper "$ROOT/rust/target/debug/vocal-more-audio-helper" \
   --native "$ROOT/.build/rust-desktop/libvocal_more_audio.dylib"
 codesign --force --sign - "$APP/Contents/Frameworks/libvocal_more_audio.dylib"
+codesign --force --entitlements "$ROOT/packaging/macos/entitlements.plist" --sign - \
+  "$APP/Contents/MacOS/vocal-more-audio-helper"
 codesign --force --entitlements "$ROOT/packaging/macos/entitlements.plist" --sign - "$APP"
 case "$MODE" in
   --debug) exec lldb -- "$APP/Contents/MacOS/Vocal More" "$@";;
