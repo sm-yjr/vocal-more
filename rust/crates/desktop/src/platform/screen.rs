@@ -603,7 +603,7 @@ fn unambiguous_front_window(
                 let id = id?;
                 front.get_or_insert(id);
             }
-            // A floating panel can become key without moving the normal windows.
+            // A floating or status-level panel can become key without moving normal windows.
             _ => return None,
         }
     }
@@ -706,16 +706,26 @@ mod tests {
     #[test]
     fn a_higher_layer_window_blocks_the_same_pid_even_behind_the_candidate() {
         let normal = (Some(10), Some(0));
-        let panel = (Some(20), Some(8));
-        assert_eq!(unambiguous_front_window([normal, panel], &[]), None);
-        assert_eq!(unambiguous_front_window([panel, normal], &[]), None);
-        assert_eq!(unambiguous_front_window([panel], &[]), None);
-        assert_eq!(unambiguous_front_window([panel, normal], &[20]), Some(10));
+        for layer in [3, 8, 25] {
+            let panel = (Some(20), Some(layer));
+            assert_eq!(unambiguous_front_window([normal, panel], &[]), None);
+            assert_eq!(unambiguous_front_window([panel, normal], &[]), None);
+            assert_eq!(unambiguous_front_window([panel], &[]), None);
+            assert_eq!(unambiguous_front_window([panel, normal], &[20]), Some(10));
+        }
         assert_eq!(unambiguous_front_window([normal, (None, None)], &[]), None);
         assert_eq!(
             unambiguous_front_window([normal, (Some(11), Some(0))], &[]),
             Some(10)
         );
+    }
+
+    #[test]
+    fn desktop_layers_below_zero_do_not_veto_normal_windows() {
+        let normal = (Some(10), Some(0));
+        let desktop = (Some(20), Some(-1));
+        assert_eq!(unambiguous_front_window([normal, desktop], &[]), Some(10));
+        assert_eq!(unambiguous_front_window([desktop, normal], &[]), Some(10));
     }
 
     use super::*;

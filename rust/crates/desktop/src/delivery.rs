@@ -6,19 +6,50 @@ use std::collections::VecDeque;
 
 pub const PASTE_QUEUE_CAPACITY: usize = 64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Foreground {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowId<E = u32> {
+    Cg(u32),
+    Ax(E),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Foreground<E = u32> {
     pub pid: i32,
-    pub window_id: u32,
+    pub window: WindowId<E>,
+}
+
+impl<E> Foreground<E> {
+    pub fn cg(pid: i32, window_id: u32) -> Self {
+        Self {
+            pid,
+            window: WindowId::Cg(window_id),
+        }
+    }
+
+    pub fn ax(pid: i32, window: E) -> Self {
+        Self {
+            pid,
+            window: WindowId::Ax(window),
+        }
+    }
+
+    pub fn matches(&self, other: &Self, equal: &impl Fn(&E, &E) -> bool) -> bool {
+        self.pid == other.pid
+            && match (&self.window, &other.window) {
+                (WindowId::Cg(a), WindowId::Cg(b)) => a == b,
+                (WindowId::Ax(a), WindowId::Ax(b)) => equal(a, b),
+                _ => false,
+            }
+    }
 }
 
 pub enum TargetBinding<E> {
     Blocked(&'static str),
     AxTextElement {
-        foreground: Foreground,
+        foreground: Foreground<E>,
         element_ref: E,
     },
-    PidAndWindow(Foreground),
+    PidAndWindow(Foreground<E>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,9 +65,11 @@ impl<E> TargetBinding<E> {
         equal: impl Fn(&E, &E) -> bool,
         needs_global: impl FnOnce(i32) -> bool,
     ) -> Result<PasteTransport, &'static str> {
-        let expected = match self {
+        let expected_pid = match self {
             Self::Blocked(reason) => return Err(reason),
-            Self::AxTextElement { foreground, .. } | Self::PidAndWindow(foreground) => *foreground,
+            Self::AxTextElement { foreground, .. } | Self::PidAndWindow(foreground) => {
+                foreground.pid
+            }
         };
         let verify = |actual| match (self, actual) {
             (_, Self::Blocked(reason)) => Err(reason),
@@ -49,16 +82,20 @@ impl<E> TargetBinding<E> {
                     foreground: actual,
                     element_ref: focused,
                 },
-            ) if *foreground == actual && equal(element_ref, &focused) => Ok(()),
-            (Self::PidAndWindow(bound), Self::PidAndWindow(actual)) if *bound == actual => Ok(()),
+            ) if foreground.matches(&actual, &equal) && equal(element_ref, &focused) => Ok(()),
+            (Self::PidAndWindow(bound), Self::PidAndWindow(actual))
+                if bound.matches(&actual, &equal) =>
+            {
+                Ok(())
+            }
             _ => Err("Paste target changed"),
         };
         verify(current())?;
-        if needs_global(expected.pid) {
+        if needs_global(expected_pid) {
             verify(current())?;
             Ok(PasteTransport::Global)
         } else {
-            Ok(PasteTransport::Directed(expected.pid))
+            Ok(PasteTransport::Directed(expected_pid))
         }
     }
 }

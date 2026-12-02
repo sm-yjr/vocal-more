@@ -5,10 +5,6 @@ use vocal_more_desktop::delivery::{
     FinalPasteFence, Foreground, PasteTransport, TargetBinding, ordered_pending_pastes,
 };
 
-fn window(pid: i32, window_id: u32) -> Foreground {
-    Foreground { pid, window_id }
-}
-
 #[test]
 fn protected_and_unreadable_bindings_do_not_capture_again_or_post() {
     for reason in ["secure field", "unreadable text-field subrole"] {
@@ -24,30 +20,42 @@ fn protected_and_unreadable_bindings_do_not_capture_again_or_post() {
 
 #[test]
 fn tiered_binding_requires_both_window_identity_and_exact_ax_element() {
-    let original = window(10, 20);
-    let terminal = TargetBinding::<u32>::PidAndWindow(original);
-    for switched in [window(11, 20), window(10, 21)] {
+    let original = Foreground::cg(10, 20);
+    let terminal = TargetBinding::<u32>::PidAndWindow(original.clone());
+    for switched in [Foreground::cg(11, 20), Foreground::cg(10, 21)] {
         assert!(
             terminal
-                .transport(|| TargetBinding::PidAndWindow(switched), u32::eq, |_| false,)
+                .transport(
+                    || TargetBinding::PidAndWindow(switched.clone()),
+                    u32::eq,
+                    |_| false,
+                )
                 .is_err()
         );
     }
     assert_eq!(
-        terminal.transport(|| TargetBinding::PidAndWindow(original), u32::eq, |_| false),
+        terminal.transport(
+            || TargetBinding::PidAndWindow(original.clone()),
+            u32::eq,
+            |_| false,
+        ),
         Ok(PasteTransport::Directed(10))
     );
 
     let editor = TargetBinding::AxTextElement {
-        foreground: original,
+        foreground: original.clone(),
         element_ref: 7,
     };
-    for (foreground, element_ref) in [(window(11, 20), 7), (window(10, 21), 7), (original, 8)] {
+    for (foreground, element_ref) in [
+        (Foreground::cg(11, 20), 7),
+        (Foreground::cg(10, 21), 7),
+        (original.clone(), 8),
+    ] {
         assert!(
             editor
                 .transport(
                     || TargetBinding::AxTextElement {
-                        foreground,
+                        foreground: foreground.clone(),
                         element_ref
                     },
                     u32::eq,
@@ -58,7 +66,11 @@ fn tiered_binding_requires_both_window_identity_and_exact_ax_element() {
     }
     assert!(
         editor
-            .transport(|| TargetBinding::PidAndWindow(original), u32::eq, |_| false)
+            .transport(
+                || TargetBinding::PidAndWindow(original.clone()),
+                u32::eq,
+                |_| false,
+            )
             .is_err()
     );
     assert!(
@@ -73,16 +85,63 @@ fn tiered_binding_requires_both_window_identity_and_exact_ax_element() {
 }
 
 #[test]
+fn ax_window_identity_requires_the_same_pid_and_matching_ax_object() {
+    let original = Foreground::ax(10, (20, 1));
+    let equal = |a: &(u32, u32), b: &(u32, u32)| a.0 == b.0;
+    let verify = |actual: Foreground<_>, expected| {
+        let window = TargetBinding::PidAndWindow(original.clone());
+        assert_eq!(
+            window.transport(
+                || TargetBinding::PidAndWindow(actual.clone()),
+                equal,
+                |_| { false }
+            ),
+            expected
+        );
+        let editor = TargetBinding::AxTextElement {
+            foreground: original.clone(),
+            element_ref: (7, 1),
+        };
+        assert_eq!(
+            editor.transport(
+                || TargetBinding::AxTextElement {
+                    foreground: actual.clone(),
+                    element_ref: (7, 2),
+                },
+                equal,
+                |_| false,
+            ),
+            expected
+        );
+    };
+    verify(
+        Foreground::ax(10, (20, 2)),
+        Ok(PasteTransport::Directed(10)),
+    );
+    for changed in [
+        Foreground::ax(10, (21, 1)),
+        Foreground::ax(11, (20, 1)),
+        Foreground::cg(10, 20),
+    ] {
+        verify(changed, Err("Paste target changed"));
+    }
+}
+
+#[test]
 fn global_compatibility_rechecks_after_the_transport_is_selected() {
-    let original = window(10, 20);
-    let terminal = TargetBinding::<u32>::PidAndWindow(original);
+    let original = Foreground::cg(10, 20);
+    let terminal = TargetBinding::<u32>::PidAndWindow(original.clone());
     let reads = Cell::new(0);
-    let verify = |second| {
+    let verify = |second: Foreground| {
         reads.set(0);
         terminal.transport(
             || {
                 reads.set(reads.get() + 1);
-                TargetBinding::PidAndWindow(if reads.get() == 1 { original } else { second })
+                TargetBinding::PidAndWindow(if reads.get() == 1 {
+                    original.clone()
+                } else {
+                    second.clone()
+                })
             },
             u32::eq,
             |_| {
@@ -91,9 +150,9 @@ fn global_compatibility_rechecks_after_the_transport_is_selected() {
             },
         )
     };
-    assert_eq!(verify(original), Ok(PasteTransport::Global));
+    assert_eq!(verify(original.clone()), Ok(PasteTransport::Global));
     assert_eq!(reads.get(), 2);
-    assert!(verify(window(10, 21)).is_err());
+    assert!(verify(Foreground::cg(10, 21)).is_err());
     assert_eq!(reads.get(), 2);
 }
 

@@ -2,7 +2,7 @@
 use super::{accessibility, class, ffi, ns, screen};
 use crate::{
     bridge::CommandSink,
-    delivery::{Foreground, PasteTransport, TargetBinding},
+    delivery::{PasteTransport, TargetBinding, WindowId},
 };
 use anyhow::{Context, Result, ensure};
 use objc2::{
@@ -25,7 +25,7 @@ const OWNER_POLL: Duration = Duration::from_millis(50);
 const SNAPSHOT_TIME_BUDGET: Duration = Duration::from_millis(200);
 const RETRY_DELAY: Duration = Duration::from_millis(50);
 const RETRIES: u8 = 2;
-const TARGET_BUDGET: Duration = Duration::from_millis(40);
+const TARGET_BUDGET: Duration = Duration::from_millis(120);
 // Pasteboard.h defines kPasteboardClipboard as a CFSTR, not a symbol.
 const GENERAL_PASTEBOARD: &str = "com.apple.pasteboard.clipboard";
 const PASTEBOARD_MODIFIED: u32 = 1 << 0;
@@ -50,15 +50,20 @@ fn current_target() -> TargetBinding<ffi::Owned> {
     let Some(pid) = foreground_pid() else {
         return TargetBinding::Blocked("Could not verify the foreground application");
     };
-    let Some(window_id) = screen::front_window_id(pid) else {
-        return TargetBinding::Blocked("Could not verify the foreground window");
-    };
     let target = accessibility::classify_target(
-        Foreground { pid, window_id },
+        pid,
+        || screen::front_window_id(pid),
         Instant::now() + TARGET_BUDGET,
     );
     // Recheck after AX IPC, when activation or window order may have changed.
-    if foreground_pid() != Some(pid) || screen::front_window_id(pid) != Some(window_id) {
+    if foreground_pid() != Some(pid) {
+        return TargetBinding::Blocked("Paste target changed");
+    }
+    if let TargetBinding::AxTextElement { foreground, .. } | TargetBinding::PidAndWindow(foreground) =
+        &target
+        && let WindowId::Cg(window_id) = foreground.window
+        && screen::front_window_id(pid) != Some(window_id)
+    {
         return TargetBinding::Blocked("Paste target changed");
     }
     target
@@ -113,7 +118,7 @@ struct PasteOptions {
 }
 
 struct PendingWrite {
-    original: BoardItems,
+    original: Option<BoardItems>,
     text: String,
     count: isize,
     restore: bool,
@@ -726,7 +731,7 @@ impl Clipboard {
         self.arm(Grace {
             until: now + GRACE,
             change_count: write.count,
-            original: write.restore.then_some(write.original),
+            original: write.restore.then_some(write.original).flatten(),
             expected: write.restore.then_some(write.text),
             retries: 0,
         });
@@ -778,8 +783,13 @@ impl Clipboard {
         if !allowed() || self.is_pending() {
             return Ok(None);
         }
-        let (prior, original) = board.snapshot()?;
-        if !allowed() || board.change_count() != prior {
+        let (prior, original) = if restore {
+            let (prior, original) = board.snapshot()?;
+            (prior, Some(original))
+        } else {
+            (board.change_count(), None)
+        };
+        if !allowed() || (restore && board.change_count() != prior) {
             return Ok(None);
         }
         match board.copy(text, prior) {
@@ -813,10 +823,13 @@ impl Clipboard {
     fn rollback(
         &mut self,
         board: &mut impl Pasteboard,
-        original: BoardItems,
+        original: Option<BoardItems>,
         count: isize,
         expected: Option<String>,
     ) -> Result<()> {
+        let Some(original) = original else {
+            return Ok(());
+        };
         if !board.owns(count, expected.as_deref()) {
             return Ok(());
         }
@@ -892,6 +905,7 @@ mod tests {
         count: isize,
         contents: Vec<Retained<AnyObject>>,
         restore_failures: u8,
+        forbid_snapshot: bool,
     }
 
     impl Pasteboard for MemoryBoard {
@@ -899,6 +913,7 @@ mod tests {
             self.count
         }
         fn snapshot(&self) -> Result<(isize, BoardItems)> {
+            assert!(!self.forbid_snapshot, "unexpected clipboard snapshot");
             let now = Instant::now();
             Ok((
                 self.count,
@@ -1047,6 +1062,27 @@ mod tests {
                 assert_eq!(board.change_count(), owner);
                 assert!(!board.owns(owner, Some("must not replace")));
             }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn no_restore_skips_snapshot_and_leaves_clipboard_untouched_on_rollback() -> Result<()> {
+        autoreleasepool(|_| {
+            let mut board = MemoryBoard {
+                forbid_snapshot: true,
+                ..MemoryBoard::default()
+            };
+            board.write("old clipboard")?;
+            let mut clipboard = Clipboard::default();
+            let write = clipboard
+                .begin(&mut board, "transcript", false, || true)?
+                .unwrap();
+            assert!(write.original.is_none());
+            assert!(board.owns(write.count, Some("transcript")));
+            clipboard.rollback(&mut board, write.original, write.count, Some(write.text))?;
+            assert!(board.owns(write.count, Some("transcript")));
+            assert!(!clipboard.is_pending());
             Ok(())
         })
     }

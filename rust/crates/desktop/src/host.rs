@@ -1785,7 +1785,7 @@ impl DesktopHost {
                 "The original paste target could not be verified",
             ));
         work.snapshot = snapshot;
-        let result = self.platform.as_mut().map_or(Ok(false), |platform| {
+        let result = if let Some(platform) = &mut self.platform {
             platform.paste_bound(
                 work.data["text"].as_str().unwrap_or(""),
                 work.data["restore_clipboard"] == true,
@@ -1793,7 +1793,9 @@ impl DesktopHost {
                 (delivery.epoch, delivery.generation),
                 target,
             )
-        });
+        } else {
+            Err(anyhow::anyhow!("Platform integration is unavailable"))
+        };
         if matches!(result, Ok(true))
             && self
                 .platform
@@ -2218,13 +2220,10 @@ impl DesktopHost {
     }
 
     fn show_paste_fallback(&mut self, reason: &str) {
+        eprintln!("Vocal More: automatic paste skipped: {reason}");
         self.notify(reason);
-        let title = if language(&self.snapshot) == "zh" {
-            "自动粘贴已跳过"
-        } else {
-            "Automatic paste skipped"
-        };
-        self.show_transcript_notice(title);
+        let title = localized_paste_skip_title(language(&self.snapshot), reason);
+        self.show_transcript_notice(&title);
     }
 
     fn show_save_failure(&mut self) {
@@ -2684,6 +2683,41 @@ fn language(snapshot: &Value) -> &str {
         .as_str()
         .unwrap_or("en")
 }
+
+fn localized_paste_skip_title(lang: &str, reason: &str) -> String {
+    let (zh, en) = if reason.contains("password") || reason.contains("secure") {
+        ("密码框已保护", "Secure field")
+    } else if reason.contains("Paste target changed") {
+        ("输入焦点已切换", "Focus changed")
+    } else if reason.contains("Permission to post") {
+        ("缺少辅助功能权限", "Accessibility needed")
+    } else if reason.contains("Could not verify") || reason.contains("original paste target") {
+        ("无法确认输入目标", "Target unverified")
+    } else if reason.contains("Clipboard ownership changed")
+        || reason.contains("Clipboard changed")
+        || reason.contains("Previous paste")
+    {
+        ("剪贴板已变更", "Clipboard changed")
+    } else if ["Clipboard", "clipboard", "剪贴板"]
+        .iter()
+        .any(|marker| reason.contains(marker))
+    {
+        ("剪贴板无法备份", "Clipboard unavailable")
+    } else {
+        ("", "")
+    };
+    let (prefix, detail) = if lang == "zh" {
+        ("自动粘贴已跳过", zh)
+    } else {
+        ("Automatic paste skipped", en)
+    };
+    if detail.is_empty() {
+        prefix.into()
+    } else {
+        format!("{prefix} · {detail}")
+    }
+}
+
 fn current(snapshot: &Value, event: &Value) -> bool {
     event.get("generation").is_none() || event["generation"] == snapshot["generation"]
 }
@@ -2747,6 +2781,60 @@ mod tests {
     use super::*;
     use crate::bridge::ControlIntent;
     use vocal_more_backend::{application::Options, dictionary::Dictionary};
+
+    #[test]
+    fn paste_skip_titles_explain_known_reasons_in_chinese_and_english() {
+        for (reasons, zh, en) in [
+            (
+                &["The focused control is a password or secure field"][..],
+                "自动粘贴已跳过 · 密码框已保护",
+                "Automatic paste skipped · Secure field",
+            ),
+            (
+                &["Paste target changed"],
+                "自动粘贴已跳过 · 输入焦点已切换",
+                "Automatic paste skipped · Focus changed",
+            ),
+            (
+                &["Permission to post paste events is unavailable"],
+                "自动粘贴已跳过 · 缺少辅助功能权限",
+                "Automatic paste skipped · Accessibility needed",
+            ),
+            (
+                &[
+                    "Could not verify the foreground window",
+                    "Could not verify the focused text control",
+                    "The original paste target could not be verified",
+                ],
+                "自动粘贴已跳过 · 无法确认输入目标",
+                "Automatic paste skipped · Target unverified",
+            ),
+            (
+                &[
+                    "Clipboard ownership changed before paste",
+                    "Clipboard changed while it was being checked",
+                    "Previous paste is still reading the clipboard",
+                ],
+                "自动粘贴已跳过 · 剪贴板已变更",
+                "Automatic paste skipped · Clipboard changed",
+            ),
+            (
+                &["Could not read clipboard data", "无法写入系统剪贴板"],
+                "自动粘贴已跳过 · 剪贴板无法备份",
+                "Automatic paste skipped · Clipboard unavailable",
+            ),
+            (
+                &["Platform integration is unavailable"],
+                "自动粘贴已跳过",
+                "Automatic paste skipped",
+            ),
+        ] {
+            for reason in reasons {
+                assert_eq!(localized_paste_skip_title("zh", reason), zh, "{reason}");
+                assert_eq!(localized_paste_skip_title("en", reason), en, "{reason}");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn priority_capture_end_invalidates_older_bulk_begin() -> Result<()> {

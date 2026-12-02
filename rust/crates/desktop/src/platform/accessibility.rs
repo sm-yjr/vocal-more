@@ -27,7 +27,7 @@ pub const AX_CAPTURE_BUDGET: Duration = Duration::from_millis(150);
 pub const AX_CONTEXT_BUDGET: Duration = Duration::from_millis(80);
 fn remaining_timeout(deadline: Instant, now: Instant) -> Option<f32> {
     let remaining = deadline.checked_duration_since(now)?;
-    (!remaining.is_zero()).then(|| remaining.min(Duration::from_millis(40)).as_secs_f32())
+    (!remaining.is_zero()).then(|| remaining.min(Duration::from_millis(80)).as_secs_f32())
 }
 struct Snapshot {
     element: ffi::Owned,
@@ -39,6 +39,10 @@ const AX_ERROR_NO_VALUE: i32 = -25212;
 const AX_ERROR_PARAMETERIZED_ATTRIBUTE_UNSUPPORTED: i32 = -25213;
 const AX_VALUE_RANGE: u32 = 4;
 const AX_VALUE_ERROR: u32 = 5;
+
+unsafe extern "C" {
+    fn AXUIElementGetTypeID() -> usize;
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotError {
@@ -203,7 +207,11 @@ fn attribute_checked(
     name: &str,
     deadline: Instant,
 ) -> Result<Option<ffi::Owned>, ()> {
-    match attribute_slot(element, name, deadline) {
+    optional_attribute(attribute_slot(element, name, deadline))
+}
+
+fn optional_attribute(value: Attribute) -> Result<Option<ffi::Owned>, ()> {
+    match value {
         Ok(value) => Ok(Some(value)),
         Err(
             SlotError::Unsupported | SlotError::NoValue | SlotError::Ax(AX_ERROR_NOT_IMPLEMENTED),
@@ -211,6 +219,30 @@ fn attribute_checked(
         Err(_) => Err(()),
     }
 }
+
+fn ax_object(value: Option<ffi::Owned>) -> Result<Option<ffi::Owned>, ()> {
+    if value.as_ref().is_some_and(|element| unsafe {
+        ffi::CFGetTypeID(element.as_ptr()) != AXUIElementGetTypeID()
+    }) {
+        return Err(());
+    }
+    Ok(value)
+}
+
+fn optional_ax_object_slot(
+    value: Attribute,
+    element: ffi::Ref,
+    name: &str,
+    deadline: Instant,
+) -> Result<Option<ffi::Owned>, ()> {
+    let value = if matches!(value, Err(SlotError::Null)) {
+        attribute_slot(element, name, deadline)
+    } else {
+        value
+    };
+    ax_object(optional_attribute(value)?)
+}
+
 fn attribute(element: ffi::Ref, name: &str, deadline: Instant) -> Option<ffi::Owned> {
     attribute_checked(element, name, deadline).ok().flatten()
 }
@@ -276,21 +308,27 @@ fn is_secure_marker(value: &str) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FieldAccess {
-    Blocked,
+    Secure,
+    Unverified,
     Text,
     NonText,
 }
 
 impl FieldAccess {
+    fn is_blocked(self) -> bool {
+        matches!(self, Self::Secure | Self::Unverified)
+    }
+
     fn read_text<T>(self, read: impl FnOnce() -> T) -> Option<T> {
         (self == Self::Text).then(read)
     }
 
-    fn bind<E>(self, foreground: Foreground, element_ref: E) -> TargetBinding<E> {
+    fn bind<E>(self, foreground: Foreground<E>, element_ref: E) -> TargetBinding<E> {
         match self {
-            Self::Blocked => TargetBinding::Blocked(
-                "The focused control is secure or its subrole could not be verified",
-            ),
+            Self::Secure => {
+                TargetBinding::Blocked("The focused control is a password or secure field")
+            }
+            Self::Unverified => TargetBinding::Blocked("Could not verify the focused text control"),
             Self::Text => TargetBinding::AxTextElement {
                 foreground,
                 element_ref,
@@ -334,37 +372,30 @@ impl Field {
     }
 
     fn access(&self, web_is_editable: impl FnOnce() -> Result<bool, ()>) -> FieldAccess {
-        if self.role.trim().is_empty()
-            || is_secure_marker(&self.role)
+        if is_secure_marker(&self.role)
             || self
                 .subrole
                 .as_ref()
                 .is_ok_and(|value| is_secure_marker(value))
+        {
+            return FieldAccess::Secure;
+        }
+        if self.role.trim().is_empty()
             || matches!(
                 self.subrole,
                 Err(SlotError::Null | SlotError::Ax(_) | SlotError::Invalid)
             )
         {
-            return FieldAccess::Blocked;
+            return FieldAccess::Unverified;
         }
-        let text = match self.role.as_str() {
-            "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" => true,
+        match self.role.as_str() {
+            "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" => FieldAccess::Text,
             "AXWebArea" => match web_is_editable() {
-                Ok(editable) => editable,
-                Err(()) => return FieldAccess::Blocked,
+                Ok(true) => FieldAccess::Text,
+                Ok(false) => FieldAccess::NonText,
+                Err(()) => FieldAccess::Unverified,
             },
-            _ => false,
-        };
-        if !text {
-            FieldAccess::NonText
-        } else if self
-            .subrole
-            .as_ref()
-            .is_ok_and(|value| !value.trim().is_empty())
-        {
-            FieldAccess::Text
-        } else {
-            FieldAccess::Blocked
+            _ => FieldAccess::NonText,
         }
     }
 
@@ -379,30 +410,106 @@ impl Field {
     }
 }
 
+fn app_focus(
+    app_ref: ffi::Ref,
+    deadline: Instant,
+) -> Result<(Option<ffi::Owned>, Option<ffi::Owned>), ()> {
+    let [window, element] = batch(app_ref, ["AXFocusedWindow", "AXFocusedUIElement"], deadline)?;
+    let ax_focused_window = optional_ax_object_slot(window, app_ref, "AXFocusedWindow", deadline)?;
+    let focused_element =
+        optional_ax_object_slot(element, app_ref, "AXFocusedUIElement", deadline)?;
+    Ok((ax_focused_window, focused_element))
+}
+
+fn focus_still_matches<E>(
+    initial_window: Option<&E>,
+    initial_element: Option<&E>,
+    recheck_window: Option<&E>,
+    recheck_element: Option<&E>,
+    equal: impl Fn(&E, &E) -> bool,
+) -> bool {
+    let window_ok = match (initial_window, recheck_window) {
+        (Some(a), Some(b)) => equal(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    let element_ok = match (initial_element, recheck_element) {
+        (Some(a), Some(b)) => equal(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    window_ok && element_ok
+}
+
 pub(super) fn classify_target(
-    foreground: Foreground,
+    pid: i32,
+    fallback_window: impl FnOnce() -> Option<u32>,
     deadline: Instant,
 ) -> TargetBinding<ffi::Owned> {
     const UNREADABLE: &str = "Could not verify the focused text control";
     if !unsafe { ffi::AXIsProcessTrusted() } {
         return TargetBinding::Blocked(UNREADABLE);
     }
-    let Some(system) = (unsafe { ffi::Owned::from_create(ffi::AXUIElementCreateSystemWide()) })
+    let Some(app) = (unsafe { ffi::Owned::from_create(ffi::AXUIElementCreateApplication(pid)) })
     else {
         return TargetBinding::Blocked(UNREADABLE);
     };
-    let element = match attribute_checked(system.as_ptr(), "AXFocusedUIElement", deadline) {
-        Ok(Some(element)) => element,
-        Ok(None) => return TargetBinding::PidAndWindow(foreground),
-        Err(()) => return TargetBinding::Blocked(UNREADABLE),
+    let app_ref = app.as_ptr();
+    let Ok((ax_focused_window, focused_element)) = app_focus(app_ref, deadline) else {
+        return TargetBinding::Blocked(UNREADABLE);
     };
-    let mut pid = 0;
-    if unsafe { ffi::AXUIElementGetPid(element.as_ptr(), &mut pid) } != 0 || pid != foreground.pid {
+    let mut resolved_ax_window = ax_focused_window.clone();
+    if let Some(element) = &focused_element {
+        let mut elem_pid = 0;
+        if unsafe { ffi::AXUIElementGetPid(element.as_ptr(), &mut elem_pid) } != 0
+            || elem_pid != pid
+        {
+            return TargetBinding::Blocked("Paste target changed");
+        }
+        let Ok(element_window) =
+            attribute_checked(element.as_ptr(), "AXWindow", deadline).and_then(ax_object)
+        else {
+            return TargetBinding::Blocked(UNREADABLE);
+        };
+        if let (Some(focused), Some(window)) = (&resolved_ax_window, &element_window)
+            && !same_element(focused, window)
+        {
+            return TargetBinding::Blocked("Paste target changed");
+        }
+        resolved_ax_window = resolved_ax_window.or(element_window);
+    }
+    let foreground = if let Some(window) = resolved_ax_window {
+        Foreground::ax(pid, window)
+    } else if let Some(window_id) = fallback_window() {
+        Foreground::cg(pid, window_id)
+    } else {
+        return TargetBinding::Blocked("Could not verify the foreground window");
+    };
+    let binding = if let Some(element) = focused_element.clone() {
+        Field::classify(element.as_ptr(), deadline)
+            .access_on(element.as_ptr(), deadline)
+            .bind(foreground, element)
+    } else {
+        TargetBinding::PidAndWindow(foreground)
+    };
+    if matches!(binding, TargetBinding::Blocked(_)) {
+        return binding;
+    }
+    // Re-read the app's live focus after attribute inspection so a window or
+    // responder switch during verification cannot authorize a stale element.
+    let Ok((recheck_window, recheck_element)) = app_focus(app_ref, deadline) else {
+        return TargetBinding::Blocked(UNREADABLE);
+    };
+    if !focus_still_matches(
+        ax_focused_window.as_ref(),
+        focused_element.as_ref(),
+        recheck_window.as_ref(),
+        recheck_element.as_ref(),
+        same_element,
+    ) {
         return TargetBinding::Blocked("Paste target changed");
     }
-    Field::classify(element.as_ptr(), deadline)
-        .access_on(element.as_ptr(), deadline)
-        .bind(foreground, element)
+    binding
 }
 
 fn full_value(
@@ -449,7 +556,7 @@ fn snapshot(element: ffi::Owned, expected: Option<&Value>, deadline: Instant) ->
     if expected.is_some_and(|v| v["target_id"] != target_id || v["pid"] != pid) {
         return None;
     }
-    let (value, range) = if access == FieldAccess::Blocked {
+    let (value, range) = if access.is_blocked() {
         (String::new(), None)
     } else {
         access.read_text(|| {
@@ -499,7 +606,7 @@ fn snapshot(element: ffi::Owned, expected: Option<&Value>, deadline: Instant) ->
     Some(Snapshot {
         element,
         value: json!({"target_id":target_id,"pid":pid,"value":value,"role":field.role,"subrole":field.subrole.unwrap_or_default(),
-        "app_bundle_id":bundle,"app_name":name,"is_secure":access == FieldAccess::Blocked,
+        "app_bundle_id":bundle,"app_name":name,"is_secure":access.is_blocked(),
         "selection_start":range.map(|v|v.0),"selection_length":range.map(|v|v.1)}),
     })
 }
@@ -574,7 +681,7 @@ fn cursor_context_snapshot(deadline: Instant) -> Value {
     let access = focused_el.as_ref().map_or(FieldAccess::NonText, |el| {
         Field::classify(el.as_ptr(), deadline).access_on(el.as_ptr(), deadline)
     });
-    if access == FieldAccess::Blocked {
+    if access.is_blocked() {
         return json!({
             "is_secure": true,
             "app_bundle_id": bundle,
@@ -1126,52 +1233,150 @@ mod tests {
 
     #[test]
     fn indeterminate_and_secure_text_controls_block_reads_and_paste() {
-        let foreground = Foreground {
-            pid: 10,
-            window_id: 1,
+        let check = |role, subrole, editable, expected_access, expected_reason| {
+            let field = Field::from_batch(
+                |names| {
+                    assert_eq!(names, ["AXRole", "AXSubrole", "AXIdentifier"]);
+                    Ok([text_slot(role), subrole, Err(SlotError::Unsupported)])
+                },
+                || Err(SlotError::Null),
+            );
+            let access = field.access(|| editable);
+            assert_eq!(access, expected_access);
+            assert!(access.is_blocked());
+            assert!(matches!(
+                access.bind(Foreground::cg(10, 1), ()),
+                TargetBinding::Blocked(reason) if reason == expected_reason
+            ));
+            assert_eq!(
+                access.read_text(|| panic!("unexpected AXValue read")),
+                None::<()>
+            );
         };
-        for role in ["AXTextField", "AXTextArea", "AXWebArea"] {
-            for subrole in [
-                text_slot("AXSecureTextField"),
-                text_slot("AXPasswordField"),
-                text_slot(""),
+        const SECURE: &str = "The focused control is a password or secure field";
+        const UNVERIFIED: &str = "Could not verify the focused text control";
+        for role in ["", " "] {
+            check(
+                role,
                 Err(SlotError::Unsupported),
-                Err(SlotError::NoValue),
+                Ok(true),
+                FieldAccess::Unverified,
+                UNVERIFIED,
+            );
+        }
+        for role in ["AXSecureTextField", "AXPasswordField"] {
+            check(
+                role,
+                Err(SlotError::Unsupported),
+                Ok(true),
+                FieldAccess::Secure,
+                SECURE,
+            );
+        }
+        for role in ["AXTextField", "AXTextArea", "AXWebArea", "AXGroup"] {
+            for subrole in [text_slot("AXSecureTextField"), text_slot("AXPasswordField")] {
+                check(role, subrole, Ok(true), FieldAccess::Secure, SECURE);
+            }
+            for subrole in [
                 Err(SlotError::Ax(-25204)),
                 Err(SlotError::Null),
+                Err(SlotError::Invalid),
             ] {
-                let field = Field::from_batch(
-                    |names| {
-                        assert_eq!(names, ["AXRole", "AXSubrole", "AXIdentifier"]);
-                        Ok([text_slot(role), subrole, Err(SlotError::Unsupported)])
-                    },
-                    || Err(SlotError::NoValue),
-                );
-                let access = field.access(|| Ok(true));
-                assert!(matches!(
-                    access.bind(foreground, ()),
-                    TargetBinding::Blocked(_)
-                ));
-                assert_eq!(
-                    access.read_text(|| panic!("unexpected AXValue read")),
-                    None::<()>
-                );
+                check(role, subrole, Ok(true), FieldAccess::Unverified, UNVERIFIED);
             }
         }
-        let secure_role = Field {
-            role: "AXSecureTextField".into(),
-            subrole: Err(SlotError::Unsupported),
-            identifier: String::new(),
-        };
-        assert_eq!(secure_role.access(|| unreachable!()), FieldAccess::Blocked);
+        check(
+            "AXWebArea",
+            Err(SlotError::NoValue),
+            Err(()),
+            FieldAccess::Unverified,
+            UNVERIFIED,
+        );
     }
 
     #[test]
-    fn verified_editor_and_non_text_terminal_keep_their_paste_tiers() {
-        let foreground = Foreground {
-            pid: 10,
-            window_id: 1,
-        };
+    fn trailing_focus_recheck_rejects_window_or_element_switches_during_verification() {
+        assert!(focus_still_matches(
+            Some(&1),
+            Some(&10),
+            Some(&1),
+            Some(&10),
+            u32::eq
+        ));
+        assert!(focus_still_matches(
+            None::<&u32>,
+            None::<&u32>,
+            None,
+            None,
+            u32::eq
+        ));
+        // Switching from window 1 to window 2 while keeping editor 10 must fail.
+        assert!(!focus_still_matches(
+            Some(&1),
+            Some(&10),
+            Some(&2),
+            Some(&10),
+            u32::eq
+        ));
+        // Switching focused element inside the same window must fail.
+        assert!(!focus_still_matches(
+            Some(&1),
+            Some(&10),
+            Some(&1),
+            Some(&11),
+            u32::eq
+        ));
+        // Losing or gaining a focused window/element mid-verification must fail.
+        assert!(!focus_still_matches(
+            Some(&1),
+            Some(&10),
+            None,
+            Some(&10),
+            u32::eq
+        ));
+        assert!(!focus_still_matches(
+            None,
+            Some(&10),
+            Some(&1),
+            Some(&10),
+            u32::eq
+        ));
+    }
+
+    #[test]
+    fn normal_text_roles_allow_empty_or_absent_subroles() {
+        for role in [
+            "AXTextField",
+            "AXTextArea",
+            "AXComboBox",
+            "AXSearchField",
+            "AXWebArea",
+        ] {
+            for subrole in [
+                Err(SlotError::NoValue),
+                Err(SlotError::Unsupported),
+                text_slot(""),
+                text_slot("AXStandardText"),
+            ] {
+                let field = Field::from_batch(
+                    |_| Ok([text_slot(role), subrole, Err(SlotError::Unsupported)]),
+                    || panic!("only a null subrole should be re-read"),
+                );
+                let access = field.access(|| {
+                    assert_eq!(role, "AXWebArea");
+                    Ok(true)
+                });
+                assert_eq!(access, FieldAccess::Text, "{role}: {:?}", field.subrole);
+                assert!(matches!(
+                    access.bind(Foreground::cg(10, 1), 7),
+                    TargetBinding::AxTextElement { element_ref: 7, .. }
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn null_subrole_is_resolved_by_one_single_attribute_read() {
         let editor = Field::from_batch(
             |_| {
                 Ok([
@@ -1180,18 +1385,14 @@ mod tests {
                     Err(SlotError::Unsupported),
                 ])
             },
-            || text_slot("AXStandardText"),
+            || Err(SlotError::NoValue),
         );
-        assert!(matches!(
-            editor.access(|| unreachable!()).bind(foreground, 7),
-            TargetBinding::AxTextElement { element_ref: 7, .. }
-        ));
-        let uncertain_web_area = Field {
-            role: "AXWebArea".into(),
-            subrole: Err(SlotError::NoValue),
-            identifier: String::new(),
-        };
-        assert_eq!(uncertain_web_area.access(|| Err(())), FieldAccess::Blocked);
+        assert_eq!(editor.subrole, Err(SlotError::NoValue));
+        assert_eq!(editor.access(|| unreachable!()), FieldAccess::Text);
+    }
+
+    #[test]
+    fn non_text_controls_keep_window_only_binding() {
         for role in ["AXGroup", "AXWebArea"] {
             let non_text = Field {
                 role: role.into(),
@@ -1199,7 +1400,9 @@ mod tests {
                 identifier: String::new(),
             };
             assert!(matches!(
-                non_text.access(|| Ok(false)).bind(foreground, ()),
+                non_text
+                    .access(|| Ok(false))
+                    .bind(Foreground::cg(10, 1), ()),
                 TargetBinding::PidAndWindow(_)
             ));
             assert_eq!(
@@ -1286,7 +1489,7 @@ mod tests {
     fn queued_capture_uses_one_total_deadline_and_bounded_ipc() {
         let now = Instant::now();
         let deadline = now + AX_CAPTURE_BUDGET;
-        assert_eq!(remaining_timeout(deadline, now), Some(0.04));
+        assert_eq!(remaining_timeout(deadline, now), Some(0.08));
         assert_eq!(
             remaining_timeout(deadline, now + Duration::from_millis(140)),
             Some(0.01)
