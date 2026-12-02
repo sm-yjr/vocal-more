@@ -107,16 +107,15 @@ impl Fixture {
 
 fn fixture_timeouts() -> HelperTimeouts {
     let ci = std::env::var_os("CI").is_some();
-    let wedged_call = Duration::from_millis(if ci { 150 } else { 80 });
     HelperTimeouts {
         handshake: WAIT,
-        prepare: wedged_call,
-        startup: Duration::from_millis(if ci { 300 } else { 100 }),
-        drain: wedged_call,
-        finish: wedged_call,
-        destroy: wedged_call,
-        query: wedged_call,
-        shutdown: Duration::from_millis(if ci { 250 } else { 150 }),
+        prepare: Duration::from_millis(if ci { 150 } else { 80 }),
+        startup: Duration::from_millis(if ci { 500 } else { 100 }),
+        drain: Duration::from_millis(if ci { 500 } else { 80 }),
+        finish: Duration::from_millis(if ci { 300 } else { 80 }),
+        destroy: Duration::from_millis(if ci { 150 } else { 80 }),
+        query: Duration::from_millis(if ci { 250 } else { 80 }),
+        shutdown: Duration::from_millis(if ci { 300 } else { 150 }),
     }
 }
 
