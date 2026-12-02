@@ -630,6 +630,8 @@ fn backend_queue_rejects_excess_and_correlates_every_admitted_intent() -> Result
 fn close_drains_configuration_commands_already_accepted_by_driver() -> Result<()> {
     let data = tempfile::tempdir()?;
     let mut host = Host::start(data.path())?;
+    // Wait for startup device enumeration to publish so it cannot block the full UI queue ahead of checkpoint.
+    let _ = host.event("environment_changed", |_| true)?;
     let checkpoint = host.admit("set_config", json!({"key":"ui.language","value":"en"}))?;
     let pending = host.admit(
         "set_config",
@@ -677,6 +679,8 @@ fn close_preserves_queued_ui_alias_edits_and_history_deletion() -> Result<()> {
     let data = tempfile::tempdir()?;
     let (recording, wav) = seed_recording(data.path())?;
     let mut host = Host::start(data.path())?;
+    // Wait for startup device enumeration to publish before saturating the UI queue.
+    let _ = host.event("environment_changed", |_| true)?;
     let checkpoint = host.admit("set_config", json!({"key":"ui.language","value":"en"}))?;
     let intents = [
         (
