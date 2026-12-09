@@ -62,7 +62,7 @@ jobs:
     needs:
     - resolve
     - prepare
-    if: ${{ always() && needs.resolve.result == 'success' && (needs.prepare.result == 'success' || needs.prepare.result ==
+    if: ${{ always() && needs.resolve.result == 'success' && needs.resolve.outputs.route != 'noop' && (needs.prepare.result == 'success' || needs.prepare.result ==
       'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10

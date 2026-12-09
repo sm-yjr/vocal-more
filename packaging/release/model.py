@@ -16,6 +16,7 @@ EMPTY_BASELINE = b"<!-- No previous Vocal More channel feed. -->\n"
 POLICY = 1
 SCHEMA = 1
 SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+SPARKLE_PUBLIC_ED_KEY = "rX4Sp1huP0v763afpuPlVkpDuXYoMj/+2fNqnFFMHsk="
 # pyproject.toml [project].version: PEP 440 stable or beta. Alpha is retired.
 PROJECT = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:b([1-9]\d*))?")
 # Product version shown to users and stored in VocalMoreVersion: X.Y.Z+B or X.Y.Z-beta.N+B.

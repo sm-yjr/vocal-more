@@ -31,6 +31,6 @@ tempfile = "3.23"
 # The native termination and hotkey callbacks rely on catch_unwind.
 panic = "unwind"
 lto = "thin"
-codegen-units = 1
-debug = 1
+codegen-units = 16
+debug = false
 strip = "debuginfo"

@@ -11,14 +11,38 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 from .candidate import validate
-from .github import named_asset
-from .model import LEGACY_FEED_TAGS, ReleaseError, Version, feed_url, read_baseline, sha256, timestamp, write_json
+from .github import APIError, named_asset
+from .model import (
+    LEGACY_FEED_TAGS,
+    ReleaseError,
+    Version,
+    feed_url,
+    read_baseline,
+    sha256,
+    timestamp,
+    write_json,
+)
 from .state import baseline, baseline_key, channel_feed, feed_versions, newest
 
 
-def assert_tag(api, context: dict) -> None:
-    if api.tag_sha(context["release_tag"]) != context["source_sha"]:
+def assert_tag(api, context: dict, *, allow_missing: bool = False, retry_missing: bool = False) -> bool:
+    delays = (0, 1, 2) if retry_missing else (0,)
+    for index, delay in enumerate(delays):
+        if delay:
+            time.sleep(delay)
+        try:
+            sha = api.tag_sha(context["release_tag"])
+            break
+        except APIError as exc:
+            if exc.status == 404:
+                if retry_missing and index < len(delays) - 1:
+                    continue
+                if allow_missing:
+                    return False
+            raise
+    if sha != context["source_sha"]:
         raise ReleaseError("Release tag moved or points to another source SHA")
+    return True
 
 
 def ensure_asset(api, tag: str, path: Path) -> None:
@@ -93,12 +117,16 @@ def check_baseline(api, directory: Path, context: dict, manifest: dict) -> bool:
     return False
 
 
-def stage(api, directory: Path, context: dict, backup: Path) -> dict:
+def stage(api, directory: Path, context: dict, backup: Path, *, require_tag: bool = True) -> dict:
     existing = api.release(context["release_tag"])
     manifest = validate(directory, context, allow_expired=bool(existing and not existing["draft"]))
     if manifest["release_tag"] != context["release_tag"]:
         raise ReleaseError("Candidate was signed for a different tag URL")
-    assert_tag(api, context)
+    assert_tag(api, context, allow_missing=not require_tag)
+    if existing and existing.get("draft"):
+        target = existing.get("target_commitish")
+        if target and target != context["source_sha"]:
+            raise ReleaseError("Existing draft release targets a different source SHA")
     check_baseline(api, directory, context, manifest)
     if existing is None:
         api.api("releases", method="POST", data={
@@ -154,7 +182,7 @@ def mirror_legacy_feed(api, directory: Path, context: dict, tag: str, expected_h
     live = named_asset(release, "appcast.xml")
     if live and sha256(api.asset_bytes(live)) == expected_hash:
         return
-    staged_path = directory.parent / f"appcast-{expected_hash}.xml"
+    staged_path = directory.parent / f"appcast-{tag}-{expected_hash}.xml"
     shutil.copy2(directory / "appcast.xml", staged_path)
     ensure_asset(api, tag, staged_path)
     staged = named_asset(api.release(tag), staged_path.name)
@@ -167,12 +195,12 @@ def mirror_legacy_feed(api, directory: Path, context: dict, tag: str, expected_h
     read_public(feed_url(tag), expected_hash)
 
 
-def commit(api, directory: Path, context: dict, *, read_public=public_read) -> dict:
+def commit(api, directory: Path, context: dict, *, read_public=public_read, require_tag: bool = True) -> dict:
     release = api.release(context["release_tag"])
     manifest = validate(directory, context, allow_expired=bool(release and not release["draft"]))
     if manifest["release_tag"] != context["release_tag"]:
         raise ReleaseError("Candidate was signed for a different tag URL")
-    assert_tag(api, context)
+    assert_tag(api, context, allow_missing=not require_tag)
     release = verify_remote_payload(api, directory, context, manifest)
     already_current = check_baseline(api, directory, context, manifest)
     if release["draft"]:
@@ -180,9 +208,20 @@ def commit(api, directory: Path, context: dict, *, read_public=public_read) -> d
             "draft": False, "prerelease": context["channel"] != "stable",
             "make_latest": "true" if context["channel"] == "stable" else "false",
         })
-    for name in manifest["files"]:
-        if name.endswith((".dmg", ".delta")):
-            read_public(f"https://github.com/{api.repository}/releases/download/{context['release_tag']}/{name}")
+        if not require_tag:
+            assert_tag(api, context, retry_missing=True)
+    public_urls = [
+        f"https://github.com/{api.repository}/releases/download/{context['release_tag']}/{name}"
+        for name in manifest["files"]
+        if name.endswith((".dmg", ".delta"))
+    ]
+    if len(public_urls) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(public_urls))) as executor:
+            for future in [executor.submit(read_public, url) for url in public_urls]:
+                future.result()
+    else:
+        for url in public_urls:
+            read_public(url)
     expected_hash = manifest["files"]["appcast.xml"]["sha256"]
     if not already_current:
         feed_release, _, _ = channel_feed(api, context)
@@ -225,8 +264,17 @@ def commit(api, directory: Path, context: dict, *, read_public=public_read) -> d
     if sha256(final) != expected_hash:
         raise ReleaseError("RELEASE_PUBLISHED_FEED_PENDING")
     read_public(Version.parse(context["version"]).feed_url, expected_hash)
-    for tag in LEGACY_FEED_TAGS:
-        mirror_legacy_feed(api, directory, context, tag, expected_hash, read_public=read_public)
+    if len(LEGACY_FEED_TAGS) > 1:
+        with ThreadPoolExecutor(max_workers=len(LEGACY_FEED_TAGS)) as executor:
+            futures = [
+                executor.submit(mirror_legacy_feed, api, directory, context, tag, expected_hash, read_public=read_public)
+                for tag in LEGACY_FEED_TAGS
+            ]
+            for future in futures:
+                future.result()
+    else:
+        for tag in LEGACY_FEED_TAGS:
+            mirror_legacy_feed(api, directory, context, tag, expected_hash, read_public=read_public)
     return {**context, "status": "PUBLISHED", "published_at": timestamp(),
             "producer": manifest["producer"], "files": manifest["files"],
             "notarization": json.loads((directory / "verification.json").read_text()).get("notarization")}

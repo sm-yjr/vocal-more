@@ -2,14 +2,56 @@
 
 当前覆盖 macOS arm64、macOS 14.0+ 的 Rust 桌面应用：GPUI Kit 设置页、原生 AppKit 胶囊和内嵌 Rust 业务后端。Windows 打包不在本流程范围内。
 
-默认在 Apple Silicon Mac 本地完成测试、编译、Developer ID 签名、公证、stapling 和 DMG 校验。GitHub Actions 使用仓库里的 Sparkle 私钥生成签名更新源和增量包，再发布并读回公开资产。
+默认在 Apple Silicon Mac **本机单命令直发**：编译、Developer ID 签名、Apple 公证/stapling、DMG 校验、Sparkle 增量包与 Ed25519 签名、GitHub Release 公开和 `sparkle-feed` 切换全部在本地一步完成，不等待 GitHub Actions `macos-latest` 排队。GitHub Actions 仍保留为无本机环境时的完整构建兜底。
 
-## 本机打包，GitHub 签署更新与发布（默认）
+## 本机单命令直发（默认）
 
-本机需要 Developer ID Application 签名身份、已存入钥匙串的 `notarytool` 公证 profile 和具备仓库权限的 `gh` 登录。Sparkle 私钥由仓库 Secret `SPARKLE_PRIVATE_KEY` 提供给 Actions。
+### 一次性前置准备
 
-1. 更新 `pyproject.toml` 的版本和构建号，同步 `uv.lock`，新增非空发布说明。完成 Rust 全工作区测试和 Metal 渲染验收、Python 全量测试及设置前端检查后，把提交推到 `main`。
-2. 从干净的目标提交构建、签名、公证并校验最终 DMG。
+本机需要：
+1. Keychain 中的 Developer ID Application 签名身份。
+2. 已存入钥匙串的 `notarytool` 公证 profile（默认名 `vocal-more-notary`）。
+3. 具备仓库写权限的 `gh` 登录（`gh auth status`）。
+4. 将与 `Info.plist` 中 `SUPublicEDKey`（`rX4Sp1huP0v763afpuPlVkpDuXYoMj/+2fNqnFFMHsk=`）对应的 Sparkle Ed25519 私钥导入本机 macOS 登录钥匙串（或临时通过环境变量 `SPARKLE_PRIVATE_KEY` 提供）：
+
+```bash
+# 从密码管理器/备份导出私钥到临时文件后导入本机 Keychain，导入后立刻删除临时文件
+./packaging/macos/.sparkle/Sparkle-2.9.4/bin/generate_keys -f /path/to/sparkle_ed_private_key
+rm -P /path/to/sparkle_ed_private_key
+
+# 核对公钥（必须输出 rX4Sp1huP0v763afpuPlVkpDuXYoMj/+2fNqnFFMHsk=）
+./packaging/macos/.sparkle/Sparkle-2.9.4/bin/generate_keys -p
+```
+
+### 日常发版步骤
+
+1. 更新 `pyproject.toml` 的版本和构建号，同步 `uv.lock`，新增非空发布说明 `docs/releases/<semver>.md`。完成本地测试后提交并推送到 `main`。
+2. （可选）先做只读预检，确认工作区、凭据、基线与 Sparkle 公钥无误：
+
+```bash
+python3 packaging/release_cli.py local-release --dry-run
+```
+
+3. 执行单命令直发：
+
+```bash
+python3 packaging/release_cli.py local-release
+```
+
+常用参数：
+- `--skip-checks`：本地已跑完测试、不想等待远端 CI check runs 时直接放行。
+- `--skip-build`：强制复用 `dist/` 下已通过公证与校验的同提交 DMG。
+- `--notary-profile <name>` / `--sparkle-account <name>`：覆盖默认公证 profile 或 Sparkle 钥匙串账号。
+
+执行特性：
+- **零 Actions 排队**：全流程本机执行；公证等待期间自动后台预取并缓存上一版 DMG 到 `.build/release-cache/previous-dmgs/`（下一次发版直接 0 秒命中本地缓存）。
+- **幂等断点续传**：若网络中断，直接重跑同一命令会自动复用同提交的已公证 DMG 与已封存本地候选（不重编、不重复公证、不重新生成导致 `<pubDate>` 冲突），只补传缺失资产并完成发布。
+- **与 `release.yml` 零冲突**：本机公开 Release 时由 GitHub 原子创建对应 tag；即便因此触发 `.github/workflows/release.yml`，其 `resolve` 也会核验公开资产与 `sparkle-feed` 已一致并以 `route=noop` 秒级跳过。
+- 发布完成后在 `dist/release-receipt-<tag>.json` 写入各阶段耗时与回执，并自动 `git fetch origin tag <tag>` 同步本地 tag。
+
+## 备选：本机打包 + GitHub 签署更新（`prebuilt`）
+
+如果本机未导入 Sparkle 私钥，仍可按旧流程在本机构建/公证 DMG 后交由 `release-prepare.yml` 的 `prebuilt` 路径使用仓库 Secret `SPARKLE_PRIVATE_KEY` 签署候选，再推 tag 触发 `release.yml`：
 
 ```bash
 SOURCE_SHA="$(git rev-parse HEAD)"
@@ -24,11 +66,7 @@ NOTARY_RESULT="$(mktemp -t vocal-more-notary)"
 VOCAL_MORE_NOTARY_RESULT_PATH="$NOTARY_RESULT" ./packaging/macos/notarize_dmg.sh "$DMG"
 python3 packaging/macos/verify_release_artifact.py "$DMG" \
   --report dist/verification.json --notary-result "$NOTARY_RESULT"
-```
 
-3. 将最终 DMG 和校验报告上传到对应版本的 GitHub Release 草稿。Beta 草稿加 `--prerelease`。
-
-```bash
 gh release create "$RELEASE_TAG" "$DMG" dist/verification.json --repo sm-yjr/vocal-more \
   --target "$SOURCE_SHA" --draft --title "Vocal More 0.7.3+9" \
   --notes-file "docs/releases/${RELEASE_TAG#v}.md"
@@ -38,14 +76,12 @@ gh workflow run release-prepare.yml --repo sm-yjr/vocal-more --ref main \
   -f verification_sha256="$(shasum -a 256 dist/verification.json | cut -d ' ' -f 1)"
 ```
 
-4. 等待对应源码提交的 Prepare Release 成功。它会校验草稿来源、两个文件摘要、Developer ID 签名、公证票据和 bundle 版本，然后封存带 Sparkle 签名的候选。只有候选就绪后才创建并推送对应 tag，触发 Release DMG 的候选复用路径。
+候选就绪后再推送 tag：
 
 ```bash
 git tag -a "$RELEASE_TAG" "$SOURCE_SHA" -m "Vocal More $RELEASE_TAG"
 git push origin "refs/tags/$RELEASE_TAG"
 ```
-
-5. 等待 Release DMG 成功，核对公开 DMG 的 SHA-256 和 `sparkle-feed` 的目标版本。若重试，先检查已有草稿和资产摘要，沿用同一份已经签名的 DMG。
 
 ## GitHub Actions 完整构建兜底
 

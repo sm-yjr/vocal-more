@@ -111,17 +111,26 @@ def build_metadata(root: Path) -> dict:
     }
 
 
-def seal(directory: Path, context: dict, baseline: dict, origin: dict | None = None, *, build: dict | None = None) -> dict:
+def seal(
+    directory: Path,
+    context: dict,
+    baseline: dict,
+    origin: dict | None = None,
+    *,
+    build: dict | None = None,
+    local: bool | None = None,
+) -> dict:
     report = json.loads((directory / "verification.json").read_text())
     if (report.get("status") != "passed" or report.get("dmg_sha256") != file_hash(directory / context["dmg_name"])
             or report.get("notarization", {}).get("status") != "Accepted" or not report.get("notarization", {}).get("id")):
         raise ReleaseError("Candidate lacks successful final DMG verification")
     if report.get("version") != context["version"] or report.get("channel") != context["channel"]:
         raise ReleaseError("Verified bundle version/channel differs from source")
-    local = (
-        os.environ.get("VOCAL_MORE_LOCAL_RELEASE") == "1"
-        and os.environ.get("GITHUB_ACTIONS") != "true"
-    )
+    if local is None:
+        local = (
+            os.environ.get("VOCAL_MORE_LOCAL_RELEASE") == "1"
+            and os.environ.get("GITHUB_ACTIONS") != "true"
+        )
     if local:
         producer = {
             "workflow_path": "local",

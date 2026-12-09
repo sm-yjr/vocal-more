@@ -19,12 +19,54 @@ from .model import (
     EMPTY_BASELINE,
     REPOSITORY,
     SPARKLE_NS,
+    SPARKLE_PUBLIC_ED_KEY,
     ReleaseError,
     Version,
     file_hash,
     sha256,
 )
 from .state import baseline, feed_versions, newest
+
+
+def verify_keychain_sparkle_key(sparkle: Path, *, account: str = "") -> str:
+    """Confirm the macOS Keychain holds the exact Ed25519 key embedded in Info.plist."""
+    command = [str(sparkle / "bin/generate_keys"), "-p"]
+    if account:
+        command += ["--account", account]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        details = (result.stderr or result.stdout or "").strip()
+        hint = f"{sparkle / 'bin/generate_keys'} -f <private-key-file>"
+        if account:
+            hint += f" --account {account}"
+        raise ReleaseError(
+            "Missing Sparkle Ed25519 private key in macOS Keychain"
+            + (f" ({details})" if details else "")
+            + f". Import it once with `{hint}` or set SPARKLE_PRIVATE_KEY."
+        )
+    public_key = result.stdout.strip().splitlines()[-1].strip() if result.stdout.strip() else ""
+    if public_key != SPARKLE_PUBLIC_ED_KEY:
+        raise ReleaseError(
+            f"Keychain Sparkle public key mismatch: expected {SPARKLE_PUBLIC_ED_KEY}, got {public_key or 'empty'}"
+        )
+    return public_key
+
+
+def ensure_cached_previous_dmg(api, previous: dict, cache_dir: Path) -> Path:
+    """Return a verified local copy of the previous-channel DMG, caching it across releases."""
+    name = previous["asset"]["name"]
+    expected = previous["digest"]
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cached = cache_dir / name
+    if cached.is_file() and "sha256:" + file_hash(cached) == expected:
+        return cached
+    data = api.asset_bytes(previous["asset"])
+    if "sha256:" + sha256(data) != expected:
+        raise ReleaseError("Previous DMG changed during candidate preparation")
+    tmp = cache_dir / f".{name}.tmp.{os.getpid()}"
+    tmp.write_bytes(data)
+    tmp.replace(cached)
+    return cached
 
 
 def validate_appcast(directory: Path, manifest: dict) -> None:
@@ -136,16 +178,38 @@ def finish_appcast(xml: str, version: Version, old_feed: bytes) -> str:
     return re.sub(r"<item>.*?</item>", finish_item, xml, flags=re.DOTALL)
 
 
-def prepare(api, context: dict, candidate_dir: Path, root: Path) -> dict:
+def prepare(
+    api,
+    context: dict,
+    candidate_dir: Path,
+    root: Path,
+    *,
+    allow_keychain: bool = False,
+    sparkle_account: str = "",
+    previous_cache_dir: Path | None = None,
+    prefetched_previous: Path | None = None,
+    baseline_result: tuple[dict, bytes, dict[str, str]] | None = None,
+) -> dict:
     version = Version.parse(context["version"])
-    state, old_feed, tag_map = baseline(api, context)
+    state, old_feed, tag_map = baseline_result if baseline_result is not None else baseline(api, context)
     (candidate_dir / "baseline-appcast.xml").write_bytes(old_feed or EMPTY_BASELINE)
     sparkle = Path(subprocess.check_output([str(root / "packaging/macos/install_sparkle.sh")], text=True).strip())
     secret = os.environ.get("SPARKLE_PRIVATE_KEY")
+    use_keychain = False
     if not secret:
-        raise ReleaseError("Missing SPARKLE_PRIVATE_KEY")
+        if not allow_keychain:
+            raise ReleaseError("Missing SPARKLE_PRIVATE_KEY")
+        verify_keychain_sparkle_key(sparkle, account=sparkle_account)
+        use_keychain = True
 
     def signed_tool(tool: str, args: list[str]) -> None:
+        if use_keychain:
+            command = [str(sparkle / "bin" / tool)]
+            if sparkle_account:
+                command += ["--account", sparkle_account]
+            command += args
+            subprocess.run(command, text=True, check=True)
+            return
         # The private key is never a command-line argument or logged payload.
         subprocess.run([str(sparkle / "bin" / tool), "--ed-key-file", "-", *args], input=secret + "\n", text=True, check=True)
 
@@ -161,10 +225,20 @@ def prepare(api, context: dict, candidate_dir: Path, root: Path) -> dict:
         if state["previous"]:
             previous = state["previous"]
             previous_path = updates / previous["asset"]["name"]
-            previous_data = api.asset_bytes(previous["asset"])
-            if "sha256:" + sha256(previous_data) != previous["digest"]:
-                raise ReleaseError("Previous DMG changed during candidate preparation")
-            previous_path.write_bytes(previous_data)
+            if (
+                prefetched_previous is not None
+                and prefetched_previous.is_file()
+                and "sha256:" + file_hash(prefetched_previous) == previous["digest"]
+            ):
+                shutil.copy2(prefetched_previous, previous_path)
+            elif previous_cache_dir is not None:
+                cached = ensure_cached_previous_dmg(api, previous, previous_cache_dir)
+                shutil.copy2(cached, previous_path)
+            else:
+                previous_data = api.asset_bytes(previous["asset"])
+                if "sha256:" + sha256(previous_data) != previous["digest"]:
+                    raise ReleaseError("Previous DMG changed during candidate preparation")
+                previous_path.write_bytes(previous_data)
         signed_tool("generate_appcast", [
             "--download-url-prefix", f"https://github.com/{REPOSITORY}/releases/download/{context['release_tag']}/",
             "--embed-release-notes", "--versions", version.bundle_version, "--maximum-versions", "10",

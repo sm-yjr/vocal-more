@@ -35,11 +35,13 @@ ditto "$APP" "$STAGING/Vocal More.app"
 ditto "$ROOT/LICENSE" "$STAGING/LICENSE.txt"
 ln -s /Applications "$STAGING/Applications"
 
+DMG_ZLIB_LEVEL="${VOCAL_MORE_DMG_ZLIB_LEVEL:-1}"
 hdiutil create \
   -volname "$VOLNAME" \
   -srcfolder "$STAGING" \
   -ov \
   -format UDZO \
+  -imagekey "zlib-level=${DMG_ZLIB_LEVEL}" \
   "$DMG"
 
 rm -rf "$STAGING"

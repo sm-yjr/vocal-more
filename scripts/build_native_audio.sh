@@ -31,6 +31,28 @@ fi
 
 mkdir -p "$(dirname "$OUTPUT")"
 
+STAMP="${OUTPUT}.build-stamp"
+BUILD_SIG="${CONFIGURATION}:${TARGET_ARCH}:${DEPLOYMENT_TARGET}"
+if [[ "${VOCAL_MORE_FORCE_NATIVE_BUILD:-0}" != "1" ]] &&
+  [[ -f "$OUTPUT" ]] &&
+  [[ -f "$STAMP" ]] &&
+  [[ "$(cat "$STAMP")" == "$BUILD_SIG" ]]; then
+  NEEDS_REBUILD=0
+  for src in \
+    "$ROOT/scripts/build_native_audio.sh" \
+    "$ROOT/native/audio/src/"*.mm \
+    "$ROOT/native/audio/include/"*.h; do
+    if [[ -f "$src" && "$src" -nt "$OUTPUT" ]]; then
+      NEEDS_REBUILD=1
+      break
+    fi
+  done
+  if [[ "$NEEDS_REBUILD" == "0" ]]; then
+    echo "Up-to-date $OUTPUT"
+    exit 0
+  fi
+fi
+
 OPTIMIZATION=(-O3 -DNDEBUG)
 if [[ "$CONFIGURATION" == "debug" ]]; then
   OPTIMIZATION=(-O0 -g)
@@ -59,4 +81,5 @@ xcrun --sdk macosx clang++ \
   "$ROOT/native/audio/src/PlatformText.mm" \
   -o "$OUTPUT"
 
+printf '%s\n' "$BUILD_SIG" > "$STAMP"
 echo "Built $OUTPUT"

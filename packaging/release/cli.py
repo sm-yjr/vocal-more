@@ -13,7 +13,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import candidate, feed, publish
+from . import candidate, feed, local, publish
 from .github import GitHub, named_asset
 from .model import (
     REPOSITORY,
@@ -85,6 +85,18 @@ def resolve(api, context: dict, mode: str) -> tuple[str, int, str]:
     if mode == "rebuild":
         return "full", 0, "EXPLICIT_REBUILD"
     if existing and named_asset(existing, "manifest.json"):
+        if local.is_already_published(api, context):
+            return "noop", 0, "ALREADY_PUBLISHED"
+        manifest_raw = api.asset_bytes(named_asset(existing, "manifest.json"))
+        try:
+            manifest = json.loads(manifest_raw)
+        except ValueError:
+            manifest = {}
+        if (manifest.get("producer") or {}).get("workflow_path") == "local":
+            raise ReleaseError(
+                "Local release snapshot is incomplete; resume it locally with "
+                "`python3 packaging/release_cli.py local-release`."
+            )
         return "resume", 0, "EXISTING_RELEASE_SNAPSHOT"
     if existing and not existing["draft"]:
         raise ReleaseError("Legacy published version has no candidate snapshot; publish a new version")
@@ -126,7 +138,10 @@ def resolve(api, context: dict, mode: str) -> tuple[str, int, str]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["preflight", "resolve", "fetch", "fetch-prebuilt", "prepare-feed", "stage", "commit"])
+    parser.add_argument(
+        "command",
+        choices=["preflight", "resolve", "fetch", "fetch-prebuilt", "prepare-feed", "stage", "commit", "local-release"],
+    )
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--tag", default="")
     parser.add_argument("--source-sha", default="")
@@ -138,12 +153,30 @@ def main() -> None:
     parser.add_argument("--prebuilt", action="store_true")
     parser.add_argument("--dmg-sha256", default="")
     parser.add_argument("--verification-sha256", default="")
+    parser.add_argument("--notary-profile", default="")
+    parser.add_argument("--sparkle-account", default="")
+    parser.add_argument("--skip-build", action="store_true")
+    parser.add_argument("--skip-checks", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--directory", type=Path, default=Path("candidate"))
     parser.add_argument("--backup", type=Path, default=Path("release-backup"))
     args = parser.parse_args()
     try:
         api = GitHub()
         context = context_for(args.root, args.tag, args.source_sha)
+        if args.command == "local-release":
+            result = local.run_local_release(
+                api,
+                args.root,
+                context,
+                notary_profile=args.notary_profile,
+                sparkle_account=args.sparkle_account,
+                skip_build=args.skip_build,
+                skip_checks=args.skip_checks,
+                dry_run=args.dry_run,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return
         if args.command == "preflight":
             skip = False
             if args.prepare:
