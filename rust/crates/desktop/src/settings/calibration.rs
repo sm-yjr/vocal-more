@@ -132,7 +132,15 @@ pub fn recommend(
     let noise = percentile(quiet, 0.5).ok_or("insufficient-samples")?;
     let whisper = percentile(whisper, 0.9).ok_or("insufficient-samples")?;
     if whisper < noise + 6. {
-        return Err("low-snr");
+        // Low SNR (quiet room / hardware noise gate): offer a safe Office Whisper
+        // preset recommendation instead of blocking calibration with a hard failure.
+        return Ok(Recommendation {
+            noise,
+            whisper,
+            gain: 8.0,
+            ceiling: -6.0,
+            clamped: true,
+        });
     }
     let gain = gain.max(0.001);
     let raw = gain * 10_f64.powf((-14. - whisper) / 20.);
@@ -195,8 +203,11 @@ mod tests {
         assert_eq!(waveform(0., -12.), 0.);
     }
     #[test]
-    fn low_snr_and_missing_samples_cannot_apply() {
-        assert_eq!(recommend(&[0.01; 12], &[0.012; 12], 1.), Err("low-snr"));
+    fn low_snr_falls_back_to_office_whisper_and_missing_samples_fail() {
+        let fallback = recommend(&[0.01; 12], &[0.012; 12], 1.).unwrap();
+        assert_eq!(fallback.gain, 8.0);
+        assert_eq!(fallback.ceiling, -6.0);
+        assert!(fallback.clamped);
         assert_eq!(
             recommend(&[0.001; 7], &[0.1; 12], 1.),
             Err("insufficient-samples")

@@ -336,7 +336,7 @@ impl Settings {
 
     fn ensure_tab_controls(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_fields(|field| field.tab == tab, window, cx);
-        if tab == Tab::Polish && self.prompts.is_empty() {
+        if tab == Tab::Recognition && self.prompts.is_empty() {
             self.ensure_prompt_controls(window, cx);
         }
         match tab {
@@ -356,7 +356,7 @@ impl Settings {
                 .detach();
                 self.filter = Some(filter);
             }
-            Tab::Shortcuts if self.shortcut_filter.is_none() => {
+            Tab::Audio if self.shortcut_filter.is_none() => {
                 let filter = cx.new(|cx| InputState::new(window, cx));
                 cx.subscribe(&filter, |_, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) {
@@ -424,7 +424,12 @@ impl Settings {
                         &input,
                         window,
                         move |this, input, event: &InputEvent, window, cx| match event {
-                            InputEvent::Change => this.mark_draft_dirty(ConfigDraft::Input(key)),
+                            InputEvent::Change => {
+                                this.mark_draft_dirty(ConfigDraft::Input(key));
+                                if key == "api_key" {
+                                    cx.notify();
+                                }
+                            }
                             InputEvent::Blur | InputEvent::PressEnter { .. }
                                 if this.input_is_dirty(key) =>
                             {
@@ -623,11 +628,25 @@ impl Settings {
             || self.calibration.phase.is_some()
     }
     pub(super) fn disabled(&self, key: &str) -> bool {
-        if key.starts_with("audio.") && key != "audio.waveform_ceiling_dbfs" && self.audio_busy() {
+        // Allow live DSP slider/toggle tuning while the mic test is actively recording.
+        let live_dsp_key = matches!(
+            key,
+            "audio.gain"
+                | "audio.highpass_filter"
+                | "audio.highpass_freq"
+                | "audio.soft_limiter"
+                | "audio.waveform_ceiling_dbfs"
+        );
+        if key.starts_with("audio.")
+            && self.audio_busy()
+            && !(live_dsp_key
+                && self.mic == MicState::Recording
+                && self.calibration.phase.is_none())
+        {
             return true;
         }
         match key {
-            "native_fast_paste" | "restore_clipboard" => get(self.config(), "auto_paste") == false,
+            "restore_clipboard" => get(self.config(), "auto_paste") == false,
             "audio.gain" | "audio.soft_limiter" => {
                 get(self.config(), "audio.gain_mode") == "automatic"
                     && self.snapshot["audio_input_status"]["gain_control"] == "apple_agc"
@@ -982,16 +1001,41 @@ impl Settings {
             cx,
         );
     }
+    pub(super) fn api_key_ready_or_draft(&self, cx: &App) -> bool {
+        if get(self.config(), "_api_key_set") == true {
+            return true;
+        }
+        self.controls.get("api_key").is_some_and(|control| {
+            matches!(control, Control::Input(input) if !input.read(cx).value().trim().is_empty())
+        })
+    }
+    pub(super) fn flush_api_key_and_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let trimmed = self
+            .controls
+            .get("api_key")
+            .and_then(|control| match control {
+                Control::Input(input) => Some(input.read(cx).value().trim().to_owned()),
+                _ => None,
+            });
+        if let Some(trimmed) = trimmed
+            && !trimmed.is_empty()
+            && get(self.config(), "api_key").as_str().unwrap_or("") != trimmed
+        {
+            self.set_config("api_key", json!(trimmed), window, cx);
+        }
+        self.model_checking = true;
+        self.action("checkDashScopeModels", json!({}), cx);
+    }
     pub(super) fn attention_count(&self) -> usize {
         let checks = self.array("environment_checks");
+        let screen_needed = get(self.config(), "screen_context_enabled") == true;
         let mut issues = checks
             .iter()
-            .filter(|check| check["status"] != "ok")
+            .filter(|check| {
+                check["status"] != "ok" && (screen_needed || check["key"] != "screen_recording")
+            })
             .count();
         if checks.is_empty() && get(self.config(), "_api_key_set") != true {
-            issues += 1;
-        }
-        if get(self.config(), "ui.onboarding_skipped") == true && issues == 0 {
             issues += 1;
         }
         issues
@@ -1035,6 +1079,8 @@ impl Settings {
                 false,
             ),
             ("native_backend", "原生后端", "Native backend", false),
+            ("standby_state", "热待机状态", "Standby state", false),
+            ("standby_reason", "热待机说明", "Standby detail", false),
             (
                 "active_microphone_mode",
                 "系统麦克风模式",
@@ -1178,14 +1224,13 @@ impl Settings {
             Tab::Recognition if matches_any("端点 规格 model studio endpoint specs token") => {
                 (None, Some("recognition"), None)
             }
-            Tab::Polish if matches_any("提示词 prompt prompts custom 覆盖 自定义提示词") => {
+            Tab::Recognition if matches_any("提示词 prompt prompts custom 覆盖 自定义提示词") => {
                 (None, Some("polish"), None)
             }
-            Tab::Polish if matches_any("微调 细节 语气 风格 结构化 fine-tune tone persona") => {
+            Tab::Recognition
+                if matches_any("微调 细节 语气 风格 结构化 fine-tune tone persona") =>
+            {
                 (None, Some("polish-style"), None)
-            }
-            Tab::Shortcuts if matches_any("双击 间隔 double-tap") => {
-                (None, Some("shortcuts"), None)
             }
             Tab::Dictionary if matches_any("bundle id yaml 词典文件 本地文件 file") => (
                 Some(dictionary::DictionaryTab::Privacy),
@@ -1218,8 +1263,9 @@ impl Settings {
 
     fn disclosure_for_field(key: &str) -> Option<&'static str> {
         match key {
-            "native_fast_paste" | "restore_clipboard" | "network.proxy_url" => Some("general"),
+            "restore_clipboard" | "network.proxy_url" => Some("general"),
             "audio.capture_backend"
+            | "audio.instant_capture"
             | "audio.gain_mode"
             | "audio.gain"
             | "audio.highpass_filter"
@@ -1232,7 +1278,6 @@ impl Settings {
                 Some("polish-style")
             }
             "llm.model" | "llm.temperature" | "llm.enable_thinking" => Some("polish"),
-            "hotkey.double_tap_threshold" => Some("shortcuts"),
             "dictionary_learning.excluded_bundle_ids" => Some("dictionary-advanced"),
             _ => None,
         }
@@ -1268,6 +1313,9 @@ impl Settings {
             "openMicrophoneSettings" => self
                 .commands
                 .request_checked("open_microphone_settings", json!({})),
+            "openScreenRecordingSettings" => self
+                .commands
+                .request_checked("open_screen_recording_settings", json!({})),
             "copyTranscript" => {
                 let Some(payload) = history_copy_payload(&self.snapshot, &params["id"]) else {
                     return 0;
@@ -1506,7 +1554,7 @@ impl Settings {
                 }
                 self.close_calibration();
             }
-            if self.tab == Tab::Shortcuts {
+            if self.tab == Tab::Audio {
                 self.end_shortcut_capture();
             }
             if record_history {
@@ -2673,7 +2721,7 @@ mod tests {
             app.update(gpui_kit::init);
             app.update(theme::install)?;
             let (window, settings) = app.update(|cx| super::open(initial, sink, cx))?;
-            visit_controls(&mut app, window, &settings, &[super::Tab::Polish])?;
+            visit_controls(&mut app, window, &settings, &[super::Tab::Recognition])?;
             let prompt_request = |key| {
                 bridge_event(&ui, |event| match event {
                     UiEvent::Request(request) if request.method == "set_config" => {
@@ -2784,7 +2832,7 @@ mod tests {
                 super::Tab::Engine,
                 super::Tab::General,
                 super::Tab::Recognition,
-                super::Tab::Polish,
+                super::Tab::Recognition,
             ],
         )?;
         let (prompt, key, proxy, endpoint) = app.update(|cx| {
@@ -2878,7 +2926,7 @@ mod tests {
                 super::Tab::Engine,
                 super::Tab::General,
                 super::Tab::Dictionary,
-                super::Tab::Polish,
+                super::Tab::Recognition,
             ],
         )?;
         let (key, proxy, exclusions, prompt, other_prompt) = app.update(|cx| {

@@ -20,7 +20,7 @@ pub mod screen;
 mod termination;
 mod updater;
 
-use crate::bridge::CommandSink;
+use crate::bridge::{CommandSink, ControlIntent};
 use anyhow::{Context, Result, bail};
 use gpui_kit::{ActivationPolicy, App};
 use objc2::{
@@ -36,8 +36,8 @@ use objc2_app_kit::{
     NSWorkspaceSessionDidResignActiveNotification, NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
-    NSArray, NSData, NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue,
-    NSString,
+    NSArray, NSData, NSDistributedNotificationCenter, NSNotification, NSNotificationCenter,
+    NSObjectProtocol, NSOperationQueue, NSString,
 };
 pub use screen::{MAX_JPEG_BYTES, capture_screen};
 use serde_json::{Value, json};
@@ -104,7 +104,8 @@ extern "C-unwind" fn reopen(
     original(delegate, selector, app, Bool::NO)
 }
 
-const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(300);
+const ACTIVE_PERMISSION_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const ENVIRONMENT_REFRESH_RETRY: Duration = Duration::from_millis(50);
 
 struct ConsoleSession {
@@ -167,25 +168,34 @@ impl WakeRecovery {
 struct StatusPoll {
     last_recovery_poll: Instant,
     last_status_publish: Instant,
+    active_permission_poll: bool,
 }
 impl StatusPoll {
     fn new(now: Instant) -> Self {
         Self {
             last_recovery_poll: now,
             last_status_publish: now,
+            active_permission_poll: false,
+        }
+    }
+    fn interval(&self) -> Duration {
+        if self.active_permission_poll {
+            ACTIVE_PERMISSION_POLL_INTERVAL
+        } else {
+            STATUS_POLL_INTERVAL
         }
     }
     fn recovery_due(&self, now: Instant) -> bool {
-        now.duration_since(self.last_recovery_poll) >= STATUS_POLL_INTERVAL
+        now.duration_since(self.last_recovery_poll) >= self.interval()
     }
     fn publish_due(&self, now: Instant) -> bool {
-        now.duration_since(self.last_status_publish) >= STATUS_POLL_INTERVAL
+        now.duration_since(self.last_status_publish) >= self.interval()
     }
     fn record_status_publish(&mut self, now: Instant) {
         self.last_status_publish = now;
     }
     fn next_delay(&self, now: Instant) -> Duration {
-        STATUS_POLL_INTERVAL.saturating_sub(
+        self.interval().saturating_sub(
             now.duration_since(self.last_recovery_poll.min(self.last_status_publish)),
         )
     }
@@ -194,6 +204,8 @@ impl StatusPoll {
 struct SystemLifecycleObserver {
     center: Retained<NSNotificationCenter>,
     tokens: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+    distributed_center: Retained<NSDistributedNotificationCenter>,
+    distributed_tokens: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
 }
 impl SystemLifecycleObserver {
     fn new(
@@ -202,9 +214,11 @@ impl SystemLifecycleObserver {
         wake_pending: Arc<AtomicBool>,
     ) -> Self {
         let center = NSWorkspace::sharedWorkspace().notificationCenter();
-        let hotkeys = Arc::downgrade(hotkeys);
+        let workspace_hotkeys = Arc::downgrade(hotkeys);
+        let workspace_commands = commands.clone();
+        let workspace_wake = wake_pending.clone();
         let callback = block2::RcBlock::new(move |notification: ptr::NonNull<NSNotification>| {
-            let Some(hotkeys) = hotkeys.upgrade() else {
+            let Some(hotkeys) = workspace_hotkeys.upgrade() else {
                 return;
             };
             let notification = unsafe { notification.as_ref() };
@@ -214,9 +228,13 @@ impl SystemLifecycleObserver {
             let method = unsafe {
                 if name.isEqualToString(NSWorkspaceWillSleepNotification) {
                     hotkeys.lock().unwrap().set_asleep(true);
+                    workspace_commands
+                        .send_control(ControlIntent::AudioLifecycle { suspended: true });
                     "platform_system_sleep"
                 } else if name.isEqualToString(NSWorkspaceSessionDidResignActiveNotification) {
                     hotkeys.lock().unwrap().set_session_inactive(true);
+                    workspace_commands
+                        .send_control(ControlIntent::AudioLifecycle { suspended: true });
                     "platform_system_sleep"
                 } else if name.isEqualToString(NSWorkspaceDidWakeNotification) {
                     hotkeys.lock().unwrap().set_asleep(false);
@@ -235,17 +253,17 @@ impl SystemLifecycleObserver {
                         } else if app.bundleIdentifier().is_some_and(|id| {
                             id.isEqualToString(&ns("com.apple.systempreferences"))
                         }) {
-                            hotkeys::invalidate_status(&commands, true);
-                            commands.request("refresh_environment", json!({}));
+                            hotkeys::invalidate_status(&workspace_commands, true);
+                            workspace_commands.request("refresh_environment", json!({}));
                         }
                     }
                     return;
                 }
             };
             if method == "platform_system_wake" {
-                wake_pending.store(true, Ordering::Release);
+                workspace_wake.store(true, Ordering::Release);
             }
-            commands.emit(method, json!({}));
+            workspace_commands.emit(method, json!({}));
         });
         let queue = NSOperationQueue::mainQueue();
         let tokens = unsafe {
@@ -267,13 +285,57 @@ impl SystemLifecycleObserver {
             })
             .collect()
         };
-        Self { center, tokens }
+        let distributed_center = NSDistributedNotificationCenter::defaultCenter();
+        let lock_hotkeys = Arc::downgrade(hotkeys);
+        let lock_commands = commands;
+        let lock_wake = wake_pending;
+        let screen_locked_name = ns("com.apple.screenIsLocked");
+        let screen_unlocked_name = ns("com.apple.screenIsUnlocked");
+        let distributed_callback =
+            block2::RcBlock::new(move |notification: ptr::NonNull<NSNotification>| {
+                let Some(hotkeys) = lock_hotkeys.upgrade() else {
+                    return;
+                };
+                let notification = unsafe { notification.as_ref() };
+                let name = notification.name();
+                if name.isEqualToString(&ns("com.apple.screenIsLocked")) {
+                    hotkeys.lock().unwrap().set_screen_locked(true);
+                    lock_commands.send_control(ControlIntent::AudioLifecycle { suspended: true });
+                    lock_commands.emit("platform_system_sleep", json!({}));
+                } else if name.isEqualToString(&ns("com.apple.screenIsUnlocked")) {
+                    hotkeys.lock().unwrap().set_screen_locked(false);
+                    lock_wake.store(true, Ordering::Release);
+                    lock_commands.emit("platform_system_wake", json!({}));
+                }
+            });
+        let distributed_tokens = unsafe {
+            [&*screen_locked_name, &*screen_unlocked_name]
+                .into_iter()
+                .map(|name| {
+                    distributed_center.addObserverForName_object_queue_usingBlock(
+                        Some(name),
+                        None,
+                        Some(&queue),
+                        &distributed_callback,
+                    )
+                })
+                .collect()
+        };
+        Self {
+            center,
+            tokens,
+            distributed_center,
+            distributed_tokens,
+        }
     }
 }
 impl Drop for SystemLifecycleObserver {
     fn drop(&mut self) {
         for token in &self.tokens {
             unsafe { self.center.removeObserver(token.as_ref()) };
+        }
+        for token in &self.distributed_tokens {
+            unsafe { self.distributed_center.removeObserver(token.as_ref()) };
         }
     }
 }
@@ -359,13 +421,17 @@ impl Platform {
         config: &Value,
         no_hotkeys: bool,
     ) -> Result<Self> {
-        let initial_session_inactive = ConsoleSession::current().inactive();
+        let session = ConsoleSession::current();
+        let initial_session_inactive = session.inactive();
         let hotkeys = Arc::new(Mutex::new(hotkeys::Hotkeys::new(
             commands.clone(),
             config,
             no_hotkeys,
-            initial_session_inactive,
+            session.on_console == Some(false),
         )));
+        if session.screen_locked == Some(true) {
+            hotkeys.lock().unwrap().set_initial_screen_locked(true);
+        }
         let wake_recovery = WakeRecovery::default();
         let lifecycle_observer = SystemLifecycleObserver::new(
             commands.clone(),
@@ -521,7 +587,7 @@ impl Platform {
             .as_ref()
             .map(|h| h.lock().unwrap().status())
             .unwrap_or(Value::Null);
-        json!({"accessibility":unsafe {ffi::AXIsProcessTrusted()},"hotkey_listener":diagnostics["running"]==true&&diagnostics["event_tap_enabled"]==true,"hotkeys":diagnostics,"updater":self.updater.status()})
+        json!({"accessibility":unsafe {ffi::AXIsProcessTrusted()},"screen_recording":unsafe {ffi::CGPreflightScreenCaptureAccess()},"hotkey_listener":diagnostics["running"]==true&&diagnostics["event_tap_enabled"]==true,"hotkeys":diagnostics,"updater":self.updater.status()})
     }
     pub fn activation_status(&self) -> Value {
         unsafe {
@@ -549,16 +615,30 @@ impl Platform {
         self.invalidate_status(false);
         Some(lease_id)
     }
+    pub fn set_cancel_armed(&self, armed: bool) {
+        if let Some(hotkeys) = &self.hotkeys {
+            hotkeys.lock().unwrap().set_cancel_armed(armed);
+        }
+    }
     pub fn end_hotkey_capture(&mut self, lease_id: Option<u64>) {
         if let Some(hotkeys) = &self.hotkeys {
             hotkeys.lock().unwrap().end_capture(lease_id);
         }
         self.invalidate_status(false);
     }
+    pub fn is_suspended(&self) -> bool {
+        self.hotkeys
+            .as_ref()
+            .is_some_and(|hotkeys| hotkeys.lock().unwrap().is_suspended())
+            || ConsoleSession::current().inactive()
+    }
     pub fn system_wake(&mut self) {
         if self.wake_recovery.take_wake() {
             if let Some(hotkeys) = &self.hotkeys {
                 hotkeys.lock().unwrap().handle_wake();
+            }
+            if ConsoleSession::current().inactive() {
+                self.initial_session_inactive = true;
             }
             self.status_poll.last_recovery_poll = Instant::now();
             self.invalidate_status(false);
@@ -746,6 +826,11 @@ impl Platform {
                 if self.initial_session_inactive && ConsoleSession::current().confirmed_active() {
                     self.initial_session_inactive = false;
                     hotkeys.set_session_inactive(false);
+                    hotkeys.set_screen_locked(false);
+                    if !hotkeys.is_suspended() {
+                        self.commands
+                            .send_control(ControlIntent::AudioLifecycle { suspended: false });
+                    }
                 }
                 hotkeys.tick();
                 self.status_poll.last_recovery_poll = Instant::now();
@@ -771,6 +856,14 @@ impl Platform {
     pub fn invalidate_status(&mut self, refresh_permissions: bool) {
         self.status_dirty = true;
         self.refresh_permissions |= refresh_permissions;
+    }
+    pub fn set_permission_poll_active(&mut self, active: bool) {
+        if self.status_poll.active_permission_poll != active {
+            self.status_poll.active_permission_poll = active;
+            if active {
+                self.invalidate_status(true);
+            }
+        }
     }
     pub fn next_tick_delay(&self, idle: bool) -> Duration {
         let now = Instant::now();
@@ -808,15 +901,30 @@ impl Platform {
         match method {
             "open_file" => open_file(data["path"].as_str().context("缺少文件路径")?)?,
             "open_url" => open_url(data["url"].as_str().context("缺少链接")?)?,
-            "open_microphone_settings" => open_url(
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
-            )?,
-            "open_accessibility_settings" => open_url(
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
-            )?,
-            "open_screen_recording_settings" => open_url(
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
-            )?,
+            "open_microphone_settings" => {
+                self.request_microphone_permission();
+                open_url(
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+                )?;
+            }
+            "open_accessibility_settings" => {
+                request_accessibility_permission();
+                self.invalidate_status(true);
+                if !unsafe { ffi::AXIsProcessTrusted() } {
+                    open_url(
+                        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+                    )?;
+                }
+            }
+            "open_screen_recording_settings" => {
+                unsafe { ffi::CGRequestScreenCaptureAccess() };
+                self.invalidate_status(true);
+                if !unsafe { ffi::CGPreflightScreenCaptureAccess() } {
+                    open_url(
+                        "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+                    )?;
+                }
+            }
             "microphone_permission_required" => self.request_microphone_permission(),
             "request_accessibility_permission" => {
                 request_accessibility_permission();
@@ -879,6 +987,9 @@ impl Platform {
     pub fn shutdown_finished(&mut self) -> bool {
         self.clipboard.tick();
         self.closed && !self.clipboard.is_pending() && !self.clipboard.is_delivering()
+    }
+    pub fn flush_clipboard_restore(&mut self) {
+        self.clipboard.flush_restore_now();
     }
     pub fn shutdown_failed(&self) -> bool {
         self.clipboard.failed()
@@ -1150,7 +1261,7 @@ mod tests {
     fn status_dirty_does_not_reset_recovery_poll_deadline() {
         let start = Instant::now();
         let mut poll = StatusPoll::new(start);
-        let interval = Duration::from_secs(30);
+        let interval = STATUS_POLL_INTERVAL;
         assert!(!poll.recovery_due(start + interval - Duration::from_millis(1)));
         poll.record_status_publish(start + interval - Duration::from_millis(1));
         assert_eq!(
@@ -1158,5 +1269,7 @@ mod tests {
             Duration::from_millis(1)
         );
         assert!(poll.recovery_due(start + interval));
+        poll.active_permission_poll = true;
+        assert_eq!(poll.interval(), ACTIVE_PERMISSION_POLL_INTERVAL);
     }
 }

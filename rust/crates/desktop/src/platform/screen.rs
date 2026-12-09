@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{class, ffi, ns};
 use anyhow::{Context, Result, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use objc2::{
     msg_send,
     rc::{Retained, autoreleasepool},
@@ -26,6 +27,7 @@ const K_CF_NUMBER_SINT64_TYPE: isize = 4;
 #[derive(Clone, Debug)]
 pub struct CapturedFrame {
     pub jpeg: Vec<u8>,
+    pub jpeg_base64: String,
     pub fingerprint: Option<[u8; FINGERPRINT_LEN]>,
 }
 
@@ -77,11 +79,10 @@ fn capture_frame(
                 ffi::CGRequestScreenCaptureAccess();
             }
             bail!(
-                "需要屏幕录制权限；请在系统设置 → 隐私与安全性 → 屏幕录制中允许 Vocal More，然后重试"
+                "Screen Recording permission required (System Settings -> Privacy & Security -> Screen Recording)"
             );
         }
-        let Some((image, source)) = capture_focused(target, frontmost_window, capture_window)
-        else {
+        let Some((image, source)) = capture_focused(target, || target, capture_window) else {
             return Ok(None);
         };
         let source_width = ffi::CGImageGetWidth(image.as_ptr());
@@ -116,9 +117,12 @@ fn capture_frame(
             bytes.starts_with(&[0xff, 0xd8, 0xff]),
             "屏幕帧 JPEG 编码失败"
         );
+        let jpeg_vec = bytes.to_vec();
+        let jpeg_base64 = STANDARD.encode(&jpeg_vec);
         Ok(Some((
             CapturedFrame {
-                jpeg: bytes.to_vec(),
+                jpeg: jpeg_vec,
+                jpeg_base64,
                 fingerprint,
             },
             source,
@@ -582,8 +586,9 @@ fn unambiguous_front_window(
                 let id = id?;
                 front.get_or_insert(id);
             }
-            // A floating or status-level panel can become key without moving normal windows.
-            _ => return None,
+            // Ignore floating/overlay panels (PiP, popups, tooltips) instead of vetoing
+            // normal paste fallback or screen context capture.
+            _ => {}
         }
     }
     front
@@ -646,12 +651,12 @@ fn scaled_dimensions(width: usize, height: usize) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_higher_layer_window_blocks_the_same_pid_even_behind_the_candidate() {
+    fn floating_higher_layer_windows_do_not_veto_normal_windows() {
         let normal = (Some(10), Some(0));
         for layer in [3, 8, 25] {
             let panel = (Some(20), Some(layer));
-            assert_eq!(unambiguous_front_window([normal, panel], &[]), None);
-            assert_eq!(unambiguous_front_window([panel, normal], &[]), None);
+            assert_eq!(unambiguous_front_window([normal, panel], &[]), Some(10));
+            assert_eq!(unambiguous_front_window([panel, normal], &[]), Some(10));
             assert_eq!(unambiguous_front_window([panel], &[]), None);
             assert_eq!(unambiguous_front_window([panel, normal], &[20]), Some(10));
         }
@@ -770,20 +775,17 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_floating_panel_skips_capture_with_normal_window_behind_it() {
+    fn floating_panel_allows_capturing_normal_window_behind_it() {
         let normal = FocusedWindow {
             id: 42,
             bounds: rect(0.0, 0.0, 120.0, 80.0),
         };
         let front_id = unambiguous_front_window([(Some(43), Some(3)), (Some(42), Some(0))], &[]);
-        let target = focused_window(front_id, &[normal], || panic!("ambiguous focus reached AX"));
+        assert_eq!(front_id, Some(42));
+        let target = focused_window(front_id, &[normal], || None);
         assert_eq!(
-            capture_focused(
-                target,
-                || panic!("ambiguous focus reached recheck"),
-                |_| panic!("ambiguous focus reached capture"),
-            ),
-            None::<((), _)>,
+            capture_focused(target, || target, Some),
+            Some((42, ScreenSource::Window(42))),
         );
     }
 

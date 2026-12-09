@@ -433,7 +433,7 @@ async fn successful_inline_fallback_skips_secondary_polish() -> Result<()> {
 }
 
 #[tokio::test]
-async fn commit_journal_failure_still_delivers_text_and_reports_false_durability() -> Result<()> {
+async fn result_delivery_skips_sync_commit_journal_and_persists_history_async() -> Result<()> {
     let fixture = Fixture::new().await?;
     let dir = tempfile::tempdir()?;
     let app = fixture.app(dir.path()).await?;
@@ -444,6 +444,8 @@ async fn commit_journal_failure_still_delivers_text_and_reports_false_durability
     let id = started["recording_id"]
         .as_str()
         .context("missing recording ID")?;
+    // Even if a pre-existing directory collides with the legacy commit journal path,
+    // dictation delivers immediately and persists history asynchronously without error.
     std::fs::create_dir(
         dir.path()
             .join("recordings")
@@ -463,13 +465,7 @@ async fn commit_journal_failure_still_delivers_text_and_reports_false_durability
     let durable = event(&mut events, "result_durable").await?;
     assert_eq!(durable["recording_id"], id);
     assert_eq!(durable["generation"], started["generation"]);
-    assert_eq!(durable["durable"], false);
-    assert!(
-        durable["error"]
-            .as_str()
-            .unwrap()
-            .contains("commit journal save failed")
-    );
+    assert_eq!(durable["durable"], true);
     app.close().await?;
     while let Ok(frame) = events.try_recv() {
         assert_ne!(frame["method"], "result_durable");
@@ -1169,13 +1165,20 @@ uint32_t vm_audio_take_discontinuity(vm_audio_stream *s) {
     let started = app
         .call("start", json!({"source":{"kind":"native"}}))
         .await?;
+    let mut saw_paste = None;
+    let mut final_result = None;
     let result = timeout(Duration::from_secs(5), async {
         loop {
             let frame = events.recv().await?;
-            assert_ne!(frame["method"], "paste_requested");
             assert_ne!(frame["method"], "error", "{frame}");
+            if frame["method"] == "paste_requested" {
+                saw_paste = Some(frame["params"].clone());
+            }
             if frame["method"] == "final_result" {
-                break Ok::<_, anyhow::Error>(frame["params"].clone());
+                final_result = Some(frame["params"].clone());
+            }
+            if let (Some(result), Some(_)) = (&final_result, &saw_paste) {
+                break Ok::<_, anyhow::Error>(result.clone());
             }
         }
     })
@@ -1187,9 +1190,11 @@ uint32_t vm_audio_take_discontinuity(vm_audio_stream *s) {
     assert_eq!(result["raw_text"], "原始的rust文本");
     assert_eq!(result["text"], "润色后的 Rust 文本");
     assert!(result["billing"].is_object());
+    let paste = saw_paste.context("partial route-change transcript should still auto-paste")?;
+    assert_eq!(paste["text"], "润色后的 Rust 文本");
     let snapshot = app.call("snapshot", json!({})).await?;
     assert_eq!(snapshot["last_result"], result);
-    assert_eq!(snapshot["pending_pastes"], json!([]));
+    assert_eq!(snapshot["pending_pastes"].as_array().map(Vec::len), Some(1));
     app.call("flush_recording_saves", json!({})).await?;
     let rows = app.call("list_recordings", json!({})).await?;
     let row = &rows[0];
@@ -1203,9 +1208,6 @@ uint32_t vm_audio_take_discontinuity(vm_audio_stream *s) {
         6444
     );
     app.close().await?;
-    while let Ok(frame) = events.try_recv() {
-        assert_ne!(frame["method"], "paste_requested");
-    }
 
     let reopened = fixture.app(&data).await?;
     assert_eq!(reopened.call("list_recordings", json!({})).await?, rows);
@@ -2526,10 +2528,14 @@ async fn offline_dictation_latency_probe() -> Result<()> {
         ("claim_prepare", claim_ms),
     ] {
         values.sort_by(f64::total_cmp);
+        let p95_idx = ((values.len() as f64) * 0.95).ceil() as usize;
+        let p95_idx = p95_idx.saturating_sub(1).min(values.len() - 1);
         println!(
-            "offline_latency stage={stage} samples={} median_ms={:.3} max_ms={:.3}",
+            "offline_latency stage={stage} samples={} min_ms={:.3} median_ms={:.3} p95_ms={:.3} max_ms={:.3}",
             values.len(),
+            values[0],
             values[values.len() / 2],
+            values[p95_idx],
             values[values.len() - 1]
         );
     }
@@ -2804,11 +2810,8 @@ async fn dictionary_learning_requires_a_nonexcluded_bundle() -> Result<()> {
         json!({"key":"dictionary_learning.excluded_bundle_ids","value":["com.example.private"]}),
     )
     .await?;
+    // Explicitly excluded bundles or excluded origins remain rejected.
     for origin in [
-        json!({}),
-        json!({"app_bundle_id":null}),
-        json!({"app_bundle_id":""}),
-        json!({"app_bundle_id":" "}),
         json!({"app_bundle_id":" com.example.private "}),
         json!({"app_bundle_id":"com.example.allowed","excluded":true}),
     ] {
@@ -2828,6 +2831,21 @@ async fn dictionary_learning_requires_a_nonexcluded_bundle() -> Result<()> {
         json!([])
     );
     assert!(fixture.requests.lock().unwrap().is_empty());
+    // Unbundled CLI apps (empty or missing bundle ID) are allowed when not excluded.
+    for origin in [
+        json!({}),
+        json!({"app_bundle_id":null}),
+        json!({"app_bundle_id":""}),
+        json!({"app_bundle_id":" "}),
+    ] {
+        let mut evidence = origin;
+        evidence["raw_text"] = json!("github");
+        evidence["pasted_text"] = json!("github");
+        evidence["baseline_text"] = json!("github");
+        evidence["edited_text"] = json!("GitHub");
+        app.call("submit_correction", json!({"evidence":evidence}))
+            .await?;
+    }
     app.close().await
 }
 

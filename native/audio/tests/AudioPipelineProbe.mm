@@ -1149,6 +1149,177 @@ void verify_late_resume_failure_drains_full_ring() {
     std::puts("late resume failure drained all 32 slots and the odd tail");
 }
 
+void verify_hal_standby_splice_and_wipe() {
+    // 1. StandbyRing wraparound, freeze, chronological pop, and wipe.
+    StandbyRing ring(10, 8, 1);
+    float b1[4] = {1, 2, 3, 4};
+    float b2[4] = {5, 6, 7, 8};
+    float b3[4] = {9, 10, 11, 12}; // Evicts b1, keeps [5..12] (8 frames)
+    const float *p1[1] = {b1};
+    const float *p2[1] = {b2};
+    const float *p3[1] = {b3};
+    ring.push_planar(p1, 4);
+    ring.push_planar(p2, 4);
+    ring.push_planar(p3, 4);
+    assert(ring.freeze(true) == 8);
+    std::vector<float> got;
+    float dst_buf[10] = {};
+    float *dst[1] = {dst_buf};
+    uint32_t popped = 0;
+    while (ring.pop_frozen(dst, 10, popped)) {
+        got.insert(got.end(), dst_buf, dst_buf + popped);
+    }
+    assert(got.size() == 8);
+    for (size_t i = 0; i < got.size(); ++i) assert(got[i] == static_cast<float>(5 + i));
+    ring.wipe();
+    assert(ring.freeze(true) == 0);
+
+    // 1b. Oversized callback retains newest suffix, and pop_frozen chunks smaller scratch.
+    float small[3] = {100, 101, 102};
+    float oversized[14];
+    for (int i = 0; i < 14; ++i) oversized[i] = static_cast<float>(200 + i);
+    const float *ps[1] = {small};
+    const float *po[1] = {oversized};
+    ring.push_planar(ps, 3);
+    ring.push_planar(po, 14); // Keeps newest 10 frames: [204..213]
+    assert(ring.freeze(true) == 10);
+    std::vector<float> chunked;
+    float tiny_dst[3] = {};
+    float *tdst[1] = {tiny_dst};
+    while (ring.pop_frozen(tdst, 3, popped)) {
+        chunked.insert(chunked.end(), tiny_dst, tiny_dst + popped);
+    }
+    assert(chunked.size() == 10);
+    for (size_t i = 0; i < chunked.size(); ++i) assert(chunked[i] == static_cast<float>(204 + i));
+    ring.wipe();
+    assert(ring.freeze(true) == 0);
+
+    // 2. End-to-end single-producer HAL standby -> PromoteRequested -> Live splice.
+    for (bool include_preroll : {true, false}) {
+        constexpr uint32_t block_frames = 320;
+        vm_audio_stream stream(16000, block_frames, 16, false, 1.0F, false, 0.0F, false);
+        stream.voice_processing = false;
+        stream.use_hal = true;
+        stream.fast_first_pcm = true;
+        stream.tap_channels = 1;
+        stream.raw_capacity = 512;
+        stream.raw_queue = std::make_unique<RawQueue>(16, 512);
+        stream.standby_ring = std::make_unique<StandbyRing>(256, 16, 1);
+        AVAudioFormat *fmt = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:16000 channels:1];
+        stream.converter_input = [[AVAudioPCMBuffer alloc] initWithPCMFormat:fmt frameCapacity:512];
+        stream.source_sample_rate.store(16000.0);
+        vm_audio_enable_two_phase(&stream);
+        stream.pcm_queue->reset_keep_wake(true);
+
+        stream.hal_context = std::make_shared<HalCaptureContext>(
+            stream.raw_queue.get(),
+            stream.standby_ring.get(),
+            stream.pcm_queue->wake,
+            stream.configuration,
+            1,
+            false,
+            HalPhase::Idle
+        );
+
+        auto deliver = [&](uint32_t start_idx, uint32_t count) {
+            std::vector<float> samples(count);
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto sample = wave2::numbered_sample(start_idx + i);
+                samples[i] = (sample + (sample < 0 ? -0.25F : 0.25F)) / 32767.0F;
+            }
+            AudioBufferList abl{};
+            abl.mNumberBuffers = 1;
+            abl.mBuffers[0].mNumberChannels = 1;
+            abl.mBuffers[0].mDataByteSize = count * sizeof(float);
+            abl.mBuffers[0].mData = samples.data();
+            assert(hal_ioproc_callback(0, nullptr, &abl, nullptr, nullptr, nullptr, stream.hal_context.get()) == noErr);
+        };
+
+        // Feed 400 frames while Idle into a 256-frame ring -> retains [200..400) (200 frames).
+        deliver(0, 100);
+        deliver(100, 100);
+        deliver(200, 100);
+        deliver(300, 100);
+        assert(stream.raw_queue->accepted.load() == 0);
+
+        // Request promotion, start worker, deliver live frames [400..850).
+        stream.hal_context->include_preroll.store(include_preroll, std::memory_order_release);
+        stream.consume_preroll = true;
+        stream.started.store(true, std::memory_order_release);
+        stream.worker = std::thread(worker_main, &stream, stream.raw_capacity);
+        stream.hal_context->phase.store(static_cast<uint32_t>(HalPhase::PromoteRequested), std::memory_order_seq_cst);
+
+        deliver(400, 150);
+        deliver(550, 150);
+        deliver(700, 150);
+        assert(vm_audio_begin_drain(&stream, 0) == 0);
+
+        std::vector<int16_t> out_samples;
+        int16_t pcm[block_frames];
+        uint32_t frames = 0;
+        float rms = 0.0F;
+        for (;;) {
+            const auto state = vm_audio_read(&stream, pcm, block_frames, &frames, &rms, 1000, nullptr, 0);
+            if (state == VM_AUDIO_READ_END) break;
+            if (state == VM_AUDIO_READ_TIMEOUT) continue;
+            assert(state == VM_AUDIO_READ_DATA);
+            out_samples.insert(out_samples.end(), pcm, pcm + frames);
+        }
+        uint32_t flags = 0;
+        assert(vm_audio_finish_drain(&stream, 0, &flags) == 0 && flags == VM_AUDIO_CLEANUP_ALL);
+        const uint32_t expected_start = include_preroll ? 200 : 400;
+        const uint32_t expected_count = 850 - expected_start;
+        assert(out_samples.size() == expected_count);
+        for (uint32_t i = 0; i < expected_count; ++i) {
+            assert(out_samples[i] == wave2::numbered_sample(expected_start + i));
+        }
+        vm_audio_frame_stats_t stats{};
+        assert(vm_audio_frame_stats(&stream, &stats) == 0);
+        assert(stats.accepted_frames == expected_count);
+        assert(stats.drained_frames == expected_count);
+        assert(stats.discarded_frames == 0 && vm_audio_dropped_blocks(&stream) == 0);
+        assert(vm_audio_preroll_frames(&stream) == (include_preroll ? 200 : 0));
+    }
+
+    // 3. Close racing PromoteRequested before the next callback -> 0 frames, clean EOS.
+    {
+        vm_audio_stream stream(16000, 320, 8, false, 1.0F, false, 0.0F, false);
+        stream.voice_processing = false;
+        stream.use_hal = true;
+        stream.tap_channels = 1;
+        stream.raw_capacity = 512;
+        stream.raw_queue = std::make_unique<RawQueue>(8, 512);
+        stream.standby_ring = std::make_unique<StandbyRing>(256, 16, 1);
+        AVAudioFormat *fmt = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:16000 channels:1];
+        stream.converter_input = [[AVAudioPCMBuffer alloc] initWithPCMFormat:fmt frameCapacity:512];
+        stream.source_sample_rate.store(16000.0);
+        vm_audio_enable_two_phase(&stream);
+        stream.pcm_queue->reset_keep_wake(true);
+        stream.hal_context = std::make_shared<HalCaptureContext>(
+            stream.raw_queue.get(), stream.standby_ring.get(), stream.pcm_queue->wake,
+            stream.configuration, 1, false, HalPhase::PromoteRequested);
+        stream.hal_context->include_preroll.store(true);
+        stream.consume_preroll = true;
+        stream.started.store(true, std::memory_order_release);
+        stream.worker = std::thread(worker_main, &stream, stream.raw_capacity);
+        assert(vm_audio_begin_drain(&stream, 0) == 0);
+        int16_t pcm[320];
+        uint32_t frames = 0;
+        float rms = 0.0F;
+        for (;;) {
+            const auto state = vm_audio_read(&stream, pcm, 320, &frames, &rms, 1000, nullptr, 0);
+            if (state == VM_AUDIO_READ_END) break;
+            assert(state == VM_AUDIO_READ_TIMEOUT);
+        }
+        uint32_t flags = 0;
+        assert(vm_audio_finish_drain(&stream, 0, &flags) == 0 && flags == VM_AUDIO_CLEANUP_ALL);
+        vm_audio_frame_stats_t stats{};
+        assert(vm_audio_frame_stats(&stream, &stats) == 0);
+        assert(stats.accepted_frames == 0 && stats.drained_frames == 0);
+    }
+    std::puts("HAL standby splice, preroll toggle, wipe, and pre-promotion cancel passed");
+}
+
 }  // namespace
 
 int main() {
@@ -1174,5 +1345,6 @@ int main() {
         verify_prepare_device_change_settles_before_resume();
         verify_warm_resume_fault_codes();
         verify_late_resume_failure_drains_full_ring();
+        verify_hal_standby_splice_and_wipe();
     }
 }

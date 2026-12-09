@@ -21,9 +21,6 @@ use std::{
 use vocal_more_core::diagnostics::{self, Stage, monotonic_ms};
 
 pub const CAPTURE_LEASE_TTL: Duration = Duration::from_secs(15);
-const LEFT_MOUSE_DOWN: u32 = 1;
-const RIGHT_MOUSE_DOWN: u32 = 3;
-const OTHER_MOUSE_DOWN: u32 = 25;
 const COMMAND_MASK: u64 = 0x100000;
 const SHORTCUT_MODIFIER_MASK: u64 = 0x9e0000;
 
@@ -83,6 +80,7 @@ struct State {
     run_loop: usize,
     stopping: bool,
     suspended: bool,
+    cancel_armed: bool,
     disabled_count: u64,
 }
 impl State {
@@ -184,6 +182,7 @@ impl State {
             None
         }
     }
+    #[cfg(test)]
     fn note_pointer_down(&mut self) {
         self.cmd_interrupted = true;
         self.last_cmd_up = None;
@@ -290,7 +289,7 @@ impl State {
             output.consume = true;
             return output;
         }
-        if kind == 10 && code == 53 && !repeat {
+        if kind == 10 && code == 53 && !repeat && (self.cancel_armed || self.pressed()) {
             output.control = Some(ControlIntent::Cancel {
                 edge_ms,
                 admitted_at: now,
@@ -465,11 +464,6 @@ unsafe extern "C" fn callback(
         if !context.running.load(Ordering::Acquire) {
             return event;
         }
-        if matches!(kind, LEFT_MOUSE_DOWN | RIGHT_MOUSE_DOWN | OTHER_MOUSE_DOWN) {
-            let mut state = context.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.note_pointer_down();
-            return event;
-        }
         let now = Instant::now();
         let callback_ns = if diagnostics::enabled() {
             mach_now_ns()
@@ -593,6 +587,7 @@ pub struct Hotkeys {
     disabled: bool,
     asleep: bool,
     session_inactive: bool,
+    screen_locked: bool,
 }
 impl Hotkeys {
     pub fn new(
@@ -618,6 +613,7 @@ impl Hotkeys {
             disabled,
             asleep: false,
             session_inactive,
+            screen_locked: false,
         }
     }
     pub(super) fn sync_guard(&mut self) {
@@ -671,12 +667,7 @@ impl Hotkeys {
                         publish_lock,
                         commands,
                     });
-                    let mask = (1u64 << 10)
-                        | (1u64 << 11)
-                        | (1u64 << 12)
-                        | (1u64 << LEFT_MOUSE_DOWN)
-                        | (1u64 << RIGHT_MOUSE_DOWN)
-                        | (1u64 << OTHER_MOUSE_DOWN);
+                    let mask = (1u64 << 10) | (1u64 << 11) | (1u64 << 12);
                     let Some(tap) = (unsafe {
                         ffi::Owned::from_create(ffi::CGEventTapCreate(
                             0,
@@ -803,6 +794,9 @@ impl Hotkeys {
         }
         result
     }
+    pub fn set_cancel_armed(&self, armed: bool) {
+        self.state.lock().unwrap().cancel_armed = armed;
+    }
     pub fn end_capture(&mut self, lease_id: Option<u64>) {
         self.state.lock().unwrap().end_capture(lease_id);
         self.sync_guard();
@@ -845,9 +839,25 @@ impl Hotkeys {
             self.resume_if_active();
         }
     }
-    #[cfg(test)]
-    fn is_suspended(&self) -> bool {
-        self.state.lock().unwrap().suspended
+    pub(super) fn set_initial_screen_locked(&mut self, locked: bool) {
+        self.screen_locked = locked;
+        if locked {
+            self.state.lock().unwrap().suspended = true;
+        }
+    }
+    pub(super) fn set_screen_locked(&mut self, locked: bool) {
+        self.screen_locked = locked;
+        if locked {
+            self.handle_sleep_or_lock();
+        } else {
+            self.resume_if_active();
+        }
+    }
+    pub(super) fn is_suspended(&self) -> bool {
+        self.asleep
+            || self.session_inactive
+            || self.screen_locked
+            || self.state.lock().unwrap().suspended
     }
     pub fn handle_sleep_or_lock(&mut self) {
         {
@@ -869,7 +879,7 @@ impl Hotkeys {
         self.sync_guard();
     }
     fn resume_if_active(&mut self) {
-        if !self.asleep && !self.session_inactive {
+        if !self.asleep && !self.session_inactive && !self.screen_locked {
             let mut state = self.state.lock().unwrap();
             if state.suspended {
                 state.clear_held();
@@ -1840,6 +1850,18 @@ mod tests {
         assert!(listener.is_suspended());
         listener.set_session_inactive(false);
         listener.handle_wake();
+        assert!(!listener.is_suspended());
+
+        // Independent screen-lock flag stays suspended across sleep/wake until unlocked.
+        listener.set_screen_locked(true);
+        listener.set_asleep(true);
+        assert!(listener.is_suspended());
+        listener.set_asleep(false);
+        listener.handle_wake();
+        assert!(listener.is_suspended());
+        listener.set_screen_locked(false);
+        listener.handle_wake();
+        assert!(!listener.is_suspended());
 
         let wake = now + Duration::from_secs(60 * 60);
         let mut state = listener.state.lock().unwrap();

@@ -107,6 +107,6 @@ fn import(source: &Path, destination: &Path, runtime: &tokio::runtime::Handle) -
     )?;
     fs::rename(staging.path(), destination)?;
     #[cfg(unix)]
-    fs::File::open(parent)?.sync_all()?;
+    let _ = parent;
     Ok(true)
 }

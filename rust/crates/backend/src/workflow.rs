@@ -211,7 +211,10 @@ pub(crate) async fn finish_until(
     {
         final_text = text::sanitize_prompt(&final_text);
     }
-    let paste_text = if status.audio_discontinuity || provider.config.get("auto_paste") != true {
+    if status.audio_discontinuity {
+        warnings.push("Microphone route changed during recording; pasted recognized text.".into());
+    }
+    let paste_text = if provider.config.get("auto_paste") != true {
         None
     } else if streamed.is_empty() {
         Some(final_text.clone())
@@ -375,7 +378,7 @@ mod tests {
                 assert_eq!(outcome.final_text, text);
                 assert_eq!(outcome.raw_text, text);
                 assert!(outcome.audio_discontinuity);
-                assert!(outcome.paste_text.is_none());
+                assert_eq!(outcome.paste_text.as_deref(), Some(text));
                 assert!(
                     outcome
                         .warnings

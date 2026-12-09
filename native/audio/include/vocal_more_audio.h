@@ -210,6 +210,54 @@ VM_AUDIO_EXPORT uint32_t vm_audio_take_discontinuity(vm_audio_stream_t *stream);
 VM_AUDIO_EXPORT uint64_t vm_audio_first_tap_latency_ns(vm_audio_stream *stream);
 VM_AUDIO_EXPORT uint64_t vm_audio_first_pcm_latency_ns(vm_audio_stream *stream);
 
+// Optional ABI 2 hot-standby extensions for low-latency HAL capture.
+// Check whether the resolved input device (null/empty = system default) is
+// eligible for idle hot standby without opening an audio stream.
+// Returns 1 if eligible, 0 if bypassed (with reason written to reason_buffer),
+// or -1 on error.
+VM_AUDIO_EXPORT int32_t vm_audio_device_standby_eligible(
+    const char *input_device,
+    char *reason_buffer,
+    size_t reason_capacity
+);
+
+// Start lightweight CoreAudio HAL standby into an in-memory rolling pre-roll
+// ring buffer (preroll_ms clamped to 50..500 ms). No worker thread or PCM queue
+// output runs during standby. Returns 0 when active, 1 when cleanly bypassed
+// (e.g. Bluetooth/virtual device or voice processing), or -1 on hard error.
+VM_AUDIO_EXPORT int32_t vm_audio_enter_standby(
+    vm_audio_stream *stream,
+    uint32_t preroll_ms,
+    char *error_buffer,
+    size_t error_capacity
+);
+
+// Promote an active standby stream to live capture on the next HAL callback
+// boundary. When include_preroll is true, the frozen RAM prefix is spliced
+// seamlessly ahead of the live callback. Returns 0 on success, -1 if standby
+// was invalidated or unavailable (caller may fall back to cold start).
+VM_AUDIO_EXPORT int32_t vm_audio_promote_standby(
+    vm_audio_stream *stream,
+    bool include_preroll,
+    char *error_buffer,
+    size_t error_capacity
+);
+
+// Physically stop and destroy a standby HAL IOProc, prove callbacks silent,
+// remove device listeners, and wipe the RAM pre-roll buffer. Sets all four
+// VM_AUDIO_CLEANUP_* bits on full verification. Returns 0 on verified release.
+VM_AUDIO_EXPORT int32_t vm_audio_release_standby(
+    vm_audio_stream *stream,
+    uint32_t *cleanup_flags_out
+);
+
+// Returns true while a standby stream's route is valid and callbacks are alive.
+VM_AUDIO_EXPORT bool vm_audio_standby_healthy(const vm_audio_stream *stream);
+
+// Number of source-rate frames promoted from the pre-roll ring for the current
+// or most recent session.
+VM_AUDIO_EXPORT uint64_t vm_audio_preroll_frames(const vm_audio_stream *stream);
+
 // Pure DSP smoke-test hook. It does not construct an engine or access a device.
 VM_AUDIO_EXPORT int32_t vm_audio_test_process(
     const float *source,

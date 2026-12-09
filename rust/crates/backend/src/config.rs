@@ -254,6 +254,7 @@ impl Config {
             | "restore_clipboard"
             | "screen_context_enabled"
             | "cursor_context_enabled"
+            | "audio.instant_capture"
             | "audio.highpass_filter"
             | "audio.soft_limiter"
             | "asr.use_dictionary_corpus"

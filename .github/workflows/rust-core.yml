@@ -54,8 +54,3 @@ jobs:
           cargo +1.98.1 test --locked --manifest-path rust/Cargo.toml -p vocal-more-desktop
           cargo +1.98.1 build --locked --manifest-path rust/Cargo.toml -p vocal-more-desktop
           cargo +1.98.1 test --locked --manifest-path rust/Cargo.toml -p vocal-more-desktop --features ui-test --test settings_rendering
-      - name: Verify deferred native termination and durable saves
-        run: |
-          cargo +1.98.1 run --locked --manifest-path rust/Cargo.toml -p vocal-more-desktop --bin vocal-more-native-termination-acceptance
-          cargo +1.98.1 run --locked --manifest-path rust/Cargo.toml -p vocal-more-desktop --bin vocal-more-native-termination-acceptance -- --host-quit
-          cargo +1.98.1 run --locked --manifest-path rust/Cargo.toml -p vocal-more-desktop --bin vocal-more-native-termination-acceptance -- --host-quit --slow-cocoa

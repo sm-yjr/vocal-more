@@ -217,6 +217,253 @@ NSArray<NSDictionary *> *input_devices() {
     return result;
 }
 
+bool device_is_alive(AudioDeviceID device) noexcept {
+    if (device == kAudioObjectUnknown) return false;
+    UInt32 alive = 0;
+    UInt32 bytes = sizeof(alive);
+    const AudioObjectPropertyAddress prop = {
+        kAudioDevicePropertyDeviceIsAlive,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    return AudioObjectGetPropertyData(device, &prop, 0, nullptr, &bytes, &alive) == noErr && alive != 0;
+}
+
+bool device_confirmed_gone(AudioDeviceID device) noexcept {
+    if (device == kAudioObjectUnknown) return true;
+    UInt32 alive = 0;
+    UInt32 bytes = sizeof(alive);
+    const AudioObjectPropertyAddress prop = {
+        kAudioDevicePropertyDeviceIsAlive,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    const OSStatus status =
+        AudioObjectGetPropertyData(device, &prop, 0, nullptr, &bytes, &alive);
+    if (status == kAudioHardwareBadObjectError || status == kAudioHardwareBadDeviceError) {
+        return true;
+    }
+    return status == noErr && alive == 0;
+}
+
+uint32_t device_buffer_frame_size(AudioDeviceID device) noexcept {
+    if (device == kAudioObjectUnknown) return 0;
+    UInt32 frames = 0;
+    UInt32 bytes = sizeof(frames);
+    const AudioObjectPropertyAddress prop = {
+        kAudioDevicePropertyBufferFrameSize,
+        kAudioObjectPropertyScopeInput,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectGetPropertyData(device, &prop, 0, nullptr, &bytes, &frames) != noErr) {
+        return 0;
+    }
+    return frames;
+}
+
+UInt32 device_transport_type(AudioDeviceID device) noexcept {
+    if (device == kAudioObjectUnknown) return kAudioDeviceTransportTypeUnknown;
+    UInt32 transport = kAudioDeviceTransportTypeUnknown;
+    UInt32 bytes = sizeof(transport);
+    const AudioObjectPropertyAddress prop = {
+        kAudioDevicePropertyTransportType,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectGetPropertyData(device, &prop, 0, nullptr, &bytes, &transport) != noErr) {
+        return kAudioDeviceTransportTypeUnknown;
+    }
+    return transport;
+}
+
+double device_nominal_sample_rate(AudioDeviceID device) noexcept {
+    if (device == kAudioObjectUnknown) return 0.0;
+    Float64 rate = 0.0;
+    UInt32 bytes = sizeof(rate);
+    const AudioObjectPropertyAddress prop = {
+        kAudioDevicePropertyNominalSampleRate,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectGetPropertyData(device, &prop, 0, nullptr, &bytes, &rate) != noErr) {
+        return 0.0;
+    }
+    return static_cast<double>(rate);
+}
+
+bool is_bluetooth_transport(UInt32 transport) noexcept {
+    return transport == kAudioDeviceTransportTypeBluetooth ||
+        transport == kAudioDeviceTransportTypeBluetoothLE;
+}
+
+bool is_standby_eligible_transport(UInt32 transport) noexcept {
+    switch (transport) {
+        case kAudioDeviceTransportTypeBuiltIn:
+        case kAudioDeviceTransportTypeUSB:
+        case kAudioDeviceTransportTypeThunderbolt:
+        case kAudioDeviceTransportTypeDisplayPort:
+        case kAudioDeviceTransportTypeHDMI:
+        case kAudioDeviceTransportTypePCI:
+        case kAudioDeviceTransportTypeFireWire:
+        case kAudioDeviceTransportTypeAVB:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool resolve_input_device(
+    NSString *requested,
+    AudioDeviceID &out_device,
+    bool &out_explicit
+) {
+    out_device = kAudioObjectUnknown;
+    out_explicit = requested != nil && requested.length > 0;
+    if (!out_explicit) {
+        out_device = default_input_device();
+        return out_device != kAudioObjectUnknown && input_channel_count(out_device) > 0;
+    }
+    NSArray<NSDictionary *> *devices = input_devices();
+    for (NSDictionary *device in devices) {
+        if ([device[@"uid"] isEqual:requested]) {
+            out_device = [device[@"index"] unsignedIntValue];
+            return out_device != kAudioObjectUnknown;
+        }
+    }
+    AudioDeviceID name_match = kAudioObjectUnknown;
+    size_t matches = 0;
+    for (NSDictionary *device in devices) {
+        if ([device[@"name"] isEqual:requested]) {
+            name_match = [device[@"index"] unsignedIntValue];
+            ++matches;
+        }
+    }
+    if (matches == 1 && name_match != kAudioObjectUnknown) {
+        out_device = name_match;
+        return true;
+    }
+    return false;
+}
+
+int32_t evaluate_standby_eligibility_for_device(
+    AudioDeviceID device,
+    const char **out_reason
+) {
+    if (device == kAudioObjectUnknown || !device_is_alive(device)) {
+        if (out_reason != nullptr) *out_reason = "device_unavailable";
+        return 0;
+    }
+    const UInt32 transport = device_transport_type(device);
+    if (is_bluetooth_transport(transport)) {
+        if (out_reason != nullptr) *out_reason = "bluetooth_input";
+        return 0;
+    }
+    if (!is_standby_eligible_transport(transport)) {
+        if (out_reason != nullptr) *out_reason = "virtual_or_aggregate_input";
+        return 0;
+    }
+    if (out_reason != nullptr) *out_reason = "eligible";
+    return 1;
+}
+
+int32_t evaluate_standby_eligibility(
+    NSString *requested,
+    const char **out_reason
+) {
+    AudioDeviceID device = kAudioObjectUnknown;
+    bool explicit_device = false;
+    if (!resolve_input_device(requested, device, explicit_device)) {
+        if (out_reason != nullptr) *out_reason = "device_unavailable";
+        return 0;
+    }
+    return evaluate_standby_eligibility_for_device(device, out_reason);
+}
+
+struct HalInputFormat {
+    double sample_rate = 0.0;
+    uint32_t total_channels = 0;
+    uint32_t first_buffer_channels = 0;
+    uint32_t buffer_count = 0;
+    bool interleaved = false;
+    bool supported = false;
+};
+
+HalInputFormat read_hal_input_format(AudioDeviceID device, uint32_t requested_channels = 1) {
+    HalInputFormat info{};
+    if (device == kAudioObjectUnknown || !device_is_alive(device)) return info;
+    const double nominal_rate = device_nominal_sample_rate(device);
+    AudioStreamBasicDescription asbd{};
+    UInt32 bytes = sizeof(asbd);
+    const AudioObjectPropertyAddress fmt_prop = {
+        kAudioDevicePropertyStreamFormat,
+        kAudioObjectPropertyScopeInput,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectGetPropertyData(device, &fmt_prop, 0, nullptr, &bytes, &asbd) != noErr) {
+        return info;
+    }
+    const double rate = (std::isfinite(asbd.mSampleRate) && asbd.mSampleRate > 0.0)
+        ? asbd.mSampleRate : nominal_rate;
+    if (!std::isfinite(rate) || rate < kMinimumSampleRate || rate > kMaximumSampleRate) {
+        return info;
+    }
+    const bool float32_native =
+        asbd.mFormatID == kAudioFormatLinearPCM &&
+        (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0 &&
+        (asbd.mFormatFlags & kAudioFormatFlagIsBigEndian) == kAudioFormatFlagsNativeEndian &&
+        asbd.mBitsPerChannel == 32;
+    if (!float32_native) return info;
+
+    const AudioObjectPropertyAddress cfg_prop = {
+        kAudioDevicePropertyStreamConfiguration,
+        kAudioObjectPropertyScopeInput,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 cfg_bytes = 0;
+    if (AudioObjectGetPropertyDataSize(device, &cfg_prop, 0, nullptr, &cfg_bytes) != noErr ||
+        cfg_bytes < sizeof(AudioBufferList)) {
+        return info;
+    }
+    constexpr size_t alignment = sizeof(std::max_align_t);
+    std::max_align_t local[8];
+    std::vector<std::max_align_t> extra;
+    if (cfg_bytes > sizeof(local)) extra.resize((cfg_bytes + alignment - 1) / alignment);
+    auto *buffers = reinterpret_cast<AudioBufferList *>(extra.empty() ? local : extra.data());
+    if (AudioObjectGetPropertyData(device, &cfg_prop, 0, nullptr, &cfg_bytes, buffers) != noErr) {
+        return info;
+    }
+    uint32_t total = 0;
+    for (UInt32 i = 0; i < buffers->mNumberBuffers; ++i) {
+        total += buffers->mBuffers[i].mNumberChannels;
+    }
+    if (total == 0 || buffers->mNumberBuffers == 0) return info;
+    const uint32_t want_channels = std::min(std::max<uint32_t>(1, requested_channels), total);
+    const uint32_t first_ch = buffers->mBuffers[0].mNumberChannels;
+    const bool non_interleaved_flag = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    bool pure_planar_for_want = buffers->mNumberBuffers >= want_channels;
+    if (pure_planar_for_want) {
+        for (uint32_t i = 0; i < want_channels; ++i) {
+            if (buffers->mBuffers[i].mNumberChannels != 1) {
+                pure_planar_for_want = false;
+                break;
+            }
+        }
+    }
+    const bool first_buf_interleaved = !non_interleaved_flag && first_ch >= want_channels;
+    if (!pure_planar_for_want && !first_buf_interleaved) {
+        // Hybrid multi-buffer layout (e.g. two stereo buffers for 3 requested
+        // channels): fall back cleanly to AVAudioEngine rather than dropping.
+        return info;
+    }
+    info.sample_rate = rate;
+    info.total_channels = total;
+    info.first_buffer_channels = first_ch;
+    info.buffer_count = buffers->mNumberBuffers;
+    info.interleaved = !pure_planar_for_want && first_buf_interleaved;
+    info.supported = true;
+    return info;
+}
+
 uint64_t monotonic_now_ns() noexcept {
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -444,6 +691,32 @@ public:
         return true;
     }
 
+    bool push_interleaved(const float *source, uint32_t stride, uint32_t frames) noexcept {
+        if (source == nullptr || frames == 0 || stride < channels_) return reject(frames);
+        const uint64_t position = written_.load(std::memory_order_relaxed);
+        if (frames > max_block_frames_ ||
+            frames + write_offset_ - read_frames_.load(std::memory_order_acquire) > frame_capacity_ ||
+            position - consumed_.load(std::memory_order_acquire) >= lengths_.size()) {
+            return reject(frames);
+        }
+        const uint32_t offset = write_offset_ % frame_capacity_;
+        const uint32_t first = std::min(frames, frame_capacity_ - offset);
+        for (uint32_t c = 0; c < channels_; ++c) {
+            float *plane = samples_.data() + static_cast<size_t>(c) * frame_capacity_;
+            for (uint32_t i = 0; i < first; ++i) {
+                plane[offset + i] = source[static_cast<size_t>(i) * stride + c];
+            }
+            for (uint32_t i = first; i < frames; ++i) {
+                plane[i - first] = source[static_cast<size_t>(i) * stride + c];
+            }
+        }
+        lengths_[position % lengths_.size()] = frames;
+        write_offset_ += frames;
+        accepted.fetch_add(frames, std::memory_order_relaxed);
+        written_.store(position + 1, std::memory_order_release);
+        return true;
+    }
+
     ReadState pop(float *destination, uint32_t capacity, uint32_t &frames) noexcept {
         return pop_channels(&destination, capacity, frames);
     }
@@ -647,6 +920,489 @@ bool close_raw_if_quiet(RawQueue *raw, const RealtimeTapContext *tap) noexcept {
     return true;
 }
 
+// Single-producer overwriting pre-roll ring for CoreAudio HAL hot standby.
+// The producer writes exclusively while in Idle phase, freezes [H, B) at the
+// promotion boundary, and never touches the ring again for that session.
+// The worker reads the immutable frozen range in chronological order before
+// consuming live callbacks from RawQueue starting at frame B.
+class StandbyRing final {
+public:
+    StandbyRing(uint32_t frame_capacity, uint32_t block_capacity, uint32_t channels)
+        : frame_capacity_(std::max<uint32_t>(1, frame_capacity)),
+          channels_(std::max<uint32_t>(1, channels)),
+          lengths_(std::max<uint32_t>(4, block_capacity), 0),
+          samples_(static_cast<size_t>(frame_capacity_) * channels_, 0.0F) {}
+
+    uint32_t channels() const noexcept { return channels_; }
+    uint32_t frame_capacity() const noexcept { return frame_capacity_; }
+
+    void push_planar(const float *const *source, uint32_t frames) noexcept {
+        if (frames == 0) return;
+        // Retain the newest suffix when a single callback exceeds the ring
+        // budget so promotion never splices stale audio ahead of live audio.
+        uint32_t skip = 0;
+        if (frames > frame_capacity_) {
+            skip = frames - frame_capacity_;
+            frames = frame_capacity_;
+        }
+        advance_head_for(frames);
+        const uint32_t offset = write_pos_ % frame_capacity_;
+        const uint32_t first = std::min(frames, frame_capacity_ - offset);
+        for (uint32_t c = 0; c < channels_; ++c) {
+            float *plane = samples_.data() + static_cast<size_t>(c) * frame_capacity_;
+            const float *src = source[c] + skip;
+            std::memcpy(plane + offset, src, first * sizeof(float));
+            if (first < frames) {
+                std::memcpy(plane, src + first, (frames - first) * sizeof(float));
+            }
+        }
+        lengths_[write_block_ % lengths_.size()] = frames;
+        write_pos_ += frames;
+        ++write_block_;
+    }
+
+    void push_interleaved(const float *source, uint32_t stride, uint32_t frames) noexcept {
+        if (source == nullptr || frames == 0 || stride < channels_) {
+            return;
+        }
+        uint32_t skip = 0;
+        if (frames > frame_capacity_) {
+            skip = frames - frame_capacity_;
+            frames = frame_capacity_;
+        }
+        const float *src = source + static_cast<size_t>(skip) * stride;
+        advance_head_for(frames);
+        const uint32_t offset = write_pos_ % frame_capacity_;
+        const uint32_t first = std::min(frames, frame_capacity_ - offset);
+        for (uint32_t c = 0; c < channels_; ++c) {
+            float *plane = samples_.data() + static_cast<size_t>(c) * frame_capacity_;
+            for (uint32_t i = 0; i < first; ++i) {
+                plane[offset + i] = src[static_cast<size_t>(i) * stride + c];
+            }
+            for (uint32_t i = first; i < frames; ++i) {
+                plane[i - first] = src[static_cast<size_t>(i) * stride + c];
+            }
+        }
+        lengths_[write_block_ % lengths_.size()] = frames;
+        write_pos_ += frames;
+        ++write_block_;
+    }
+
+    // Called exclusively by the producer at the promotion callback boundary.
+    uint64_t freeze(bool include_data) noexcept {
+        frozen_block_offset_ = 0;
+        if (!include_data) {
+            frozen_head_block_ = write_block_;
+            frozen_tail_block_ = write_block_;
+            frozen_read_block_ = write_block_;
+            frozen_read_frame_ = write_pos_;
+            return 0;
+        }
+        frozen_head_block_ = head_block_;
+        frozen_tail_block_ = write_block_;
+        frozen_read_block_ = head_block_;
+        frozen_read_frame_ = head_frame_;
+        return write_pos_ - head_frame_;
+    }
+
+    // Called exclusively by worker_main after observing preroll_ready (acquire).
+    // Supports arbitrary destination capacities by chunking large frozen blocks.
+    bool pop_frozen(float *const *destination, uint32_t capacity, uint32_t &frames) noexcept {
+        if (capacity == 0 || frozen_read_block_ >= frozen_tail_block_) {
+            frames = 0;
+            return false;
+        }
+        const uint32_t block_frames = lengths_[frozen_read_block_ % lengths_.size()];
+        if (block_frames == 0 || frozen_block_offset_ >= block_frames) {
+            frames = 0;
+            return false;
+        }
+        const uint32_t remaining = block_frames - frozen_block_offset_;
+        frames = std::min(remaining, capacity);
+        const uint32_t offset = frozen_read_frame_ % frame_capacity_;
+        const uint32_t first = std::min(frames, frame_capacity_ - offset);
+        for (uint32_t c = 0; c < channels_; ++c) {
+            const float *plane = samples_.data() + static_cast<size_t>(c) * frame_capacity_;
+            std::memcpy(destination[c], plane + offset, first * sizeof(float));
+            if (first < frames) {
+                std::memcpy(destination[c] + first, plane, (frames - first) * sizeof(float));
+            }
+        }
+        frozen_read_frame_ += frames;
+        frozen_block_offset_ += frames;
+        if (frozen_block_offset_ >= block_frames) {
+            frozen_block_offset_ = 0;
+            ++frozen_read_block_;
+        }
+        return true;
+    }
+
+    // Called only after the IOProc is stopped and callbacks are proven silent.
+    void wipe() noexcept {
+        volatile float *samples = samples_.data();
+        for (size_t i = 0; i < samples_.size(); ++i) samples[i] = 0.0F;
+        volatile uint32_t *lengths = lengths_.data();
+        for (size_t i = 0; i < lengths_.size(); ++i) lengths[i] = 0;
+        write_pos_ = 0;
+        write_block_ = 0;
+        head_block_ = 0;
+        head_frame_ = 0;
+        frozen_head_block_ = 0;
+        frozen_tail_block_ = 0;
+        frozen_read_block_ = 0;
+        frozen_read_frame_ = 0;
+        frozen_block_offset_ = 0;
+    }
+
+private:
+    void advance_head_for(uint32_t frames) noexcept {
+        while (head_block_ < write_block_ &&
+               ((write_pos_ + frames) - head_frame_ > frame_capacity_ ||
+                (write_block_ - head_block_) >= lengths_.size())) {
+            head_frame_ += lengths_[head_block_ % lengths_.size()];
+            ++head_block_;
+        }
+    }
+
+    const uint32_t frame_capacity_;
+    const uint32_t channels_;
+    std::vector<uint32_t> lengths_;
+    std::vector<float> samples_;
+    uint64_t write_pos_ = 0;
+    uint64_t write_block_ = 0;
+    uint64_t head_block_ = 0;
+    uint64_t head_frame_ = 0;
+    uint64_t frozen_head_block_ = 0;
+    uint64_t frozen_tail_block_ = 0;
+    uint64_t frozen_read_block_ = 0;
+    uint64_t frozen_read_frame_ = 0;
+    uint32_t frozen_block_offset_ = 0;
+};
+
+enum class HalPhase : uint32_t {
+    Idle = 0,
+    PromoteRequested = 1,
+    Live = 2,
+    Closed = 3,
+};
+
+struct HalCaptureContext {
+    HalCaptureContext(
+        RawQueue *requested_raw,
+        StandbyRing *requested_standby,
+        std::shared_ptr<WakeState> requested_progress,
+        std::shared_ptr<ConfigurationChange> requested_configuration,
+        uint32_t requested_tap_channels,
+        bool requested_interleaved,
+        HalPhase initial_phase
+    )
+        : raw_queue(requested_raw),
+          standby_ring(requested_standby),
+          progress(std::move(requested_progress)),
+          configuration(std::move(requested_configuration)),
+          tap_channels(requested_tap_channels),
+          interleaved(requested_interleaved),
+          phase(static_cast<uint32_t>(initial_phase)),
+          preroll_signal(dispatch_semaphore_create(0)) {}
+
+    RawQueue *raw_queue;
+    StandbyRing *standby_ring;
+    std::shared_ptr<WakeState> progress;
+    std::shared_ptr<ConfigurationChange> configuration;
+    const uint32_t tap_channels;
+    const bool interleaved;
+
+    std::atomic<uint32_t> phase{static_cast<uint32_t>(HalPhase::Closed)};
+    std::atomic<bool> include_preroll{false};
+    std::atomic<bool> preroll_ready{false};
+    dispatch_semaphore_t preroll_signal;
+    std::atomic<uint64_t> frozen_preroll_frames{0};
+    std::atomic<uint64_t> start_time_ns{0};
+    std::atomic<uint64_t> first_tap_latency_ns{0};
+    std::atomic<uint64_t> last_callback_ns{0};
+    std::atomic<uint32_t> callbacks_in_flight{0};
+    std::atomic<bool> tap_in_flight{false};
+};
+
+class HalCallbackScope final {
+public:
+    explicit HalCallbackScope(HalCaptureContext *context) noexcept
+        : context_(context),
+          producer_(!context->tap_in_flight.exchange(true, std::memory_order_acquire)) {
+        context_->callbacks_in_flight.fetch_add(1, std::memory_order_seq_cst);
+    }
+
+    HalCallbackScope(const HalCallbackScope &) = delete;
+    HalCallbackScope &operator=(const HalCallbackScope &) = delete;
+
+    ~HalCallbackScope() {
+        if (producer_) context_->tap_in_flight.store(false, std::memory_order_release);
+        context_->callbacks_in_flight.fetch_sub(1, std::memory_order_seq_cst);
+    }
+
+    bool producer() const noexcept { return producer_; }
+
+private:
+    HalCaptureContext *context_;
+    const bool producer_;
+};
+
+bool close_hal_raw_if_quiet(RawQueue *raw, const HalCaptureContext *hal) noexcept {
+    if (hal != nullptr && hal->callbacks_in_flight.load(std::memory_order_seq_cst) != 0) {
+        return false;
+    }
+    if (raw != nullptr) raw->end();
+    return true;
+}
+
+bool stop_accepting_hal_callbacks(
+    const std::shared_ptr<HalCaptureContext> &hal,
+    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max()
+) noexcept {
+    if (hal == nullptr) return true;
+    hal->phase.store(static_cast<uint32_t>(HalPhase::Closed), std::memory_order_seq_cst);
+    unsigned yields = 0;
+    while (hal->callbacks_in_flight.load(std::memory_order_seq_cst) != 0) {
+        if (deadline != std::chrono::steady_clock::time_point::max() &&
+            std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        if (yields < 64) {
+            ++yields;
+            std::this_thread::yield();
+        } else {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+    }
+    return true;
+}
+
+OSStatus hal_ioproc_callback(
+    AudioObjectID,
+    const AudioTimeStamp *,
+    const AudioBufferList *inInputData,
+    const AudioTimeStamp *,
+    AudioBufferList *,
+    const AudioTimeStamp *,
+    void *inClientData
+) noexcept {
+    auto *ctx = static_cast<HalCaptureContext *>(inClientData);
+    if (ctx == nullptr) return noErr;
+    HalCallbackScope scope(ctx);
+
+    const uint32_t raw_phase = ctx->phase.load(std::memory_order_seq_cst);
+    if (raw_phase == static_cast<uint32_t>(HalPhase::Closed)) {
+        return noErr;
+    }
+    if (ctx->configuration != nullptr &&
+        ctx->configuration->changed.load(std::memory_order_acquire)) {
+        return noErr;
+    }
+    if (!scope.producer()) {
+        if (raw_phase == static_cast<uint32_t>(HalPhase::Live) && ctx->raw_queue != nullptr) {
+            ctx->raw_queue->reject(0);
+        }
+        return noErr;
+    }
+
+    const uint64_t now = monotonic_now_ns();
+    ctx->last_callback_ns.store(now, std::memory_order_release);
+
+    if (inInputData == nullptr || inInputData->mNumberBuffers == 0) {
+        if (raw_phase == static_cast<uint32_t>(HalPhase::Live) && ctx->raw_queue != nullptr) {
+            ctx->raw_queue->reject(0);
+        }
+        return noErr;
+    }
+
+    const uint32_t channels = ctx->tap_channels;
+    uint32_t frames = 0;
+    bool use_interleaved = false;
+    uint32_t interleaved_stride = 0;
+    const float *interleaved_src = nullptr;
+    const float *planes[kMaximumDownmixChannels] = {};
+
+    if (!ctx->interleaved && inInputData->mNumberBuffers >= channels &&
+        inInputData->mBuffers[0].mNumberChannels == 1) {
+        const auto &b0 = inInputData->mBuffers[0];
+        if (b0.mData == nullptr || b0.mDataByteSize < sizeof(float)) {
+            if (raw_phase == static_cast<uint32_t>(HalPhase::Live) && ctx->raw_queue != nullptr) {
+                ctx->raw_queue->reject(0);
+            }
+            return noErr;
+        }
+        frames = b0.mDataByteSize / sizeof(float);
+        bool valid = frames > 0;
+        for (uint32_t c = 0; valid && c < channels; ++c) {
+            const auto &buf = inInputData->mBuffers[c];
+            valid = buf.mNumberChannels == 1 && buf.mData != nullptr &&
+                buf.mDataByteSize / sizeof(float) >= frames;
+            planes[c] = static_cast<const float *>(buf.mData);
+        }
+        if (!valid) {
+            if (raw_phase == static_cast<uint32_t>(HalPhase::Live) && ctx->raw_queue != nullptr) {
+                ctx->raw_queue->reject(frames);
+            }
+            return noErr;
+        }
+    } else {
+        const auto &b0 = inInputData->mBuffers[0];
+        if (b0.mData == nullptr || b0.mNumberChannels < channels ||
+            b0.mDataByteSize < sizeof(float) * b0.mNumberChannels) {
+            if (raw_phase == static_cast<uint32_t>(HalPhase::Live) && ctx->raw_queue != nullptr) {
+                ctx->raw_queue->reject(0);
+            }
+            return noErr;
+        }
+        interleaved_stride = b0.mNumberChannels;
+        frames = b0.mDataByteSize / (sizeof(float) * interleaved_stride);
+        if (frames == 0) return noErr;
+        if (interleaved_stride == 1 && channels == 1) {
+            planes[0] = static_cast<const float *>(b0.mData);
+        } else {
+            use_interleaved = true;
+            interleaved_src = static_cast<const float *>(b0.mData);
+        }
+    }
+
+    if (raw_phase == static_cast<uint32_t>(HalPhase::Idle)) {
+        if (ctx->standby_ring != nullptr) {
+            if (use_interleaved) {
+                ctx->standby_ring->push_interleaved(interleaved_src, interleaved_stride, frames);
+            } else {
+                ctx->standby_ring->push_planar(planes, frames);
+            }
+        }
+        return noErr;
+    }
+
+    uint32_t effective_phase = raw_phase;
+    if (effective_phase == static_cast<uint32_t>(HalPhase::PromoteRequested)) {
+        // Linearize promotion against a concurrent close_input(abort/drain).
+        uint32_t expected = static_cast<uint32_t>(HalPhase::PromoteRequested);
+        if (!ctx->phase.compare_exchange_strong(
+                expected,
+                static_cast<uint32_t>(HalPhase::Live),
+                std::memory_order_seq_cst)) {
+            return noErr;
+        }
+        const bool want_preroll = ctx->include_preroll.load(std::memory_order_acquire);
+        const uint64_t frozen = ctx->standby_ring != nullptr
+            ? ctx->standby_ring->freeze(want_preroll) : 0;
+        ctx->frozen_preroll_frames.store(frozen, std::memory_order_release);
+        ctx->preroll_ready.store(true, std::memory_order_release);
+        if (ctx->preroll_signal != nullptr) {
+            dispatch_semaphore_signal(ctx->preroll_signal);
+        }
+        effective_phase = static_cast<uint32_t>(HalPhase::Live);
+    }
+
+    if (effective_phase == static_cast<uint32_t>(HalPhase::Live) && ctx->raw_queue != nullptr) {
+        if (ctx->first_tap_latency_ns.load(std::memory_order_relaxed) == 0) {
+            const uint64_t start = ctx->start_time_ns.load(std::memory_order_acquire);
+            ctx->first_tap_latency_ns.store(
+                now > start ? now - start : 1, std::memory_order_release);
+        }
+        const bool pushed = use_interleaved
+            ? ctx->raw_queue->push_interleaved(interleaved_src, interleaved_stride, frames)
+            : ctx->raw_queue->push_channels(planes, frames);
+        if (pushed && ctx->progress != nullptr) {
+            ctx->progress->last_tap_ns.store(now, std::memory_order_release);
+        }
+    }
+    return noErr;
+}
+
+class HalRouteObserver final {
+public:
+    HalRouteObserver(
+        AudioDeviceID device,
+        bool follow_default,
+        std::shared_ptr<ConfigurationChange> configuration,
+        std::shared_ptr<WakeState> wake
+    ) : device_(device), follow_default_(follow_default),
+        configuration_(std::move(configuration)), wake_(std::move(wake)) {
+        const auto cfg = configuration_;
+        const auto wk = wake_;
+        device_block_ = ^(UInt32, const AudioObjectPropertyAddress *) {
+            cfg->discontinuities.fetch_or(
+                VM_AUDIO_DISCONTINUITY_CONFIG_CHANGE, std::memory_order_release);
+            cfg->changed.store(true, std::memory_order_release);
+            if (wk != nullptr) wk->signal();
+        };
+        static constexpr AudioObjectPropertyAddress kDeviceProps[] = {
+            {kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal,
+             kAudioObjectPropertyElementMain},
+            {kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal,
+             kAudioObjectPropertyElementMain},
+            {kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeInput,
+             kAudioObjectPropertyElementMain},
+            {kAudioDevicePropertyStreamFormat, kAudioObjectPropertyScopeInput,
+             kAudioObjectPropertyElementMain},
+        };
+        for (const auto &prop : kDeviceProps) {
+            if (AudioObjectAddPropertyListenerBlock(device_, &prop, queue_, device_block_) == noErr) {
+                device_props_.push_back(prop);
+            }
+        }
+        if (follow_default_) {
+            const AudioDeviceID watched = device_;
+            default_block_ = ^(UInt32, const AudioObjectPropertyAddress *) {
+                if (default_input_device() != watched) {
+                    cfg->discontinuities.fetch_or(
+                        VM_AUDIO_DISCONTINUITY_CONFIG_CHANGE, std::memory_order_release);
+                    cfg->changed.store(true, std::memory_order_release);
+                    if (wk != nullptr) wk->signal();
+                }
+            };
+            const AudioObjectPropertyAddress def_prop = {
+                kAudioHardwarePropertyDefaultInputDevice,
+                kAudioObjectPropertyScopeGlobal,
+                kAudioObjectPropertyElementMain
+            };
+            if (AudioObjectAddPropertyListenerBlock(
+                    kAudioObjectSystemObject, &def_prop, queue_, default_block_) == noErr) {
+                default_registered_ = true;
+            }
+        }
+    }
+
+    ~HalRouteObserver() { unregister(); }
+
+    void unregister() noexcept {
+        if (unregistered_) return;
+        unregistered_ = true;
+        for (const auto &prop : device_props_) {
+            AudioObjectRemovePropertyListenerBlock(device_, &prop, queue_, device_block_);
+        }
+        device_props_.clear();
+        if (default_registered_) {
+            const AudioObjectPropertyAddress def_prop = {
+                kAudioHardwarePropertyDefaultInputDevice,
+                kAudioObjectPropertyScopeGlobal,
+                kAudioObjectPropertyElementMain
+            };
+            AudioObjectRemovePropertyListenerBlock(
+                kAudioObjectSystemObject, &def_prop, queue_, default_block_);
+            default_registered_ = false;
+        }
+        dispatch_sync(queue_, ^{});
+    }
+
+private:
+    AudioDeviceID device_;
+    bool follow_default_;
+    std::shared_ptr<ConfigurationChange> configuration_;
+    std::shared_ptr<WakeState> wake_;
+    dispatch_queue_t queue_ =
+        dispatch_queue_create("com.vocal-more.audio.hal-route", DISPATCH_QUEUE_SERIAL);
+    AudioObjectPropertyListenerBlock device_block_ = nil;
+    AudioObjectPropertyListenerBlock default_block_ = nil;
+    std::vector<AudioObjectPropertyAddress> device_props_;
+    bool default_registered_ = false;
+    bool unregistered_ = false;
+};
+
 class PCMQueue final : public SPSCQueueBase<PCMSlot, int16_t> {
 public:
     PCMQueue(uint32_t blocks, uint32_t frames_per_slot)
@@ -655,6 +1411,18 @@ public:
     void reset(bool two_phase = false) {
         // Existing tokens continue to own the previous session's wake and tap clock.
         wake = std::make_shared<WakeState>();
+        SPSCQueueBase::reset();
+        drained.store(0, std::memory_order_relaxed);
+        discarded.store(0, std::memory_order_relaxed);
+        mode_.store(two_phase ? Mode::TwoPhase : Mode::Legacy, std::memory_order_relaxed);
+    }
+
+    // Used when promoting a running HAL standby stream where the IOProc and
+    // route observer already hold shared_ptr copies of `wake` and no PCM or
+    // wake tokens have been issued for this stream yet.
+    void reset_keep_wake(bool two_phase = false) noexcept {
+        wake->pending.store(false, std::memory_order_release);
+        wake->last_tap_ns.store(0, std::memory_order_release);
         SPSCQueueBase::reset();
         drained.store(0, std::memory_order_relaxed);
         discarded.store(0, std::memory_order_relaxed);
@@ -681,7 +1449,12 @@ public:
     }
 #endif
 
-    void close_input(RealtimeTapContext *tap, RawQueue *raw, bool abort) {
+    void close_input(
+        RealtimeTapContext *tap,
+        RawQueue *raw,
+        bool abort,
+        HalCaptureContext *hal = nullptr
+    ) {
         {
             std::lock_guard lock(space_mutex_);
 #ifdef VM_AUDIO_PIPELINE_PROBE
@@ -690,9 +1463,16 @@ public:
             // The full-ring producer decides whether to drop under this same
             // mutex. Once admission closes, its next decision sees the new mode.
             if (tap != nullptr) tap->accepting.store(false, std::memory_order_seq_cst);
+            if (hal != nullptr) {
+                hal->phase.store(static_cast<uint32_t>(HalPhase::Closed), std::memory_order_seq_cst);
+            }
             // An admitted callback may still publish. The drain worker closes
             // raw input once that callback leaves without delaying begin.
-            close_raw_if_quiet(raw, tap);
+            if (hal != nullptr) {
+                close_hal_raw_if_quiet(raw, hal);
+            } else {
+                close_raw_if_quiet(raw, tap);
+            }
             mode_.store(abort ? Mode::Aborted : Mode::Draining, std::memory_order_release);
         }
         if (abort) space_available_.notify_one();
@@ -1166,6 +1946,22 @@ struct vm_audio_stream {
     bool drain_keep_warm = false;
     bool drain_end_read = false;
     bool tap_needs_removal = false;
+    bool engine_prepared = false;
+
+    // CoreAudio HAL low-latency & hot-standby state (used when use_hal == true).
+    bool use_hal = false;
+    bool hal_standby = false;
+    bool hal_interleaved = false;
+    bool consume_preroll = false;
+    bool fast_first_pcm = false;
+    bool first_pcm_published = false;
+    AudioDeviceID hal_device = kAudioObjectUnknown;
+    AudioDeviceIOProcID hal_proc_id = nullptr;
+    double route_sample_rate = 0.0;
+    std::unique_ptr<HalRouteObserver> hal_route_observer;
+    std::unique_ptr<StandbyRing> standby_ring;
+    std::shared_ptr<HalCaptureContext> hal_context;
+    std::atomic<uint64_t> preroll_frames{0};
 };
 
 namespace {
@@ -1298,7 +2094,10 @@ void consume_converted(
 ) noexcept {
     uint32_t offset = 0;
     while (offset < frames) {
-        const uint32_t available = stream->block_frames - stream->pending_frames;
+        const uint32_t target = (stream->fast_first_pcm && !stream->first_pcm_published)
+            ? std::min<uint32_t>(stream->block_frames, 320U)
+            : stream->block_frames;
+        const uint32_t available = target - stream->pending_frames;
         const uint32_t copied = std::min(available, frames - offset);
         std::memcpy(
             stream->pending.data() + stream->pending_frames,
@@ -1307,9 +2106,10 @@ void consume_converted(
         );
         stream->pending_frames += copied;
         offset += copied;
-        if (stream->pending_frames == stream->block_frames) {
-            publish_pending(stream, stream->block_frames);
+        if (stream->pending_frames == target) {
+            publish_pending(stream, target);
             stream->pending_frames = 0;
+            stream->first_pcm_published = true;
         }
     }
 }
@@ -1397,22 +2197,82 @@ void worker_main(vm_audio_stream *stream, uint32_t raw_capacity) noexcept {
                 const auto startup_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
                 auto backoff = fast_poll;
                 bool configuration_fault_recorded = false;
+                const auto process_raw_block = [&](uint32_t frames) {
+                    for (uint32_t c = 0; c < channels; ++c) sanitize_samples(planes[c], frames);
+                    if (channels > 1) {
+                        coherent_downmix(planes, channels, frames, input, downmix_scratch.data());
+                    }
+                    if (!converting) {
+                        consume_converted(stream, input, frames);
+                        return;
+                    }
+                    @autoreleasepool {
+                        stream->converter_input.frameLength = frames;
+                        if (!run_converter(stream, stream->converter_input, false)) {
+                            record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_CONVERTER_FAILED);
+                            conversion_failed = true;
+                        }
+                    }
+                };
+                if (!conversion_failed && stream->consume_preroll &&
+                    stream->hal_context != nullptr && stream->standby_ring != nullptr) {
+                    auto *hal = stream->hal_context.get();
+                    while (!conversion_failed && !stream->pcm_queue->aborted() &&
+                           !hal->preroll_ready.load(std::memory_order_acquire)) {
+                        if (stream->configuration->changed.load(std::memory_order_acquire)) {
+                            if (!configuration_fault_recorded) {
+                                record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_CONFIG_CHANGE);
+                                configuration_fault_recorded = true;
+                            }
+                            hal->phase.store(static_cast<uint32_t>(HalPhase::Closed), std::memory_order_seq_cst);
+                            if (close_hal_raw_if_quiet(stream->raw_queue.get(), hal)) break;
+                        }
+                        if (stream->pcm_queue->draining() &&
+                            close_hal_raw_if_quiet(stream->raw_queue.get(), hal)) {
+                            break;
+                        }
+                        if (hal->preroll_signal != nullptr) {
+                            dispatch_semaphore_wait(
+                                hal->preroll_signal,
+                                dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_MSEC));
+                        } else {
+                            std::this_thread::sleep_for(fast_poll);
+                        }
+                    }
+                    if (!conversion_failed && !stream->pcm_queue->aborted() &&
+                        hal->preroll_ready.load(std::memory_order_acquire)) {
+                        uint32_t frames = 0;
+                        while (!conversion_failed && !stream->pcm_queue->aborted() &&
+                               stream->standby_ring->pop_frozen(planes, raw_capacity, frames)) {
+                            stream->raw_queue->accepted.fetch_add(frames, std::memory_order_relaxed);
+                            stream->preroll_frames.fetch_add(frames, std::memory_order_relaxed);
+                            process_raw_block(frames);
+                        }
+                    }
+                }
                 while (!conversion_failed && !stream->pcm_queue->aborted()) {
                     if (stream->configuration->changed.load(std::memory_order_acquire)) {
                         if (!configuration_fault_recorded) {
                             record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_CONFIG_CHANGE);
                             configuration_fault_recorded = true;
                         }
-                        auto *tap = stream->tap_context.get();
-                        if (tap != nullptr) tap->accepting.store(false, std::memory_order_seq_cst);
-                        close_raw_if_quiet(stream->raw_queue.get(), tap);
+                        if (auto *hal = stream->hal_context.get()) {
+                            hal->phase.store(static_cast<uint32_t>(HalPhase::Closed), std::memory_order_seq_cst);
+                            close_hal_raw_if_quiet(stream->raw_queue.get(), hal);
+                        } else {
+                            auto *tap = stream->tap_context.get();
+                            if (tap != nullptr) tap->accepting.store(false, std::memory_order_seq_cst);
+                            close_raw_if_quiet(stream->raw_queue.get(), tap);
+                        }
                     }
                     uint32_t frames = 0;
                     const auto state = stream->raw_queue->pop_channels(planes, raw_capacity, frames);
                     if (state == RawQueue::ReadState::End) break;
                     if (state == RawQueue::ReadState::Timeout) {
                         if (stream->pcm_queue->draining() &&
-                            close_raw_if_quiet(stream->raw_queue.get(), stream->tap_context.get())) {
+                            (stream->hal_context != nullptr
+                                ? close_hal_raw_if_quiet(stream->raw_queue.get(), stream->hal_context.get())
+                                : close_raw_if_quiet(stream->raw_queue.get(), stream->tap_context.get()))) {
                             continue;
                         }
                         std::this_thread::sleep_for(backoff);
@@ -1428,21 +2288,7 @@ void worker_main(vm_audio_stream *stream, uint32_t raw_capacity) noexcept {
                         continue;
                     }
                     backoff = fast_poll;
-                    for (uint32_t c = 0; c < channels; ++c) sanitize_samples(planes[c], frames);
-                    if (channels > 1) {
-                        coherent_downmix(planes, channels, frames, input, downmix_scratch.data());
-                    }
-                    if (!converting) {
-                        consume_converted(stream, input, frames);
-                        continue;
-                    }
-                    @autoreleasepool {
-                        stream->converter_input.frameLength = frames;
-                        if (!run_converter(stream, stream->converter_input, false)) {
-                            record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_CONVERTER_FAILED);
-                            conversion_failed = true;
-                        }
-                    }
+                    process_raw_block(frames);
                 }
                 if (!conversion_failed && !stream->pcm_queue->aborted() &&
                     converting && !run_converter(stream, nil, true)) {
@@ -1500,11 +2346,175 @@ bool stop_accepting_tap_callbacks(
     return true;
 }
 
+bool prepare_hal_buffers_locked(
+    vm_audio_stream *stream,
+    AudioDeviceID device,
+    bool explicit_device,
+    const HalInputFormat &fmt,
+    uint32_t preroll_ms,
+    char *error_buffer,
+    size_t error_capacity
+) {
+    const double source_rate = fmt.sample_rate;
+    const double estimated_native_frames =
+        static_cast<double>(stream->block_frames) *
+        source_rate /
+        static_cast<double>(stream->target_sample_rate);
+    if (!std::isfinite(estimated_native_frames) ||
+        estimated_native_frames < 1.0 ||
+        estimated_native_frames > static_cast<double>(kMaximumNativeBufferFrames)) {
+        write_error(error_buffer, error_capacity, "Native audio buffer size is outside safe bounds");
+        return false;
+    }
+    const uint32_t native_buffer_frames =
+        static_cast<uint32_t>(std::llround(estimated_native_frames));
+    const uint32_t hal_quantum = std::clamp<uint32_t>(device_buffer_frame_size(device), 0, kMaximumNativeBufferFrames);
+    const uint32_t sized_native_frames = std::max(native_buffer_frames, hal_quantum);
+    const uint32_t tap_channels = std::min(stream->capture_channels, fmt.total_channels);
+    const auto budget = raw_queue_budget(source_rate, sized_native_frames, tap_channels);
+    const uint32_t raw_capacity = budget.max_block_frames;
+
+    AVAudioFormat *source_format = [[AVAudioFormat alloc]
+        initStandardFormatWithSampleRate:source_rate channels:1];
+    const bool same_rate = std::abs(source_rate - stream->target_sample_rate) < 1.0e-3;
+    AVAudioConverter *converter = nil;
+    AVAudioPCMBuffer *converter_output = nil;
+    if (!same_rate) {
+        AVAudioFormat *target_format = [[AVAudioFormat alloc]
+            initStandardFormatWithSampleRate:stream->target_sample_rate channels:1];
+        converter = [[AVAudioConverter alloc]
+            initFromFormat:source_format toFormat:target_format];
+        converter.sampleRateConverterQuality = AVAudioQualityHigh;
+        converter_output = [[AVAudioPCMBuffer alloc]
+            initWithPCMFormat:target_format
+            frameCapacity:std::max<uint32_t>(stream->block_frames * 4, 4096)];
+    }
+    AVAudioPCMBuffer *converter_input = [[AVAudioPCMBuffer alloc]
+        initWithPCMFormat:source_format frameCapacity:raw_capacity];
+    if (converter_input == nil || (!same_rate && (converter == nil || converter_output == nil))) {
+        write_error(error_buffer, error_capacity, "Native converter buffers could not be allocated");
+        return false;
+    }
+
+    stream->use_hal = true;
+    stream->hal_device = device;
+    stream->selected_device = explicit_device ? device : kAudioObjectUnknown;
+    stream->hal_interleaved = fmt.interleaved;
+    stream->route_uid = device_string(device, kAudioDevicePropertyDeviceUID);
+    stream->route_channels = fmt.total_channels;
+    stream->route_sample_rate = source_rate;
+    stream->tap_channels = tap_channels;
+    stream->native_buffer_frames = native_buffer_frames;
+    stream->raw_capacity = raw_capacity;
+    stream->raw_queue = std::make_unique<RawQueue>(budget, tap_channels);
+    stream->converter = converter;
+    stream->converter_input = converter_input;
+    stream->converter_output = converter_output;
+    stream->source_sample_rate.store(source_rate, std::memory_order_release);
+    stream->observed_agc.store(false, std::memory_order_release);
+    stream->fast_first_pcm = true;
+    stream->configuration->changed.store(false, std::memory_order_release);
+    stream->configuration->discontinuities.store(0, std::memory_order_release);
+    if (preroll_ms > 0) {
+        const uint32_t clamped_ms = std::clamp<uint32_t>(preroll_ms, 50, 500);
+        const uint32_t ring_frames = std::max<uint32_t>(
+            1024, static_cast<uint32_t>(std::ceil(source_rate * clamped_ms / 1000.0)));
+        const uint32_t block_slots = std::clamp<uint32_t>(ring_frames / 64 + 32, 64, 512);
+        stream->standby_ring = std::make_unique<StandbyRing>(ring_frames, block_slots, tap_channels);
+    } else {
+        stream->standby_ring.reset();
+    }
+    stream->hal_route_observer = std::make_unique<HalRouteObserver>(
+        device, !explicit_device, stream->configuration, stream->pcm_queue->wake);
+    return true;
+}
+
+bool install_hal_session_locked(
+    vm_audio_stream *stream,
+    char *error_buffer,
+    size_t error_capacity
+) {
+    if (stream->hal_device == kAudioObjectUnknown || stream->converter_input == nil ||
+        stream->raw_queue == nullptr || stream->raw_capacity == 0) {
+        write_error(error_buffer, error_capacity, "Native HAL audio graph is unavailable");
+        return false;
+    }
+    stream->start_time_ns.store(monotonic_now_ns(), std::memory_order_release);
+    stream->first_tap_latency_ns.store(0, std::memory_order_release);
+    stream->first_pcm_latency_ns.store(0, std::memory_order_release);
+    stream->preroll_frames.store(0, std::memory_order_release);
+    stream->pending_frames = 0;
+    stream->first_pcm_published = false;
+    stream->consume_preroll = false;
+    stream->highpass_filter.reset();
+    stream->dynamics.reset();
+    [stream->converter reset];
+    stream->pcm_queue->reset(stream->two_phase);
+    stream->raw_queue->reset();
+    stream->drain_end_read = false;
+
+    const bool follow_default = stream->selected_device == kAudioObjectUnknown;
+    stream->hal_route_observer = std::make_unique<HalRouteObserver>(
+        stream->hal_device, follow_default, stream->configuration, stream->pcm_queue->wake);
+    if (stream->configuration->changed.load(std::memory_order_acquire) ||
+        !device_is_alive(stream->hal_device)) {
+        record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_CONFIG_CHANGE);
+        write_error(error_buffer, error_capacity, "Native audio device configuration changed");
+        return false;
+    }
+    const HalInputFormat live_fmt = read_hal_input_format(stream->hal_device, stream->capture_channels);
+    if (!live_fmt.supported ||
+        std::abs(live_fmt.sample_rate - stream->route_sample_rate) >= 1.0e-3 ||
+        live_fmt.total_channels != stream->route_channels ||
+        live_fmt.interleaved != stream->hal_interleaved) {
+        stream->configuration->discontinuities.fetch_or(
+            VM_AUDIO_DISCONTINUITY_FORMAT_MISMATCH, std::memory_order_release);
+        record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_FORMAT_MISMATCH);
+        write_error(error_buffer, error_capacity, "Native audio tap format changed");
+        return false;
+    }
+
+    stream->hal_context = std::make_shared<HalCaptureContext>(
+        stream->raw_queue.get(),
+        nullptr,
+        stream->pcm_queue->wake,
+        stream->configuration,
+        stream->tap_channels,
+        stream->hal_interleaved,
+        HalPhase::Live
+    );
+    stream->hal_context->start_time_ns.store(
+        stream->start_time_ns.load(std::memory_order_acquire), std::memory_order_release);
+    stream->started.store(true, std::memory_order_release);
+    stream->worker = std::thread(worker_main, stream, stream->raw_capacity);
+
+    AudioDeviceIOProcID proc_id = nullptr;
+    const OSStatus create_status = AudioDeviceCreateIOProcID(
+        stream->hal_device, hal_ioproc_callback, stream->hal_context.get(), &proc_id);
+    if (create_status != noErr || proc_id == nullptr) {
+        write_error(error_buffer, error_capacity, "CoreAudio HAL IOProc creation failed");
+        return false;
+    }
+    stream->hal_proc_id = proc_id;
+    stream->tap_needs_removal = true;
+    const OSStatus start_status = AudioDeviceStart(stream->hal_device, proc_id);
+    if (start_status != noErr) {
+        write_error(error_buffer, error_capacity, "CoreAudio HAL device failed to start");
+        return false;
+    }
+    stream->paused = false;
+    stream->hal_standby = false;
+    return true;
+}
+
 bool install_session_locked(
     vm_audio_stream *stream,
     char *error_buffer,
     size_t error_capacity
 ) {
+    if (stream->use_hal) {
+        return install_hal_session_locked(stream, error_buffer, error_capacity);
+    }
     AVAudioEngine *engine = stream->engine;
     AVAudioInputNode *input_node = stream->input_node;
     if (engine == nil || input_node == nil || stream->converter_input == nil ||
@@ -1516,7 +2526,10 @@ bool install_session_locked(
     stream->start_time_ns.store(monotonic_now_ns(), std::memory_order_release);
     stream->first_tap_latency_ns.store(0, std::memory_order_release);
     stream->first_pcm_latency_ns.store(0, std::memory_order_release);
+    stream->preroll_frames.store(0, std::memory_order_release);
     stream->pending_frames = 0;
+    stream->first_pcm_published = false;
+    stream->consume_preroll = false;
     stream->highpass_filter.reset();
     stream->dynamics.reset();
     [stream->converter reset];
@@ -1558,7 +2571,10 @@ bool install_session_locked(
         block:^(AVAudioPCMBuffer *__unsafe_unretained buffer, AVAudioTime *__unsafe_unretained) {
             enqueue_tap_input(*captured_context, [&] { return access.read(buffer); }, configuration.get());
         }];
-    [engine prepare];
+    if (!stream->engine_prepared) {
+        [engine prepare];
+        stream->engine_prepared = true;
+    }
     NSError *start_error = nil;
     if (![engine startAndReturnError:&start_error]) {
         write_error(
@@ -1586,9 +2602,94 @@ bool install_session_locked(
     return true;
 }
 
+bool stop_hal_ioproc_locked(vm_audio_stream *stream, uint32_t &flags) noexcept {
+    if (stream->hal_proc_id != nullptr) {
+        const OSStatus stop_st = AudioDeviceStop(stream->hal_device, stream->hal_proc_id);
+        if (stop_st == noErr || device_confirmed_gone(stream->hal_device)) {
+            flags |= VM_AUDIO_CLEANUP_ENGINE_STOPPED;
+        } else {
+            record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_ENGINE_STOP_FAILED);
+        }
+    } else {
+        flags |= VM_AUDIO_CLEANUP_ENGINE_STOPPED;
+    }
+    const auto callback_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    if (stop_accepting_hal_callbacks(stream->hal_context, callback_deadline)) {
+        flags |= VM_AUDIO_CLEANUP_CALLBACKS_SILENT;
+        if (stream->raw_queue != nullptr) stream->raw_queue->end();
+        if (stream->hal_context != nullptr) {
+            stream->first_tap_latency_ns.store(
+                stream->hal_context->first_tap_latency_ns.load(std::memory_order_acquire),
+                std::memory_order_release);
+        }
+    }
+    if (stream->hal_proc_id != nullptr) {
+        if ((flags & VM_AUDIO_CLEANUP_CALLBACKS_SILENT) != 0) {
+            const OSStatus destroy_st = AudioDeviceDestroyIOProcID(stream->hal_device, stream->hal_proc_id);
+            if (destroy_st == noErr || device_confirmed_gone(stream->hal_device)) {
+                stream->hal_proc_id = nullptr;
+                stream->tap_needs_removal = false;
+            } else {
+                record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_REMOVE_TAP_FAILED);
+            }
+        } else {
+            record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_REMOVE_TAP_FAILED);
+        }
+    } else {
+        stream->tap_needs_removal = false;
+    }
+    if (!stream->tap_needs_removal && stream->hal_proc_id == nullptr) {
+        flags |= VM_AUDIO_CLEANUP_TAP_REMOVED;
+    }
+    return (flags & (VM_AUDIO_CLEANUP_ENGINE_STOPPED |
+                     VM_AUDIO_CLEANUP_CALLBACKS_SILENT |
+                     VM_AUDIO_CLEANUP_TAP_REMOVED)) ==
+        (VM_AUDIO_CLEANUP_ENGINE_STOPPED |
+         VM_AUDIO_CLEANUP_CALLBACKS_SILENT |
+         VM_AUDIO_CLEANUP_TAP_REMOVED);
+}
+
 bool pause_session_locked(vm_audio_stream *stream) noexcept {
     if (!stream->started.load(std::memory_order_acquire)) {
         return stream->paused;
+    }
+    if (stream->use_hal) {
+        if (stream->hal_context != nullptr) {
+            stream->hal_context->phase.store(
+                static_cast<uint32_t>(HalPhase::Closed), std::memory_order_seq_cst);
+        }
+        stream->pcm_queue->begin_legacy_shutdown();
+        uint32_t flags = 0;
+        const bool hal_ok = stop_hal_ioproc_locked(stream, flags);
+        if ((flags & VM_AUDIO_CLEANUP_CALLBACKS_SILENT) == 0) {
+            // Keep hal_context, raw_queue, and standby_ring alive while an
+            // unverified callback may still execute on the HAL thread.
+            stream->paused = false;
+            return false;
+        }
+        try {
+            if (stream->worker.joinable()) {
+                stream->worker.join();
+            } else if (stream->pcm_queue != nullptr) {
+                stream->pcm_queue->end();
+            }
+        } catch (...) {
+            stream->paused = false;
+            return false;
+        }
+        if (!hal_ok) {
+            // IOProc destruction was not confirmed; retain hal_context and
+            // standby_ring to prevent any UAF on a still-registered callback.
+            stream->paused = false;
+            return false;
+        }
+        if (stream->standby_ring != nullptr) stream->standby_ring->wipe();
+        stream->started.store(false, std::memory_order_release);
+        stream->hal_context.reset();
+        stream->hal_standby = false;
+        stream->consume_preroll = false;
+        stream->paused = true;
+        return true;
     }
     const std::shared_ptr<RealtimeTapContext> tap_context = stream->tap_context;
     if (tap_context != nullptr) {
@@ -1652,6 +2753,17 @@ bool disable_voice_processing(vm_audio_stream *stream) noexcept {
 void release_stopped_graph(vm_audio_stream *stream, uint32_t flags, bool cleanup_ok) noexcept {
     stream->started.store(false, std::memory_order_release);
     stream->tap_context.reset();
+    stream->hal_context.reset();
+    if (stream->hal_route_observer != nullptr) {
+        stream->hal_route_observer->unregister();
+        stream->hal_route_observer.reset();
+    }
+    if (stream->standby_ring != nullptr) {
+        stream->standby_ring->wipe();
+        stream->standby_ring.reset();
+    }
+    stream->hal_standby = false;
+    stream->consume_preroll = false;
     stream->converter_input = nil;
     stream->converter_output = nil;
     stream->converter = nil;
@@ -1662,6 +2774,7 @@ void release_stopped_graph(vm_audio_stream *stream, uint32_t flags, bool cleanup
         stream->configuration_observer = nil;
     }
     stream->engine = nil;
+    stream->engine_prepared = false;
     stream->paused = false;
     stream->terminal_cleanup_flags = flags;
     stream->terminal_cleanup_ok = cleanup_ok;
@@ -1669,11 +2782,50 @@ void release_stopped_graph(vm_audio_stream *stream, uint32_t flags, bool cleanup
 }
 
 void abort_drain_locked(vm_audio_stream *stream) {
-    stream->pcm_queue->close_input(stream->tap_context.get(), stream->raw_queue.get(), true);
+    stream->pcm_queue->close_input(
+        stream->tap_context.get(), stream->raw_queue.get(), true, stream->hal_context.get());
     stream->drain_started = true;
 }
 
 bool finish_drain_locked(vm_audio_stream *stream, bool keep_warm, uint32_t &flags) noexcept {
+    if (stream->use_hal) {
+        // Stop HAL callbacks first if aborting before worker exit, or join
+        // worker first if it already observed END during normal drain.
+        if (stream->pcm_queue->aborted()) {
+            stop_hal_ioproc_locked(stream, flags);
+        }
+        try {
+            if (stream->worker.joinable()) {
+                stream->worker.join();
+            } else {
+                stream->pcm_queue->end();
+            }
+            flags |= VM_AUDIO_CLEANUP_WORKER_EXITED;
+        } catch (...) {
+            // Keep the graph allocated until teardown can prove the worker exited.
+        }
+        if (!stream->pcm_queue->aborted()) {
+            stop_hal_ioproc_locked(stream, flags);
+        }
+        if (stream->pcm_queue->aborted() && (flags & VM_AUDIO_CLEANUP_WORKER_EXITED) != 0) {
+            stream->pcm_queue->discard_unread();
+        }
+        if (flags != VM_AUDIO_CLEANUP_ALL) {
+            return false;
+        }
+        if (stream->standby_ring != nullptr) stream->standby_ring->wipe();
+        stream->drain_started = false;
+        stream->hal_standby = false;
+        stream->consume_preroll = false;
+        if (keep_warm) {
+            stream->started.store(false, std::memory_order_release);
+            stream->hal_context.reset();
+            stream->paused = true;
+        } else {
+            release_stopped_graph(stream, flags, true);
+        }
+        return true;
+    }
     try {
         if (stream->worker.joinable()) {
             stream->worker.join();
@@ -1744,6 +2896,11 @@ bool finish_drain_locked(vm_audio_stream *stream, bool keep_warm, uint32_t &flag
 bool stop_stream_locked(vm_audio_stream *stream) {
     if (stream->stop_completed) {
         return true;
+    }
+    if (stream->use_hal) {
+        abort_drain_locked(stream);
+        uint32_t flags = 0;
+        return finish_drain_locked(stream, false, flags);
     }
     if (stream->drain_started) {
         abort_drain_locked(stream);
@@ -1828,13 +2985,28 @@ bool vm_audio_route_matches(vm_audio_stream *stream) {
     if (stream == nullptr || stream->route_uid.length == 0 || stream->route_channels == 0) {
         return false;
     }
+    if (stream->configuration->changed.load(std::memory_order_acquire)) {
+        return false;
+    }
     return run_abi_guarded([&]() -> int32_t {
         @autoreleasepool {
             const AudioDeviceID device = stream->selected_device == kAudioObjectUnknown
                 ? default_input_device() : stream->selected_device;
-            return device != kAudioObjectUnknown &&
-                [stream->route_uid isEqualToString:device_string(device, kAudioDevicePropertyDeviceUID)] &&
-                input_channel_count(device) == stream->route_channels;
+            if (device == kAudioObjectUnknown || !device_is_alive(device)) {
+                return 0;
+            }
+            if (![stream->route_uid isEqualToString:device_string(device, kAudioDevicePropertyDeviceUID)] ||
+                input_channel_count(device) != stream->route_channels) {
+                return 0;
+            }
+            if (stream->route_sample_rate > 0.0) {
+                const double live_rate = device_nominal_sample_rate(device);
+                if (!std::isfinite(live_rate) ||
+                    std::abs(live_rate - stream->route_sample_rate) >= 1.0e-3) {
+                    return 0;
+                }
+            }
+            return 1;
         }
     }, nullptr, 0) == 1;
 }
@@ -1988,6 +3160,14 @@ int32_t vm_audio_prepare(
             if (stream->started.load(std::memory_order_acquire) || stream->paused) {
                 return 0;
             }
+            if (stream->hal_standby || stream->hal_proc_id != nullptr) {
+                write_error(
+                    error_buffer,
+                    error_capacity,
+                    "Standby stream must be promoted or released before prepare"
+                );
+                return -1;
+            }
             if (stream->stop_completed) {
                 write_error(
                     error_buffer,
@@ -2004,6 +3184,27 @@ int32_t vm_audio_prepare(
                 [&]() -> int32_t {
                     if (@available(macOS 10.15, *)) {
                         @autoreleasepool {
+                            if (!stream->voice_processing) {
+                                AudioDeviceID device = kAudioObjectUnknown;
+                                bool explicit_device = false;
+                                if (!resolve_input_device(stream->input_device, device, explicit_device)) {
+                                    if (explicit_device) {
+                                        write_error(error_buffer, error_capacity, "Selected input device is unavailable");
+                                        return -1;
+                                    }
+                                } else {
+                                    const HalInputFormat fmt = read_hal_input_format(device, stream->capture_channels);
+                                    if (fmt.supported) {
+                                        if (!prepare_hal_buffers_locked(
+                                                stream, device, explicit_device, fmt, 0,
+                                                error_buffer, error_capacity)) {
+                                            return -1;
+                                        }
+                                        stream->paused = true;
+                                        return 0;
+                                    }
+                                }
+                            }
                             AVAudioEngine *engine = [[AVAudioEngine alloc] init];
                             AVAudioInputNode *input_node = engine.inputNode;
                             if (engine == nil || input_node == nil) {
@@ -2147,6 +3348,11 @@ int32_t vm_audio_prepare(
                                 stream->voice_processing && input_node.isVoiceProcessingAGCEnabled,
                                 std::memory_order_release
                             );
+                            if (route_device != kAudioObjectUnknown) {
+                                stream->route_sample_rate = device_nominal_sample_rate(route_device);
+                            }
+                            [engine prepare];
+                            stream->engine_prepared = true;
                             // Prepare only: no tap, worker or running input unit.
                             // Capture starts explicitly in vm_audio_resume.
                             stream->paused = true;
@@ -2244,7 +3450,8 @@ int32_t vm_audio_begin_drain(vm_audio_stream_t *stream, int32_t keep_warm) {
         if (!stream->started.load(std::memory_order_acquire) || stream->drain_started) {
             return -1;
         }
-        stream->pcm_queue->close_input(stream->tap_context.get(), stream->raw_queue.get(), false);
+        stream->pcm_queue->close_input(
+            stream->tap_context.get(), stream->raw_queue.get(), false, stream->hal_context.get());
         stream->drain_started = true;
         stream->drain_keep_warm = keep_warm != 0;
         return 0;
@@ -2386,10 +3593,28 @@ int32_t vm_audio_resume(
                     // Return to the reader before joining a worker that may be
                     // blocked behind full PCM slots. Quiesce callbacks so frame
                     // stats can prove whether retrying would abandon input.
-                    stream->pcm_queue->close_input(stream->tap_context.get(), stream->raw_queue.get(), false);
+                    stream->pcm_queue->close_input(
+                        stream->tap_context.get(),
+                        stream->raw_queue.get(),
+                        false,
+                        stream->hal_context.get()
+                    );
                     stream->drain_started = true;
                     stream->drain_keep_warm = false;
-                    stop_accepting_tap_callbacks(stream->tap_context);
+                    if (stream->use_hal) {
+                        if (stream->hal_proc_id != nullptr) {
+                            (void)AudioDeviceStop(stream->hal_device, stream->hal_proc_id);
+                        }
+                        // Wait for any admitted HAL callback to finish publishing
+                        // before returning so frame_stats reflects all admitted
+                        // frames (bounded by the helper supervisor watchdog).
+                        if (stop_accepting_hal_callbacks(stream->hal_context) &&
+                            stream->raw_queue != nullptr) {
+                            stream->raw_queue->end();
+                        }
+                    } else {
+                        stop_accepting_tap_callbacks(stream->tap_context);
+                    }
                 } else {
                     pause_session_locked(stream);
                 }
@@ -2472,6 +3697,11 @@ uint64_t vm_audio_first_tap_latency_ns(vm_audio_stream *stream) {
     if (stream == nullptr) {
         return 0;
     }
+    if (stream->hal_context != nullptr) {
+        return stream->hal_context->first_tap_latency_ns.load(
+            std::memory_order_acquire
+        );
+    }
     if (stream->tap_context != nullptr) {
         return stream->tap_context->first_tap_latency_ns.load(
             std::memory_order_acquire
@@ -2484,6 +3714,237 @@ uint64_t vm_audio_first_pcm_latency_ns(vm_audio_stream *stream) {
     return stream == nullptr
         ? 0
         : stream->first_pcm_latency_ns.load(std::memory_order_acquire);
+}
+
+int32_t vm_audio_device_standby_eligible(
+    const char *input_device,
+    char *reason_buffer,
+    size_t reason_capacity
+) {
+    write_error(reason_buffer, reason_capacity, "");
+    return run_abi_guarded([&]() -> int32_t {
+        @autoreleasepool {
+            NSString *requested = (input_device == nullptr || input_device[0] == '\0')
+                ? nil : [NSString stringWithUTF8String:input_device];
+            if (input_device != nullptr && input_device[0] != '\0' && requested == nil) {
+                write_error(reason_buffer, reason_capacity, "invalid_device_name");
+                return -1;
+            }
+            const char *reason = "";
+            const int32_t eligible = evaluate_standby_eligibility(requested, &reason);
+            write_error(reason_buffer, reason_capacity, reason);
+            return eligible;
+        }
+    }, reason_buffer, reason_capacity);
+}
+
+int32_t vm_audio_enter_standby(
+    vm_audio_stream *stream,
+    uint32_t preroll_ms,
+    char *error_buffer,
+    size_t error_capacity
+) {
+    write_error(error_buffer, error_capacity, "");
+    if (stream == nullptr) {
+        write_error(error_buffer, error_capacity, "Native audio handle is null");
+        return -1;
+    }
+    return run_abi_guarded([&]() -> int32_t {
+        std::lock_guard<std::mutex> lifecycle_guard(stream->lifecycle_mutex);
+        if (stream->hal_standby && stream->hal_proc_id != nullptr &&
+            !stream->configuration->changed.load(std::memory_order_acquire)) {
+            return 0;
+        }
+        if (stream->started.load(std::memory_order_acquire) || stream->stop_completed) {
+            write_error(error_buffer, error_capacity, "Stream is not eligible to enter standby");
+            return -1;
+        }
+        if (stream->hal_proc_id != nullptr || stream->hal_standby) {
+            // An existing standby IOProc was invalidated (e.g. route change).
+            // Verify full teardown before replacing buffers or hal_context.
+            uint32_t teardown_flags = 0;
+            if (!stop_hal_ioproc_locked(stream, teardown_flags)) {
+                write_error(error_buffer, error_capacity, "Previous standby teardown failed");
+                return -1;
+            }
+            if (stream->standby_ring != nullptr) stream->standby_ring->wipe();
+            stream->hal_context.reset();
+            stream->hal_standby = false;
+        }
+        if (stream->voice_processing) {
+            write_error(error_buffer, error_capacity, "voice_processing");
+            return 1;
+        }
+        @autoreleasepool {
+            AudioDeviceID device = kAudioObjectUnknown;
+            bool explicit_device = false;
+            if (!resolve_input_device(stream->input_device, device, explicit_device)) {
+                write_error(error_buffer, error_capacity, "device_unavailable");
+                return 1;
+            }
+            const char *reason = "";
+            if (evaluate_standby_eligibility_for_device(device, &reason) != 1) {
+                write_error(error_buffer, error_capacity, reason);
+                return 1;
+            }
+            const HalInputFormat fmt = read_hal_input_format(device, stream->capture_channels);
+            if (!fmt.supported) {
+                write_error(error_buffer, error_capacity, "unsupported_format");
+                return 1;
+            }
+            const uint32_t clamped_preroll = std::clamp<uint32_t>(preroll_ms == 0 ? 150 : preroll_ms, 50, 500);
+            if (!prepare_hal_buffers_locked(
+                    stream, device, explicit_device, fmt, clamped_preroll,
+                    error_buffer, error_capacity)) {
+                stop_stream_locked(stream);
+                return -1;
+            }
+            stream->hal_context = std::make_shared<HalCaptureContext>(
+                stream->raw_queue.get(),
+                stream->standby_ring.get(),
+                stream->pcm_queue->wake,
+                stream->configuration,
+                stream->tap_channels,
+                stream->hal_interleaved,
+                HalPhase::Idle
+            );
+            AudioDeviceIOProcID proc_id = nullptr;
+            const OSStatus create_st = AudioDeviceCreateIOProcID(
+                device, hal_ioproc_callback, stream->hal_context.get(), &proc_id);
+            if (create_st != noErr || proc_id == nullptr) {
+                write_error(error_buffer, error_capacity, "CoreAudio HAL standby IOProc creation failed");
+                stop_stream_locked(stream);
+                return -1;
+            }
+            stream->hal_proc_id = proc_id;
+            stream->tap_needs_removal = true;
+            const OSStatus start_st = AudioDeviceStart(device, proc_id);
+            if (start_st != noErr) {
+                write_error(error_buffer, error_capacity, "CoreAudio HAL standby failed to start");
+                stop_stream_locked(stream);
+                return -1;
+            }
+            stream->hal_standby = true;
+            stream->paused = false;
+            return 0;
+        }
+    }, error_buffer, error_capacity);
+}
+
+int32_t vm_audio_promote_standby(
+    vm_audio_stream *stream,
+    bool include_preroll,
+    char *error_buffer,
+    size_t error_capacity
+) {
+    write_error(error_buffer, error_capacity, "");
+    if (stream == nullptr) {
+        write_error(error_buffer, error_capacity, "Native audio handle is null");
+        return -1;
+    }
+    return run_abi_guarded([&]() -> int32_t {
+        std::lock_guard<std::mutex> lifecycle_guard(stream->lifecycle_mutex);
+        if (!stream->use_hal || !stream->hal_standby ||
+            stream->hal_proc_id == nullptr || stream->hal_context == nullptr ||
+            stream->started.load(std::memory_order_acquire) ||
+            stream->stop_completed || stream->drain_started) {
+            write_error(error_buffer, error_capacity, "Standby audio stream is not active");
+            return -1;
+        }
+        if (stream->configuration->changed.load(std::memory_order_acquire) ||
+            !device_is_alive(stream->hal_device)) {
+            record_runtime_fault(stream, VM_AUDIO_RUNTIME_FAULT_CONFIG_CHANGE);
+            write_error(error_buffer, error_capacity, "Standby audio route changed");
+            return -1;
+        }
+        const uint64_t last_cb = stream->hal_context->last_callback_ns.load(std::memory_order_acquire);
+        const uint64_t now = monotonic_now_ns();
+        if (last_cb != 0 && now > last_cb && (now - last_cb) > 1'500'000'000ULL) {
+            write_error(error_buffer, error_capacity, "Standby audio callbacks stalled");
+            return -1;
+        }
+        stream->start_time_ns.store(now, std::memory_order_release);
+        stream->first_tap_latency_ns.store(0, std::memory_order_release);
+        stream->first_pcm_latency_ns.store(0, std::memory_order_release);
+        stream->preroll_frames.store(0, std::memory_order_release);
+        stream->pending_frames = 0;
+        stream->first_pcm_published = false;
+        stream->highpass_filter.reset();
+        stream->dynamics.reset();
+        [stream->converter reset];
+        stream->pcm_queue->reset_keep_wake(stream->two_phase);
+        stream->raw_queue->reset();
+        stream->drain_end_read = false;
+
+        stream->hal_context->start_time_ns.store(now, std::memory_order_release);
+        stream->hal_context->first_tap_latency_ns.store(0, std::memory_order_release);
+        stream->hal_context->include_preroll.store(include_preroll, std::memory_order_release);
+        stream->hal_context->preroll_ready.store(false, std::memory_order_release);
+        stream->hal_context->frozen_preroll_frames.store(0, std::memory_order_release);
+
+        stream->consume_preroll = true;
+        stream->started.store(true, std::memory_order_release);
+        stream->hal_standby = false;
+        stream->paused = false;
+        stream->worker = std::thread(worker_main, stream, stream->raw_capacity);
+
+        uint32_t expected = static_cast<uint32_t>(HalPhase::Idle);
+        if (!stream->hal_context->phase.compare_exchange_strong(
+                expected,
+                static_cast<uint32_t>(HalPhase::PromoteRequested),
+                std::memory_order_seq_cst)) {
+            abort_drain_locked(stream);
+            uint32_t flags = 0;
+            finish_drain_locked(stream, false, flags);
+            write_error(error_buffer, error_capacity, "Standby audio stream could not promote");
+            return -1;
+        }
+        return 0;
+    }, error_buffer, error_capacity);
+}
+
+int32_t vm_audio_release_standby(
+    vm_audio_stream *stream,
+    uint32_t *cleanup_flags_out
+) {
+    uint32_t flags = 0;
+    const int32_t result = run_abi_guarded([&]() -> int32_t {
+        if (stream == nullptr) return -1;
+        std::lock_guard<std::mutex> lifecycle_guard(stream->lifecycle_mutex);
+        if (stream->stop_completed) {
+            flags = stream->terminal_cleanup_flags;
+            return stream->terminal_cleanup_ok ? 0 : -1;
+        }
+        abort_drain_locked(stream);
+        return finish_drain_locked(stream, false, flags) ? 0 : -1;
+    }, nullptr, 0);
+    if (cleanup_flags_out != nullptr) *cleanup_flags_out = flags;
+    return result;
+}
+
+bool vm_audio_standby_healthy(const vm_audio_stream *stream) {
+    if (stream == nullptr || !stream->use_hal || !stream->hal_standby ||
+        stream->hal_proc_id == nullptr || stream->hal_context == nullptr ||
+        stream->stop_completed) {
+        return false;
+    }
+    if (stream->configuration->changed.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (!device_is_alive(stream->hal_device)) {
+        return false;
+    }
+    const uint64_t last_cb = stream->hal_context->last_callback_ns.load(std::memory_order_acquire);
+    if (last_cb == 0) {
+        return true; // Still warming first hardware quantum.
+    }
+    const uint64_t now = monotonic_now_ns();
+    return !(now > last_cb && (now - last_cb) > 1'500'000'000ULL);
+}
+
+uint64_t vm_audio_preroll_frames(const vm_audio_stream *stream) {
+    if (stream == nullptr) return 0;
+    return stream->preroll_frames.load(std::memory_order_acquire);
 }
 
 int32_t vm_audio_test_process(

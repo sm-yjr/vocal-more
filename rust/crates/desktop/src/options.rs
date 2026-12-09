@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use anyhow::{Context, Result, bail, ensure};
-use std::{
-    ffi::OsStr,
-    path::{Path, PathBuf},
-};
+use std::path::PathBuf;
 use vocal_more_backend::{application::Options, provider::Endpoints};
 use vocal_more_core::audio::NativeAudio;
 
@@ -79,13 +76,7 @@ impl DesktopOptions {
         }
         backend.native = native
             .or_else(find_native_library)
-            .map(|library| {
-                let helper = discover_audio_helper(
-                    std::env::var_os("VOCAL_MORE_AUDIO_HELPER").as_deref(),
-                    std::env::current_exe().ok().as_deref(),
-                );
-                NativeAudio::load_with_optional_helper(library, helper)
-            })
+            .map(NativeAudio::load)
             .transpose()?;
         backend.allow_test_sources = allow_test_sources;
         if fixture_http.is_some() || fixture_ws.is_some() {
@@ -132,74 +123,4 @@ fn find_native_library() -> Option<PathBuf> {
         root.join("build/native/libvocal_more_audio.dylib"),
     ]);
     paths.into_iter().find(|path| path.is_file())
-}
-
-fn discover_audio_helper(override_path: Option<&OsStr>, binary: Option<&Path>) -> Option<PathBuf> {
-    if let Some(value) = override_path.filter(|value| !value.is_empty()) {
-        return if ["0", "disabled", "in_process"]
-            .iter()
-            .any(|disabled| value == OsStr::new(disabled))
-        {
-            None
-        } else {
-            Some(PathBuf::from(value))
-        };
-    }
-    let macos = binary?.parent()?;
-    let contents = macos.parent()?;
-    if macos.file_name()? != "MacOS"
-        || contents.file_name()? != "Contents"
-        || contents.parent()?.extension()? != "app"
-    {
-        return None;
-    }
-    let helper = macos.join("vocal-more-audio-helper");
-    let metadata = helper.metadata().ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o111 == 0 {
-            return None;
-        }
-    }
-    metadata.is_file().then_some(helper)
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt};
-
-    #[test]
-    fn discovers_only_packaged_executable_and_honors_override() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let macos = temp.path().join("Vocal More.app/Contents/MacOS");
-        fs::create_dir_all(&macos)?;
-        let desktop = macos.join("Vocal More");
-        let helper = macos.join("vocal-more-audio-helper");
-        let selected =
-            |value: Option<&str>| discover_audio_helper(value.map(OsStr::new), Some(&desktop));
-        assert_eq!(selected(None), None);
-        fs::write(&helper, [])?;
-        fs::set_permissions(&helper, fs::Permissions::from_mode(0o644))?;
-        assert_eq!(selected(None), None);
-        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755))?;
-        assert_eq!(selected(None), Some(helper.clone()));
-        assert_eq!(selected(Some("")), Some(helper));
-        for opt_out in ["0", "disabled", "in_process"] {
-            assert_eq!(selected(Some(opt_out)), None);
-        }
-        assert_eq!(
-            selected(Some("/explicit/helper")),
-            Some(PathBuf::from("/explicit/helper"))
-        );
-        let unpackaged = temp.path().join("vocal-more-audio-helper");
-        fs::write(&unpackaged, [])?;
-        fs::set_permissions(&unpackaged, fs::Permissions::from_mode(0o755))?;
-        assert_eq!(
-            discover_audio_helper(None, Some(&temp.path().join("vocal-more-desktop"))),
-            None
-        );
-        Ok(())
-    }
 }

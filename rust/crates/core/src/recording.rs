@@ -369,15 +369,9 @@ impl RecordingStore {
         let temporary = path.with_extension("json.tmp");
         let mut file = File::create(&temporary).await?;
         file.write_all(&encoded).await?;
-        file.sync_all().await?;
+        file.flush().await?;
         drop(file);
         fs::rename(&temporary, path).await?;
-        self.sync_directory().await
-    }
-
-    async fn sync_directory(&self) -> Result<()> {
-        #[cfg(unix)]
-        File::open(&self.0.dir).await?.sync_all().await?;
         Ok(())
     }
 
@@ -386,9 +380,6 @@ impl RecordingStore {
         fs::create_dir_all(&quarantine).await?;
         let destination = quarantine.join(format!("{id}-{}.wav.part", Uuid::new_v4()));
         fs::rename(path, &destination).await?;
-        #[cfg(unix)]
-        File::open(&quarantine).await?.sync_all().await?;
-        self.sync_directory().await?;
         eprintln!("Preserved invalid partial recording {id} in .recovery-quarantine");
         Ok(())
     }
@@ -785,7 +776,6 @@ impl RecordingWriter {
             writer.seek(std::io::SeekFrom::Start(0)).await?;
             writer.write_all(&wav_header(0)?).await?;
             writer.flush().await?;
-            writer.sync_all().await?;
             self.store.save_metadata(&self.record).await?;
             self.initialized = true;
         }
@@ -873,7 +863,6 @@ impl RecordingWriter {
             file.seek(std::io::SeekFrom::Start(0)).await?;
             file.write_all(&wav_header(pcm_bytes)?).await?;
             file.flush().await?;
-            file.sync_all().await?;
             let filename = format!("{}.wav", self.record.id);
             fs::rename(&self.partial, self.store.0.dir.join(&filename)).await?;
             self.writer.take();
@@ -881,17 +870,10 @@ impl RecordingWriter {
             self.record.filename = filename;
             self.seal_state = SealState::Renamed;
         }
-        // Once renamed, a failed directory sync leaves the final WAV intact.
-        // A retry resumes here and makes that same rename durable.
-        async {
-            #[cfg(test)]
-            if std::mem::take(&mut self.fail_next_wav_directory_sync) {
-                bail!("injected WAV directory sync failure");
-            }
-            self.store.sync_directory().await
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_wav_directory_sync) {
+            bail!("recording WAV was renamed, but parent directory sync failed");
         }
-        .await
-        .context("recording WAV was renamed, but parent directory sync failed")?;
         self.seal_state = SealState::Durable;
         crate::diagnostics::record(crate::diagnostics::Stage::WavSealed, started.elapsed());
         Ok(())

@@ -10,13 +10,14 @@
         "blocksize": 1280,
         "input_device": null,
         "capture_backend": "low_latency",
+        "instant_capture": true,
         "gain_mode": "automatic",
         "gain": 2.0,
         "highpass_filter": true,
         "highpass_freq": 200,
         "soft_limiter": true,
         "waveform_ceiling_dbfs": -6.0,
-        "tail_padding_ms": 200
+        "tail_padding_ms": 100
       },
       "asr": {
         "backend": "realtime_ws",
@@ -66,7 +67,7 @@
       "enable_polish": true,
       "auto_paste": true,
       "streaming_paste": false,
-      "native_fast_paste": false,
+      "native_fast_paste": true,
       "restore_clipboard": true,
       "screen_context_enabled": false,
       "cursor_context_enabled": true,
@@ -87,13 +88,14 @@
         "blocksize": 1280,
         "input_device": null,
         "capture_backend": "low_latency",
+        "instant_capture": true,
         "gain_mode": "manual",
         "gain": 2.0,
         "highpass_filter": true,
         "highpass_freq": 200,
         "soft_limiter": true,
         "waveform_ceiling_dbfs": -6.0,
-        "tail_padding_ms": 200
+        "tail_padding_ms": 100
       },
       "asr": {
         "backend": "realtime_ws",
@@ -143,7 +145,7 @@
       "enable_polish": true,
       "auto_paste": true,
       "streaming_paste": false,
-      "native_fast_paste": false,
+      "native_fast_paste": true,
       "restore_clipboard": true,
       "screen_context_enabled": false,
       "cursor_context_enabled": true,
@@ -167,13 +169,14 @@
         "blocksize": 1280,
         "input_device": null,
         "capture_backend": "low_latency",
+        "instant_capture": true,
         "gain_mode": "manual",
         "gain": 4.0,
         "highpass_filter": true,
         "highpass_freq": 200,
         "soft_limiter": true,
         "waveform_ceiling_dbfs": -6.0,
-        "tail_padding_ms": 200
+        "tail_padding_ms": 100
       },
       "asr": {
         "backend": "realtime_ws",
@@ -223,7 +226,7 @@
       "enable_polish": true,
       "auto_paste": true,
       "streaming_paste": false,
-      "native_fast_paste": false,
+      "native_fast_paste": true,
       "restore_clipboard": true,
       "screen_context_enabled": false,
       "cursor_context_enabled": true,
@@ -247,13 +250,14 @@
         "blocksize": 1280,
         "input_device": null,
         "capture_backend": "low_latency",
+        "instant_capture": true,
         "gain_mode": "manual",
         "gain": 2.0,
         "highpass_filter": true,
         "highpass_freq": 200,
         "soft_limiter": true,
         "waveform_ceiling_dbfs": -6.0,
-        "tail_padding_ms": 200
+        "tail_padding_ms": 100
       },
       "asr": {
         "backend": "realtime_ws",
@@ -303,7 +307,7 @@
       "enable_polish": true,
       "auto_paste": true,
       "streaming_paste": false,
-      "native_fast_paste": false,
+      "native_fast_paste": true,
       "restore_clipboard": true,
       "screen_context_enabled": false,
       "cursor_context_enabled": true,
@@ -326,13 +330,14 @@
         "blocksize": 1280,
         "input_device": null,
         "capture_backend": "low_latency",
+        "instant_capture": true,
         "gain_mode": "manual",
         "gain": 2.0,
         "highpass_filter": true,
         "highpass_freq": 200,
         "soft_limiter": true,
         "waveform_ceiling_dbfs": -6.0,
-        "tail_padding_ms": 200
+        "tail_padding_ms": 100
       },
       "asr": {
         "backend": "realtime_ws",
@@ -382,7 +387,7 @@
       "enable_polish": true,
       "auto_paste": true,
       "streaming_paste": false,
-      "native_fast_paste": false,
+      "native_fast_paste": true,
       "restore_clipboard": true,
       "screen_context_enabled": false,
       "cursor_context_enabled": true,
@@ -403,13 +408,14 @@
         "blocksize": 1280,
         "input_device": null,
         "capture_backend": "low_latency",
+        "instant_capture": true,
         "gain_mode": "manual",
         "gain": 2.0,
         "highpass_filter": true,
         "highpass_freq": 200,
         "soft_limiter": true,
         "waveform_ceiling_dbfs": -6.0,
-        "tail_padding_ms": 200
+        "tail_padding_ms": 100
       },
       "asr": {
         "backend": "realtime_ws",
@@ -459,7 +465,7 @@
       "enable_polish": true,
       "auto_paste": true,
       "streaming_paste": false,
-      "native_fast_paste": false,
+      "native_fast_paste": true,
       "restore_clipboard": true,
       "screen_context_enabled": false,
       "cursor_context_enabled": true,
@@ -484,13 +490,14 @@
         "blocksize": 1280,
         "input_device": null,
         "capture_backend": "low_latency",
+        "instant_capture": true,
         "gain_mode": "automatic",
         "gain": 2.0,
         "highpass_filter": true,
         "highpass_freq": 200,
         "soft_limiter": true,
         "waveform_ceiling_dbfs": -6.0,
-        "tail_padding_ms": 200
+        "tail_padding_ms": 100
       },
       "asr": {
         "backend": "realtime_ws",
@@ -540,7 +547,7 @@
       "enable_polish": true,
       "auto_paste": true,
       "streaming_paste": false,
-      "native_fast_paste": false,
+      "native_fast_paste": true,
       "restore_clipboard": true,
       "screen_context_enabled": false,
       "cursor_context_enabled": true,
@@ -569,13 +576,14 @@
         "blocksize": 1280,
         "input_device": null,
         "capture_backend": "low_latency",
+        "instant_capture": true,
         "gain_mode": "manual",
         "gain": 2.0,
         "highpass_filter": true,
         "highpass_freq": 200,
         "soft_limiter": true,
         "waveform_ceiling_dbfs": -6.0,
-        "tail_padding_ms": 200
+        "tail_padding_ms": 100
       },
       "asr": {
         "backend": "realtime_ws",
@@ -625,7 +633,7 @@
       "enable_polish": true,
       "auto_paste": true,
       "streaming_paste": false,
-      "native_fast_paste": false,
+      "native_fast_paste": true,
       "restore_clipboard": true,
       "screen_context_enabled": false,
       "cursor_context_enabled": true,

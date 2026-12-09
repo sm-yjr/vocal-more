@@ -6,6 +6,7 @@ use crate::{
     platform::HotkeyReplay,
 };
 use anyhow::ensure;
+use base64::engine::general_purpose::STANDARD;
 use std::path::Path;
 use vocal_more_backend::{application::Options, config::ConfigRepository};
 
@@ -150,7 +151,7 @@ fn saturated_driver_gesture_finishes(
             .is_some_and(|capsule| capsule.is_visible() && capsule.current_state() == "recording")
     );
     let generation = session_generation(&host.snapshot);
-    let pcm = STANDARD.encode([1u8; 1280]);
+    let pcm = base64::Engine::encode(&STANDARD, [1u8; 1280]);
     for _ in 0..5 {
         let append = host
             .commands

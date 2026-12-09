@@ -616,6 +616,94 @@
     "changes": {}
   },
   {
+    "key": "audio.instant_capture",
+    "input": true,
+    "changes": {}
+  },
+  {
+    "key": "audio.instant_capture",
+    "input": null,
+    "changes": {}
+  },
+  {
+    "key": "audio.instant_capture",
+    "input": true,
+    "changes": {}
+  },
+  {
+    "key": "audio.instant_capture",
+    "input": false,
+    "changes": {
+      "audio.instant_capture": false
+    }
+  },
+  {
+    "key": "audio.instant_capture",
+    "input": 0,
+    "changes": {
+      "audio.instant_capture": false
+    }
+  },
+  {
+    "key": "audio.instant_capture",
+    "input": 1,
+    "changes": {}
+  },
+  {
+    "key": "audio.instant_capture",
+    "input": -10,
+    "changes": {}
+  },
+  {
+    "key": "audio.instant_capture",
+    "input": 999999,
+    "changes": {}
+  },
+  {
+    "key": "audio.instant_capture",
+    "input": 0.25,
+    "changes": {}
+  },
+  {
+    "key": "audio.instant_capture",
+    "input": "",
+    "changes": {
+      "audio.instant_capture": false
+    }
+  },
+  {
+    "key": "audio.instant_capture",
+    "input": "invalid",
+    "changes": {}
+  },
+  {
+    "key": "audio.instant_capture",
+    "input": "false",
+    "changes": {
+      "audio.instant_capture": false
+    }
+  },
+  {
+    "key": "audio.instant_capture",
+    "input": "yes",
+    "changes": {}
+  },
+  {
+    "key": "audio.instant_capture",
+    "input": "42.5",
+    "changes": {}
+  },
+  {
+    "key": "audio.instant_capture",
+    "input": [],
+    "changes": {}
+  },
+  {
+    "key": "audio.instant_capture",
+    "input": {},
+    "changes": {}
+  },
+  {
     "key": "audio.gain_mode",
     "input": "automatic",
     "changes": {}
@@ -1191,7 +1279,7 @@
   },
   {
     "key": "audio.tail_padding_ms",
-    "input": 200,
+    "input": 100,
     "changes": {}
   },
   {
@@ -4219,7 +4307,7 @@
   },
   {
     "key": "native_fast_paste",
-    "input": false,
+    "input": true,
     "changes": {}
   },
   {
@@ -4230,52 +4318,48 @@
   {
     "key": "native_fast_paste",
     "input": true,
-    "changes": {
-      "native_fast_paste": true
-    }
+    "changes": {}
   },
   {
     "key": "native_fast_paste",
     "input": false,
-    "changes": {}
+    "changes": {
+      "native_fast_paste": false
+    }
   },
   {
     "key": "native_fast_paste",
     "input": 0,
-    "changes": {}
+    "changes": {
+      "native_fast_paste": false
+    }
   },
   {
     "key": "native_fast_paste",
     "input": 1,
-    "changes": {
-      "native_fast_paste": true
-    }
+    "changes": {}
   },
   {
     "key": "native_fast_paste",
     "input": -10,
-    "changes": {
-      "native_fast_paste": true
-    }
+    "changes": {}
   },
   {
     "key": "native_fast_paste",
     "input": 999999,
-    "changes": {
-      "native_fast_paste": true
-    }
+    "changes": {}
   },
   {
     "key": "native_fast_paste",
     "input": 0.25,
-    "changes": {
-      "native_fast_paste": true
-    }
+    "changes": {}
   },
   {
     "key": "native_fast_paste",
     "input": "",
-    "changes": {}
+    "changes": {
+      "native_fast_paste": false
+    }
   },
   {
     "key": "native_fast_paste",
@@ -4285,14 +4369,14 @@
   {
     "key": "native_fast_paste",
     "input": "false",
-    "changes": {}
+    "changes": {
+      "native_fast_paste": false
+    }
   },
   {
     "key": "native_fast_paste",
     "input": "yes",
-    "changes": {
-      "native_fast_paste": true
-    }
+    "changes": {}
   },
   {
     "key": "native_fast_paste",

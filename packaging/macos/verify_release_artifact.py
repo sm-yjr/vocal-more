@@ -15,11 +15,9 @@ import tomllib
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from xml.parsers.expat import ExpatError
 
 RUST_LOCKFILE = Path(__file__).resolve().parents[2] / "rust/Cargo.lock"
 NATIVE_LIBRARY_NAME = "libvocal_more_audio.dylib"
-AUDIO_HELPER_NAME = "vocal-more-audio-helper"
 EXPECTED_ARCHITECTURE = "arm64"
 EXPECTED_MIN_MACOS = "14.0"
 EXPECTED_INSTALL_NAME = f"@rpath/{NATIVE_LIBRARY_NAME}"
@@ -190,56 +188,6 @@ def verify_native_audio_library(
     )
 
 
-def verify_audio_helper(app: Path, *, command_runner: CommandRunner = subprocess.run) -> None:
-    helper = app / "Contents/MacOS" / AUDIO_HELPER_NAME
-    if helper.is_symlink() or not helper.is_file():
-        raise RuntimeError(f"Audio helper is missing or is not a regular file: {helper}")
-
-    if _run(["lipo", "-archs", helper], command_runner=command_runner).split() != [EXPECTED_ARCHITECTURE]:
-        raise RuntimeError("Audio helper must be arm64-only")
-    build_version = _run(["xcrun", "vtool", "-show-build", helper], command_runner=command_runner)
-    if not re.search(r"^\s*platform\s+MACOS\s*$", build_version, re.MULTILINE):
-        raise RuntimeError("Audio helper does not declare the macOS platform")
-    if not re.search(rf"^\s*minos\s+{re.escape(EXPECTED_MIN_MACOS)}\s*$", build_version, re.MULTILINE):
-        raise RuntimeError(f"Audio helper must declare macOS {EXPECTED_MIN_MACOS}")
-
-    dependencies = _otool_values(_run(["otool", "-L", helper], command_runner=command_runner))
-    for dependency in dependencies:
-        if (not dependency.startswith(("/System/Library/", "/usr/lib/"))
-                or ".." in Path(dependency).parts
-                or re.search(r"webkit|python", dependency, re.IGNORECASE)):
-            raise RuntimeError(f"Audio helper has an unexpected runtime dependency: {dependency}")
-
-    _run(["codesign", "--verify", "--strict", "--verbose=2", helper], command_runner=command_runner)
-    # codesign displays signature metadata on stderr.
-    app_signature = _run(["codesign", "-dvv", app], command_runner=command_runner, include_stderr=True)
-    helper_signature = _run(["codesign", "-dvv", helper], command_runner=command_runner, include_stderr=True)
-    team_pattern = re.compile(r"^TeamIdentifier=(\S+)[ \t]*$", re.MULTILINE)
-    app_team = team_pattern.search(app_signature)
-    helper_team = team_pattern.search(helper_signature)
-    if app_team is None or helper_team is None or app_team[1] != helper_team[1]:
-        raise RuntimeError("Audio helper TeamIdentifier must match the app's non-empty TeamIdentifier")
-    flags = re.search(r"^CodeDirectory[^\n]*\bflags=0x[0-9a-f]+\(([^)\n]*)\)", helper_signature, re.MULTILINE)
-    if flags is None or "runtime" not in flags[1].split(","):
-        raise RuntimeError("Audio helper must enable Hardened Runtime")
-
-    output = _run(
-        ["codesign", "-d", "--entitlements", "-", "--xml", helper],
-        command_runner=command_runner,
-        include_stderr=True,
-    )
-    # Extract the plist even if codesign emits diagnostics along with it.
-    xml = re.search(r"<plist\b.*?</plist>", output, re.DOTALL)
-    if xml is None:
-        raise RuntimeError("Audio helper has no entitlements plist")
-    try:
-        entitlements = plistlib.loads(xml[0].encode())
-    except (ExpatError, ValueError) as exc:
-        raise RuntimeError("Audio helper has an invalid entitlements plist") from exc
-    if not isinstance(entitlements, dict) or entitlements.get("com.apple.security.device.audio-input") is not True:
-        raise RuntimeError("Audio helper must have com.apple.security.device.audio-input set to true")
-
-
 def verify_release_artifact(
     dmg: Path,
     *,
@@ -299,7 +247,6 @@ def verify_release_artifact(
             raise RuntimeError(f"Missing Sparkle license notice: {sparkle_notice}")
         verify_native_audio_library(app, command_runner=command_runner)
         verify_rust_frontend(app, command_runner=command_runner)
-        verify_audio_helper(app, command_runner=command_runner)
         _run(
             ["codesign", "--verify", "--deep", "--strict", "--verbose=2", app],
             command_runner=command_runner,

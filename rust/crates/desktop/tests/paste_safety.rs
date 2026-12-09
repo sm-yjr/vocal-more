@@ -19,60 +19,67 @@ fn protected_and_unreadable_bindings_do_not_capture_again_or_post() {
 }
 
 #[test]
-fn tiered_binding_requires_both_window_identity_and_exact_ax_element() {
+fn tiered_binding_requires_same_foreground_pid_and_allows_same_app_focus_shifts() {
     let original = Foreground::cg(10, 20);
     let terminal = TargetBinding::<u32>::PidAndWindow(original.clone());
-    for switched in [Foreground::cg(11, 20), Foreground::cg(10, 21)] {
-        assert!(
-            terminal
-                .transport(
-                    || TargetBinding::PidAndWindow(switched.clone()),
-                    u32::eq,
-                    |_| false,
-                )
-                .is_err()
+    // Different foreground PID is blocked.
+    assert!(
+        terminal
+            .transport(
+                || TargetBinding::PidAndWindow(Foreground::cg(11, 20)),
+                u32::eq,
+                |_| false,
+            )
+            .is_err()
+    );
+    // Same PID (including another window or re-rendered editor node in the same app) succeeds.
+    for same_app in [original.clone(), Foreground::cg(10, 21)] {
+        assert_eq!(
+            terminal.transport(
+                || TargetBinding::PidAndWindow(same_app.clone()),
+                u32::eq,
+                |_| false,
+            ),
+            Ok(PasteTransport::Directed(10))
         );
     }
+
+    let editor = TargetBinding::AxTextElement {
+        foreground: original.clone(),
+        element_ref: 7,
+    };
+    assert!(
+        editor
+            .transport(
+                || TargetBinding::AxTextElement {
+                    foreground: Foreground::cg(11, 20),
+                    element_ref: 7,
+                },
+                u32::eq,
+                |_| false,
+            )
+            .is_err()
+    );
     assert_eq!(
-        terminal.transport(
+        editor.transport(
+            || TargetBinding::AxTextElement {
+                foreground: Foreground::cg(10, 21),
+                element_ref: 8,
+            },
+            u32::eq,
+            |_| false,
+        ),
+        Ok(PasteTransport::Directed(10))
+    );
+    assert_eq!(
+        editor.transport(
             || TargetBinding::PidAndWindow(original.clone()),
             u32::eq,
             |_| false,
         ),
         Ok(PasteTransport::Directed(10))
     );
-
-    let editor = TargetBinding::AxTextElement {
-        foreground: original.clone(),
-        element_ref: 7,
-    };
-    for (foreground, element_ref) in [
-        (Foreground::cg(11, 20), 7),
-        (Foreground::cg(10, 21), 7),
-        (original.clone(), 8),
-    ] {
-        assert!(
-            editor
-                .transport(
-                    || TargetBinding::AxTextElement {
-                        foreground: foreground.clone(),
-                        element_ref
-                    },
-                    u32::eq,
-                    |_| false,
-                )
-                .is_err()
-        );
-    }
-    assert!(
-        editor
-            .transport(
-                || TargetBinding::PidAndWindow(original.clone()),
-                u32::eq,
-                |_| false,
-            )
-            .is_err()
-    );
+    // Switching into a password field in the same app is still blocked.
     assert!(
         terminal
             .transport(
@@ -85,7 +92,7 @@ fn tiered_binding_requires_both_window_identity_and_exact_ax_element() {
 }
 
 #[test]
-fn ax_window_identity_requires_the_same_pid_and_matching_ax_object() {
+fn ax_window_identity_verifies_foreground_pid_without_brittle_ax_equality() {
     let original = Foreground::ax(10, (20, 1));
     let equal = |a: &(u32, u32), b: &(u32, u32)| a.0 == b.0;
     let verify = |actual: Foreground<_>, expected| {
@@ -94,7 +101,7 @@ fn ax_window_identity_requires_the_same_pid_and_matching_ax_object() {
             window.transport(
                 || TargetBinding::PidAndWindow(actual.clone()),
                 equal,
-                |_| { false }
+                |_| false
             ),
             expected
         );
@@ -114,46 +121,34 @@ fn ax_window_identity_requires_the_same_pid_and_matching_ax_object() {
             expected
         );
     };
-    verify(
+    for same_pid in [
         Foreground::ax(10, (20, 2)),
-        Ok(PasteTransport::Directed(10)),
-    );
-    for changed in [
         Foreground::ax(10, (21, 1)),
-        Foreground::ax(11, (20, 1)),
         Foreground::cg(10, 20),
     ] {
-        verify(changed, Err("Paste target changed"));
+        verify(same_pid, Ok(PasteTransport::Directed(10)));
     }
+    verify(Foreground::ax(11, (20, 1)), Err("Paste target changed"));
 }
 
 #[test]
-fn global_compatibility_rechecks_after_the_transport_is_selected() {
+fn global_compatibility_performs_single_lightweight_target_check() {
     let original = Foreground::cg(10, 20);
     let terminal = TargetBinding::<u32>::PidAndWindow(original.clone());
     let reads = Cell::new(0);
-    let verify = |second: Foreground| {
-        reads.set(0);
-        terminal.transport(
-            || {
-                reads.set(reads.get() + 1);
-                TargetBinding::PidAndWindow(if reads.get() == 1 {
-                    original.clone()
-                } else {
-                    second.clone()
-                })
-            },
-            u32::eq,
-            |_| {
-                assert_eq!(reads.get(), 1);
-                true
-            },
-        )
-    };
-    assert_eq!(verify(original.clone()), Ok(PasteTransport::Global));
-    assert_eq!(reads.get(), 2);
-    assert!(verify(Foreground::cg(10, 21)).is_err());
-    assert_eq!(reads.get(), 2);
+    let result = terminal.transport(
+        || {
+            reads.set(reads.get() + 1);
+            TargetBinding::PidAndWindow(original.clone())
+        },
+        u32::eq,
+        |_| {
+            assert_eq!(reads.get(), 1);
+            true
+        },
+    );
+    assert_eq!(result, Ok(PasteTransport::Global));
+    assert_eq!(reads.get(), 1);
 }
 
 #[test]

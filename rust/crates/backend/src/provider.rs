@@ -768,7 +768,7 @@ impl Provider {
                     if (cancelled_segments.contains(&index) || transient_ws_error(&error))
                         && !range.is_empty() =>
                 {
-                    let Some(finish) = reporter.finish() else {
+                    let Some(finish) = reporter.wait_finish().await else {
                         return Err(error);
                     };
                     match self
@@ -842,8 +842,90 @@ impl Provider {
             segment.updates.image(image);
         }
     }
+}
 
-    async fn connect_realtime(&self) -> Result<Socket> {
+#[derive(Clone, PartialEq, Eq)]
+struct WarmSocketKey {
+    url: String,
+    proxy: Option<String>,
+    model: String,
+    key_fingerprint: u64,
+}
+
+struct WarmSocket {
+    id: u64,
+    key: WarmSocketKey,
+    socket: Socket,
+    created_at: Instant,
+}
+
+const WARM_SOCKET_TTL: Duration = Duration::from_secs(25);
+
+static WARM_SOCKET_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static WARM_SOCKET_POOL: std::sync::LazyLock<std::sync::Mutex<Option<WarmSocket>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+pub fn clear_warm_socket_pool() {
+    if let Ok(mut guard) = WARM_SOCKET_POOL.lock() {
+        *guard = None;
+    }
+}
+
+fn fingerprint_key(api_key: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    api_key.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl Provider {
+    pub fn prewarm_realtime(&self) -> Option<tokio::task::JoinHandle<()>> {
+        if self.endpoints.fixture || self.api_key().is_err() {
+            return None;
+        }
+        let provider = self.clone();
+        Some(tokio::spawn(async move {
+            let Ok((url, proxy, key)) = provider.realtime_connection_spec() else {
+                return;
+            };
+            {
+                let mut guard = WARM_SOCKET_POOL.lock().unwrap();
+                if guard
+                    .as_ref()
+                    .is_some_and(|w| w.created_at.elapsed() >= WARM_SOCKET_TTL || w.key != key)
+                {
+                    *guard = None;
+                }
+                if guard.is_some() {
+                    return;
+                }
+            }
+            if let Ok(socket) = provider
+                .connect_realtime_fresh(&url, proxy.as_deref())
+                .await
+            {
+                let id = WARM_SOCKET_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                {
+                    let mut guard = WARM_SOCKET_POOL.lock().unwrap();
+                    *guard = Some(WarmSocket {
+                        id,
+                        key,
+                        socket,
+                        created_at: Instant::now(),
+                    });
+                }
+                tokio::spawn(async move {
+                    tokio::time::sleep(WARM_SOCKET_TTL).await;
+                    let mut guard = WARM_SOCKET_POOL.lock().unwrap();
+                    if guard.as_ref().is_some_and(|w| w.id == id) {
+                        *guard = None;
+                    }
+                });
+            }
+        }))
+    }
+
+    fn realtime_connection_spec(&self) -> Result<(url::Url, Option<String>, WarmSocketKey)> {
         let recognition = self.model_info()["protocol"] == "audio_recognition";
         let recognition_url = self.recognition_url();
         let endpoint = if recognition {
@@ -865,13 +947,41 @@ impl Provider {
             .config
             .get("network.proxy_url")
             .as_str()
-            .filter(|value| !value.is_empty());
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let key = WarmSocketKey {
+            url: url.to_string(),
+            proxy: proxy.clone(),
+            model: self.model().to_owned(),
+            key_fingerprint: fingerprint_key(self.api_key()?.unwrap_or("")),
+        };
+        Ok((url, proxy, key))
+    }
+
+    async fn connect_realtime_fresh(&self, url: &url::Url, proxy: Option<&str>) -> Result<Socket> {
         timeout(
             CONNECT_TIMEOUT,
-            protocol::connect_url_with_proxy(url, self.api_key()?, proxy),
+            protocol::connect_url_with_proxy(url.clone(), self.api_key()?, proxy),
         )
         .await
         .context("ASR connection timed out")?
+    }
+
+    async fn connect_realtime(&self) -> Result<Socket> {
+        let (url, proxy, key) = self.realtime_connection_spec()?;
+        let cached = {
+            let mut guard = WARM_SOCKET_POOL.lock().unwrap();
+            match guard.take() {
+                Some(w) if w.key == key && w.created_at.elapsed() < WARM_SOCKET_TTL => {
+                    Some(w.socket)
+                }
+                _ => None,
+            }
+        };
+        if let Some(socket) = cached {
+            return Ok(socket);
+        }
+        self.connect_realtime_fresh(&url, proxy.as_deref()).await
     }
 
     async fn realtime_once(
@@ -1005,13 +1115,11 @@ impl Provider {
             sink.send(Message::Text(start.to_string().into())).await?;
             ready_rx.await.context("ASR admission closed")?;
             reporter.ready();
-            let mut pcm_frame = Vec::with_capacity(3200);
+            let mut pcm_frame = Vec::with_capacity(vocal_more_core::BLOCK_BYTES);
             let mut audio_sent = false;
             let mut pending_image = None;
             let interval = Duration::from_secs(15);
             let mut heartbeat = tokio::time::interval_at(Instant::now() + interval, interval);
-            let mut visual_tick = tokio::time::interval(Duration::from_millis(350));
-            visual_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut total_bytes = 0_u64;
             let mut finished = false;
             loop {
@@ -1021,7 +1129,8 @@ impl Provider {
                         sink.send(Message::Ping(Bytes::new())).await?;
                         continue;
                     }
-                    _ = visual_tick.tick(), if !finished && input.is_empty() => {
+                    next = input.recv(), if !finished => next,
+                    _ = updates.changed(), if !finished => {
                         if let Some(ctx) = updates.take_context()
                             && self.apply_context_update(&ctx)
                             && recognition
@@ -1029,12 +1138,15 @@ impl Provider {
                         {
                             sink.send(Message::Text(update.to_string().into())).await?;
                         }
-                        if screen && audio_sent && let Some(image) = updates.take_image().or(pending_image.take()) {
-                            sink.send(protocol::image_message(&image.base64())?).await?;
+                        if let Some(image) = updates.take_image().or(pending_image.take()) {
+                            if screen && audio_sent {
+                                sink.send(protocol::image_message(&image.base64())?).await?;
+                            } else if screen {
+                                pending_image = Some(image);
+                            }
                         }
                         continue;
                     }
-                    next = input.recv(), if !finished => next,
                 };
                 match next {
                     Some(NetworkInput::Pcm(pcm)) => {
@@ -1055,10 +1167,12 @@ impl Provider {
                         }
                         let mut remaining = pcm.as_ref();
                         while !remaining.is_empty() {
-                            let count = remaining.len().min(3200 - pcm_frame.len());
+                            let count = remaining
+                                .len()
+                                .min(vocal_more_core::BLOCK_BYTES - pcm_frame.len());
                             pcm_frame.extend_from_slice(&remaining[..count]);
                             remaining = &remaining[count..];
-                            if pcm_frame.len() == 3200 {
+                            if pcm_frame.len() == vocal_more_core::BLOCK_BYTES {
                                 sink.send(pcm_message(&pcm_frame, recognition)).await?;
                                 pcm_frame.clear();
                                 if !audio_sent
@@ -1105,7 +1219,7 @@ impl Provider {
                         let local_deadline = Instant::now() + completion_budget;
                         commit.send_replace(Some(
                             reporter
-                                .finish()
+                                .try_finish()
                                 .map_or(local_deadline, |f| f.deadline.min(local_deadline)),
                         ));
                         if recognition {

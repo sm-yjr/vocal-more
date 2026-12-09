@@ -161,13 +161,14 @@ class AudioConfig:
     blocksize: int = 1280
     input_device: Optional[str] = None
     capture_backend: CaptureBackend = "low_latency"
+    instant_capture: bool = True
     gain_mode: GainMode = "automatic"
     gain: float = 2.0
     highpass_filter: bool = True
     highpass_freq: int = 200
     soft_limiter: bool = True
     waveform_ceiling_dbfs: float = DEFAULT_WAVEFORM_CEILING_DBFS
-    tail_padding_ms: int = 200
+    tail_padding_ms: int = 100
 
     def __post_init__(self) -> None:
         self.sample_rate = OUTPUT_SAMPLE_RATE_HZ
@@ -443,7 +444,7 @@ class AppConfig:
     enable_polish: bool = True
     auto_paste: bool = True
     streaming_paste: bool = False
-    native_fast_paste: bool = False
+    native_fast_paste: bool = True
     restore_clipboard: bool = True
     screen_context_enabled: bool = False
     cursor_context_enabled: bool = True
@@ -690,6 +691,8 @@ class AppConfig:
                 if value in ("low_latency", "voice_processing")
                 else "low_latency"
             )
+        elif field_name == "instant_capture":
+            self.audio.instant_capture = parse_bool(value, self.audio.instant_capture)
         elif field_name == "gain_mode":
             if value in ("automatic", "manual"):
                 self.audio.gain_mode = value
@@ -878,6 +881,7 @@ class AppConfig:
                 "blocksize": self.audio.blocksize,
                 "input_device": self.audio.input_device,
                 "capture_backend": self.audio.capture_backend,
+                "instant_capture": self.audio.instant_capture,
                 "gain_mode": self.audio.gain_mode,
                 "gain": self.audio.gain,
                 "highpass_filter": self.audio.highpass_filter,

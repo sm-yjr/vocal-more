@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! File/native sources run on ordinary threads, never a Tokio worker.
-mod helper;
 mod worker;
 
 use crate::runtime::Input;
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
-use helper::Stage;
-pub use helper::{HelperTimeouts, run_audio_helper};
 use libloading::Library;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -180,6 +177,11 @@ type FaultCode = unsafe extern "C" fn(*mut c_void) -> i32;
 type BeginDrain = unsafe extern "C" fn(*mut c_void, i32) -> i32;
 type FinishDrain = unsafe extern "C" fn(*mut c_void, i32, *mut u32) -> i32;
 type FrameStats = unsafe extern "C" fn(*const c_void, *mut NativeFrameStats) -> i32;
+type EnterStandby = unsafe extern "C" fn(*mut c_void, u32, *mut c_char, usize) -> i32;
+type PromoteStandby = unsafe extern "C" fn(*mut c_void, bool, *mut c_char, usize) -> i32;
+type ReleaseStandby = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
+type StandbyHealthy = unsafe extern "C" fn(*const c_void) -> bool;
+type PrerollFrames = unsafe extern "C" fn(*const c_void) -> u64;
 const VM_AUDIO_CLEANUP_ALL: u32 = 0x0f;
 // ABI 2 reserves codes 3 through 5 for tap, engine, and voice-processing cleanup.
 const VM_AUDIO_CLEANUP_FAULT_CODES: std::ops::RangeInclusive<i32> = 3..=5;
@@ -272,10 +274,6 @@ impl SessionWake {
         let _ = self.0.stop_admitted_at.set(at);
     }
 
-    fn stop_admitted_at(&self) -> Option<Instant> {
-        self.0.stop_admitted_at.get().copied()
-    }
-
     pub(crate) fn mark_deadline_exceeded(&self) {
         self.0.deadline_exceeded.store(true, Ordering::Release);
     }
@@ -325,6 +323,7 @@ struct NativeObservation {
     first_pcm: Option<u64>,
     frame_stats: Option<NativeFrameStats>,
     fault_code: Option<i32>,
+    preroll_frames: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -332,6 +331,7 @@ struct ActiveDiagnostics {
     voice_processing: bool,
     automatic_gain: bool,
     warm_reused: bool,
+    standby_promoted: bool,
     native_start_ms: f64,
 }
 
@@ -354,6 +354,7 @@ impl SessionDiagnostics {
                 "diagnostics_fresh": true,
                 "native_backend": "objective_cpp",
                 "warm_reused": active.warm_reused,
+                "standby_promoted": active.standby_promoted,
                 "startup_timing_ms": {"native_start": active.native_start_ms},
                 "gain_control_verified": !active.voice_processing ||
                     self.observation.and_then(|o| o.agc) == Some(active.automatic_gain),
@@ -367,6 +368,9 @@ impl SessionDiagnostics {
             value["runtime_fault_code"] = json!(observation.fault_code);
             if let Some(frame_stats) = observation.frame_stats {
                 value["frame_stats"] = json!(frame_stats);
+            }
+            if let Some(preroll) = observation.preroll_frames {
+                value["preroll_frames"] = json!(preroll);
             }
             if let Some(rate) = observation.source_rate {
                 value["source_sample_rate_hz"] = json!(rate);
@@ -391,6 +395,8 @@ struct NativeDiagnostics {
     current: Option<SessionDiagnostics>,
     last: Option<SessionDiagnostics>,
     warm_prepared: Option<bool>,
+    standby_state: Option<&'static str>,
+    standby_reason: Option<&'static str>,
 }
 
 impl NativeDiagnostics {
@@ -404,14 +410,17 @@ impl NativeDiagnostics {
         if let Some(warm) = self.warm_prepared {
             value["warm_prepared"] = json!(warm);
         }
+        if let Some(standby) = self.standby_state {
+            value["standby_state"] = json!(standby);
+        }
+        if let Some(reason) = self.standby_reason {
+            value["standby_reason"] = json!(reason);
+        }
         value
     }
 }
 
-type StageObserver = Box<dyn Fn(Stage, Value) + Send + Sync>;
-
 struct NativeSymbols {
-    observer: Option<StageObserver>,
     // ABI destroy can intentionally retain a handle if callbacks cannot stop.
     // Pin its code for the process lifetime, including after Host is dropped.
     _library: &'static Library,
@@ -437,6 +446,11 @@ struct NativeSymbols {
     begin_drain: Option<BeginDrain>,
     finish_drain: Option<FinishDrain>,
     frame_stats: Option<FrameStats>,
+    enter_standby: Option<EnterStandby>,
+    promote_standby: Option<PromoteStandby>,
+    release_standby: Option<ReleaseStandby>,
+    standby_healthy: Option<StandbyHealthy>,
+    preroll_frames: Option<PrerollFrames>,
     start: Lifecycle,
     stop: Lifecycle,
     read: Read,
@@ -450,59 +464,15 @@ struct NativeSymbols {
     path: PathBuf,
 }
 
-trait AudioBackend: Send + Sync {
-    fn can_prepare(&self) -> Result<bool>;
-    fn prepare(&self, dsp: Dsp, device: Option<DeviceOptions>) -> Result<bool>;
-    fn diagnostics(&self) -> Value;
-    fn busy(&self) -> bool;
-    fn preview_dsp(&self, dsp: Dsp) -> Result<()>;
-    fn list_devices(&self) -> Result<Value>;
-    fn microphone_authorization(&self) -> Result<i32>;
-    fn transliterate(&self, text: &str) -> Option<String>;
-    fn quarantined(&self) -> bool;
-    fn path(&self) -> &Path;
-    fn capture(&self, request: worker::Capture, tx: mpsc::Sender<Input>) -> Result<()>;
-    fn cancel_handoff_budget(&self) -> Option<Duration> {
-        None
-    }
-    fn shutdown(&self) {}
-}
-
 #[derive(Clone)]
-pub struct NativeAudio(Arc<dyn AudioBackend>);
+pub struct NativeAudio(Arc<InProcess>);
 
 impl NativeAudio {
     /// Load only a caller-selected build of the project's native C ABI library.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        let symbols = NativeSymbols::load(path.as_ref(), None)?;
+        let symbols = NativeSymbols::load(path.as_ref())?;
         let worker = worker::Worker::new(symbols.clone())?;
         Ok(Self(Arc::new(InProcess { symbols, worker })))
-    }
-
-    pub fn load_helper(helper_binary: PathBuf, library_path: PathBuf) -> Result<Self> {
-        Self::load_helper_with_timeouts(helper_binary, library_path, HelperTimeouts::default())
-    }
-
-    pub fn load_helper_with_timeouts(
-        helper_binary: PathBuf,
-        library_path: PathBuf,
-        timeouts: HelperTimeouts,
-    ) -> Result<Self> {
-        Ok(Self(Arc::new(helper::Supervisor::new(
-            helper_binary,
-            library_path,
-            timeouts,
-        )?)))
-    }
-
-    pub fn load_with_optional_helper(
-        library_path: PathBuf,
-        helper_binary: Option<PathBuf>,
-    ) -> Result<Self> {
-        match helper_binary {
-            Some(binary) => Self::load_helper(binary, library_path),
-            None => Self::load(library_path),
-        }
     }
 
     /// Admit preparation of a stopped graph. An explicit capture request starts the tap.
@@ -519,24 +489,49 @@ impl NativeAudio {
             _ => return Ok(false),
         };
         dsp.validate()?;
-        self.0.prepare(dsp, device)
+        self.0.worker.prepare(dsp, device)
+    }
+
+    /// Admit lightweight CoreAudio HAL burst standby with an in-memory pre-roll
+    /// ring buffer for eligible non-Bluetooth low-latency routes.
+    pub fn enter_standby(&self, source: &Source, preroll_ms: u32) -> Result<bool> {
+        if self.quarantined() || !self.0.can_prepare()? || !self.0.symbols.supports_standby() {
+            return Ok(false);
+        }
+        let Source::ConfiguredNative { dsp, device } = source else {
+            return Ok(false);
+        };
+        dsp.validate()?;
+        device.validate()?;
+        if device.voice_processing {
+            return Ok(false);
+        }
+        self.0
+            .worker
+            .enter_standby(dsp.clone(), device.clone(), preroll_ms.clamp(50, 500))
+    }
+
+    /// Physically stop and release any idle hot-standby audio stream (e.g. on
+    /// sleep, screen lock, idle expiry, or user opt-out), wiping the RAM pre-roll buffer.
+    pub fn release_standby(&self) -> Result<()> {
+        self.0.worker.release_standby()
     }
 
     pub fn diagnostics(&self) -> Value {
-        self.0.diagnostics()
+        self.0.symbols.diagnostic_value()
     }
     pub fn busy(&self) -> bool {
-        self.0.busy()
+        self.0.symbols.busy.load(Ordering::Acquire)
     }
     pub fn preview_dsp(&self, dsp: Dsp) -> Result<()> {
         dsp.validate()?;
-        self.0.preview_dsp(dsp)
+        self.0.symbols.preview(dsp)
     }
     pub fn list_devices(&self) -> Result<Value> {
-        self.0.list_devices()
+        self.0.symbols.devices()
     }
     pub fn microphone_authorization(&self) -> Result<i32> {
-        self.0.microphone_authorization()
+        self.0.symbols.authorization()
     }
     pub fn transliterate(&self, text: &str) -> Option<String> {
         if text.is_ascii() {
@@ -545,20 +540,17 @@ impl NativeAudio {
         if text.len() > 4096 {
             return None;
         }
-        self.0.transliterate(text)
+        transliterate(self.0.symbols.transliterate?, text)
     }
     pub fn quarantined(&self) -> bool {
-        self.0.quarantined()
+        self.0.symbols.quarantined.load(Ordering::Acquire)
     }
     pub fn path(&self) -> &Path {
-        self.0.path()
+        &self.0.symbols.path
     }
-    /// Close the shared helper, including its idle graph. Last-owner drop also closes it.
+    /// Release any idle standby or warm graph on shutdown.
     pub fn shutdown(&self) {
-        self.0.shutdown();
-    }
-    pub(crate) fn cancel_handoff_budget(&self) -> Option<Duration> {
-        self.0.cancel_handoff_budget()
+        let _ = self.0.worker.release_standby();
     }
 }
 
@@ -567,39 +559,11 @@ struct InProcess {
     worker: worker::Worker,
 }
 
-impl AudioBackend for InProcess {
+impl InProcess {
     fn can_prepare(&self) -> Result<bool> {
-        Ok(self.symbols.supports_reuse() && self.microphone_authorization()? == 3)
+        Ok(self.symbols.supports_reuse() && self.symbols.authorization()? == 3)
     }
 
-    fn prepare(&self, dsp: Dsp, device: Option<DeviceOptions>) -> Result<bool> {
-        self.worker.prepare(dsp, device)
-    }
-
-    fn diagnostics(&self) -> Value {
-        self.symbols.diagnostic_value()
-    }
-    fn busy(&self) -> bool {
-        self.symbols.busy.load(Ordering::Acquire)
-    }
-    fn preview_dsp(&self, dsp: Dsp) -> Result<()> {
-        self.symbols.preview(dsp)
-    }
-    fn list_devices(&self) -> Result<Value> {
-        self.symbols.devices()
-    }
-    fn microphone_authorization(&self) -> Result<i32> {
-        self.symbols.authorization()
-    }
-    fn transliterate(&self, text: &str) -> Option<String> {
-        transliterate(self.symbols.transliterate?, text)
-    }
-    fn quarantined(&self) -> bool {
-        self.symbols.quarantined.load(Ordering::Acquire)
-    }
-    fn path(&self) -> &Path {
-        &self.symbols.path
-    }
     fn capture(&self, request: worker::Capture, tx: mpsc::Sender<Input>) -> Result<()> {
         let lease = self.symbols.claim(request.wake.clone())?;
         self.worker.capture(request, lease, tx)
@@ -607,7 +571,7 @@ impl AudioBackend for InProcess {
 }
 
 impl NativeSymbols {
-    fn load(path: &Path, observer: Option<StageObserver>) -> Result<Arc<Self>> {
+    fn load(path: &Path) -> Result<Arc<Self>> {
         let path = std::fs::canonicalize(path).context("native audio library not found")?;
         // SAFETY: the explicit library path is trusted application code. ABI is
         // checked before use; all opaque handles stay on their owning thread.
@@ -620,7 +584,6 @@ impl NativeSymbols {
                 "unsupported native audio ABI; rebuild from native/audio"
             );
             Ok(Arc::new(NativeSymbols {
-                observer,
                 create: *library.get(b"vm_audio_create\0")?,
                 create_configured: library
                     .get::<CreateConfigured>(b"vm_audio_create_configured\0")
@@ -685,6 +648,11 @@ impl NativeSymbols {
                 begin_drain: library.get(b"vm_audio_begin_drain\0").ok().map(|v| *v),
                 finish_drain: library.get(b"vm_audio_finish_drain\0").ok().map(|v| *v),
                 frame_stats: library.get(b"vm_audio_frame_stats\0").ok().map(|v| *v),
+                enter_standby: library.get(b"vm_audio_enter_standby\0").ok().map(|v| *v),
+                promote_standby: library.get(b"vm_audio_promote_standby\0").ok().map(|v| *v),
+                release_standby: library.get(b"vm_audio_release_standby\0").ok().map(|v| *v),
+                standby_healthy: library.get(b"vm_audio_standby_healthy\0").ok().map(|v| *v),
+                preroll_frames: library.get(b"vm_audio_preroll_frames\0").ok().map(|v| *v),
                 start: *library.get(b"vm_audio_start\0")?,
                 stop: *library.get(b"vm_audio_stop\0")?,
                 read: *library.get(b"vm_audio_read\0")?,
@@ -704,12 +672,6 @@ impl NativeSymbols {
                 quarantined: AtomicBool::new(false),
                 path,
             }))
-        }
-    }
-
-    fn stage(&self, stage: Stage) {
-        if let Some(report) = &self.observer {
-            report(stage, self.diagnostic_value());
         }
     }
 
@@ -785,6 +747,16 @@ impl NativeSymbols {
             && self.begin_drain.is_some()
             && self.finish_drain.is_some()
     }
+
+    fn supports_standby(&self) -> bool {
+        self.enter_standby.is_some()
+            && self.promote_standby.is_some()
+            && self.release_standby.is_some()
+            && self.standby_healthy.is_some()
+            && self.begin_drain.is_some()
+            && self.finish_drain.is_some()
+            && self.set_dsp.is_some()
+    }
     fn devices(&self) -> Result<Value> {
         let call = self
             .list_devices
@@ -816,6 +788,12 @@ impl NativeSymbols {
         self.diagnostics.lock().unwrap().warm_prepared = Some(warm);
     }
 
+    fn set_standby(&self, state: &'static str, reason: Option<&'static str>) {
+        let mut diagnostics = self.diagnostics.lock().unwrap();
+        diagnostics.standby_state = Some(state);
+        diagnostics.standby_reason = reason;
+    }
+
     fn read_frame_stats(&self, raw: *mut c_void) -> Option<NativeFrameStats> {
         self.frame_stats.and_then(|read| {
             let mut stats = NativeFrameStats::default();
@@ -836,6 +814,7 @@ impl NativeSymbols {
                 first_pcm: self.first_pcm.map(|read| read(raw)),
                 frame_stats: self.read_frame_stats(raw),
                 fault_code: self.fault_code.map(|read| read(raw)),
+                preroll_frames: self.preroll_frames.map(|read| read(raw)),
             }
         }
     }
@@ -896,7 +875,6 @@ impl Handle<'_> {
     }
 
     fn stop_legacy(&self) -> Result<()> {
-        self.symbols.stage(Stage::Join);
         // Legacy stop can return zero after recording a cleanup fault.
         // SAFETY: the stream and its counters are owned by this thread.
         let (code, before, after, fault_code) = unsafe {
@@ -916,7 +894,6 @@ impl Handle<'_> {
     }
 
     fn finish_drain(&self, finish: FinishDrain, keep_warm: bool) -> Result<()> {
-        self.symbols.stage(Stage::Join);
         let mut flags = 0;
         // SAFETY: the owner thread serializes lifecycle and PCM reads.
         let code = unsafe { finish(self.raw, i32::from(keep_warm), &mut flags) };
@@ -955,6 +932,34 @@ impl Handle<'_> {
         };
         result
     }
+
+    fn release_standby(&mut self) -> Result<()> {
+        match self.terminal_cleanup {
+            TerminalCleanup::Verified => return Ok(()),
+            TerminalCleanup::Failed => bail!("native audio standby cleanup already failed"),
+            TerminalCleanup::Pending => {}
+        }
+        let result = if let Some(release) = self.symbols.release_standby {
+            let mut flags = 0;
+            // SAFETY: the owner thread serializes all lifecycle calls.
+            let code = unsafe { release(self.raw, &mut flags) };
+            if code == 0 && flags == VM_AUDIO_CLEANUP_ALL {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!(
+                    "native audio standby release failed (status {code}, cleanup flags {flags:#04x})"
+                ))
+            }
+        } else {
+            self.close_cold(self.symbols.finish_drain)
+        };
+        self.terminal_cleanup = if result.is_ok() {
+            TerminalCleanup::Verified
+        } else {
+            TerminalCleanup::Failed
+        };
+        result
+    }
 }
 impl Drop for Handle<'_> {
     fn drop(&mut self) {
@@ -970,7 +975,6 @@ impl Drop for Handle<'_> {
                 .finish_session(success && stopped, Some(self.symbols.snapshot(self.raw)));
         }
         if stopped {
-            self.symbols.stage(Stage::Destroy);
             unsafe { (self.symbols.destroy)(self.raw) }
         } else {
             self.symbols.quarantined.store(true, Ordering::Release);
@@ -979,8 +983,10 @@ impl Drop for Handle<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn(
     source: Source,
+    include_preroll: bool,
     tx: mpsc::Sender<Input>,
     stop: CancellationToken,
     cancel: CancellationToken,
@@ -1017,6 +1023,7 @@ pub(crate) fn spawn(
                     wake,
                     dsp,
                     device,
+                    include_preroll,
                     stop,
                     cancel,
                     startup_deadline,
@@ -1189,6 +1196,12 @@ fn native_pcm_chunks(
     })
 }
 
+enum CaptureStart {
+    Cold,
+    WarmResume,
+    StandbyPromote { include_preroll: bool },
+}
+
 enum CaptureEnd {
     Closed,
     Warm,
@@ -1198,7 +1211,7 @@ enum CaptureEnd {
 fn capture(
     handle: &mut Handle<'_>,
     request: &worker::Capture,
-    resume: bool,
+    mode: CaptureStart,
     emit: &mut impl FnMut(Input) -> bool,
 ) -> Result<CaptureEnd> {
     let worker::Capture {
@@ -1219,20 +1232,43 @@ fn capture(
         Instant::now() < request.startup_deadline,
         "audio source startup deadline exceeded"
     );
-    let start = if resume {
-        symbols.resume.unwrap()
-    } else {
-        symbols.start
-    };
     let two_phase = symbols.begin_drain.zip(symbols.finish_drain);
     if two_phase.is_some()
         && let Some(enable) = symbols.enable_two_phase
     {
         unsafe { enable(handle.raw) };
     }
-    symbols.stage(Stage::Start);
+    let standby_promoted = matches!(mode, CaptureStart::StandbyPromote { .. });
+    let warm_reused = matches!(mode, CaptureStart::WarmResume);
     let started = std::time::Instant::now();
-    let code = unsafe { start(handle.raw, error.as_mut_ptr(), error.len()) };
+    let code = unsafe {
+        match mode {
+            CaptureStart::StandbyPromote { include_preroll } => {
+                if let Some(update) = symbols.set_dsp {
+                    update(
+                        handle.raw,
+                        dsp.gain,
+                        dsp.highpass_enabled,
+                        dsp.highpass_hz,
+                        dsp.soft_limiter,
+                    );
+                }
+                symbols.promote_standby.unwrap()(
+                    handle.raw,
+                    include_preroll,
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            }
+            CaptureStart::WarmResume => {
+                symbols.resume.unwrap()(handle.raw, error.as_mut_ptr(), error.len())
+            }
+            CaptureStart::Cold => (symbols.start)(handle.raw, error.as_mut_ptr(), error.len()),
+        }
+    };
+    if code == 0 && standby_promoted {
+        symbols.set_standby("promoted", Some("promoted"));
+    }
     let mut discontinuity_reported = false;
     let mut report_discontinuity = |observed, sink: &mut dyn FnMut(Input) -> bool| {
         if observed && !discontinuity_reported {
@@ -1247,7 +1283,9 @@ fn capture(
         route_changed |= symbols
             .fault_code
             .is_some_and(|read| unsafe { VM_AUDIO_ROUTE_FAULT_CODES.contains(&read(handle.raw)) });
-        if route_changed && initial_stats.is_some_and(|stats| !stats.has_pcm()) {
+        if (route_changed || standby_promoted)
+            && initial_stats.is_some_and(|stats| !stats.has_pcm())
+        {
             return Ok(CaptureEnd::RetryRoute);
         }
         if route_changed && initial_stats.is_none() {
@@ -1277,7 +1315,8 @@ fn capture(
     let active = ActiveDiagnostics {
         voice_processing: device.is_none_or(|d| d.voice_processing),
         automatic_gain: dsp.automatic_gain,
-        warm_reused: resume,
+        warm_reused,
+        standby_promoted,
         native_start_ms: started.elapsed().as_secs_f64() * 1000.0,
     };
     let observation = symbols.snapshot(handle.raw);
@@ -1292,7 +1331,6 @@ fn capture(
             observation: Some(observation),
         });
     }
-    symbols.stage(Stage::Capture);
     if !failed_start && !emit(Input::Ready) {
         ensure!(cancel.is_cancelled(), "session closed");
         return Ok(CaptureEnd::Closed);
@@ -1329,9 +1367,11 @@ fn capture(
             };
         }
         if (stop.is_cancelled() || route_changed) && !stopping {
-            symbols.stage(Stage::Drain);
             if let Some((begin, finish)) = two_phase {
-                let keep_warm = symbols.supports_reuse() && !dsp_changed && !route_changed;
+                // Promoted HAL standby always runs full 4-bit physical cleanup
+                // on drain, then re-arms standby as a fresh idle operation.
+                let keep_warm =
+                    !standby_promoted && symbols.supports_reuse() && !dsp_changed && !route_changed;
                 ensure!(
                     unsafe { begin(handle.raw, i32::from(keep_warm)) } == 0,
                     "native audio begin drain failed"

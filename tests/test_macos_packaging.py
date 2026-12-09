@@ -111,15 +111,14 @@ def test_py2app_bundles_numpy_for_the_audio_callback():
 
 def test_completed_app_runs_a_runtime_dependency_smoke_test():
     build = (ROOT / "packaging/macos/build_app.sh").read_text()
-    assert (
-        '"$APP/Contents/MacOS/Vocal More" --version\n'
-        '"$APP/Contents/MacOS/vocal-more-audio-helper" --version'
-    ) in build
+    assert '"$APP/Contents/MacOS/Vocal More" --version' in build
+    assert "vocal-more-audio-helper" not in build
     for script in ("packaging/macos/build_app.sh", "script/build_and_run.sh"):
         source = (ROOT / script).read_text()
         assert "-p vocal-more-desktop" in source
         assert "--bin vocal-more-desktop" in source
         assert "vocal-more-backend" not in source
+        assert "vocal-more-audio-helper" not in source
         assert "--backend " not in source
 
 
@@ -142,43 +141,13 @@ def test_developer_id_entitlements_allow_audio_input():
     ("packaging/macos/build_app.sh", "release"),
     ("script/build_and_run.sh", "debug"),
 ])
-def test_local_build_stages_and_signs_audio_helper(script, profile):
+def test_local_build_uses_in_process_native_audio_without_helper(script, profile):
     source = (ROOT / script).read_text().replace("\\\n", " ")
-    helper = '"$APP/Contents/MacOS/vocal-more-audio-helper"'
-    entitlements = '--entitlements "$ROOT/packaging/macos/entitlements.plist" --sign -'
     cargo_build = next(line for line in source.splitlines() if 'cargo "+$TOOLCHAIN" build' in line)
-    assert "-p vocal-more-core --bin vocal-more-audio-helper" in cargo_build
+    assert "vocal-more-audio-helper" not in source
     assert ("--release" in cargo_build) is (profile == "release")
     assert "export MACOSX_DEPLOYMENT_TARGET=14.0" in source
-    staging = source.index(f'--helper "$ROOT/rust/target/{profile}/vocal-more-audio-helper"')
-    outer_signing = source.index(f'{entitlements} "$APP"')
-    if profile == "release":
-        adhoc_block = source.index('if [[ "${VOCAL_MORE_SKIP_ADHOC_SIGN:-0}" != "1" ]]; then')
-        helper_branch = source.index(f'if [[ "$file" == {helper} ]]; then', adhoc_block)
-        helper_signing = source.index(f'codesign --force {entitlements} "$file"', helper_branch)
-        assert staging < adhoc_block < helper_branch < helper_signing < outer_signing
-    else:
-        helper_signing = source.index(f"codesign --force {entitlements}")
-        assert source[helper_signing:].splitlines()[0].endswith(helper)
-        assert staging < helper_signing < outer_signing
-
-
-def test_only_nested_audio_helper_gets_app_entitlements_with_developer_id():
-    sign_script = (ROOT / "packaging" / "macos" / "sign_app.sh").read_text()
-    helper = '"$APP/Contents/MacOS/vocal-more-audio-helper"'
-    sign = 'codesign --force --timestamp --options runtime'
-    branch = (
-        f'if [[ "$file" == {helper} ]]; then\n'
-        f'    {sign} --entitlements "$ENTITLEMENTS" \\\n'
-        '      --sign "$IDENTITY" "$file"\n'
-        '  else\n'
-        f'    {sign} --sign "$IDENTITY" "$file"\n'
-        '  fi'
-    )
-    outer_signing = sign_script.index('--sign "$IDENTITY" "$APP"')
-    helper_verification = sign_script.index(f'codesign --verify --strict --verbose=2 {helper}')
-    app_verification = sign_script.index('codesign --verify --deep --strict --verbose=2 "$APP"')
-    assert sign_script.index(branch) < outer_signing < helper_verification < app_verification
+    assert "--native " in source
 
 
 def test_nested_macho_files_are_signed_serially_to_avoid_bundle_mutation_races():
@@ -563,173 +532,6 @@ def test_release_artifact_verifier_rejects_non_apple_native_dependency(tmp_path)
         verifier.verify_native_audio_library(app, command_runner=fake_runner)
 
 
-@pytest.fixture
-def audio_helper_bundle(tmp_path):
-    app = tmp_path / "Vocal More.app"
-    helper = app / "Contents/MacOS/vocal-more-audio-helper"
-    helper.parent.mkdir(parents=True)
-    helper.write_bytes(b"Mach-O placeholder")
-    return app, helper
-
-
-@pytest.fixture
-def audio_helper_commands(audio_helper_bundle):
-    app, helper = audio_helper_bundle
-    entitled = plistlib.dumps({"com.apple.security.device.audio-input": True}).decode()
-    return {
-        ("lipo", "-archs", helper.name): (0, "arm64\n", ""),
-        ("xcrun", "vtool", "-show-build", helper.name): (0, "platform MACOS\n    minos 14.0\n", ""),
-        ("otool", "-L", helper.name): (0, f"{helper}:\n"
-            "\t/System/Library/Frameworks/CoreAudio.framework/CoreAudio (compatibility version 1.0.0)\n"
-            "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n", ""),
-        ("codesign", "--verify", "--strict", "--verbose=2", helper.name): (0, "", "valid on disk\n"),
-        ("codesign", "-dvv", app.name): (0, "", "TeamIdentifier=ABC123DEFG\n"),
-        ("codesign", "-dvv", helper.name): (0, "", (
-            "CodeDirectory v=20500 size=448 flags=0x10000(runtime) hashes=9+7\n"
-            "TeamIdentifier=ABC123DEFG\nRuntime Version=26.0.0\n"
-        )),
-        ("codesign", "-d", "--entitlements", "-", "--xml", helper.name): (0, entitled, f"Executable={helper}\n"),
-    }
-
-
-def _audio_helper_command_result(command, responses):
-    key = (*command[:-1], Path(command[-1]).name)
-    returncode, stdout, stderr = responses[key]
-    return subprocess.CompletedProcess(command, returncode, stdout, stderr)
-
-
-@pytest.mark.parametrize("entitlements_on_stderr", [False, True])
-def test_verify_audio_helper_accepts_macos_arm64_signature_contract(
-    audio_helper_bundle, audio_helper_commands, entitlements_on_stderr,
-):
-    verifier = _load_release_artifact_verifier()
-    app, helper = audio_helper_bundle
-    if entitlements_on_stderr:
-        key = ("codesign", "-d", "--entitlements", "-", "--xml", helper.name)
-        _, xml, diagnostics = audio_helper_commands[key]
-        audio_helper_commands[key] = (0, "", f"{diagnostics}{xml}")
-    seen = set()
-
-    def runner(command, **_kwargs):
-        seen.add((*command[:-1], Path(command[-1]).name))
-        return _audio_helper_command_result(command, audio_helper_commands)
-
-    verifier.verify_audio_helper(app, command_runner=runner)
-    assert seen == audio_helper_commands.keys()
-
-
-@pytest.mark.parametrize("file_kind", ["missing", "symlink", "directory"])
-def test_verify_audio_helper_requires_a_regular_file(audio_helper_bundle, file_kind):
-    verifier = _load_release_artifact_verifier()
-    app, helper = audio_helper_bundle
-    helper.unlink()
-    if file_kind == "symlink":
-        target = app.parent / "other-binary"
-        target.touch()
-        helper.symlink_to(target)
-    elif file_kind == "directory":
-        helper.mkdir()
-
-    def runner(*_args, **_kwargs):
-        pytest.fail("Invalid helper path was passed to a command")
-
-    with pytest.raises(RuntimeError, match="missing or is not a regular file"):
-        verifier.verify_audio_helper(app, command_runner=runner)
-
-
-@pytest.mark.parametrize("command,stdout,error", [
-    (("lipo", "-archs"), "x86_64 arm64\n", "arm64-only"),
-    (("xcrun", "vtool", "-show-build"), "platform IOS\nminos 14.0\n", "macOS platform"),
-    (("xcrun", "vtool", "-show-build"), "platform MACOS\nminos 15.0\n", "must declare macOS 14.0"),
-    (("otool", "-L"), "/opt/homebrew/lib/libbad.dylib", "unexpected runtime dependency"),
-    (("otool", "-L"), "/System/Library/Frameworks/WebKit.framework/WebKit", "unexpected runtime dependency"),
-    (("otool", "-L"), "/usr/lib/libpython3.dylib", "unexpected runtime dependency"),
-    (("otool", "-L"), "/usr/lib/../../opt/homebrew/lib/libbad.dylib", "unexpected runtime dependency"),
-])
-def test_verify_audio_helper_rejects_invalid_binary_contract(
-    audio_helper_bundle, audio_helper_commands, command, stdout, error,
-):
-    verifier = _load_release_artifact_verifier()
-    app, helper = audio_helper_bundle
-    audio_helper_commands[(*command, helper.name)] = (0, stdout, "")
-    with pytest.raises(RuntimeError, match=error):
-        verifier.verify_audio_helper(app, command_runner=lambda args, **_: _audio_helper_command_result(args, audio_helper_commands))
-
-
-@pytest.mark.parametrize("command,target,status,stderr,error", [
-    (("codesign", "--verify", "--strict", "--verbose=2"), "helper", 1, "invalid signature", "invalid signature"),
-    (("codesign", "-dvv"), "helper", 0, "TeamIdentifier=OTHER12345\n", "TeamIdentifier"),
-    (("codesign", "-dvv"), "helper", 0, "TeamIdentifier=\n", "TeamIdentifier"),
-    (("codesign", "-dvv"), "app", 0, "TeamIdentifier=not set\n", "TeamIdentifier"),
-    (("codesign", "-dvv"), "helper", 0,
-     "CodeDirectory v=20500 flags=0x0(none)\nTeamIdentifier=ABC123DEFG\nRuntime Version=26.0.0\n", "Hardened Runtime"),
-    (("codesign", "-d", "--entitlements", "-", "--xml"), "helper", 0, "", "no entitlements plist"),
-    (("codesign", "-d", "--entitlements", "-", "--xml"), "helper", 0,
-     "<plist><dict></plist>", "invalid entitlements plist"),
-    (("codesign", "-d", "--entitlements", "-", "--xml"), "helper", 0,
-     plistlib.dumps({}).decode(), "audio-input set to true"),
-    (("codesign", "-d", "--entitlements", "-", "--xml"), "helper", 0,
-     plistlib.dumps({"com.apple.security.device.audio-input": False}).decode(), "audio-input set to true"),
-    (("codesign", "-d", "--entitlements", "-", "--xml"), "helper", 0,
-     plistlib.dumps({"com.apple.security.device.audio-input": "true"}).decode(), "audio-input set to true"),
-])
-def test_verify_audio_helper_rejects_invalid_signature_contract(
-    audio_helper_bundle, audio_helper_commands, command, target, status, stderr, error,
-):
-    verifier = _load_release_artifact_verifier()
-    app, helper = audio_helper_bundle
-    signature_target = app if target == "app" else helper
-    audio_helper_commands[(*command, signature_target.name)] = (status, "", stderr)
-    with pytest.raises(RuntimeError, match=error):
-        verifier.verify_audio_helper(app, command_runner=lambda args, **_: _audio_helper_command_result(args, audio_helper_commands))
-
-
-@pytest.mark.parametrize("helper_present", [True, False])
-def test_mounted_release_artifact_requires_verified_audio_helper(
-    tmp_path, monkeypatch, audio_helper_bundle, audio_helper_commands, helper_present,
-):
-    verifier = _load_release_artifact_verifier()
-    stager = _load_rust_stager()
-    app, helper = audio_helper_bundle
-    if not helper_present:
-        helper.unlink()
-    version = stager.project_version()
-    (app / "Contents/Info.plist").write_bytes(plistlib.dumps(stager.app_info(version)))
-    resources = app / "Contents/Resources"
-    resources.mkdir()
-    shutil.copyfile(ROOT / "LICENSE", resources / "LICENSE.txt")
-    (resources / "Sparkle-LICENSE.txt").write_text("Sparkle license")
-    dmg = tmp_path / "Vocal More.dmg"
-    dmg.touch()
-    monkeypatch.setattr(verifier, "verify_native_audio_library", lambda *_, **__: None)
-    monkeypatch.setattr(verifier, "verify_rust_frontend", lambda *_, **__: None)
-    commands = []
-
-    def runner(command, **_kwargs):
-        commands.append(command)
-        if command[:2] == ["hdiutil", "attach"]:
-            volume = Path(command[-2])
-            shutil.copytree(app, volume / app.name)
-            shutil.copyfile(ROOT / "LICENSE", volume / "LICENSE.txt")
-        elif command[:2] == ["hdiutil", "detach"]:
-            volume = Path(command[-1])
-            shutil.rmtree(volume / app.name)
-            (volume / "LICENSE.txt").unlink()
-        elif Path(command[-1]).name in {app.name, helper.name} and "--deep" not in command:
-            return _audio_helper_command_result(command, audio_helper_commands)
-        return subprocess.CompletedProcess(command, 0, "", "")
-
-    if helper_present:
-        report = verifier.verify_release_artifact(dmg, command_runner=runner)
-        assert report["status"] == "passed"
-        assert report["version"] == version.text
-    else:
-        with pytest.raises(RuntimeError, match="Audio helper is missing"):
-            verifier.verify_release_artifact(dmg, command_runner=runner)
-    assert any("--deep" in command for command in commands) is helper_present
-    assert commands[-1][:2] == ["hdiutil", "detach"]
-
-
 def test_release_workflow_verifies_mounted_native_artifact_before_upload():
     import yaml
     workflow = yaml.safe_load((ROOT / ".github/workflows/_release-candidate.yml").read_text())
@@ -750,11 +552,10 @@ def _load_rust_stager():
 def test_rust_staging_preserves_metadata_license_and_has_no_python_payload(tmp_path):
     stager = _load_rust_stager()
     sources = []
-    for name in ("desktop", "audio.dylib", "vocal-more-audio-helper"):
+    for name in ("desktop", "audio.dylib"):
         source = tmp_path / name
         source.write_bytes(name.encode())
         sources.append(source)
-    sources[-1].chmod(0o600)
     app = tmp_path / "Vocal More.app"
     legacy_backend = app / "Contents/Resources/rust-backend/vocal-more-backend"
     legacy_backend.parent.mkdir(parents=True)
@@ -767,10 +568,7 @@ def test_rust_staging_preserves_metadata_license_and_has_no_python_payload(tmp_p
     assert info["LSUIElement"] is True
     assert info["LSMinimumSystemVersion"] == "14.0"
     assert (app / "Contents/MacOS/Vocal More").read_bytes() == b"desktop"
-    helper = app / "Contents/MacOS/vocal-more-audio-helper"
-    assert helper.read_bytes() == b"vocal-more-audio-helper"
-    assert stat.S_IMODE(helper.stat().st_mode) == 0o755
-    assert {path.name for path in (app / "Contents/MacOS").iterdir()} == {"Vocal More", helper.name}
+    assert {path.name for path in (app / "Contents/MacOS").iterdir()} == {"Vocal More"}
     assert not (app / "Contents/Resources/rust-backend").exists()
     assert (app / "Contents/Frameworks/libvocal_more_audio.dylib").read_bytes() == b"audio.dylib"
     assert (app / "Contents/Resources/LICENSE.txt").read_bytes() == (ROOT / "LICENSE").read_bytes()
@@ -790,17 +588,16 @@ def test_rust_staging_preserves_metadata_license_and_has_no_python_payload(tmp_p
     assert stager.app_info(version, development=True)["CFBundleIdentifier"].endswith(".dev")
 
 
-def test_rust_staging_rejects_missing_helper_without_replacing_bundle(tmp_path):
+def test_rust_staging_rejects_missing_native_without_replacing_bundle(tmp_path):
     stager = _load_rust_stager()
     app = tmp_path / "Vocal More.app"
     app.mkdir()
     existing = app / "existing"
     existing.touch()
-    binary, native, helper = (tmp_path / name for name in ("desktop", "audio.dylib", "missing-helper"))
+    binary, native = (tmp_path / name for name in ("desktop", "missing-audio.dylib"))
     binary.touch()
-    native.touch()
-    with pytest.raises(FileNotFoundError, match="missing-helper"):
-        stager.stage_app(app, binary, native, helper)
+    with pytest.raises(FileNotFoundError, match="missing-audio.dylib"):
+        stager.stage_app(app, binary, native)
     assert existing.is_file()
 
 

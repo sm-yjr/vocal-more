@@ -592,9 +592,6 @@ impl Dictionary {
             .zip(&self.identities)
             .any(|(entry, identity)| *entry == edit.after.entry && *identity == edit.after.identity)
         {
-            // A retry after rename but before directory sync must confirm it
-            // before the SQLite stage is advanced.
-            persistence::sync_directory(self.path.parent().unwrap_or(Path::new(".")))?;
             return Ok(true);
         }
         let Some((entries, identities)) = self.edited_entries(edit) else {

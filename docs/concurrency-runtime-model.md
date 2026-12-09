@@ -6,7 +6,7 @@ The goal is not to eliminate every background thread. The goal is to make thread
 
 ## Rust desktop boundaries
 
-`vocal-more-desktop` owns GPUI Settings and the native AppKit capsule, menu
+`vocal-more-desktop` owns GPUI Settings and the native AppKit capsule, menu,
 and playback objects on the main thread. `CommandSink` admits callbacks to the
 1,024-event bulk UI queue, which feeds a 64-request bulk backend queue. The UI
 drain yields every 128 events. Checked requests reserve one of 1,088 completion
@@ -15,225 +15,99 @@ backend preserves checked error IDs even if the event channel is full.
 
 `ControlIntent` has separate priority queues of 64 UI events and 32 backend
 requests. UI overflow retains the latest press, release, reconciliation,
-cancel, and lease end in separate slots. The backend driver retains release,
-reconciliation, and cancel in three separate slots when its control queue
-fills. Both hops preserve the request ID, gesture ID, epoch, and timing
-metadata. A separate notification wakes the driver when it has fallen back
-to waiting for input. It selects queued controls first, then retained
-controls in request ID order, then bulk work. Each hop remembers recent
-rejected or evicted tagged presses and rejects their terminals before queue
-admission. A retained tagged terminal keeps its slot when a different
-gesture's terminal arrives. Both admission paths report superseded requests
-by ID. On a full driver control lane, nonterminal requests
-can be rejected. A send awaiting space in the shared UI event queue can delay
-the driver's next selection until the UI drains. Quit has an independent
-atomic admission flag.
+cancel, lease end, and audio lifecycle state in separate slots. The backend
+driver retains release, reconciliation, cancel, and audio lifecycle in four
+separate slots when its control queue fills. Both hops preserve the request ID,
+gesture ID, epoch, and timing metadata. A separate notification wakes the
+driver when it has fallen back to waiting for input. It selects queued controls
+first, then retained controls in request ID order, then bulk work. Quit has an
+independent atomic admission flag.
 
 Quartz derives physical `edge_ms` from `CGEventGetTimestamp` in nanoseconds,
-converted to milliseconds. A zero timestamp falls back to the process
-monotonic clock. The backend classifies the 350 ms tap/hold boundary from the
-edge interval. Every physical press starts a new `gesture_id`. Either release
-kind must match the active session's ID when it supplies a nonzero ID. Legacy
-calls may omit the ID or send zero. The callback's `Instant` measures queue
-latency. The `PhysicalEdge` trace uses the Mach absolute clock to measure
-delivery from the Quartz event timestamp to callback entry. Shortcut
-capture is a native 15-second lease. Escape, Settings close, app deactivation
-and expiry release the keyboard, and an end for an older lease cannot clear a
-newer one. Beginning capture or changing bindings in a way that clears the
-held gesture advances `lifecycle_epoch` and emits reconciliation under a
-publication lock shared with the callback. Either its press is admitted first
-or the advanced epoch invalidates the delayed press. The lock covering held
-key state is released before publishing controls. Sleep and session lock
-clear held keys and capture, invalidate late tap callbacks, and admit a cancel
-that immediately revokes paste. Wake resumes
-the tap when the machine and session are active. Tap disable reconciles a held
-gesture through a distinct release intent that cancels before first PCM and
-finishes after it, without latching hands-free. Status refresh is independent
-of the 30-second tap recovery schedule. Fn suppression requires a healthy,
-enabled tap.
+converted to milliseconds. Every physical press starts a new `gesture_id`. The
+event tap observes keyboard events only (no global mouse-click interception),
+and `Esc` emits `ControlIntent::Cancel` only while an active dictation,
+pending paste, or shortcut capture lease exists. Shortcut capture is a native
+15-second lease. Sleep, screen lock (`com.apple.screenIsLocked`), and session
+resign clear held keys and capture, invalidate late tap callbacks, admit a
+cancel that revokes paste, and send `ControlIntent::AudioLifecycle { suspended: true }`
+so any active burst standby releases immediately. Wake and unlock resume the
+tap once sleep, session-inactive, and screen-locked states clear. Fn
+suppression requires a healthy, enabled tap.
 
 The serial backend assigns each accepted generation. Cancel revokes the
 delivery epoch at admission, before the main-thread hop. A delayed start from a
-revoked epoch and a cancel older than a newer accepted session are ignored. A
-bounded generation-to-epoch registry preserves the accepted request's
-provenance on results, pending pastes and recovered snapshots. Missing
-provenance makes a delivery ineligible. Paste delivery owns one FIFO item
-across claim, asynchronous AX capture, prepare and guarded insertion. The active
-item retains the clipboard through the scheduled 50 ms compatibility delay and
-any rollback. Cancellation clears queued work. A late AX callback must match
-the original epoch, generation and waiting phase. AX capture has a 150 ms host
-deadline, including queue time, and caps per-attribute IPC at 40 ms. A timeout
-lets paste proceed without learning. A failed subrole check skips AXValue.
+revoked epoch and a cancel older than a newer accepted session are ignored.
+`paste_requested` carries the delivery text and monotonic `delivery_epoch`
+directly so desktop delivery does not stall on a synchronous `claim_paste` RPC
+round-trip.
 
 One `vocal-more-backend-driver` thread owns the `Application` handle and its
-Tokio runtime with two worker threads and at most four blocking workers.
-The backend actor owns mode sessions and in-memory configuration. The ordered
-`ConfigWriter` writes YAML off the actor and returns revisioned receipts.
-Write failures before rename roll back to durable state, with later pending
-edits reapplied in order. After rename the writer retries a failed parent
-directory sync once. If it still fails, the published config stays live and
-the successful receipt includes `durability: directory_sync_failed` to report
-that crash durability is uncertain. The writer retains this uncertainty
-through quit until a later confirmed sync of the same directory. Shutdown
-reports it separately from unsaved edits and cleanup errors. Settings submits
-individual prompt edits and dirty-prompt quit flushes with
-`llm.prompt_overrides.<category>` keys, so replaying one category cannot
-restore a rejected edit to another.
-Device enumeration and diagnostics export run on bounded background owners.
-Startup begins with an empty device cache and schedules the first enumeration
-on the tracked native device thread. The direct `list_devices` RPC returns the
-device list.
-`devices_changed` notifications and snapshots carry the device revision.
-The SQLite learning worker and history publisher admit dictionary and
-recording deletion mutations in order and send deferred receipts. The driver
-can forward control work while waiting for those receipts and accounts for
-admitted durable writes during shutdown. A pending recording deletion retains
-concurrent transcript and status updates in its rollback row. If publication
-fails before rename, the publisher restores that row and persists the update.
-Registration checks the sealed file on the publisher outside the index mutex.
-Only validated registrations count toward the retention limit. The publisher
-applies the selected evictions to the live index and any queued snapshots
-that predate validation.
-Observation projection runs off the actor. AX `project_bounded` anchors the
-edit around the pasted span and enforces input and work limits on repetitive
-text. The separate, one-slot
-screen worker tags JPEGs by start request, epoch and generation. Its first
-image waits for that start's acceptance. PCM stays with the audio backend.
+Tokio runtime with two worker threads and at most four blocking workers. The
+backend actor owns mode sessions and in-memory configuration. `ConfigWriter`
+writes YAML off the actor using atomic temp-file plus rename (no double
+parent-directory `sync_all()` barriers). Device enumeration, diagnostics
+export, SQLite learning, and history publication run on bounded background
+owners. Observation projection runs off the actor with bounded work limits.
+The separate, one-slot screen worker captures, compresses, and Base64-encodes
+JPEGs off the main thread.
 
+Native audio capture runs in-process on a single `vocal-more-native-owner`
+thread backed by `libvocal_more_audio.dylib` (no out-of-process audio helper).
 The additive audio ABI v2 closes tap admission with `vm_audio_begin_drain`,
-reads PCM through END, and verifies all four `vm_audio_finish_drain` cleanup
-bits before warm reuse. The native owner preserves failure diagnostics and
-`vm_audio_frame_stats` across teardown and releases its lease before sending
-the terminal input to Core. The tap validates planar Float32 under a
-single-producer guard and writes to a compact raw ring capped at 2 MiB.
-`worker_main` performs coherent downmix off the tap. Each PCM block uses one
-atomic DSP snapshot, including soft limiting at unity gain. Core publishes
-first PCM and RMS as soon as it observes input, independently of the bounded
-8 MiB FIFO archive writer. `seal_audio` can retry a partial seal and syncs the
-directory after rename. Archive failure blocks fallback and automatic paste.
-`AVAudioEngineConfigurationChangeNotification` atomically flags the change
-and wakes the owner, which consumes it via `vm_audio_take_discontinuity`.
-Before first PCM, one cold rebuild is allowed within the startup budget if
-zero frames were admitted. A mid-session change drains admitted audio and
-publishes `audio_discontinuity`. Stop has an absolute 500 ms drain deadline
-from `stop_admitted_at`, and a 3 s tap-progress watchdog covers live capture.
-Core runs WAV sealing on every exit before waiting for bounded external ASR
-cancellation or aborting the runner.
+reads PCM through END, and verifies cleanup bits before warm reuse. For
+`low_latency` capture (`voice_processing == false`), the native adapter uses
+CoreAudio HAL directly (`AudioDeviceCreateIOProcID` / `AudioDeviceStart`) with
+automatic `AVAudioEngine` fallback for exotic formats. When
+`audio.instant_capture` is enabled, standby operates as a bounded **burst
+window** (90 seconds after a dictation finishes, not armed on cold app launch):
+eligible non-Bluetooth, non-virtual/aggregate devices keep a lock-free ~150 ms
+in-memory pre-roll ring (`vm_audio_enter_standby` / `vm_audio_promote_standby`
+/ `vm_audio_release_standby`) with zero active polling loops. When the 90 s
+idle deadline expires (or on sleep, screen lock, or disable), the owner thread
+releases the HAL IOProc once, turns off the macOS microphone indicator, and
+parks on `rx.recv()` with 0 Hz wakeups. On the desktop main thread, `start` /
+`hotkey_pressed` / `toggle_recording` reserve in-memory session state and
+dispatch to the backend driver before capturing the target PID, presenting the
+reversible capsule, or submitting context/screen workers.
 
-Packaged macOS `.app` builds isolate native `AVAudioEngine` / CoreAudio graphs
-and device enumeration inside a supervised `Contents/MacOS/vocal-more-audio-helper`
-child process signed with the same Team ID, Hardened Runtime, and
-`com.apple.security.device.audio-input` entitlement, while retaining the
-in-process `libvocal_more_audio.dylib` adapter for `cargo test`, unpackaged
-development runs, and the standalone `vocal-more-backend` CLI. Each helper
-instance carries a strictly monotonic helper generation and owns at most one
-live audio graph, streaming length-prefixed sequenced PCM blocks with exact
-sample ranges over dedicated stdin/stdout pipes while a dedicated helper reader
-wakes blocked native reads immediately for `Stop`, `Cancel`, and `SetDsp`. The
-supervisor starts lazily on its owner thread, enforces bounded timeouts across
-`prepare`, `start`/`resume`, `pause`/`drain`, `join`, `destroy`, and device
-enumeration, and on any hang or unexpected exit preserves already-received PCM
-(including draining buffered IPC frames into the archive before sealing on
-Cancel/Quit), terminates the wedged helper with `SIGKILL`, and confirms exit
-via `waitpid` before spawning any replacement (`helper_generation + 1`). On
-Unix, parent `stdin` EOF or broken IPC terminates the helper via `_exit` so
-CoreAudio static destructors cannot wedge orphan helpers; read-only
-`microphone_authorization` queries bypass serialized CoreAudio enumeration so
-a wedged `list_devices` cannot stall the dictation actor.
+Core publishes first PCM and RMS immediately on input, independently of the
+bounded 8 MiB FIFO archive writer. On `Input::Finish`, Core sends
+`NetworkInput::Finish` immediately while WAV sealing runs concurrently in the
+archive task with buffered flush and atomic rename (no `F_FULLFSYNC` blocking
+ASR completion). Local WAV archive or history save failures log a warning and
+never revoke automatic paste. Completed recordings emit `final_result` and
+`paste_requested` directly without a synchronous pre-paste commit journal, and
+history/metadata persist asynchronously via atomic temp-file rename.
 
-Completed recordings persist a per-record commit journal (`sync_data()`) before
-emitting `result_durable` and unlocking paste, while the shared history index
-updates asynchronously with `F_FULLFSYNC`. Startup isolates corrupt sidecars
-while recovering valid sealed WAVs and verifies both WAV and FLAC before
-retiring either file. FLAC archiving follows encode -> streaming decode verify
--> fsync -> atomic install + directory sync -> index publish -> WAV deletion.
-Dictionary learning stages YAML mutations behind a durable journal with pre-stage
-2 MiB validation, recoverable startup validation failure handling, exact
-replay-created undo ownership, and structured transient/permanent SQLite and
-network failure classification with expired `processing` lease reclamation.
-`Application::close()` drains queued `Internal::Finished` and `Internal::Retry`
-completions without pasting before cancelling unfinished work, and history
-deletion rejects recordings with active workflows or retries. Standalone
-`vocal-more-backend` RPC stdout delivery coalesces telemetry and uses bounded
-reply backpressure rather than aborting live recordings on transient pipe stalls.
-Paste delivery enforces tiered target binding (`Blocked`, `AxTextElement` with
-`CFEqual`, or `PidAndWindow` with higher-layer same-app floating-window
-ambiguity rejection), prefers `CGEventPostToPid` with foreground-revalidated
-`CGEventPost` fallback, converges generic `Cmd-V` paste to single-shot guarded
-delivery with monotonic `paste_seq` resync ordering, retains a 600 ms clipboard
-grace window (waking immediately on fast paste) over 16 MiB bounded multi-type
-`NSPasteboardItem` snapshots with positive empty-clipboard enumeration and
-native `kPasteboardFlavorPromised` pre-checks, and bounds AX handles with TTL
-leases and fail-closed timeouts. `DriverExit::DriverLost` supervises backend
-driver thread panics and surfaces terminal recovery state cleanly.
+Paste delivery enforces a personal-app security boundary optimized for speed
+and usability: a single lightweight check verifies `foreground_pid() == bound_pid`
+and blocks explicit password fields (`AXSecureTextField` / `AXPasswordField`).
+Missing or unreadable `AXSubrole`, recreated DOM nodes, higher-layer floating
+windows, promised Finder clipboard items, audio route discontinuities
+(`partial` transcripts), and local archive failures do not block auto-paste.
+Fast paste (`RETRY_DELAY = 0 ms`) is the unconditional default, clipboard
+restore is best-effort and non-blocking (bounded 4 MiB / 40 ms snapshot), and a
+new dictation paste immediately supersedes any prior restore timer with no
+600 ms lockout. Whenever auto-paste legitimately skips (explicit password
+field, foreground app switch, or missing Accessibility permission), desktop
+delivery writes the transcript to the clipboard immediately and displays a
+5-second capsule recovery notice with an explicit Copy confirmation button.
 
 Core's outbound PCM queue enforces a byte/duration budget (6.4 s) isolated from
-independent latest-wins single-slot mailboxes for screen frames and cursor
-context; the segment router releases outer PCM permits at handoff so a stalled
-segment triggers missing-range recovery rather than cancelling the runner.
-WebSocket sessions split reader and writer concurrently under a single absolute
-Stop operation deadline shared across realtime completion, file fallback, and
-optional polish (degrading to unpolished text if polish budget expires); SSE
-streams close within a 200 ms post-terminal usage window instead of waiting for
-peer EOF, HTTP proxy `CONNECT` preserves numeric status codes for transient
-classification, and HTTP clients construct outside a bounded cache lock.
-Offline FLAC/WAV retries stream-decode without full temporary WAV copies; failed
-later rollover segments persist already-committed text and missing audio ranges
-so Retry transcribes only missing ranges, and the whole-transcript drift guard
-requires full raw coverage across all segments. Dictionary compilation/prompt
-caching keys off revision, single-request atomic batch imports handle up to
-10,000 entries in `O(B + D)`, learning bulk reject runs linearly with bounded
-backlog/maintenance, and history caches uncompressible WAV skips while cleaning
-orphaned previews. Desktop screen context follows the focused external window
-via `SCScreenshotManager` (skipping frames when no external target exists rather
-than capturing the full display), hands off one coalesced frame at a time, and
-advances its dedupe fingerprint only after backend receipt confirmation. The
-floating capsule coalesces incremental UTF-16 `NSTextStorage` updates and stops
-its 60 Hz display timer once silence and geometry settle, waking immediately on
-new input. Settings dispatches config changes per watched field without
-reloading themes, menus, or hotkeys on unrelated edits, virtualizes long lists
-with cached search indices, and materializes tab controls lazily. Hotkeys
-announce readiness asynchronously without a 300 ms main-thread wait and check
-the live `AppleFnUsageType` before restoring it on teardown, playback replaces
-250 ms polling with native completion notifications and off-main-thread preview
-decoding, external file open uses AppKit `NSWorkspace`, and `AXUIElementIsAttributeSettable`
-passes a `u8` `Boolean` pointer.
+latest-wins single-slot mailboxes for screen frames and cursor context.
+WebSocket sessions pre-warm connections in parallel with capture startup, send
+40 ms (`1280` byte) PCM frames matching native block cadence, wake immediately
+when cursor context arrives, and share a single Stop deadline across realtime
+completion, file fallback, and optional polish (degrading to unpolished text on
+polish timeout). SSE streams resolve immediately when `finish_reason == "stop"`
+or `[DONE]` arrives without waiting on a trailing usage window.
 
-An eligible hotkey press shows a reversible `starting` capsule before its
-backend reply. Acceptance binds the capsule to the generation. Cancellation,
-rejection or authoritative idle clears the provisional state. App Nap
-activity covers startup, recording, processing and delivery. State transitions
-update menu status independently of hotkey configuration. Settings opens from
-the cached snapshot and refreshes devices asynchronously. Incoming snapshots
-preserve dirty fields, prompt drafts and masked-key edits. A snapshot older
-than the current `config_revision` preserves the host and Settings copies of
-`config` and `api_key_set`. Rollbacks publish a new revision, and Settings
-uses the current configuration for focused edits flushed on quit. Settings
-compares the local `edit_rev` recorded per request ID with the latest local edit before
-applying a rollback. Mic stops from timers are scoped by
-`mic_take_id`, calibration epoch and phase, and capture and playback events
-are scoped to the accepted backend generation.
-
-The diagnostics `NSSavePanel` opens asynchronously on a later main-queue turn
-outside the GPUI App borrow. Duplicate requests coalesce while the panel is
-open, and confirmation admits export to the backend. Native deferred panel and
-termination callbacks contain panics. Quit closes admission and native
-resources, then hands off at most 1,024 accepted durable UI edits after the
-existing backend queue. The handoff canonicalizes Ignore all as
-`reject_all_dictionary_learning` and translates a queued audio preset to
-`set_config_batch` using the same conversion as normal dispatch. AppKit waits
-asynchronously for the driver's actual finished state before final termination
-because GPUI's `on_app_quit` gives
-cleanup 200 ms. The driver retains a bounded summary of failed writes and
-cleanup, including replies lost after UI close. The host shows any failures
-through the four-second capsule notice before termination. Development
-automation isolates data and disables global hotkeys. Native focus, event-tap
-and cross-application paste acceptance require an active desktop session.
-The timing trace records Quartz press and release as `physical_edge`, and
-`quit_start` and `quit_complete` bracket cleanup up to the AppKit termination
-decision. The native lifecycle fixture checks a WindowServer-visible capsule
-and native PCM ingress before following the host's guarded paste to a
-recipient on an isolated AppKit pasteboard.
+Permission status refreshes on application activation and only runs a short
+active poll while Settings or Onboarding is open and awaiting a grant. Shutdown
+uses a standard AppKit/GPUI quit hook with a bounded best-effort flush (max
+500 ms) rather than method-swizzling private AppKit classes or holding quit
+open for directory-sync dialogs.
 
 The domains below describe the Python reference implementation, retained for
 regression comparison and Windows support.

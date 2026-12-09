@@ -56,8 +56,12 @@ define_class!(
             self.ivars().commands.request("cancel", json!({}));
         }
         #[unsafe(method(finish:))]
-        fn finish(&self, _sender: Option<&AnyObject>) {
+        fn finish(&self, sender: Option<&AnyObject>) {
             if self.ivars().copy_result.get() {
+                if let Some(button) = sender {
+                    let check = NSString::from_str("✓");
+                    let _: () = unsafe { msg_send![button, setTitle: &*check] };
+                }
                 self.ivars().commands.request("platform_copy_last", json!({}));
                 return;
             }

@@ -13,7 +13,7 @@ pub const COMPACT_BAR_COUNT: usize = 10;
 pub const SILENCE_THRESHOLD: f64 = 0.005;
 pub const HIDE_DELAY: f64 = 0.25;
 pub const FAILURE_DURATION: f64 = 4.0;
-pub const WARNING_DURATION: f64 = 3.0;
+pub const WARNING_DURATION: f64 = 5.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlacementMode {

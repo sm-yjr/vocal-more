@@ -32,10 +32,10 @@ def test_config_load(tmp_path, monkeypatch):
     assert config.asr.language == "auto"
     assert config.asr.batch_mode == "manual"
     assert config.asr.realtime_url == ""
-    assert config.native_fast_paste is False
+    assert config.native_fast_paste is True
     assert config.restore_clipboard is True
     assert config.cursor_context_enabled is True
-    assert config.audio.tail_padding_ms == 200
+    assert config.audio.tail_padding_ms == 100
     assert config.update_channel is None
     assert config.network.proxy_url == ""
     assert config.asr.use_dictionary_corpus is True

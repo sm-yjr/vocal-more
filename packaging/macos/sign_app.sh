@@ -35,12 +35,7 @@ while IFS= read -r file; do
   # py2app may create multiple launcher paths backed by the same inode.
   # codesign rewrites Mach-O files atomically, so signing those paths in
   # parallel can make one process observe another path as temporarily absent.
-  if [[ "$file" == "$APP/Contents/MacOS/vocal-more-audio-helper" ]]; then
-    codesign --force --timestamp --options runtime --entitlements "$ENTITLEMENTS" \
-      --sign "$IDENTITY" "$file"
-  else
-    codesign --force --timestamp --options runtime --sign "$IDENTITY" "$file"
-  fi
+  codesign --force --timestamp --options runtime --sign "$IDENTITY" "$file"
 done < <(
   find "$APP/Contents" -path "$SPARKLE_FRAMEWORK/*" -prune -o -type f -print0 |
     xargs -0 file |
@@ -52,7 +47,6 @@ codesign --force --timestamp --options runtime \
   --entitlements "$ENTITLEMENTS" \
   --sign "$IDENTITY" "$APP"
 
-codesign --verify --strict --verbose=2 "$APP/Contents/MacOS/vocal-more-audio-helper"
 codesign --verify --deep --strict --verbose=2 "$APP"
 spctl -a -vv --type execute "$APP" || true
 

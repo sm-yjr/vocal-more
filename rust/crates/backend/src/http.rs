@@ -42,7 +42,7 @@ type ClientKey = (bool, Option<String>);
 pub(crate) struct HttpClientPool(Mutex<VecDeque<(ClientKey, reqwest::Client)>>);
 
 const MAX_HTTP_CLIENTS: usize = 16;
-const TERMINAL_USAGE_WINDOW: Duration = Duration::from_millis(200);
+const TERMINAL_USAGE_WINDOW: Duration = Duration::from_millis(15);
 
 impl HttpClientPool {
     pub(crate) fn shared() -> Arc<Self> {
@@ -649,6 +649,9 @@ impl Provider {
                             };
                             let Some(value) = event else {
                                 terminal.get_or_insert_with(|| deadline.min(Instant::now() + TERMINAL_USAGE_WINDOW));
+                                if !result.usage.is_null() {
+                                    break 'response;
+                                }
                                 continue;
                             };
                             let choice = choices(&value, compatible);
@@ -672,6 +675,9 @@ impl Provider {
                                     && matches!(value["response"]["status"].as_str(), None | Some("completed")))
                             {
                                 terminal = Some(deadline.min(Instant::now() + TERMINAL_USAGE_WINDOW));
+                                if !result.usage.is_null() {
+                                    break 'response;
+                                }
                             }
                         }
                     }

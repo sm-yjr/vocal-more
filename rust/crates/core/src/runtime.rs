@@ -174,24 +174,6 @@ impl ScreenImage {
             decoded_len <= MAX_SCREEN_JPEG_BYTES,
             "screen frame exceeds 190 KiB"
         );
-        let sextet = |byte| match byte {
-            b'A'..=b'Z' => Some(byte - b'A'),
-            b'a'..=b'z' => Some(byte - b'a' + 26),
-            b'0'..=b'9' => Some(byte - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        };
-        let data = &bytes[..bytes.len() - padding];
-        ensure!(
-            data.iter().all(|&byte| sextet(byte).is_some()),
-            "invalid screen frame Base64 alphabet or padding"
-        );
-        let last = sextet(data[data.len() - 1]).expect("validated Base64 alphabet");
-        ensure!(
-            last & ((1 << (padding * 2)) - 1) == 0,
-            "invalid screen frame Base64 padding bits"
-        );
         Ok(Self(ScreenImageData::Base64(Arc::from(encoded))))
     }
 
@@ -357,6 +339,7 @@ impl NetworkUpdates {
 }
 
 /// The sealed archive remains available until the runner returns.
+#[derive(Clone)]
 pub struct NetworkFinish {
     pub path: std::path::PathBuf,
     pub deadline: Instant,
@@ -387,7 +370,7 @@ pub struct NetworkReporter {
     epoch: usize,
     state: watch::Sender<Status>,
     finish_budget: Arc<Mutex<Duration>>,
-    finish: Arc<OnceLock<NetworkFinish>>,
+    finish: watch::Receiver<Option<NetworkFinish>>,
     owns_archive_recovery: Arc<AtomicBool>,
     committed_segments: Arc<Mutex<BTreeMap<u64, CommittedSegment>>>,
     updates: NetworkUpdates,
@@ -456,8 +439,19 @@ impl NetworkReporter {
         }
     }
 
-    pub fn finish(&self) -> Option<&NetworkFinish> {
-        self.finish.get()
+    pub fn try_finish(&self) -> Option<NetworkFinish> {
+        self.finish.borrow().clone()
+    }
+
+    pub async fn wait_finish(&self) -> Option<NetworkFinish> {
+        let mut rx = self.finish.clone();
+        if let Some(value) = rx.borrow().clone() {
+            return Some(value);
+        }
+        rx.wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     fn publishes_text(&self) -> bool {
@@ -743,6 +737,18 @@ impl Host {
         external: Option<ExternalAsr>,
         on_accepted: impl FnOnce(),
     ) -> Result<Status> {
+        self.start_with_acceptance_preroll(request, external, false, on_accepted)
+            .await
+    }
+
+    /// Like `start_with_acceptance`, optionally splicing the standby pre-roll prefix.
+    pub async fn start_with_acceptance_preroll(
+        &mut self,
+        request: StartRequest,
+        external: Option<ExternalAsr>,
+        include_preroll: bool,
+        on_accepted: impl FnOnce(),
+    ) -> Result<Status> {
         let started_at = Instant::now();
         if let Some(active) = &self.active {
             ensure!(
@@ -824,6 +830,7 @@ impl Host {
             last_pcm: None,
             observed_pcm_bytes: 0,
             source: request.source.clone(),
+            include_preroll,
             asr: request.asr,
             external,
             api_key: self.api_key.clone(),
@@ -1058,6 +1065,7 @@ struct Session {
     last_pcm: Option<Duration>,
     observed_pcm_bytes: u64,
     source: Source,
+    include_preroll: bool,
     asr: Option<RealtimeConfig>,
     external: Option<ExternalAsr>,
     api_key: Option<Arc<str>>,
@@ -1087,7 +1095,7 @@ impl Session {
         let source_cancel = self.cancel.child_token();
         let network_cancel = self.cancel.child_token();
         let (network_tx, network_rx) = PcmSender::channel();
-        let finish = Arc::new(OnceLock::new());
+        let (finish_tx, finish_rx) = watch::channel(None);
         let owns_archive_recovery = Arc::new(AtomicBool::new(false));
         let committed_segments = Arc::new(Mutex::new(BTreeMap::new()));
         let recover_network_failure = self.external.is_some();
@@ -1112,7 +1120,7 @@ impl Session {
             epoch: 0,
             state: self.state.clone(),
             finish_budget: finish_budget.clone(),
-            finish: finish.clone(),
+            finish: finish_rx,
             owns_archive_recovery: owns_archive_recovery.clone(),
             committed_segments: committed_segments.clone(),
             updates: self.updates.clone(),
@@ -1139,6 +1147,7 @@ impl Session {
         // sender queue/archive while the provider performs its handshake.
         let admission = audio::spawn(
             self.source.clone(),
+            self.include_preroll,
             self.input_tx.clone(),
             self.stop.clone(),
             source_cancel.clone(),
@@ -1147,10 +1156,6 @@ impl Session {
             self.started_at + SOURCE_START_TIMEOUT,
         );
         let mut source_terminal = false;
-        let handoff_budget = admission
-            .is_ok()
-            .then(|| self.helper_handoff_budget())
-            .flatten();
         let outcome = match admission {
             Ok(()) => {
                 self.drive(
@@ -1169,8 +1174,7 @@ impl Session {
         let operation_deadline = *self
             .operation_deadline
             .get_or_init(|| finish_at + FINISH_OPERATION_BUDGET);
-        // Revoke recognition and wake capture immediately. The supervised
-        // source still owns its FIFO prefix through its terminal message.
+        // Revoke recognition and wake capture immediately.
         source_cancel.cancel();
         self.stop.cancel();
         self.wake.signal();
@@ -1178,15 +1182,7 @@ impl Session {
             network_cancel.cancel();
         }
         self.state.send_modify(|s| s.phase = Phase::Finishing);
-        let handoff_deadline = handoff_budget.filter(|_| !source_terminal).map(|budget| {
-            let mut deadline_base = finish_at;
-            if self.wake.last_producer_pcm_at().is_none() {
-                // Capture may still be queued or in the helper handshake.
-                deadline_base = deadline_base.max(self.started_at + SOURCE_START_TIMEOUT);
-            }
-            deadline_base + budget
-        });
-        let mut archive_error = self.finish_audio_input(handoff_deadline).await;
+        let mut archive_error = self.finish_audio_input();
         if let Some(error) = &archive_error {
             self.state.send_modify(|s| {
                 s.error = Some(error.clone());
@@ -1194,6 +1190,30 @@ impl Session {
             });
         }
         self.close_archive();
+        // Send NetworkInput::Finish immediately so ASR commits in parallel with
+        // WAV sealing instead of waiting behind disk flush/rename.
+        let mut finish_sent = false;
+        if matches!(outcome, Ok(CaptureCompletion::Finished))
+            && network.is_some()
+            && archive_error.is_none()
+        {
+            let budget = *finish_budget.lock().unwrap();
+            let deadline = operation_deadline.min(finish_at + budget);
+            let send_budget = if recover_network_failure {
+                EXTERNAL_QUEUE_SEND_BUDGET
+            } else {
+                SEND_TIMEOUT
+            };
+            if timeout_at(
+                deadline.min(Instant::now() + send_budget),
+                network_tx.tx.send(NetworkInput::Finish),
+            )
+            .await
+            .is_ok_and(|res| res.is_ok())
+            {
+                finish_sent = true;
+            }
+        }
         let mut archive_failure = self.archive.subscribe_failure();
         let finish_notice_at = Instant::now() + ARCHIVE_STALL_NOTICE;
         let seal = {
@@ -1234,10 +1254,10 @@ impl Session {
                     .unwrap()
                     .sealed_record()
                     .expect("sealed archive");
-                let _ = finish.set(NetworkFinish {
+                let _ = finish_tx.send(Some(NetworkFinish {
                     path: self.store.directory().join(record.filename),
                     deadline,
-                });
+                }));
                 let result = self
                     .complete_network(
                         &network_tx,
@@ -1246,6 +1266,7 @@ impl Session {
                         finish_at,
                         deadline,
                         recover_network_failure,
+                        finish_sent,
                     )
                     .await;
                 (result, true)
@@ -1373,29 +1394,8 @@ impl Session {
         Ok(())
     }
 
-    fn helper_handoff_budget(&self) -> Option<Duration> {
-        self.native
-            .as_ref()
-            .filter(|_| self.source.is_native())
-            .and_then(NativeAudio::cancel_handoff_budget)
-    }
-
-    async fn finish_audio_input(&mut self, handoff_deadline: Option<Instant>) -> Option<String> {
+    fn finish_audio_input(&mut self) -> Option<String> {
         let mut archive_error = self.archive.failure();
-        if let Some(deadline) = handoff_deadline {
-            loop {
-                match timeout_at(deadline, self.input_rx.recv()).await {
-                    Ok(Some(Input::Finish | Input::Fault(_))) => break,
-                    Ok(Some(input)) => self.retain_archive_input(input, &mut archive_error),
-                    Ok(None) | Err(_) => {
-                        archive_error.get_or_insert_with(|| {
-                            "audio helper archive handoff ended without a terminal event".into()
-                        });
-                        break;
-                    }
-                }
-            }
-        }
 
         // In-process and replay sources may still have an admitted FIFO prefix.
         self.input_rx.close();
@@ -1434,7 +1434,6 @@ impl Session {
         source_terminal: &mut bool,
     ) -> Result<CaptureCompletion> {
         let native = self.source.is_native();
-        let supervised = self.helper_handoff_budget().is_some();
         let mut network_error = None;
         let mut ready = matches!(self.source, Source::Stream);
         let start_deadline = self.started_at + SOURCE_START_TIMEOUT;
@@ -1459,11 +1458,9 @@ impl Session {
                 Ok(error) = archive_failure.wait_for(|error| error.is_some()) => {
                     Event::ArchiveFailed(error.as_ref().unwrap().clone())
                 },
-                // The helper supervisor publishes the FIFO prefix before its
-                // terminal, including frames already in the pipe at kill.
-                _ = stop_deadline(&self.stop, &self.stop_admitted_at), if !supervised => Event::DrainTimeout,
+                _ = stop_deadline(&self.stop, &self.stop_admitted_at) => Event::DrainTimeout,
                 _ = deadline_elapsed(start_deadline), if !native && !ready => Event::StartupTimeout,
-                _ = deadline_elapsed(audio_deadline), if native && !supervised && self.stop_admitted_at.get().is_none() => Event::CheckProducer,
+                _ = deadline_elapsed(audio_deadline), if native && self.stop_admitted_at.get().is_none() => Event::CheckProducer,
                 value = async {
                     network.as_mut().expect("active network").await.context("realtime worker failed")?
                 }, if network.is_some() && network_error.is_none() => Event::Network(value),
@@ -1596,6 +1593,7 @@ impl Session {
         self.state.send_modify(|s| s.audio_discontinuity = true);
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn complete_network(
         &mut self,
         tx: &PcmSender,
@@ -1604,6 +1602,7 @@ impl Session {
         finish_at: Instant,
         deadline: Instant,
         external: bool,
+        finish_already_sent: bool,
     ) -> Result<String> {
         let send_budget = if external {
             EXTERNAL_QUEUE_SEND_BUDGET
@@ -1614,10 +1613,12 @@ impl Session {
             biased;
             _ = cancel.cancelled() => Err(anyhow::anyhow!("session cancelled")),
             result = async {
-                timeout_at(deadline.min(Instant::now() + send_budget), tx.tx.send(NetworkInput::Finish))
-                    .await
-                    .context("ASR finish deadline exceeded while sending to the network queue")?
-                    .context("ASR channel closed before finish")?;
+                if !finish_already_sent {
+                    timeout_at(deadline.min(Instant::now() + send_budget), tx.tx.send(NetworkInput::Finish))
+                        .await
+                        .context("ASR finish deadline exceeded while sending to the network queue")?
+                        .context("ASR channel closed before finish")?;
+                }
                 timeout_at(deadline, &mut task).await.context("ASR finish deadline exceeded")?
                     .context("ASR worker failed")?
             } => result,
@@ -1917,7 +1918,7 @@ mod tests {
             epoch: 0,
             state: watch::channel(Status::default()).0,
             finish_budget: Arc::new(Mutex::new(FINISH_OPERATION_BUDGET)),
-            finish: Arc::default(),
+            finish: watch::channel(None).1,
             owns_archive_recovery: Arc::default(),
             committed_segments: Arc::default(),
             updates: update_rx,

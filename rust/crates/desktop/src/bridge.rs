@@ -254,6 +254,9 @@ pub enum ControlIntent {
     EndHotkeyCapture {
         lease_id: u64,
     },
+    AudioLifecycle {
+        suspended: bool,
+    },
 }
 
 impl ControlIntent {
@@ -290,6 +293,9 @@ impl ControlIntent {
             "end_hotkey_capture" => Self::EndHotkeyCapture {
                 lease_id: params["lease_id"].as_u64().unwrap_or_default(),
             },
+            "audio_lifecycle" => Self::AudioLifecycle {
+                suspended: params["suspended"] == true,
+            },
             _ => return None,
         })
     }
@@ -301,7 +307,7 @@ impl ControlIntent {
             | Self::HotkeyReconcileReleased { edge_ms, .. }
             | Self::ToggleRecording { edge_ms, .. }
             | Self::Cancel { edge_ms, .. } => Some(*edge_ms),
-            Self::EndHotkeyCapture { .. } => None,
+            Self::EndHotkeyCapture { .. } | Self::AudioLifecycle { .. } => None,
         }
     }
 }
@@ -399,7 +405,7 @@ impl RejectedGestures {
 }
 
 type QueuedControl = (ControlIntent, Request);
-const CONTROL_FALLBACK_CAPACITY: usize = 5;
+const CONTROL_FALLBACK_CAPACITY: usize = 6;
 
 #[derive(Default)]
 struct ControlFallback {
@@ -408,6 +414,7 @@ struct ControlFallback {
     control_reconcile_pending: AtomicBool,
     control_capture_end_pending: AtomicBool,
     control_press_pending: AtomicBool,
+    control_audio_lifecycle_pending: AtomicBool,
     // The admission lock sequences rejected IDs with direct sends, fallback
     // replacement, and the consumer's fallback drain.
     rejected: Mutex<RejectedGestures>,
@@ -423,6 +430,7 @@ impl ControlFallback {
             &self.control_reconcile_pending,
             &self.control_capture_end_pending,
             &self.control_press_pending,
+            &self.control_audio_lifecycle_pending,
         ]
     }
 
@@ -439,6 +447,7 @@ impl ControlFallback {
             ControlIntent::HotkeyReconcileReleased { .. } => 2,
             ControlIntent::EndHotkeyCapture { .. } => 3,
             ControlIntent::HotkeyPressed { .. } => 4,
+            ControlIntent::AudioLifecycle { .. } => 5,
             _ => return Some(request),
         };
         let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
@@ -516,7 +525,7 @@ struct Shared {
 
 #[derive(Default)]
 struct DriverControlState {
-    terminals: [Option<Request>; 3],
+    terminals: [Option<Request>; 4],
     rejected: RejectedGestures,
 }
 
@@ -557,6 +566,7 @@ impl DriverControlFallback {
             "hotkey_released" => 0,
             "hotkey_reconcile_released" => 1,
             "cancel" => 2,
+            "audio_lifecycle" => 3,
             _ => {
                 state.rejected.remember_press(&request);
                 return Some((request, UNAVAILABLE));
@@ -694,6 +704,11 @@ impl CommandSink {
             ControlIntent::EndHotkeyCapture { lease_id } => (
                 "end_hotkey_capture",
                 json!({"lease_id":lease_id}),
+                Instant::now(),
+            ),
+            ControlIntent::AudioLifecycle { suspended } => (
+                "audio_lifecycle",
+                json!({"suspended":suspended}),
                 Instant::now(),
             ),
         };
@@ -1346,6 +1361,10 @@ impl BackendDriver {
     }
     pub fn finished(&self) -> bool {
         self.exit_status().is_some()
+    }
+    pub fn exit_watcher(&self) -> impl Fn() -> bool + Send + use<> {
+        let exit = self.exit.clone();
+        move || exit.status().is_some()
     }
     pub fn exit_status(&self) -> Option<DriverExit> {
         self.exit.status()
@@ -2289,6 +2308,36 @@ mod tests {
         assert_eq!(cancel.epoch, 1);
         assert_eq!(sink.paste_epoch(), 2);
         assert!(!sink.can_paste(0, 7));
+    }
+    #[test]
+    fn audio_lifecycle_routes_through_control_lane_and_retains_latest_on_overflow() {
+        let (events, _requests) = async_channel::bounded(8);
+        let (control_events, controls) = async_channel::bounded(CONTROL_EVENT_CAPACITY);
+        let sink = CommandSink {
+            events,
+            control_events,
+            ..sink()
+        };
+        // Saturate the control channel so fallback retention handles overflow.
+        for _ in 0..CONTROL_EVENT_CAPACITY {
+            sink.send_control(ControlIntent::ToggleRecording {
+                edge_ms: 1,
+                admitted_at: Instant::now(),
+            });
+        }
+        sink.send_control(ControlIntent::AudioLifecycle { suspended: false });
+        sink.send_control(ControlIntent::AudioLifecycle { suspended: true });
+        for _ in 0..CONTROL_EVENT_CAPACITY {
+            assert!(controls.try_recv().is_ok());
+        }
+        let retained: Vec<_> = sink.take_control_fallback().collect();
+        assert_eq!(retained.len(), 1);
+        assert!(matches!(
+            retained[0].0,
+            ControlIntent::AudioLifecycle { suspended: true }
+        ));
+        assert_eq!(retained[0].1.method, "audio_lifecycle");
+        assert_eq!(retained[0].1.params["suspended"], true);
     }
     #[test]
     fn provenance_is_bounded_and_snapshot_recovery_does_not_relabel_old_pastes() {

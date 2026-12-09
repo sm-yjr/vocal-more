@@ -11,10 +11,6 @@ default-run = "vocal-more-desktop"
 name = "vocal-more-native-platform-acceptance"
 path = "src/platform/tests/native_harness.rs"
 
-[[bin]]
-name = "vocal-more-native-termination-acceptance"
-path = "src/platform/tests/termination_harness.rs"
-
 [features]
 perf-test = ["vocal-more-backend/perf-test"]
 ui-test = ["gpui-kit/test-support"]

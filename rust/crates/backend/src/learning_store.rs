@@ -1120,7 +1120,6 @@ impl LearningStore {
             .optional()?;
         if let Some(undo) = undo {
             dictionary.undo_identified(&serde_json::from_str(&undo)?)?;
-            crate::persistence::sync_directory(dictionary.path.parent().unwrap_or(Path::new(".")))?;
         }
         self.connection
             .prepare_cached(

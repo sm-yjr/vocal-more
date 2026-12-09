@@ -652,10 +652,7 @@ mod macos {
                             Tab::Dictionary => "dictionary-term",
                             Tab::Audio => "calibrate-whisper",
                             Tab::Recognition => "asr.model",
-                            Tab::Shortcuts => "fn-hotkey",
                             Tab::General => "check-updates",
-                            Tab::Appearance => "ui.color_scheme--auto",
-                            Tab::Polish => "enable_polish",
                         };
                         assert!(
                             this.find(anchor)?.role().is_some(),
@@ -690,18 +687,18 @@ mod macos {
 
         // Type without pressing Enter so live filtering is independently observable.
         this.click("settings-sidebar-search")?;
-        this.window(|window, cx| window.input("Color scheme", cx))?;
+        this.window(|window, cx| window.input("Custom terms", cx))?;
         this.pump()?;
-        assert!(this.find("appearance")?.visible());
+        assert!(this.find("dictionary")?.visible());
         ensure!(this.window(|window, _| window.try_find("general").is_none())?);
         this.window(|window, cx| window.press("enter", cx))?;
         this.pump()?;
-        assert!(this.find("ui.color_scheme--auto")?.visible());
+        assert!(this.find("dictionary-term")?.visible());
 
         this.click("nav-back")?;
         assert!(this.find("check-updates")?.visible());
         this.click("nav-forward")?;
-        assert!(this.find("ui.color_scheme--auto")?.visible());
+        assert!(this.find("dictionary-term")?.visible());
         this.click("nav-back")?;
         this.click("history")?;
         assert!(this.find("history-filter")?.role().is_some());
@@ -712,7 +709,7 @@ mod macos {
 
         this.edit("settings-sidebar-search", "fixture with no match")?;
         assert!(this.find("settings-search-empty")?.visible());
-        this.edit("settings-sidebar-search", "Engine")?;
+        this.edit("settings-sidebar-search", "API key")?;
         assert!(this.find("home-goto-audio")?.visible());
         Ok(())
     }
@@ -785,11 +782,7 @@ mod macos {
         // Global switch remains visible in collapsed mode while General's advanced items are hidden.
         this.scroll_to("ui.advanced_settings")?;
         ensure!(this.find("ui.advanced_settings")?.visible());
-        for hidden_key in [
-            "native_fast_paste",
-            "restore_clipboard",
-            "network.proxy_url",
-        ] {
+        for hidden_key in ["restore_clipboard", "network.proxy_url"] {
             ensure!(
                 this.window(|window, _| window.try_find(hidden_key).is_none())?,
                 "advanced general control {hidden_key} remained visible while collapsed"
@@ -856,8 +849,9 @@ mod macos {
             "clicking disclosure-recognition did not expand asr.realtime_url"
         );
 
-        // Polish: fine-tune style and advanced model hidden; preset works while both collapsed.
-        this.click("polish")?;
+        // Polish (now inside Recognition): fine-tune style and advanced model hidden; preset works while both collapsed.
+        this.click("recognition")?;
+        this.scroll_to("enable_polish")?;
         this.ensure_toggle("enable_polish", true)?;
         let tone_id = this.control_id("llm.tone")?;
         let llm_model_id = this.control_id("llm.model")?;
@@ -1011,7 +1005,7 @@ mod macos {
         ensure!(this.find(gain_id)?.role() == Some(gpui_kit::Role::Slider));
         gates.push(json!({"dependency":"ui.advanced_settings","pointer_off_hides_advanced_control":true,"per_section_disclosure_toggle":true,"search_auto_expands_and_scrolls":true,"pointer_on_restores_native_control":true}));
 
-        this.click("appearance")?;
+        this.click("general")?;
         this.scroll_to("ui.capsule_position--custom")?;
         this.click("ui.capsule_position--custom")?;
         this.settle()?;
@@ -1036,7 +1030,7 @@ mod macos {
 
         this.click("general")?;
         this.ensure_toggle("auto_paste", false)?;
-        for key in ["native_fast_paste", "restore_clipboard"] {
+        for key in ["restore_clipboard"] {
             let field = *schema::FIELDS
                 .iter()
                 .find(|field| field.key == key)
@@ -1083,7 +1077,7 @@ mod macos {
             .position(|model| model["pipeline"] != "native_asr" && model["id"].is_string())
             .context("catalog has no polish-capable ASR")?;
         this.select_index("asr.model", native)?;
-        this.click("polish")?;
+        this.click("recognition")?;
         let field = *schema::FIELDS
             .iter()
             .find(|field| field.key == "enable_polish")
@@ -1091,7 +1085,6 @@ mod macos {
         let mut gate = disabled_control(this, field)?;
         this.click("recognition")?;
         this.select_index("asr.model", inline)?;
-        this.click("polish")?;
         this.scroll_to("enable_polish")?;
         ensure!(this.find("enable_polish")?.disabled() != Some(true));
         gate["dependency"] = json!("asr.model: native_asr -> non-native pipeline");
@@ -1136,7 +1129,7 @@ mod macos {
             this.click(field.tab.id())?;
         }
         match field.key {
-            "native_fast_paste" | "restore_clipboard" => this.ensure_toggle("auto_paste", true)?,
+            "restore_clipboard" => this.ensure_toggle("auto_paste", true)?,
             "audio.gain" | "audio.soft_limiter" => this.select_index("audio.gain_mode", 1)?,
             "audio.highpass_freq" => this.ensure_toggle("audio.highpass_filter", true)?,
             "dictionary_learning.excluded_bundle_ids" => {
@@ -1355,7 +1348,8 @@ mod macos {
 
     fn configuration_composites(this: &mut Harness) -> Result<Vec<Value>> {
         let mut records = vec![];
-        this.click("polish")?;
+        this.click("recognition")?;
+        this.scroll_to("enable_polish")?;
         this.ensure_toggle("enable_polish", true)?;
         let mut prompt_categories = vec![];
         for &(category, _, _) in schema::PROMPT_CATEGORIES {
@@ -1400,7 +1394,7 @@ mod macos {
         }
         records.push(json!({"key":"llm.prompt_overrides","entry":"5 real category buttons, custom switch, textarea and reload button","categories":prompt_categories,"passed":true}));
 
-        this.click("shortcuts")?;
+        this.click("audio")?;
         this.scroll_to("fn-hotkey")?;
         this.ensure_toggle("fn-hotkey", false)?;
         ensure!(saved_value(this, "hotkey.active_hotkeys")? == json!([]));
@@ -1788,7 +1782,7 @@ mod macos {
         );
         this.shot("slider-native-drag-readback")?;
 
-        this.click("polish")?;
+        this.click("recognition")?;
         this.top()?;
         this.set("enable_polish", json!(true))?;
         this.scroll_to("custom-prompt-enabled")?;
@@ -2053,7 +2047,7 @@ mod macos {
         this: &mut Harness,
     ) -> Result<()> {
         let view = this.view.clone();
-        this.click("polish")?;
+        this.click("recognition")?;
         this.top()?;
         this.set("enable_polish", json!(true))?;
         this.scroll_to("custom-prompt-enabled")?;
@@ -2546,7 +2540,7 @@ mod macos {
         if case == "all" || case == "matrix" {
             matrix(&mut this)?;
             settings_navigation(&mut this)?;
-            println!("Metal matrix: 9 tabs + onboarding, light/dark, en/zh, minimum window passed");
+            println!("Metal matrix: 6 tabs + onboarding, light/dark, en/zh, minimum window passed");
         }
         if case == "all" || case == "key" {
             key_and_rejection(&mut this)?;

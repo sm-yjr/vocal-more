@@ -2,7 +2,7 @@
 use super::{accessibility, class, ffi, ns, screen};
 use crate::{
     bridge::CommandSink,
-    delivery::{PasteTransport, TargetBinding, WindowId},
+    delivery::{PasteTransport, TargetBinding},
 };
 use anyhow::{Context, Result, ensure};
 use objc2::{
@@ -19,13 +19,13 @@ use std::{
 };
 
 pub const OWN_EVENT_TAG: i64 = 0x564d52555354;
-const CLIPBOARD_BUDGET: usize = 16 * 1024 * 1024;
+const CLIPBOARD_BUDGET: usize = 4 * 1024 * 1024;
 const GRACE: Duration = Duration::from_millis(600);
 const OWNER_POLL: Duration = Duration::from_millis(50);
-const SNAPSHOT_TIME_BUDGET: Duration = Duration::from_millis(200);
-const RETRY_DELAY: Duration = Duration::from_millis(50);
+const SNAPSHOT_TIME_BUDGET: Duration = Duration::from_millis(40);
+const RETRY_DELAY: Duration = Duration::ZERO;
 const RETRIES: u8 = 2;
-const TARGET_BUDGET: Duration = Duration::from_millis(120);
+const TARGET_BUDGET: Duration = Duration::from_millis(40);
 // Pasteboard.h defines kPasteboardClipboard as a CFSTR, not a symbol.
 const GENERAL_PASTEBOARD: &str = "com.apple.pasteboard.clipboard";
 const PASTEBOARD_MODIFIED: u32 = 1 << 0;
@@ -55,15 +55,7 @@ fn current_target() -> TargetBinding<ffi::Owned> {
         || screen::front_window_id(pid),
         Instant::now() + TARGET_BUDGET,
     );
-    // Recheck after AX IPC, when activation or window order may have changed.
     if foreground_pid() != Some(pid) {
-        return TargetBinding::Blocked("Paste target changed");
-    }
-    if let TargetBinding::AxTextElement { foreground, .. } | TargetBinding::PidAndWindow(foreground) =
-        &target
-        && let WindowId::Cg(window_id) = foreground.window
-        && screen::front_window_id(pid) != Some(window_id)
-    {
         return TargetBinding::Blocked("Paste target changed");
     }
     target
@@ -429,7 +421,7 @@ fn snapshot_items(
                 ensure!(now() < deadline, "The clipboard took too long to read");
                 ensure!(
                     ty.len() <= budget,
-                    "Clipboard exceeds the 16 MiB backup budget"
+                    "Clipboard exceeds the 4 MiB backup budget"
                 );
                 let type_name = ty.to_string();
                 charge(
@@ -618,14 +610,32 @@ impl Clipboard {
         let allowed = || commands.can_paste(session.0, session.1);
         self.tick_grace(board, Instant::now());
         ensure!(
-            !self.is_pending() && !self.is_delivering(),
-            "Previous paste is still reading the clipboard"
+            !self.is_delivering(),
+            "Previous paste is still posting to the target application"
         );
-        // Allocate events before touching the clipboard, and verify the target
-        // again at the actual post boundary.
-        self.transport(&target)?;
+        if !allowed() {
+            return Ok(false);
+        }
+        // Fast-reject an already-blocked target before touching the clipboard.
+        #[cfg(any(test, feature = "ui-test"))]
+        let fixture_mode = self.fixture_read.is_some();
+        #[cfg(not(any(test, feature = "ui-test")))]
+        let fixture_mode = false;
+        if !fixture_mode && let TargetBinding::Blocked(reason) = &target {
+            anyhow::bail!("{reason}");
+        }
+        // Keep any active restore grace entry untouched until the new clipboard write
+        // actually succeeds. When Vocal More still owns the pasteboard, pass its verified
+        // change_count to board.copy() so any concurrent external copy rejects cleanly
+        // instead of overwriting new user data, and carry forward the true original snapshot.
+        let carried_count = self.grace.as_ref().and_then(|prev| {
+            board
+                .owns(prev.change_count, prev.expected.as_deref())
+                .then_some(prev.change_count)
+        });
         let post = self.make_post(native_fast)?;
-        let Some(write) = self.begin(board, text, restore, allowed)? else {
+        let Some(write) = self.begin_with_carried(board, text, restore, carried_count, allowed)?
+        else {
             return Ok(false);
         };
         let admitted = Instant::now();
@@ -638,8 +648,8 @@ impl Clipboard {
             at: admitted + RETRY_DELAY,
             admitted,
         };
-        if native_fast {
-            self.post_pending(board, entry)
+        if native_fast || RETRY_DELAY.is_zero() {
+            self.post_verified(board, entry)
         } else {
             self.pending = Some(entry);
             self.wake();
@@ -674,6 +684,10 @@ impl Clipboard {
     }
 
     fn post_pending(&mut self, board: &mut impl Pasteboard, entry: PendingPaste) -> Result<bool> {
+        self.post_verified(board, entry)
+    }
+
+    fn post_verified(&mut self, board: &mut impl Pasteboard, entry: PendingPaste) -> Result<bool> {
         let allowed = || entry.commands.can_paste(entry.session.0, entry.session.1);
         if !allowed() || !board.owns(entry.write.count, Some(&entry.write.text)) {
             self.rollback(
@@ -684,6 +698,17 @@ impl Clipboard {
             )?;
             return Ok(false);
         }
+        if !allowed() || board.change_count() != entry.write.count {
+            self.rollback(
+                board,
+                entry.write.original,
+                entry.write.count,
+                Some(entry.write.text),
+            )?;
+            return Ok(false);
+        }
+        // Perform the single live foreground-PID and explicit-password check immediately
+        // before posting Cmd+V so focus cannot shift during clipboard ownership checks.
         let transport = match self.transport(&entry.target) {
             Ok(transport) => transport,
             Err(error) => {
@@ -696,15 +721,6 @@ impl Clipboard {
                 return Err(error);
             }
         };
-        if !allowed() || board.change_count() != entry.write.count {
-            self.rollback(
-                board,
-                entry.write.original,
-                entry.write.count,
-                Some(entry.write.text),
-            )?;
-            return Ok(false);
-        }
         let span = vocal_more_core::diagnostics::Span::new(
             vocal_more_core::diagnostics::Stage::NativePastePost,
         );
@@ -773,6 +789,7 @@ impl Clipboard {
         Ok(())
     }
 
+    #[cfg(test)]
     fn begin(
         &mut self,
         board: &mut impl Pasteboard,
@@ -780,28 +797,62 @@ impl Clipboard {
         restore: bool,
         allowed: impl Fn() -> bool,
     ) -> Result<Option<PendingWrite>> {
-        if !allowed() || self.is_pending() {
+        self.begin_with_carried(board, text, restore, None, allowed)
+    }
+
+    fn begin_with_carried(
+        &mut self,
+        board: &mut impl Pasteboard,
+        text: &str,
+        restore: bool,
+        carried_count: Option<isize>,
+        allowed: impl Fn() -> bool,
+    ) -> Result<Option<PendingWrite>> {
+        if !allowed() || (carried_count.is_none() && self.is_pending()) {
             return Ok(None);
         }
-        let (prior, original) = if restore {
-            let (prior, original) = board.snapshot()?;
-            (prior, Some(original))
+        let carrying = restore && carried_count.is_some();
+        let (prior, original, effective_restore) = if carrying {
+            (carried_count.unwrap(), None, true)
+        } else if restore {
+            // Best-effort clipboard restore: a promised Finder file or >4 MiB
+            // image skips restore rather than aborting the user's dictation paste.
+            match board.snapshot() {
+                Ok((prior, original)) => (prior, Some(original), true),
+                Err(_) => (board.change_count(), None, false),
+            }
         } else {
-            (board.change_count(), None)
+            (board.change_count(), None, false)
         };
-        if !allowed() || (restore && board.change_count() != prior) {
+        if !allowed() || (effective_restore && board.change_count() != prior) {
             return Ok(None);
         }
         match board.copy(text, prior) {
-            Ok(count) => Ok(Some(PendingWrite {
-                original,
-                text: text.into(),
-                count,
-                restore,
-            })),
+            Ok(count) => {
+                let original = if carrying {
+                    self.grace.take().and_then(|prev| prev.original)
+                } else {
+                    if carried_count.is_some() {
+                        self.grace = None;
+                    }
+                    original
+                };
+                let should_restore = effective_restore && original.is_some();
+                Ok(Some(PendingWrite {
+                    original,
+                    text: text.into(),
+                    count,
+                    restore: should_restore,
+                }))
+            }
             Err(error) => {
                 if let Some(failure) = error.downcast_ref::<ClaimedWriteFailed>() {
-                    self.rollback(board, original, failure.0, None)?;
+                    let rollback_original = if carrying {
+                        self.grace.take().and_then(|prev| prev.original)
+                    } else {
+                        original
+                    };
+                    self.rollback(board, rollback_original, failure.0, None)?;
                 }
                 Err(error)
             }
@@ -891,6 +942,22 @@ impl Clipboard {
                     self.failed = true;
                 }
             }
+        }
+    }
+
+    /// Immediately restores the original clipboard during app shutdown if Vocal More
+    /// still owns the pasteboard, preventing clipboard loss when quitting within GRACE.
+    pub fn flush_restore_now(&mut self) {
+        let Some(grace) = self.grace.take() else {
+            return;
+        };
+        let Some(original) = grace.original else {
+            return;
+        };
+        if let Ok(mut board) = self.delivery_board()
+            && board.owns(grace.change_count, grace.expected.as_deref())
+        {
+            let _ = board.restore(grace.change_count, &original);
         }
     }
 }
@@ -1043,7 +1110,8 @@ mod tests {
     }
 
     #[test]
-    fn over_budget_or_promised_data_is_never_overwritten() -> Result<()> {
+    fn over_budget_or_promised_data_falls_back_to_best_effort_paste_without_restore() -> Result<()>
+    {
         autoreleasepool(|_| {
             let data = vec![0x42; CLIPBOARD_BUDGET + 1];
             for (ty, payload) in [
@@ -1055,12 +1123,13 @@ mod tests {
             ] {
                 let mut board = MemoryBoard::default();
                 board.restore(board.change_count(), &vec![item(&[(ty, payload)])])?;
-                let owner = board.change_count();
-                let error =
-                    Clipboard::default().begin(&mut board, "must not replace", true, || true);
-                assert!(error.is_err());
-                assert_eq!(board.change_count(), owner);
-                assert!(!board.owns(owner, Some("must not replace")));
+                let mut clipboard = Clipboard::default();
+                let write = clipboard
+                    .begin(&mut board, "dictated text", true, || true)?
+                    .expect("best-effort paste should proceed when snapshot exceeds budget");
+                assert!(write.original.is_none());
+                assert!(!write.restore);
+                assert!(board.owns(write.count, Some("dictated text")));
             }
             Ok(())
         })
@@ -1129,11 +1198,12 @@ mod tests {
             )?;
             let mut board = MemoryBoard::default();
             board.write("original")?;
-            let (wake, scheduler) = async_channel::bounded(1);
+            let (wake, _scheduler) = async_channel::bounded(1);
             let mut clipboard = Clipboard::default();
             clipboard.set_wake(wake);
             clipboard.fixture_read = Some(Rc::new(|_| panic!("cancelled keyboard post")));
-            assert!(clipboard.paste_on(
+            commands.request("cancel", serde_json::json!({}));
+            assert!(!clipboard.paste_on(
                 &mut board,
                 &commands,
                 "unposted",
@@ -1144,12 +1214,53 @@ mod tests {
                     target: TargetBinding::Blocked("keyboard post substituted by fixture"),
                 }
             )?);
-            assert!(clipboard.is_delivering());
-            assert!(!clipboard.is_pending());
-            assert_eq!(scheduler.try_recv(), Ok(()));
-            commands.request("cancel", serde_json::json!({}));
-            let entry = clipboard.pending.take().unwrap();
-            assert!(!clipboard.post_pending(&mut board, entry)?);
+            assert!(!clipboard.is_delivering());
+            assert_eq!(board.read_text().as_deref(), Some("original"));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn back_to_back_paste_supersedes_lingering_grace_timer_immediately() -> Result<()> {
+        autoreleasepool(|_| {
+            let data = tempfile::tempdir()?;
+            let (_driver, commands, _ui) = crate::bridge::BackendDriver::start(
+                vocal_more_backend::application::Options::new(data.path().into()),
+            )?;
+            let mut board = MemoryBoard::default();
+            board.write("original")?;
+            let (wake, _scheduler) = async_channel::bounded(4);
+            let mut clipboard = Clipboard::default();
+            clipboard.set_wake(wake);
+            clipboard.fixture_read = Some(Rc::new(|_| {}));
+            assert!(clipboard.paste_on(
+                &mut board,
+                &commands,
+                "first utterance",
+                PasteOptions {
+                    restore: true,
+                    native_fast: true,
+                    session: (0, 0),
+                    target: TargetBinding::PidAndWindow(crate::delivery::Foreground::cg(10, 1)),
+                }
+            )?);
+            assert!(clipboard.is_pending());
+            // Immediately trigger a second dictation paste while the first grace timer is active.
+            assert!(clipboard.paste_on(
+                &mut board,
+                &commands,
+                "second utterance",
+                PasteOptions {
+                    restore: true,
+                    native_fast: true,
+                    session: (0, 0),
+                    target: TargetBinding::PidAndWindow(crate::delivery::Foreground::cg(10, 1)),
+                }
+            )?);
+            assert_eq!(board.read_text().as_deref(), Some("second utterance"));
+            // When the second paste's grace timer expires, the user's TRUE original
+            // clipboard ("original") is restored rather than "first utterance".
+            clipboard.tick_grace(&mut board, Instant::now() + GRACE + Duration::from_secs(1));
             assert_eq!(board.read_text().as_deref(), Some("original"));
             Ok(())
         })

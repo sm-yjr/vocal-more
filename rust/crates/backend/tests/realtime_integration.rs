@@ -224,12 +224,7 @@ async fn all_realtime_models_exchange_real_pcm_and_complete_under_existing_polis
                 assert_eq!(status.raw_transcript, "原始听写");
                 let received = server.await??;
                 assert_eq!(&received[..pcm.len()], pcm);
-                if recognition {
-                    assert_eq!(received.len(), 4480);
-                    assert!(received[pcm.len()..].iter().all(|b| *b == 0));
-                } else {
-                    assert_eq!(received.len(), pcm.len());
-                }
+                assert_eq!(received.len(), pcm.len());
                 host.flush_commits().await?;
                 let records = host.store().list().await?;
                 assert_eq!(records[0].pcm_bytes, pcm.len() as u64);

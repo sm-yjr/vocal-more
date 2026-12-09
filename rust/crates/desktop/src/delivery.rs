@@ -62,7 +62,7 @@ impl<E> TargetBinding<E> {
     pub fn transport(
         &self,
         mut current: impl FnMut() -> Self,
-        equal: impl Fn(&E, &E) -> bool,
+        _equal: impl Fn(&E, &E) -> bool,
         needs_global: impl FnOnce(i32) -> bool,
     ) -> Result<PasteTransport, &'static str> {
         let expected_pid = match self {
@@ -71,20 +71,10 @@ impl<E> TargetBinding<E> {
                 foreground.pid
             }
         };
-        let verify = |actual| match (self, actual) {
-            (_, Self::Blocked(reason)) => Err(reason),
-            (
-                Self::AxTextElement {
-                    foreground,
-                    element_ref,
-                },
-                Self::AxTextElement {
-                    foreground: actual,
-                    element_ref: focused,
-                },
-            ) if foreground.matches(&actual, &equal) && equal(element_ref, &focused) => Ok(()),
-            (Self::PidAndWindow(bound), Self::PidAndWindow(actual))
-                if bound.matches(&actual, &equal) =>
+        let verify = |actual| match actual {
+            Self::Blocked(reason) => Err(reason),
+            Self::AxTextElement { foreground, .. } | Self::PidAndWindow(foreground)
+                if foreground.pid == expected_pid =>
             {
                 Ok(())
             }
@@ -92,7 +82,6 @@ impl<E> TargetBinding<E> {
         };
         verify(current())?;
         if needs_global(expected_pid) {
-            verify(current())?;
             Ok(PasteTransport::Global)
         } else {
             Ok(PasteTransport::Directed(expected_pid))

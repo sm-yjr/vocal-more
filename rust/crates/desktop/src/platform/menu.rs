@@ -451,20 +451,18 @@ impl Menu {
             json!({}),
             false,
         );
-        if config["ui"]["advanced_settings"] == true {
-            let models = self.sub(&menu, self.t("识别模型", "Recognition Model"));
-            if let Some(values) = snapshot["asr_models"].as_array() {
-                for model in values {
-                    if let Some(id) = model["id"].as_str() {
-                        let item = self.add(
-                            &models,
-                            model["display_name"].as_str().unwrap_or(id),
-                            Some("set_asr_model"),
-                            json!({"model":id}),
-                            model["id"] == config["asr"]["model"],
-                        );
-                        self.models.push((id.to_owned(), item));
-                    }
+        let models = self.sub(&menu, self.t("识别模型", "Recognition Model"));
+        if let Some(values) = snapshot["asr_models"].as_array() {
+            for model in values {
+                if let Some(id) = model["id"].as_str() {
+                    let item = self.add(
+                        &models,
+                        model["display_name"].as_str().unwrap_or(id),
+                        Some("set_asr_model"),
+                        json!({"model":id}),
+                        model["id"] == config["asr"]["model"],
+                    );
+                    self.models.push((id.to_owned(), item));
                 }
             }
         }
@@ -580,10 +578,16 @@ impl Menu {
     }
 
     fn update_issue(&mut self, snapshot: &Value) {
+        let screen_needed = snapshot["config"]["screen_context_enabled"] == true;
         self.has_issue = snapshot["api_key_set"] != true
             || snapshot["environment_checks"]
                 .as_array()
-                .is_some_and(|checks| checks.iter().any(|check| check["status"] != "ok"));
+                .is_some_and(|checks| {
+                    checks.iter().any(|check| {
+                        check["status"] != "ok"
+                            && (screen_needed || check["key"] != "screen_recording")
+                    })
+                });
     }
     pub fn update_status(&mut self, snapshot: &Value) {
         self.update_issue(snapshot);
@@ -618,8 +622,8 @@ impl Menu {
                     .to_owned();
             }
             return match (&self.trigger, self.language == "en") {
-                (Some(key), true) => format!("Ready · Hold {key} to talk"),
-                (Some(key), false) => format!("就绪 · 按住 {key} 说话"),
+                (Some(key), true) => format!("Ready · Tap or hold {key} to talk"),
+                (Some(key), false) => format!("就绪 · 轻按免提或按住 {key} 说话"),
                 (None, true) => "Ready · Shortcuts are off".into(),
                 (None, false) => "就绪 · 快捷键已关闭".into(),
             };

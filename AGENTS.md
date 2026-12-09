@@ -1,24 +1,32 @@
+## 非功能需求优先级（2026-12-09 用户已确定）
+
+- **性能与易用性达到最高标准**：优先优化冷热启动、按键到首帧延迟、停麦到上屏延迟、零空闲唤醒与功耗、零摩擦自动粘贴、开箱即用的低声耳语体验以及精简直观的设置与引导。
+- **可靠性与安全性保留个人应用平均水平**：
+  - 保留低成本、高收益的个人应用基线：配置文件与索引采用原子写临时文件再 rename、显式密码框（`AXSecureTextField` / `AXPasswordField`）拦截自动粘贴与上下文读取、粘贴前核对前台应用 PID、API Key 脱敏、睡眠/锁屏停止录音、排除应用隐私隔离、网络请求超时与润色失败降级原样交付。
+  - 禁止引入以牺牲延迟、空闲功耗或日常易用性为代价的企业级重防护：不保留独立音频子进程（`vocal-more-audio-helper`）、不在停麦/粘贴热路径做同步 `fsync` / `F_FULLFSYNC` 或 commit journal、不保留 24/7 常亮麦克风橙点的空闲轮询热待机、不用私有 AppKit method swizzling 阻塞应用退出、不用 `AXSubrole` 不可读 / `CFEqual` DOM 变动 / 悬浮窗层叠 / 剪贴板延迟承诺项等 fail-closed 启发式拦截正常自动粘贴。
+
 ## 下一阶段技术方向（2026-09-09 用户已确定）
 
-- 下一阶段采用 **Rust 全栈 + 最新 GPUI Kit**：Rust 承载共享业务核心，GPUI Kit 承载桌面前端，面向 macOS 和 Windows。
+- 采用 **Rust 全栈 + GPUI Kit**：Rust 承载共享业务核心，GPUI Kit 承载桌面前端，面向 macOS 和 Windows。
 - GPUI Kit 已完成选型；后续任务按此方向推进，不再将 Slint、Tauri 或 SwiftUI 的选型对照作为迁移前置条件。只有用户重新要求评估时才重开选型。
-- 启动实现时核对 `longbridge/gpui-kit` 的官方最新发布版本，并锁定具体版本或 commit。2026-09-09 调研确认的 `0.6.1` 是当时快照，不是永久版本上限。
 - 保留并复用现有原生音频 C ABI、低声 DSP 和必要的平台集成；Rust 全栈不要求重写已经验证的 Objective-C++ 音频能力。
-- 当前稳定版 `0.5.0` 已交付 Rust 业务后端及现有 Python/PyObjC 薄 UI；GPUI 前端迁移尚未完成。维护时继续区分稳定版、预发布版和开发进程，使用下述验证流程。
+- macOS 桌面端已交付 Rust 全栈应用（`vocal-more-desktop` + `vocal-more-backend` + `vocal-more-core` + 进程内 `libvocal_more_audio.dylib`）；`src/vocal_more/` 保留作为回归对照与 Windows 参考实现。
 - 决策与调研依据见 [Rust 技术路线记录](docs/rust-direction-research-2026-09-09.md)。
 
 ## 当前交付代码
 
-- **Python source**: `src/vocal_more/`
-- **Tests**: `tests/`
-- **Frontend assets**: `resources/` (HTML/CSS/JS for the floating capsule and settings UI, loaded by the Python app via WebView)
+- **Rust workspace**: `rust/crates/core/`, `rust/crates/backend/`, `rust/crates/host/`, `rust/crates/desktop/`
+- **Native macOS audio**: `native/audio/` (`libvocal_more_audio.dylib`, loaded in-process)
+- **Packaging & scripts**: `packaging/`
+- **Legacy Python reference & tests**: `src/vocal_more/`, `tests/`, `resources/`
 
 ## Engineering Workflow
 
 ### Verification
 
-- Install development dependencies with `uv sync --group dev`.
-- Run the full test suite with `uv run python -m pytest -q`.
+- Run Rust tests with `cargo test --manifest-path rust/Cargo.toml --workspace`.
+- Run Rust lints with `cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings`.
+- Install Python development dependencies with `uv sync --group dev` and run Python/packaging tests with `uv run python -m pytest -q`.
 - Do not build a local DMG as part of routine development or feature verification; run the test suite locally instead. When publishing a version, build, sign, notarize, and verify the DMG on the local Apple Silicon Mac, then use GitHub Actions for Sparkle signing and publication.
 - Treat `pyproject.toml` as the version source of truth. The macOS bundle metadata and artifact names derive from it (with `[tool.vocal-more].build`) through `packaging/release/model.py` and `packaging/macos/read_version.py`; keep the editable `vocal-more` entry in `uv.lock` aligned.
 - A version-only change should not rewrite unrelated registry metadata in `uv.lock`. If it does, verify the local `uv` version before accepting the diff.

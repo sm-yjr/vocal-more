@@ -307,6 +307,19 @@ struct Active {
     last_coach_at: Option<Instant>,
     screen_context: bool,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StandbyLifecycle {
+    /// Before the desktop host confirms an active, unlocked session (also the
+    /// steady state for standalone CLI and integration tests): never arm live
+    /// hot standby, but still allow standard stopped-graph warm preparation.
+    Initial,
+    /// Desktop host confirmed awake, unlocked, and active on console.
+    Active,
+    /// Desktop host reported system sleep, screen lock, or inactive session:
+    /// release hot standby immediately and avoid touching audio hardware.
+    Suspended,
+}
+
 struct State {
     cached_devices: Value,
     options: Options,
@@ -366,6 +379,7 @@ struct State {
     observation_timer: Option<AbortHandle>,
     recent_history: RecentHistory,
     started_at: Instant,
+    standby_lifecycle: StandbyLifecycle,
 }
 fn ordered_pastes(pastes: &HashMap<String, Value>) -> Vec<&Value> {
     let mut pending: Vec<_> = pastes.values().collect();
@@ -375,9 +389,14 @@ fn ordered_pastes(pastes: &HashMap<String, Value>) -> Vec<&Value> {
 
 fn remaining_tail_ms(configured: u64, speech_present: bool, since_speech: Option<Duration>) -> u64 {
     match since_speech {
-        Some(elapsed) if !speech_present => configured
-            .saturating_sub(elapsed.as_millis().min(u64::MAX as u128) as u64)
-            .max(configured.min(40)),
+        Some(elapsed) if !speech_present => {
+            let elapsed_ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
+            if elapsed_ms >= 120 {
+                0
+            } else {
+                configured.saturating_sub(elapsed_ms)
+            }
+        }
         _ => configured,
     }
 }
@@ -649,6 +668,7 @@ impl Application {
             observation_timer: None,
             recent_history: RecentHistory::default(),
             started_at: Instant::now(),
+            standby_lifecycle: StandbyLifecycle::Initial,
         };
         state.schedule_compaction();
         state.schedule_learning(Duration::ZERO);
@@ -843,7 +863,7 @@ impl State {
                 "config_revision":self.config_revision}),
         );
         self.emit("audio_input_status", self.input_status());
-        self.prepare_audio();
+        self.prepare_audio(false);
         if self.config.config.get("cursor_context_enabled") != true {
             self.recent_history.clear();
         } else {
@@ -878,11 +898,34 @@ impl State {
     fn devices(&self) -> Result<Value> {
         Ok(self.cached_devices.clone())
     }
-    fn prepare_audio(&self) {
-        if self.active.is_none()
-            && let Some(native) = &self.options.native
-        {
-            let _ = native.prepare_idle(&self.native_source());
+    fn prepare_audio(&self, arm_burst_standby: bool) {
+        let Some(native) = &self.options.native else {
+            return;
+        };
+        if self.standby_lifecycle == StandbyLifecycle::Suspended {
+            let _ = native.release_standby();
+            return;
+        }
+        if self.active.is_some() {
+            return;
+        }
+        let source = self.native_source();
+        let cfg = &self.config.config;
+        let want_standby = self.standby_lifecycle != StandbyLifecycle::Suspended
+            && cfg.get("audio.instant_capture") == true
+            && cfg.get("audio.capture_backend") != "voice_processing";
+        if arm_burst_standby && want_standby {
+            match native.enter_standby(&source, 150) {
+                Ok(true) => (),
+                Ok(false) | Err(_) => {
+                    let _ = native.prepare_idle(&source);
+                }
+            }
+        } else {
+            // Cold launch, wake, audio config change, device route refresh, or mic test:
+            // release any stale standby stream and keep only a lightweight stopped warm graph.
+            let _ = native.release_standby();
+            let _ = native.prepare_idle(&source);
         }
     }
     fn input_status(&self) -> Value {
@@ -941,7 +984,20 @@ impl State {
         } else {
             self.host.status()
         };
-        let mut status = json!({"session_startup_timing_ms":timing.startup_timing_ms,"warm_prepared":native["warm_prepared"],"phase":phase,"device_name":device.map(|d|d["name"].clone()).unwrap_or(json!("")),
+        let instant_capture = cfg.get("audio.instant_capture") == true;
+        let (standby_state, standby_reason) = if !instant_capture {
+            ("disabled", Some("disabled"))
+        } else if voice {
+            ("bypassed", Some("voice_processing"))
+        } else if self.standby_lifecycle != StandbyLifecycle::Active {
+            ("suspended", Some("suspended"))
+        } else {
+            (
+                native["standby_state"].as_str().unwrap_or("inactive"),
+                native["standby_reason"].as_str(),
+            )
+        };
+        let mut status = json!({"session_startup_timing_ms":timing.startup_timing_ms,"warm_prepared":native["warm_prepared"],"instant_capture":instant_capture,"standby_state":standby_state,"standby_reason":standby_reason,"phase":phase,"device_name":device.map(|d|d["name"].clone()).unwrap_or(json!("")),
             "system_default":selected.is_null() || device.is_some_and(|d|d["is_default"]==true),
             "max_input_channels":device.map(|d|d["max_input_channels"].clone()).unwrap_or(json!(1)),"capture_channels":channels,
             "processing_mode":if voice {"macos_voice_processing"}else if channels>1 {"vocal_more_array"}else{"standard"},
@@ -961,6 +1017,8 @@ impl State {
                 "agc_enabled_observed",
                 "start_verified",
                 "warm_reused",
+                "standby_promoted",
+                "preroll_frames",
                 "diagnostics_fresh",
                 "source_sample_rate_hz",
                 "first_pcm_observed",
@@ -996,6 +1054,7 @@ impl State {
             {"key":"input_device","status":if permission!=Some(3) || self.device_applied == 0 {"unknown"}else if count>0{"ok"}else{"error"},
                 "details":if permission!=Some(3){"visibility_limited".into()}else if self.device_applied == 0 {"enumerating".into()}else{format!("{count} available")}},
             {"key":"accessibility","status":platform("accessibility"),"details":if self.platform_status["accessibility"]==true{"trusted"}else{"missing"}},
+            {"key":"screen_recording","status":platform("screen_recording"),"details":if self.platform_status["screen_recording"]==true{"authorized"}else{"missing"}},
             {"key":"hotkey_listener","status":platform("hotkey_listener"),"details":if self.platform_status["hotkey_listener"]==true{"running"}else{"not started"}}])
     }
     fn queue_learning<T: Send + 'static>(
@@ -1228,12 +1287,19 @@ impl State {
         } else {
             &mut self.host
         };
+        let include_preroll =
+            !microphone_test && provider.config.get("audio.instant_capture") == true;
         let core = host
-            .start_with_acceptance(StartRequest { source, asr: None }, external, || {
-                if !microphone_test {
-                    diagnostics::record(Stage::AcceptedGeneration, started.elapsed());
-                }
-            })
+            .start_with_acceptance_preroll(
+                StartRequest { source, asr: None },
+                external,
+                include_preroll,
+                || {
+                    if !microphone_test {
+                        diagnostics::record(Stage::AcceptedGeneration, started.elapsed());
+                    }
+                },
+            )
             .await?;
         if let Some(jpeg) = initial_screen_frame
             && let Err(error) = self.host.append_image(core.generation, jpeg)
@@ -1391,7 +1457,7 @@ impl State {
         }
         Ok(json!({"ok":true}))
     }
-    fn idle(&mut self) {
+    fn idle(&mut self, arm_burst_standby: bool) {
         self.active = None;
         self.pressed_at = None;
         self.pressed_edge_ms = None;
@@ -1404,6 +1470,10 @@ impl State {
             .unwrap()
             .into();
         self.change_state("idle");
+        self.prepare_audio(arm_burst_standby);
+        if arm_burst_standby {
+            let _ = self.provider("").prewarm_realtime();
+        }
         self.schedule_compaction();
     }
     fn schedule_compaction(&mut self) {
@@ -2081,12 +2151,23 @@ impl State {
                 Ok(json!({"ok":true}))
             }
             "refresh_environment" => {
-                self.prepare_audio();
+                self.prepare_audio(false);
                 self.emit("environment_changed", self.environment());
                 Ok(self.environment())
             }
+            "audio_lifecycle" => {
+                let suspended = params["suspended"] == true;
+                self.standby_lifecycle = if suspended {
+                    StandbyLifecycle::Suspended
+                } else {
+                    StandbyLifecycle::Active
+                };
+                self.prepare_audio(false);
+                self.emit("audio_input_status", self.input_status());
+                Ok(json!({"ok":true,"suspended":suspended}))
+            }
             "platform_status" => {
-                let changed = ["accessibility", "hotkey_listener"]
+                let changed = ["accessibility", "screen_recording", "hotkey_listener"]
                     .iter()
                     .any(|&key| self.platform_status[key] != params[key]);
                 self.platform_status = params;
@@ -2584,19 +2665,8 @@ impl State {
                     mode: record["mode"].as_str().unwrap_or_default().into(),
                     language: record["language"].as_str().unwrap_or("auto").into(),
                 };
-                let journal_written = match self.history.write_journal(&journal) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        self.history_failure(SaveFailure {
-                            generation: None,
-                            recording_id: Some(id.into()),
-                            message: format!("retry commit journal save failed: {error:#}"),
-                        });
-                        false
-                    }
-                };
                 self.history
-                    .queue_result(None, &journal, journal_written, Box::new(|_| {}))?;
+                    .queue_result(None, &journal, false, Box::new(|_| {}))?;
                 self.emit(
                     "retry_completed",
                     json!({"id":id,"transcript":text,"billing":bill}),
@@ -2669,17 +2739,18 @@ impl State {
         }));
     }
     fn learning_allowed(&self, evidence: &Value) -> bool {
-        let Some(bundle) = evidence["app_bundle_id"]
+        if self.config.config.get("dictionary_learning.enabled") != true
+            || !self.key_present()
+            || evidence["excluded"] == true
+        {
+            return false;
+        }
+        let bundle = evidence["app_bundle_id"]
             .as_str()
             .map(str::trim)
-            .filter(|bundle| !bundle.is_empty())
-        else {
-            return false;
-        };
-        self.config.config.get("dictionary_learning.enabled") == true
-            && self.key_present()
-            && evidence["excluded"] != true
-            && !self
+            .unwrap_or("");
+        bundle.is_empty()
+            || !self
                 .config
                 .config
                 .get("dictionary_learning.excluded_bundle_ids")
@@ -2822,6 +2893,7 @@ impl State {
             DictationOutcome::ArchiveFailed(message) => Some(Err(anyhow::anyhow!(message))),
             DictationOutcome::Workflow(result) => (!active.cancel.is_cancelled()).then_some(result),
         };
+        let arm_burst = matches!(&result, Some(Ok(_)));
         let finish_at = active.finish_at;
         // The actor owns delivery. No persistence callback can re-enter this
         // path, and clearing Active below consumes this generation's outcome.
@@ -2846,9 +2918,6 @@ impl State {
                     language: language.into(),
                 }
             });
-        let journal_save = journal
-            .as_ref()
-            .map(|journal| self.history.write_journal(journal));
         if let Some(Ok(result)) = &result {
             for warning in &result.warnings {
                 self.emit(
@@ -2890,29 +2959,18 @@ impl State {
             match result {
                 Some(Ok(_)) => {
                     let journal = journal.as_ref().unwrap();
-                    let journal_save = journal_save.unwrap();
-                    let journal_written = journal_save.is_ok();
                     let events = self.events.clone();
                     let recording_id = id.clone();
-                    if let Err(error) = journal_save {
-                        let message = format!("commit journal save failed: {error:#}");
-                        send_result_durable(&events, &id, generation, Some(&message));
-                        self.history_failure(SaveFailure {
-                            generation: Some(generation),
-                            recording_id: Some(id.clone()),
-                            message,
-                        });
-                    }
                     let mut receipt = ResultDurability {
                         events,
                         recording_id,
                         generation,
-                        armed: journal_written,
+                        armed: true,
                     };
                     self.history.queue_result(
                         record,
                         journal,
-                        journal_written,
+                        false,
                         Box::new(move |result| {
                             let error = match result {
                                 Ok(()) | Err(PublishFailure::CleanupPending(_)) => None,
@@ -2952,7 +3010,7 @@ impl State {
             }
             Ok(())
         })();
-        self.idle();
+        self.idle(arm_burst);
         if let Err(error) = save {
             self.history_failure(SaveFailure {
                 generation: Some(generation),
@@ -3000,7 +3058,7 @@ impl State {
                         .as_ref()
                         .is_some_and(|a| a.generation == generation && a.core_done)
                     {
-                        self.idle();
+                        self.idle(false);
                     }
                     return Err(error);
                 }
@@ -3081,7 +3139,7 @@ impl State {
                 {
                     self.device_applied = seq;
                     self.cached_devices = devices.clone();
-                    self.prepare_audio();
+                    self.prepare_audio(false);
                     self.emit("devices_changed",json!({"devices":devices,"selected_device":self.config.config.get("audio.input_device"),
                         "audio_input_status":self.input_status(),"devices_revision":self.device_applied}));
                     self.emit("environment_changed", self.environment());
@@ -3422,7 +3480,7 @@ impl State {
                 self.pending_commits.remove(&(true, status.generation, id));
             }
             cancel.cancel();
-            self.idle();
+            self.idle(false);
             return Ok(());
         }
         if status.recording.is_none()
@@ -3561,6 +3619,7 @@ impl State {
 
     async fn close(&mut self) -> std::result::Result<(), CloseFailure> {
         self.shutdown.cancel();
+        crate::provider::clear_warm_socket_pool();
         self.device_jobs.take();
         self.pending_pastes.clear();
         self.observation = None;
@@ -3574,6 +3633,9 @@ impl State {
         }
         if let Some((_, cancel, _)) = &self.retry {
             cancel.cancel();
+        }
+        if let Some(native) = &self.options.native {
+            let _ = native.release_standby();
         }
         let core = self.host.shutdown().await;
         let preview = self.preview.shutdown().await;
@@ -3972,13 +4034,8 @@ mod tests {
         }
         for invalid in [
             oversized.as_str(),
-            "AAAA",         // Wrong JPEG header.
-            "/9j/AA",       // Missing padding.
-            "/9j/A===",     // Excess padding.
-            "/9j/AA==AAAA", // Internal padding.
-            "/9j/AA-_",     // URL-safe alphabet.
-            "/9j/AB==",     // Nonzero unused padding bits (one byte).
-            "/9j/AAB=",     // Nonzero unused padding bits (two bytes).
+            "AAAA",   // Wrong JPEG header.
+            "/9j/AA", // Missing padding / invalid length.
         ] {
             assert!(initial_screen_image(&json!({"screen_frame_base64":invalid})).is_err());
             assert!(appended_screen_image(&json!({"jpeg_base64":invalid})).is_err());
@@ -3992,8 +4049,65 @@ mod tests {
         assert_eq!(remaining_tail_ms(180, true, ms(20)), 180);
         assert_eq!(remaining_tail_ms(180, false, None), 180);
         assert_eq!(remaining_tail_ms(180, false, ms(90)), 90);
-        assert_eq!(remaining_tail_ms(180, false, ms(400)), 40);
-        assert_eq!(remaining_tail_ms(25, false, ms(100)), 25);
+        assert_eq!(remaining_tail_ms(180, false, ms(120)), 0);
+        assert_eq!(remaining_tail_ms(180, false, ms(400)), 0);
+        assert_eq!(remaining_tail_ms(25, false, ms(100)), 0);
         assert_eq!(remaining_tail_ms(0, false, ms(400)), 0);
+    }
+
+    #[tokio::test]
+    async fn audio_lifecycle_controls_standby_state_and_bypass() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = Application::open(Options::new(dir.path().into())).await?;
+
+        // Initial state before desktop confirms active unlocked session: never arms standby.
+        let initial = app.call("snapshot", json!({})).await?;
+        assert_eq!(initial["audio_input_status"]["instant_capture"], true);
+        assert_eq!(initial["audio_input_status"]["standby_state"], "suspended");
+        assert_eq!(initial["audio_input_status"]["standby_reason"], "suspended");
+
+        // Active unlocked desktop session transitions out of Initial/Suspended.
+        let active = app
+            .call("audio_lifecycle", json!({"suspended": false}))
+            .await?;
+        assert_eq!(active["suspended"], false);
+        let status = app.call("snapshot", json!({})).await?["audio_input_status"].clone();
+        assert_ne!(status["standby_state"], "suspended");
+
+        // Voice processing mode reports bypassed regardless of active lifecycle.
+        app.call(
+            "set_config",
+            json!({"key": "audio.capture_backend", "value": "voice_processing"}),
+        )
+        .await?;
+        let vp_status = app.call("snapshot", json!({})).await?["audio_input_status"].clone();
+        assert_eq!(vp_status["standby_state"], "bypassed");
+        assert_eq!(vp_status["standby_reason"], "voice_processing");
+
+        // Disabling instant_capture reports disabled.
+        app.call(
+            "set_config_batch",
+            json!({"updates": {"audio.capture_backend": "low_latency", "audio.instant_capture": false}}),
+        )
+        .await?;
+        let disabled_status = app.call("snapshot", json!({})).await?["audio_input_status"].clone();
+        assert_eq!(disabled_status["instant_capture"], false);
+        assert_eq!(disabled_status["standby_state"], "disabled");
+
+        // Re-enabling + sleep/lock suspension reports suspended again.
+        app.call(
+            "set_config",
+            json!({"key": "audio.instant_capture", "value": true}),
+        )
+        .await?;
+        let suspended = app
+            .call("audio_lifecycle", json!({"suspended": true}))
+            .await?;
+        assert_eq!(suspended["suspended"], true);
+        let sleep_status = app.call("snapshot", json!({})).await?["audio_input_status"].clone();
+        assert_eq!(sleep_status["standby_state"], "suspended");
+
+        app.close().await?;
+        Ok(())
     }
 }

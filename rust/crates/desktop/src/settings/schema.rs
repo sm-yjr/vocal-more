@@ -6,64 +6,53 @@ use serde_json::{Value, json};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Engine,
-    General,
     Audio,
-    Appearance,
     Recognition,
-    Polish,
-    Shortcuts,
     Dictionary,
     History,
+    General,
 }
 impl Tab {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 6] = [
         Self::Engine,
-        Self::General,
         Self::Audio,
-        Self::Appearance,
         Self::Recognition,
-        Self::Polish,
-        Self::Shortcuts,
         Self::Dictionary,
         Self::History,
+        Self::General,
     ];
     pub fn id(self) -> &'static str {
         match self {
             Self::Engine => "engine",
-            Self::General => "general",
             Self::Audio => "audio",
-            Self::Appearance => "appearance",
             Self::Recognition => "recognition",
-            Self::Polish => "polish",
-            Self::Shortcuts => "shortcuts",
             Self::Dictionary => "dictionary",
             Self::History => "history",
+            Self::General => "general",
         }
     }
 
     pub fn title(self, english: bool) -> &'static str {
         let (zh, en) = match self {
-            Self::Engine => ("语音引擎", "Engine"),
-            Self::General => ("通用", "General"),
-            Self::Audio => ("音频", "Audio"),
-            Self::Appearance => ("外观与胶囊", "Appearance"),
-            Self::Recognition => ("识别", "Recognition"),
-            Self::Polish => ("润色", "Polish"),
-            Self::Shortcuts => ("快捷键", "Shortcuts"),
+            Self::Engine => ("概览", "Home"),
+            Self::Audio => ("音频与快捷键", "Input"),
+            Self::Recognition => ("识别与润色", "AI"),
             Self::Dictionary => ("词典", "Dictionary"),
             Self::History => ("历史", "History"),
+            Self::General => ("通用与外观", "General"),
         };
         if english { en } else { zh }
     }
 
     pub fn from_id(value: &str) -> Self {
         match value {
-            "" | "home" => Self::Engine,
-            "ai" => Self::Recognition,
-            other => Self::ALL
-                .into_iter()
-                .find(|tab| tab.id() == other)
-                .unwrap_or(Self::Engine),
+            "" | "home" | "engine" => Self::Engine,
+            "audio" | "input" | "shortcuts" => Self::Audio,
+            "recognition" | "ai" | "polish" => Self::Recognition,
+            "dictionary" => Self::Dictionary,
+            "history" => Self::History,
+            "general" | "appearance" => Self::General,
+            _ => Self::Engine,
         }
     }
 }
@@ -121,7 +110,7 @@ macro_rules! field {
 pub const FIELDS: &[Field] = &[
     field!(
         "ui.reduce_motion",
-        Appearance,
+        General,
         "减少动态效果",
         "Reduce motion",
         false,
@@ -131,7 +120,7 @@ pub const FIELDS: &[Field] = &[
     ),
     field!(
         "ui.interface_material",
-        Appearance,
+        General,
         "界面材质",
         "Interface material",
         false,
@@ -144,7 +133,7 @@ pub const FIELDS: &[Field] = &[
     ),
     field!(
         "ui.color_scheme",
-        Appearance,
+        General,
         "配色方案",
         "Color scheme",
         false,
@@ -207,7 +196,7 @@ pub const FIELDS: &[Field] = &[
     ),
     field!(
         "ui.capsule_position",
-        Appearance,
+        General,
         "悬浮胶囊位置",
         "Floating capsule position",
         false,
@@ -273,26 +262,6 @@ pub const FIELDS: &[Field] = &[
         "Insert the completed result into the previously focused application."
     ),
     field!(
-        "streaming_paste",
-        General,
-        "流式粘贴偏好（保留）",
-        "Streaming paste preference (retained)",
-        false,
-        Kind::Toggle,
-        "保留此配置项。通用 Cmd-V 会校验原目标，并在转写完成后一次性粘贴。",
-        "This preference is retained. Generic Cmd-V verifies the original target and pastes the completed transcript once."
-    ),
-    field!(
-        "native_fast_paste",
-        General,
-        "原生快速粘贴",
-        "Native fast paste",
-        true,
-        Kind::Toggle,
-        "在支持的应用中优先使用原生输入路径。",
-        "Prefer native input in supported applications."
-    ),
-    field!(
         "restore_clipboard",
         General,
         "恢复剪贴板",
@@ -332,6 +301,16 @@ pub const FIELDS: &[Field] = &[
         ]),
         "语音处理的实际状态和回退原因显示在运行状态中。",
         "Runtime status reports actual processing and any fallback."
+    ),
+    field!(
+        "audio.instant_capture",
+        Audio,
+        "即时热待机采集（防吞字）",
+        "Instant capture standby",
+        true,
+        Kind::Toggle,
+        "听写后保持 90 秒低功耗内存预录窗口，连续说话不吞首字；超时、锁屏与休眠自动释放，冷启动与空闲不亮麦克风橙点。",
+        "Keep a 90 s RAM-only pre-roll burst window after dictation to eliminate startup clipping. Released automatically after idle timeout, sleep, or lock."
     ),
     field!(
         "audio.gain_mode",
@@ -486,7 +465,7 @@ pub const FIELDS: &[Field] = &[
     ),
     field!(
         "enable_polish",
-        Polish,
+        Recognition,
         "启用文本润色",
         "Enable polish",
         false,
@@ -496,7 +475,7 @@ pub const FIELDS: &[Field] = &[
     ),
     field!(
         "llm.polish_mode",
-        Polish,
+        Recognition,
         "输出类型",
         "Output type",
         true,
@@ -509,7 +488,7 @@ pub const FIELDS: &[Field] = &[
     ),
     field!(
         "llm.output_language",
-        Polish,
+        Recognition,
         "输出语言",
         "Output language",
         false,
@@ -523,7 +502,7 @@ pub const FIELDS: &[Field] = &[
     ),
     field!(
         "llm.level",
-        Polish,
+        Recognition,
         "润色强度",
         "Polish level",
         false,
@@ -537,7 +516,7 @@ pub const FIELDS: &[Field] = &[
     ),
     field!(
         "llm.structured",
-        Polish,
+        Recognition,
         "结构化输出",
         "Structured output",
         true,
@@ -547,7 +526,7 @@ pub const FIELDS: &[Field] = &[
     ),
     field!(
         "llm.tone",
-        Polish,
+        Recognition,
         "表达语气",
         "Tone",
         true,
@@ -561,7 +540,7 @@ pub const FIELDS: &[Field] = &[
     ),
     field!(
         "llm.persona",
-        Polish,
+        Recognition,
         "写作风格",
         "Persona",
         true,
@@ -577,7 +556,7 @@ pub const FIELDS: &[Field] = &[
     ),
     field!(
         "llm.model",
-        Polish,
+        Recognition,
         "润色模型",
         "Polish model",
         true,
@@ -587,13 +566,13 @@ pub const FIELDS: &[Field] = &[
     ),
     field!(
         "llm.temperature",
-        Polish,
+        Recognition,
         "生成温度",
         "Temperature",
         true,
         Kind::Slider {
             min: 0.,
-            max: 2.,
+            max: 1.,
             step: 0.1,
             unit: "",
             gain_db: false
@@ -603,29 +582,13 @@ pub const FIELDS: &[Field] = &[
     ),
     field!(
         "llm.enable_thinking",
-        Polish,
+        Recognition,
         "深度思考",
         "Thinking",
         true,
         Kind::Toggle,
         "仅适用于支持深度思考的模型。",
         "Available only for models that support thinking."
-    ),
-    field!(
-        "hotkey.double_tap_threshold",
-        Shortcuts,
-        "双击间隔",
-        "Double-tap interval",
-        true,
-        Kind::Slider {
-            min: 0.1,
-            max: 0.8,
-            step: 0.05,
-            unit: "s",
-            gain_db: false
-        },
-        "用于判定修饰键双击手势的时间窗口。",
-        "Time window used to detect modifier double-tap gestures."
     ),
     field!(
         "dictionary_learning.enabled",
@@ -662,7 +625,7 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
         Tab::General,
         "听写与输入",
         "Dictation & Input",
-        &["default_mode", "auto_paste", "streaming_paste"],
+        &["default_mode", "auto_paste"],
     ),
     (
         Tab::General,
@@ -672,10 +635,25 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
     ),
     (
         Tab::General,
+        "外观",
+        "Appearance",
+        &[
+            "ui.color_scheme",
+            "ui.interface_material",
+            "ui.reduce_motion",
+        ],
+    ),
+    (
+        Tab::General,
+        "悬浮胶囊",
+        "Floating Capsule",
+        &["ui.capsule_position"],
+    ),
+    (
+        Tab::General,
         "高级粘贴、网络与维护",
         "Advanced Paste, Network & Maintenance",
         &[
-            "native_fast_paste",
             "restore_clipboard",
             "network.proxy_url",
             "ui.advanced_settings",
@@ -693,6 +671,7 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
         "Capture Engine & Signal Processing",
         &[
             "audio.capture_backend",
+            "audio.instant_capture",
             "audio.gain_mode",
             "audio.gain",
             "audio.highpass_filter",
@@ -701,22 +680,6 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
             "audio.waveform_ceiling_dbfs",
             "audio.tail_padding_ms",
         ],
-    ),
-    (
-        Tab::Appearance,
-        "外观",
-        "Appearance",
-        &[
-            "ui.color_scheme",
-            "ui.interface_material",
-            "ui.reduce_motion",
-        ],
-    ),
-    (
-        Tab::Appearance,
-        "悬浮胶囊",
-        "Floating Capsule",
-        &["ui.capsule_position"],
     ),
     (
         Tab::Recognition,
@@ -736,13 +699,13 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
         &["asr.realtime_url"],
     ),
     (
-        Tab::Polish,
+        Tab::Recognition,
         "润色风格",
         "Polish Style",
         &["enable_polish", "llm.output_language", "llm.level"],
     ),
     (
-        Tab::Polish,
+        Tab::Recognition,
         "风格细节微调",
         "Fine-Tune Style",
         &[
@@ -753,16 +716,10 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
         ],
     ),
     (
-        Tab::Polish,
+        Tab::Recognition,
         "高级润色模型与自定义提示词",
         "Advanced Polish Model & Custom Prompts",
         &["llm.model", "llm.temperature", "llm.enable_thinking"],
-    ),
-    (
-        Tab::Shortcuts,
-        "高级热键参数",
-        "Advanced Hotkey Tuning",
-        &["hotkey.double_tap_threshold"],
     ),
     (
         Tab::Dictionary,
@@ -785,6 +742,13 @@ pub const COMPOSITE_KEYS: &[&str] = &[
     "ui.onboarding_skipped",
     "asr.backend",
 ];
+
+/// Persisted config keys intentionally retired from the Settings UI (kept in config for backward compatibility).
+pub const RETIRED_UI_KEYS: &[&str] = &[
+    "hotkey.double_tap_threshold",
+    "streaming_paste",
+    "native_fast_paste",
+];
 pub const PROMPT_CATEGORIES: &[(&str, &str, &str)] = &[
     ("output_type", "输出类型", "Output type"),
     ("level", "润色程度", "Level"),
@@ -801,6 +765,7 @@ pub const ACTIONS: &[&str] = &[
     "refreshEnvironment",
     "openAccessibilitySettings",
     "openMicrophoneSettings",
+    "openScreenRecordingSettings",
     "checkForUpdates",
     "setAsrModel",
     "setDevice",
@@ -947,6 +912,61 @@ pub fn format_diagnostic_value(key: &str, value: &Value, english: bool) -> Strin
         "native_backend" => match value.as_str() {
             Some("objective_cpp") => t("原生低延迟引擎", "Native low-latency engine").into(),
             _ => t("原生采集引擎", "Native capture engine").into(),
+        },
+        "standby_state" => match value.as_str() {
+            Some("ready" | "armed") => t("已就绪（热待机）", "Ready (hot standby)").into(),
+            Some("arming") => t("正在预热", "Arming").into(),
+            Some("promoted" | "active") => t("已接管录音", "Promoted to capture").into(),
+            Some("bypassed") => t("已自动跳过", "Bypassed").into(),
+            Some("suspended") => t("已暂停（锁屏/休眠）", "Suspended (sleep/lock)").into(),
+            Some("unsupported") => t("当前设备不支持", "Unsupported").into(),
+            Some("disabled" | "off" | "inactive") => t("未启用", "Off").into(),
+            _ => t("未知", "Unknown").into(),
+        },
+        "standby_reason" => match value.as_str() {
+            Some("eligible" | "armed") => {
+                t("150ms 内存预录已激活", "150 ms RAM pre-roll active").into()
+            }
+            Some("promoted") => t("已无缝切换至本次录音", "Promoted into active capture").into(),
+            Some("bluetooth_input" | "bluetooth") => t(
+                "蓝牙设备自动跳过以保护立体声音质",
+                "Bypassed for Bluetooth to preserve stereo output",
+            )
+            .into(),
+            Some("virtual_or_aggregate_input" | "virtual_or_aggregate") => t(
+                "虚拟或聚合设备自动跳过",
+                "Bypassed for virtual/aggregate device",
+            )
+            .into(),
+            Some("voice_processing") => t(
+                "Apple 语音处理模式使用标准预热",
+                "Uses standard warmup for Voice Processing",
+            )
+            .into(),
+            Some("suspended") => t(
+                "系统锁屏或休眠期间已释放",
+                "Released while locked or asleep",
+            )
+            .into(),
+            Some("idle_timeout") => t("空闲超时已自动释放", "Released after idle timeout").into(),
+            Some("disabled") => t("设置中已关闭", "Disabled in settings").into(),
+            Some("released") => t("热待机已释放", "Standby released").into(),
+            Some("failed") => t(
+                "热待机初始化失败（已回退）",
+                "Standby init failed (fallback)",
+            )
+            .into(),
+            Some("device_unavailable" | "no_input") => {
+                t("未检测到可用输入设备", "No input device available").into()
+            }
+            Some("permission_required" | "unauthorized") => {
+                t("等待麦克风权限", "Waiting for microphone permission").into()
+            }
+            Some("unsupported_format" | "unsupported_abi" | "unsupported_device") => {
+                t("当前设备不支持热待机", "Not supported by current device").into()
+            }
+            Some(other) if !other.trim().is_empty() => other.to_owned(),
+            _ => "—".into(),
         },
         "active_microphone_mode" => match value.as_str() {
             Some("standard") => t("标准模式", "Standard").into(),
@@ -1279,8 +1299,10 @@ mod tests {
         assert_eq!(Tab::from_id(""), Tab::Engine);
         assert_eq!(Tab::from_id("home"), Tab::Engine);
         assert_eq!(Tab::from_id("recognition"), Tab::Recognition);
-        assert_eq!(Tab::from_id("polish"), Tab::Polish);
+        assert_eq!(Tab::from_id("polish"), Tab::Recognition);
         assert_eq!(Tab::from_id("ai"), Tab::Recognition);
+        assert_eq!(Tab::from_id("shortcuts"), Tab::Audio);
+        assert_eq!(Tab::from_id("appearance"), Tab::General);
         assert_eq!(Tab::from_id("general"), Tab::General);
         assert_eq!(Tab::from_id("unknown-future-tab"), Tab::Engine);
     }
@@ -1331,6 +1353,23 @@ mod tests {
         assert_eq!(
             format_diagnostic_value("gain_control", &json!("apple_agc"), true),
             "Apple AGC"
+        );
+        assert_eq!(
+            format_diagnostic_value("standby_state", &json!("ready"), false),
+            "已就绪（热待机）"
+        );
+        assert_eq!(
+            format_diagnostic_value("standby_state", &json!("disabled"), true),
+            "Off"
+        );
+        assert_eq!(
+            format_diagnostic_value("standby_reason", &json!("bluetooth_input"), true),
+            "Bypassed for Bluetooth to preserve stereo output"
+        );
+        assert!(
+            FIELDS
+                .iter()
+                .any(|item| item.key == "audio.instant_capture")
         );
         assert_eq!(
             format_diagnostic_value("source_sample_rate_hz", &json!(48000.0), true),
@@ -1503,6 +1542,7 @@ mod tests {
             .filter(|key| {
                 !FIELDS.iter().any(|field| field.key == key.as_str())
                     && !COMPOSITE_KEYS.contains(&key.as_str())
+                    && !RETIRED_UI_KEYS.contains(&key.as_str())
             })
             .collect::<Vec<_>>();
         assert!(missing.is_empty(), "Missing native controls: {missing:?}");
@@ -1573,6 +1613,7 @@ mod tests {
         for action in ACTIONS {
             let native_method = match *action {
                 "openMicrophoneSettings" => Some("open_microphone_settings"),
+                "openScreenRecordingSettings" => Some("open_screen_recording_settings"),
                 "checkForUpdates" => Some("platform_check_updates"),
                 _ => None,
             };

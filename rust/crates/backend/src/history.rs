@@ -767,7 +767,7 @@ fn publish_edit(
         .map_err(|error| PublishFailure::DurabilityUncertain(format!("{error:#}")))?;
     // A receipt for dictation reports index durability independently of
     // maintenance. Cleanup failures still go to the shutdown/error summary.
-    if journal.is_some() && matches!(recording, Some((Some(_), _))) {
+    if matches!(recording, Some((Some(_), _))) {
         vocal_more_core::diagnostics::record(
             vocal_more_core::diagnostics::Stage::ResultDurable,
             Duration::ZERO,
@@ -861,7 +861,6 @@ fn clean_recording(dir: &Path, id: &str) -> Result<()> {
         for suffix in [".wav", ".flac", ".json", ".commit.json"] {
             remove_if_present(&dir.join(format!("{id}{suffix}")))?;
         }
-        persistence::sync_directory(dir)?;
     }
     Ok(())
 }
@@ -1130,10 +1129,6 @@ impl History {
             if paired
                 && let Some((keep, obsolete)) = verify_audio_pair(&wav, &flac)
                 && (keep != audio || obsolete.is_some())
-                && fs::File::open(keep)
-                    .and_then(|file| file.sync_all())
-                    .is_ok()
-                && persistence::sync_directory(dir).is_ok()
             {
                 file = keep.file_name().unwrap().to_string_lossy().into_owned();
                 row["filename"] = json!(file);
@@ -1517,6 +1512,7 @@ impl History {
         })))
     }
 
+    #[cfg(test)]
     pub(crate) fn write_journal(&self, journal: &CommitJournal) -> Result<()> {
         ensure!(
             journal.valid(&journal.recording_id),
@@ -2132,13 +2128,11 @@ impl History {
         }
         let filename = format!("{id}.flac");
         let destination = self.store.directory().join(&filename);
-        fs::File::open(&encoded)?.sync_all()?;
         #[cfg(test)]
         if let Some(hook) = &self.before_archive_rename {
             hook();
         }
         fs::rename(&encoded, &destination)?;
-        persistence::sync_directory(self.store.directory())?;
         // A delete, pin, or update can run during the rename. Publish only
         // against the current index; an unreferenced archive is ours to remove.
         let receipt = (|| {

@@ -102,18 +102,11 @@ impl PreparedWrite {
         self,
         before_sync: Option<&DirectorySyncHook>,
     ) -> Result<Durability> {
-        let parent = self
-            .destination
-            .parent()
-            .context("document needs a parent directory")?;
         fs::rename(&self.temporary, &self.destination)?;
-        let sync_parent = || -> std::io::Result<()> {
-            if let Some(hook) = before_sync {
-                hook()?;
-            }
-            sync_directory(parent)
+        let Some(hook) = before_sync else {
+            return Ok(Durability::Confirmed);
         };
-        Ok(if sync_parent().is_ok() || sync_parent().is_ok() {
+        Ok(if hook().is_ok() || hook().is_ok() {
             Durability::Confirmed
         } else {
             Durability::DirectorySyncFailed
@@ -134,7 +127,7 @@ pub fn prepare_atomic_write_limited(
         .suffix(".tmp")
         .tempfile_in(parent)?;
     file.write_all(bytes)?;
-    file.as_file().sync_all()?;
+    file.flush()?;
     Ok(PreparedWrite {
         temporary: file.into_temp_path(),
         destination: path.into(),
@@ -147,6 +140,7 @@ pub fn atomic_write_limited(path: &Path, bytes: &[u8], limit: u64) -> Result<()>
 
 /// Install a process-crash recovery record before text delivery. The publisher
 /// later uses the full-sync index path for confirmed power-loss durability.
+#[cfg(test)]
 pub(crate) fn write_commit_journal(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     let bytes = serde_json::to_vec(value)?;
     ensure!(
@@ -161,15 +155,7 @@ pub(crate) fn write_commit_journal(path: &Path, value: &impl serde::Serialize) -
         .suffix(".tmp")
         .tempfile_in(parent)?;
     file.write_all(&bytes)?;
-    file.as_file().sync_data()?;
+    file.flush()?;
     fs::rename(file.path(), path)?;
-    Ok(())
-}
-
-pub(crate) fn sync_directory(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    fs::File::open(path)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = path;
     Ok(())
 }

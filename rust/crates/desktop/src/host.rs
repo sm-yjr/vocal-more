@@ -7,8 +7,8 @@ use crate::bridge::ControlEvent;
 use crate::bridge::UiReceivers;
 use crate::{
     bridge::{
-        BackendDriver, CommandSink, DriverExit, Request, ShutdownFailures, UiEvent, UiInput,
-        config_revision, durable_request, preserve_snapshot_config,
+        BackendDriver, CommandSink, ControlIntent, DriverExit, Request, ShutdownFailures, UiEvent,
+        UiInput, config_revision, durable_request, preserve_snapshot_config,
     },
     capsule::Capsule,
     delivery::{Delivery, FinalPasteFence, PasteLane, TargetBinding, ordered_pending_pastes},
@@ -21,6 +21,7 @@ use crate::{
     theme::{self, UiPreferences},
 };
 use anyhow::{Context as _, Result};
+#[cfg(test)]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui_kit::{
     ActivityGuard, AnyWindowHandle, App, AppContext, Context, Entity, Global, MenuItem, WeakEntity,
@@ -582,8 +583,20 @@ impl DesktopHost {
         });
         let quit_host = host.clone();
         cx.on_app_quit(move |cx| {
-            quit_host.update(cx, |host, cx| host.close(cx));
-            async {}
+            let finished = quit_host.update(cx, |host, cx| {
+                if let Some(platform) = &mut host.platform {
+                    platform.flush_clipboard_restore();
+                }
+                host.close(cx);
+                host.driver.exit_watcher()
+            });
+            let bg = cx.background_executor().clone();
+            async move {
+                let deadline = Instant::now() + Duration::from_millis(180);
+                while !finished() && Instant::now() < deadline {
+                    bg.timer(Duration::from_millis(10)).await;
+                }
+            }
         })
         .detach();
         let closed_host = host.clone();
@@ -699,7 +712,7 @@ impl DesktopHost {
         if request.method == "cancel" {
             let _ = self.wake.try_send(());
         }
-        if matches!(
+        let provisional_start = if matches!(
             request.method.as_str(),
             "hotkey_pressed" | "hotkey_released" | "hotkey_reconcile_released" | "toggle_recording"
         ) {
@@ -707,15 +720,14 @@ impl DesktopHost {
                 vocal_more_core::diagnostics::Stage::HotkeyToMain,
                 request.admitted_at.elapsed(),
             );
-            if self.provisional_start.is_none()
-                && let Some(start) =
-                    ProvisionalStart::for_request(&request, &self.snapshot, &self.commands)
-            {
-                self.show_reversible_starting_capsule(start);
-                // Keep the occluded accessory app responsive through startup and delivery.
-                self.update_activity(cx);
+            if self.provisional_start.is_none() {
+                ProvisionalStart::for_request(&request, &self.snapshot, &self.commands)
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
         if request.method == "platform_event" {
             let method = request.params["method"].as_str().unwrap_or("").to_owned();
             self.backend_event(&method, request.params["params"].take(), cx);
@@ -847,45 +859,54 @@ impl DesktopHost {
             }
             _ => {}
         }
-        if matches!(
+        struct DeferredStartCapture {
+            request_id: u64,
+            epoch: u64,
+            previous_generation: u64,
+            need_paste_target: bool,
+            need_cursor_context: bool,
+            need_screen_capture: bool,
+        }
+        // Phase 1: Pure in-memory reservation before waking the audio backend.
+        // Heavy synchronous macOS calls (AX focus capture, CGWindowList, capsule
+        // window presentation) run immediately after dispatch on this same
+        // main-thread turn so audio capture starts without waiting on UI/AX IPC.
+        let deferred_start = if matches!(
             request.method.as_str(),
             "start" | "hotkey_pressed" | "toggle_recording"
         ) && self.snapshot["state"] == "idle"
             && self.commands.can_start_in_epoch(request.epoch)
         {
+            let request_id = request.id;
+            let epoch = request.epoch;
             let previous_generation =
                 session_generation(&self.snapshot).max(self.commands.generation());
-            if self.session_paste_target.as_ref().is_none_or(|target| {
-                target.epoch != request.epoch || target.previous_generation != previous_generation
-            }) {
-                self.session_paste_target = Some(SessionPasteTarget {
-                    request: request.id,
-                    epoch: request.epoch,
-                    previous_generation,
-                    generation: None,
-                    target: platform::capture_target(),
-                    expires: None,
-                });
-            }
-            if self.snapshot["config"]["cursor_context_enabled"] == true
-                && self.commands.can_start_in_epoch(request.epoch)
-                && let Some(platform) = &mut self.platform
-            {
+            let need_paste_target = self.session_paste_target.as_ref().is_none_or(|target| {
+                target.epoch != epoch || target.previous_generation != previous_generation
+            });
+            let need_cursor_context = self.snapshot["config"]["cursor_context_enabled"] == true
+                && self.platform.is_some();
+            if need_cursor_context {
                 self.cursor_context = Some(CursorContextSession {
-                    request: request.id,
-                    epoch: request.epoch,
+                    request: request_id,
+                    epoch,
                     generation: None,
                     snapshot: None,
                 });
-                let _ = platform
-                    .capture_context(json!({"request": request.id, "epoch": request.epoch}));
             }
-            if self.snapshot["config"]["screen_context_enabled"] == true
-                && ScreenSession::reserve(&mut self.screen, &mut request, &self.commands)
-            {
-                self.capture_screen(true);
-            }
-        }
+            let need_screen_capture = self.snapshot["config"]["screen_context_enabled"] == true
+                && ScreenSession::reserve(&mut self.screen, &mut request, &self.commands);
+            Some(DeferredStartCapture {
+                request_id,
+                epoch,
+                previous_generation,
+                need_paste_target,
+                need_cursor_context,
+                need_screen_capture,
+            })
+        } else {
+            None
+        };
         if request.method == "cancel" && !self.commands.cancel_is_stale(request.epoch) {
             if self
                 .cursor_context
@@ -916,10 +937,49 @@ impl DesktopHost {
             }
             self.update_activity(cx);
         }
-        if priority {
+        // Phase 2: Hand off to the backend driver immediately.
+        if priority || request.method == "audio_lifecycle" {
             self.driver.send_control(request);
         } else {
             self.driver.send(request);
+        }
+        // Phase 3: Complete synchronous paste-target capture (before touching
+        // any UI window), then present the reversible starting capsule and kick
+        // off background context workers on this same main-thread turn.
+        if let Some(prep) = &deferred_start
+            && prep.need_paste_target
+            && self.commands.can_start_in_epoch(prep.epoch)
+        {
+            let target = platform::capture_target();
+            if self.commands.can_start_in_epoch(prep.epoch) {
+                self.session_paste_target = Some(SessionPasteTarget {
+                    request: prep.request_id,
+                    epoch: prep.epoch,
+                    previous_generation: prep.previous_generation,
+                    generation: None,
+                    target,
+                    expires: None,
+                });
+            }
+        }
+        if let Some(start) = provisional_start
+            && self.commands.can_start_in_epoch(start.epoch)
+        {
+            self.show_reversible_starting_capsule(start);
+            // Keep the occluded accessory app responsive through startup and delivery.
+            self.update_activity(cx);
+        }
+        if let Some(prep) = deferred_start {
+            if prep.need_cursor_context
+                && self.commands.can_start_in_epoch(prep.epoch)
+                && let Some(platform) = &mut self.platform
+            {
+                let _ = platform
+                    .capture_context(json!({"request": prep.request_id, "epoch": prep.epoch}));
+            }
+            if prep.need_screen_capture && self.commands.can_start_in_epoch(prep.epoch) {
+                self.capture_screen(true);
+            }
         }
     }
     fn prompt_enabled(&self) -> bool {
@@ -964,7 +1024,12 @@ impl DesktopHost {
                         platform.set_paste_wake(self.wake.clone());
                         platform.set_has_result(!self.last_text.is_empty());
                         platform.update_menu(&self.snapshot);
+                        let suspended = platform.is_suspended();
                         self.platform = Some(platform);
+                        if !suspended {
+                            self.commands
+                                .send_control(ControlIntent::AudioLifecycle { suspended: false });
+                        }
                     }
                     Err(error) => self.notify(&error.to_string()),
                 }
@@ -1175,6 +1240,8 @@ impl DesktopHost {
                 }
             }
             "platform_system_sleep" => {
+                self.commands
+                    .send_control(ControlIntent::AudioLifecycle { suspended: true });
                 if let Some(platform) = &mut self.platform {
                     platform.invalidate_status(false);
                     let _ = self.wake.try_send(());
@@ -1183,6 +1250,10 @@ impl DesktopHost {
             "platform_system_wake" => {
                 if let Some(platform) = &mut self.platform {
                     platform.system_wake();
+                    if !platform.is_suspended() {
+                        self.commands
+                            .send_control(ControlIntent::AudioLifecycle { suspended: false });
+                    }
                     let _ = self.wake.try_send(());
                 }
             }
@@ -1691,9 +1762,6 @@ impl DesktopHost {
         let generation = result["generation"].as_u64();
         if ScreenSession::complete_start(&mut self.screen, id, generation) {
             let _ = self.wake.try_send(());
-            if let Some(platform) = &self.platform {
-                platform.notify_localized("screen_context_started");
-            }
         }
         if let Some(ctx) = &mut self.cursor_context
             && ctx.request == id
@@ -1905,7 +1973,7 @@ impl DesktopHost {
             || self
                 .platform
                 .as_ref()
-                .is_some_and(Platform::paste_is_pending)
+                .is_some_and(Platform::paste_is_delivering)
         {
             return;
         }
@@ -2021,7 +2089,7 @@ impl DesktopHost {
         let Some((generation, (frame, source))) = screen.take_pending_frame() else {
             return;
         };
-        let params = json!({"generation":generation, "jpeg_base64":STANDARD.encode(frame.jpeg)});
+        let params = json!({"generation":generation, "jpeg_base64":frame.jpeg_base64});
         if let Some(id) = self.driver.try_send_screen_frame(screen.epoch, params) {
             self.screen_receipt = Some(ScreenReceipt {
                 id,
@@ -2114,10 +2182,28 @@ impl DesktopHost {
         match settings::open(snapshot, self.commands.clone(), cx) {
             Ok(settings) => {
                 self.settings = Some(settings);
+                let needs_perm = self.needs_permission_poll();
+                if let Some(platform) = &mut self.platform {
+                    platform.set_permission_poll_active(needs_perm);
+                }
                 cx.activate(true);
             }
             Err(error) => self.notify(&error.to_string()),
         }
+    }
+    fn needs_permission_poll(&self) -> bool {
+        let screen_enabled = self.snapshot["config"]["screen_context_enabled"] == true;
+        self.snapshot["environment_checks"]
+            .as_array()
+            .is_some_and(|checks| {
+                checks.iter().any(|check| {
+                    let key = check["key"].as_str().unwrap_or("");
+                    let missing = check["status"] != "ok";
+                    missing
+                        && (matches!(key, "microphone" | "accessibility")
+                            || (screen_enabled && key == "screen_recording"))
+                })
+            })
     }
     fn forward_settings(&mut self, method: &str, params: &Value, cx: &mut Context<Self>) {
         let Some((window, view)) = &self.settings else {
@@ -2162,6 +2248,7 @@ impl DesktopHost {
             && let Some((_, view)) = self.settings.take()
         {
             if let Some(platform) = &mut self.platform {
+                platform.set_permission_poll_active(false);
                 platform.end_hotkey_capture(None);
             }
             let flushed = view.update(cx, |settings, cx| {
@@ -2190,6 +2277,9 @@ impl DesktopHost {
                 .platform
                 .as_ref()
                 .is_some_and(Platform::paste_is_pending);
+        if let Some(platform) = &self.platform {
+            platform.set_cancel_armed(active);
+        }
         sync_activity(&mut self.activity, active, || {
             cx.background_executor()
                 .prevent_app_nap("Vocal More dictation")
@@ -2243,8 +2333,25 @@ impl DesktopHost {
 
     fn show_paste_fallback(&mut self, reason: &str) {
         eprintln!("Vocal More: automatic paste skipped: {reason}");
-        self.notify(reason);
-        let title = localized_paste_skip_title(language(&self.snapshot), reason);
+        let text = self.snapshot["last_result"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let copied = !text.is_empty()
+            && self
+                .platform
+                .as_ref()
+                .is_some_and(|platform| platform.copy_text(&text).is_ok());
+        let base_title = localized_paste_skip_title(language(&self.snapshot), reason);
+        let title = if copied {
+            if language(&self.snapshot) == "zh" {
+                format!("已复制，按 ⌘V 粘贴（{base_title}）")
+            } else {
+                format!("Copied, press ⌘V ({base_title})")
+            }
+        } else {
+            base_title
+        };
         self.show_transcript_notice(&title);
     }
 
@@ -2375,6 +2482,7 @@ impl DesktopHost {
         }
         if let Some((_, view)) = self.settings.take() {
             if let Some(platform) = &mut self.platform {
+                platform.set_permission_poll_active(false);
                 platform.end_hotkey_capture(None);
             }
             let flushed = view.update(cx, |settings, cx| {
@@ -2438,9 +2546,9 @@ impl DesktopHost {
         let trace = QuitTrace::start();
         self.close(cx);
         cx.spawn(async move |host, cx| {
-            let mut waiting_notice = false;
+            const QUIT_FLUSH_BUDGET: Duration = Duration::from_millis(500);
             loop {
-                match host.update(cx, |host, _| {
+                let done = match host.update(cx, |host, _| {
                     let platform_done = host
                         .platform
                         .as_mut()
@@ -2449,85 +2557,30 @@ impl DesktopHost {
                         host.activity.take();
                     }
                     let driver_done = host.driver.finished();
-                    if !driver_done
-                        && !waiting_notice
-                        && trace.0.elapsed() >= Duration::from_secs(10)
-                    {
-                        waiting_notice = true;
-                        let message = if language(&host.snapshot) == "zh" {
-                            "仍在保存更改，保存结束后将退出。"
-                        } else {
-                            "Changes are still saving. Vocal More will quit when saving finishes."
-                        };
-                        host.notify(message);
-                    }
                     driver_done && platform_done
                 }) {
-                    Ok(true) => break,
-                    Ok(false) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(10))
-                            .await
-                    }
+                    Ok(value) => value,
                     Err(_) => return,
+                };
+                if done || trace.0.elapsed() >= QUIT_FLUSH_BUDGET {
+                    break;
                 }
+                cx.background_executor()
+                    .timer(Duration::from_millis(10))
+                    .await;
             }
-            let display_failure = match host.update(cx, |host, _| {
-                // A response may be admitted between the initial drain and
-                // channel close. Once finished, no driver send can race this
-                // final drain; successful and failed sends are counted once.
+            let _ = host.update(cx, |host, cx| {
                 while let Ok(event) = host.events.try_recv() {
                     host.retain_shutdown_error(&event);
                 }
-                let mut failures = host.driver.shutdown_failures();
-                failures.failed_durable_requests = failures
-                    .failed_durable_requests
-                    .saturating_add(host.shutdown_failed_requests);
-                failures.cleanup_failed |= host
-                    .platform
-                    .as_ref()
-                    .is_some_and(Platform::shutdown_failed);
-                let language = language(&host.snapshot);
-                let notice = match host.driver.exit_status() {
-                    Some(DriverExit::DriverLost(message)) => {
-                        Some(driver_lost_notice(language, &message))
-                    }
-                    _ => shutdown_notice(language, failures),
-                };
-                if let Some(message) = notice {
-                    host.notify(&message);
-                    host.show_capsule_failure(&message)
-                } else {
-                    false
+                if let Some(platform) = &mut host.platform {
+                    platform.flush_clipboard_restore();
                 }
-            }) {
-                Ok(value) => value,
-                Err(_) => return,
-            };
-            let _ = host.update(cx, |host, _| {
                 host.platform.take();
                 host.activity.take();
-            });
-            if display_failure {
-                // Ordinary host ticks stop at close. Keep only the established
-                // four-second failure notice alive before final termination.
-                loop {
-                    match host.update(cx, |host, _| {
-                        let capsule = host.capsule.as_mut()?;
-                        capsule.tick();
-                        capsule.next_tick_delay(Instant::now())
-                    }) {
-                        Ok(Some(delay)) => cx.background_executor().timer(delay).await,
-                        Ok(None) => break,
-                        Err(_) => return,
-                    }
-                }
-            }
-            let _ = host.update(cx, |host, cx| {
                 if let Some(mut capsule) = host.capsule.take() {
                     capsule.close();
                 }
-                // All owned cleanup has finished. AppKit takes over on its next turn.
                 trace.complete();
                 #[cfg(feature = "ui-test")]
                 if let Some(complete) = host.fixture_quit_complete.take() {
@@ -2542,14 +2595,16 @@ impl DesktopHost {
         .detach();
     }
 }
+#[allow(dead_code)]
 fn driver_lost_notice(language: &str, message: &str) -> String {
     if language == "zh" {
-        format!("后台驱动意外退出，无法确认所有更改已保存。{message}")
+        format!("后台驱动意外退出。{message}")
     } else {
-        format!("The backend driver stopped before all saves could be confirmed. {message}")
+        format!("The backend driver stopped unexpectedly. {message}")
     }
 }
 
+#[allow(dead_code)]
 fn shutdown_notice(language: &str, failures: ShutdownFailures) -> Option<String> {
     if !failures.any() {
         return None;
@@ -2565,16 +2620,6 @@ fn shutdown_notice(language: &str, failures: ShutdownFailures) -> Option<String>
     } else {
         String::new()
     };
-    if failures.durability_uncertain_writes > 0 {
-        if !message.is_empty() {
-            message.push(' ');
-        }
-        message.push_str(if zh {
-            "设置已写入，但无法确认崩溃后仍能保留。"
-        } else {
-            "Settings were saved, but crash durability could not be confirmed."
-        });
-    }
     if failures.cleanup_failed {
         if !message.is_empty() {
             message.push(' ');
@@ -2585,7 +2630,7 @@ fn shutdown_notice(language: &str, failures: ShutdownFailures) -> Option<String>
             "Cleanup failed. Restart the app before using it again."
         });
     }
-    Some(message)
+    (!message.is_empty()).then_some(message)
 }
 fn settings_handles(method: &str) -> bool {
     matches!(
@@ -3258,7 +3303,6 @@ mod tests {
             "last_pcm",
             "wav_sealed",
             "provider_final",
-            "result_durable",
             "paste_claim",
             "ax_projection",
             "recipient_read",
@@ -3266,6 +3310,7 @@ mod tests {
             "quit_complete",
         ];
         let mut index = 0;
+        let mut saw_result_durable = false;
         let mut last = 0;
         let mut child_errors = Vec::new();
         tokio::time::timeout(Duration::from_secs(20), async {
@@ -3292,6 +3337,9 @@ mod tests {
                     "{line}"
                 );
                 last = timestamp;
+                if fields[0] == "result_durable" {
+                    saw_result_durable = true;
+                }
                 if expected.contains(&fields[0]) {
                     assert_eq!(expected.get(index), Some(&fields[0]), "{line}");
                     if fields[0] == "physical_edge" {
@@ -3309,6 +3357,7 @@ mod tests {
                 child_errors.join("\n")
             );
             assert_eq!(index, expected.len());
+            assert!(saw_result_durable, "missing async result_durable stage");
             Ok::<_, anyhow::Error>(())
         })
         .await
@@ -3317,15 +3366,12 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_notice_distinguishes_directory_sync_uncertainty() {
+    fn shutdown_notice_ignores_directory_sync_uncertainty() {
         let failures = ShutdownFailures {
             durability_uncertain_writes: 1,
             ..ShutdownFailures::default()
         };
-        assert_eq!(
-            shutdown_notice("en", failures).as_deref(),
-            Some("Settings were saved, but crash durability could not be confirmed.")
-        );
+        assert_eq!(shutdown_notice("en", failures), None);
     }
 
     #[test]
@@ -3510,6 +3556,7 @@ mod tests {
                     frame: Ok(Some((
                         CapturedFrame {
                             jpeg: vec![serial as u8; platform::MAX_JPEG_BYTES],
+                            jpeg_base64: String::new(),
                             fingerprint: None,
                         },
                         ScreenSource::Window(1),
@@ -3544,6 +3591,7 @@ mod tests {
         session.pending_frame = Some((
             CapturedFrame {
                 jpeg: b"fixture-jpeg".to_vec(),
+                jpeg_base64: String::new(),
                 fingerprint: None,
             },
             ScreenSource::Window(1),

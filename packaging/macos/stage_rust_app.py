@@ -46,11 +46,11 @@ def app_info(release: Version, *, development: bool = False) -> dict:
     }
 
 
-def stage_app(destination: Path, binary: Path, native: Path, helper: Path, *, development: bool = False) -> Path:
+def stage_app(destination: Path, binary: Path, native: Path, *, development: bool = False) -> Path:
     destination = destination.absolute()
     if destination.suffix != ".app" or destination.is_symlink():
         raise ValueError("destination must be a real .app path")
-    for source in (binary, native, helper, ROOT / "LICENSE", ROOT / "packaging/macos/VocalMore.icns"):
+    for source in (binary, native, ROOT / "LICENSE", ROOT / "packaging/macos/VocalMore.icns"):
         if not source.is_file():
             raise FileNotFoundError(source)
     version = project_version()
@@ -62,9 +62,6 @@ def stage_app(destination: Path, binary: Path, native: Path, helper: Path, *, de
     shutil.copy2(binary, contents / "MacOS/Vocal More")
     shutil.copy2(native, contents / "Frameworks/libvocal_more_audio.dylib")
     (contents / "MacOS/Vocal More").chmod(0o755)
-    staged_helper = contents / "MacOS/vocal-more-audio-helper"
-    shutil.copy2(helper, staged_helper)
-    staged_helper.chmod(0o755)
     shutil.copy2(ROOT / "LICENSE", contents / "Resources/LICENSE.txt")
     shutil.copy2(ROOT / "packaging/macos/VocalMore.icns", contents / "Resources/VocalMore.icns")
     # Component design attribution is separate from the project's GPL license.
@@ -80,10 +77,9 @@ def main() -> None:
     parser.add_argument("--app", type=Path, required=True)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--native", type=Path, required=True)
-    parser.add_argument("--helper", type=Path, required=True)
     parser.add_argument("--development", action="store_true")
     args = parser.parse_args()
-    print(stage_app(args.app, args.binary, args.native, args.helper, development=args.development))
+    print(stage_app(args.app, args.binary, args.native, development=args.development))
 
 
 if __name__ == "__main__":
