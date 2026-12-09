@@ -246,11 +246,12 @@ def run_local_release(
     sparkle_root = Path(
         subprocess.check_output([str(root / "packaging/macos/install_sparkle.sh")], text=True).strip()
     )
+    resolved_sparkle_account = sparkle_account
     if os.environ.get("SPARKLE_PRIVATE_KEY"):
         sparkle_key_source = "env:SPARKLE_PRIVATE_KEY"
     else:
-        feed.verify_keychain_sparkle_key(sparkle_root, account=sparkle_account)
-        sparkle_key_source = f"keychain:{sparkle_account or 'default'}"
+        resolved_sparkle_account = feed.resolve_keychain_sparkle_account(sparkle_root, account=sparkle_account)
+        sparkle_key_source = f"keychain:{resolved_sparkle_account or 'default'}"
 
     ci_info = None
     if not skip_checks:
@@ -381,7 +382,7 @@ def run_local_release(
             candidate_dir,
             root,
             allow_keychain=True,
-            sparkle_account=sparkle_account,
+            sparkle_account=resolved_sparkle_account,
             previous_cache_dir=cache_dir,
             prefetched_previous=prefetched_previous,
             baseline_result=baseline_result,

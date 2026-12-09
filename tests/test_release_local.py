@@ -91,6 +91,29 @@ def test_verify_keychain_sparkle_key_enforces_exact_public_key(tmp_path, monkeyp
         feed.verify_keychain_sparkle_key(sparkle)
 
 
+def test_resolve_keychain_sparkle_account_prefers_bundle_id_then_default(tmp_path, monkeypatch):
+    sparkle = tmp_path / "Sparkle"
+    monkeypatch.delenv("VOCAL_MORE_SPARKLE_ACCOUNT", raising=False)
+
+    # Prefers com.sm-yjr.vocal-more when present.
+    def has_bundle_account(command, **kwargs):
+        if "--account" in command and "com.sm-yjr.vocal-more" in command:
+            return SimpleNamespace(returncode=0, stdout=f"{SPARKLE_PUBLIC_ED_KEY}\n", stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="not found")
+
+    monkeypatch.setattr(feed.subprocess, "run", has_bundle_account)
+    assert feed.resolve_keychain_sparkle_account(sparkle) == "com.sm-yjr.vocal-more"
+
+    # Falls back to default ed25519 account if bundle-id account is absent.
+    def has_default_only(command, **kwargs):
+        if "--account" not in command:
+            return SimpleNamespace(returncode=0, stdout=f"{SPARKLE_PUBLIC_ED_KEY}\n", stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="not found")
+
+    monkeypatch.setattr(feed.subprocess, "run", has_default_only)
+    assert feed.resolve_keychain_sparkle_account(sparkle) == ""
+
+
 def test_previous_dmg_cache_reuses_verified_copy_and_refreshes_on_mismatch(tmp_path):
     api = LocalFakeGitHub()
     previous, _ = previous_release(api, "0.6.1-beta.1+2")

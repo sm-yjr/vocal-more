@@ -27,6 +27,8 @@ from .model import (
 )
 from .state import baseline, feed_versions, newest
 
+DEFAULT_SPARKLE_ACCOUNT = "com.sm-yjr.vocal-more"
+
 
 def verify_keychain_sparkle_key(sparkle: Path, *, account: str = "") -> str:
     """Confirm the macOS Keychain holds the exact Ed25519 key embedded in Info.plist."""
@@ -36,9 +38,8 @@ def verify_keychain_sparkle_key(sparkle: Path, *, account: str = "") -> str:
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     if result.returncode != 0:
         details = (result.stderr or result.stdout or "").strip()
-        hint = f"{sparkle / 'bin/generate_keys'} -f <private-key-file>"
-        if account:
-            hint += f" --account {account}"
+        target_account = account or DEFAULT_SPARKLE_ACCOUNT
+        hint = f"{sparkle / 'bin/generate_keys'} --account {target_account} -f <private-key-file>"
         raise ReleaseError(
             "Missing Sparkle Ed25519 private key in macOS Keychain"
             + (f" ({details})" if details else "")
@@ -50,6 +51,23 @@ def verify_keychain_sparkle_key(sparkle: Path, *, account: str = "") -> str:
             f"Keychain Sparkle public key mismatch: expected {SPARKLE_PUBLIC_ED_KEY}, got {public_key or 'empty'}"
         )
     return public_key
+
+
+def resolve_keychain_sparkle_account(sparkle: Path, *, account: str = "") -> str:
+    """Locate the Keychain account holding the matching Sparkle Ed25519 key."""
+    explicit = account or os.environ.get("VOCAL_MORE_SPARKLE_ACCOUNT", "").strip()
+    if explicit:
+        verify_keychain_sparkle_key(sparkle, account=explicit)
+        return explicit
+    try:
+        verify_keychain_sparkle_key(sparkle, account=DEFAULT_SPARKLE_ACCOUNT)
+        return DEFAULT_SPARKLE_ACCOUNT
+    except ReleaseError as primary_error:
+        try:
+            verify_keychain_sparkle_key(sparkle, account="")
+            return ""
+        except ReleaseError:
+            raise primary_error from None
 
 
 def ensure_cached_previous_dmg(api, previous: dict, cache_dir: Path) -> Path:
@@ -196,17 +214,18 @@ def prepare(
     sparkle = Path(subprocess.check_output([str(root / "packaging/macos/install_sparkle.sh")], text=True).strip())
     secret = os.environ.get("SPARKLE_PRIVATE_KEY")
     use_keychain = False
+    resolved_account = sparkle_account
     if not secret:
         if not allow_keychain:
             raise ReleaseError("Missing SPARKLE_PRIVATE_KEY")
-        verify_keychain_sparkle_key(sparkle, account=sparkle_account)
+        resolved_account = resolve_keychain_sparkle_account(sparkle, account=sparkle_account)
         use_keychain = True
 
     def signed_tool(tool: str, args: list[str]) -> None:
         if use_keychain:
             command = [str(sparkle / "bin" / tool)]
-            if sparkle_account:
-                command += ["--account", sparkle_account]
+            if resolved_account:
+                command += ["--account", resolved_account]
             command += args
             subprocess.run(command, text=True, check=True)
             return

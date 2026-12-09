@@ -15,12 +15,12 @@
 4. 将与 `Info.plist` 中 `SUPublicEDKey`（`rX4Sp1huP0v763afpuPlVkpDuXYoMj/+2fNqnFFMHsk=`）对应的 Sparkle Ed25519 私钥导入本机 macOS 登录钥匙串（或临时通过环境变量 `SPARKLE_PRIVATE_KEY` 提供）：
 
 ```bash
-# 从密码管理器/备份导出私钥到临时文件后导入本机 Keychain，导入后立刻删除临时文件
-./packaging/macos/.sparkle/Sparkle-2.9.4/bin/generate_keys -f /path/to/sparkle_ed_private_key
+# 从密码管理器/另一台 Mac 导出私钥到临时文件后导入本机 Keychain，导入后立刻安全删除临时文件
+./packaging/macos/.sparkle/Sparkle-2.9.4/bin/generate_keys --account com.sm-yjr.vocal-more -f /path/to/sparkle_ed_private_key
 rm -P /path/to/sparkle_ed_private_key
 
 # 核对公钥（必须输出 rX4Sp1huP0v763afpuPlVkpDuXYoMj/+2fNqnFFMHsk=）
-./packaging/macos/.sparkle/Sparkle-2.9.4/bin/generate_keys -p
+./packaging/macos/.sparkle/Sparkle-2.9.4/bin/generate_keys --account com.sm-yjr.vocal-more -p
 ```
 
 ### 日常发版步骤
