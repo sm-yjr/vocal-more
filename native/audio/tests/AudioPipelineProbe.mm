@@ -1320,6 +1320,174 @@ void verify_hal_standby_splice_and_wipe() {
     std::puts("HAL standby splice, preroll toggle, wipe, and pre-promotion cancel passed");
 }
 
+void verify_noise_gate_expander() {
+    constexpr float rate = 16000.0F;
+    constexpr float threshold_db = -38.0F;
+    const auto rms_db = [](const std::vector<float> &samples, size_t begin, size_t end) {
+        double sum_sq = 0.0;
+        for (size_t i = begin; i < end; ++i) {
+            assert(std::isfinite(samples[i]));
+            sum_sq += static_cast<double>(samples[i]) * static_cast<double>(samples[i]);
+        }
+        const double rms = std::sqrt(sum_sq / static_cast<double>(end - begin));
+        return static_cast<float>(rms > 1.0e-12 ? 20.0 * std::log10(rms) : -240.0);
+    };
+    const auto make_sine = [](uint32_t frames, float freq_hz, float target_rms_db) {
+        std::vector<float> out(frames);
+        const float peak = std::pow(10.0F, target_rms_db / 20.0F) * std::sqrt(2.0F);
+        for (uint32_t i = 0; i < frames; ++i) {
+            out[i] = peak * std::sin(2.0F * static_cast<float>(M_PI) * freq_hz * static_cast<float>(i) / rate);
+        }
+        return out;
+    };
+
+    {
+        constexpr uint32_t frames = 8000;
+        const auto noise = make_sine(frames, 1000.0F, -52.0F);
+        std::vector<float> gated(frames, 0.0F);
+        assert(vm_audio_test_noise_gate(noise.data(), frames, rate, threshold_db, gated.data()) == 0);
+        const float in_db = rms_db(noise, 4000, frames);
+        const float out_db = rms_db(gated, 4000, frames);
+        const float attenuation_db = in_db - out_db;
+        assert(attenuation_db >= 15.0F && attenuation_db <= 24.5F);
+        bool has_nonzero = false;
+        for (size_t i = 4000; i < frames; ++i) {
+            if (std::abs(gated[i]) > 1.0e-6F) has_nonzero = true;
+        }
+        assert(has_nonzero);
+    }
+
+    {
+        constexpr uint32_t frames = 4000;
+        const auto speech = make_sine(frames, 500.0F, -18.0F);
+        std::vector<float> gated(frames, 0.0F);
+        assert(vm_audio_test_noise_gate(speech.data(), frames, rate, threshold_db, gated.data()) == 0);
+        const float in_db = rms_db(speech, 320, frames);
+        const float out_db = rms_db(gated, 320, frames);
+        const float attenuation_db = in_db - out_db;
+        assert(attenuation_db >= -0.05F && attenuation_db <= 0.5F);
+    }
+
+    {
+        constexpr uint32_t speech_frames = 3200;
+        constexpr uint32_t tail_frames = 16000;
+        constexpr uint32_t total_frames = speech_frames + tail_frames;
+        const auto speech = make_sine(speech_frames, 500.0F, -18.0F);
+        const auto tail = make_sine(tail_frames, 1000.0F, -52.0F);
+        std::vector<float> combined(total_frames);
+        std::copy(speech.begin(), speech.end(), combined.begin());
+        std::copy(tail.begin(), tail.end(), combined.begin() + speech_frames);
+
+        std::vector<float> gated(total_frames, 0.0F);
+        assert(vm_audio_test_noise_gate(combined.data(), total_frames, rate, threshold_db, gated.data()) == 0);
+
+        const float early_in_db = rms_db(combined, speech_frames + 160, speech_frames + 2400);
+        const float early_out_db = rms_db(gated, speech_frames + 160, speech_frames + 2400);
+        assert(early_in_db - early_out_db <= 0.5F);
+
+        const float late_in_db = rms_db(combined, speech_frames + 11200, total_frames);
+        const float late_out_db = rms_db(gated, speech_frames + 11200, total_frames);
+        const float late_atten_db = late_in_db - late_out_db;
+        assert(late_atten_db >= 15.0F && late_atten_db <= 24.5F);
+    }
+
+    {
+        float input[6] = {
+            0.2F,
+            std::numeric_limits<float>::quiet_NaN(),
+            std::numeric_limits<float>::infinity(),
+            -std::numeric_limits<float>::infinity(),
+            0.2F,
+            -0.2F,
+        };
+        float output[6] = {};
+        assert(vm_audio_test_noise_gate(input, 6, rate, -38.0F, output) == 0);
+        for (float s : output) assert(std::isfinite(s));
+        assert(output[1] == 0.0F && output[2] == 0.0F && output[3] == 0.0F);
+
+        const auto clamped_low = NoiseGateSnapshot::unpack(NoiseGateSnapshot{true, -120.0F}.pack());
+        const auto clamped_high = NoiseGateSnapshot::unpack(NoiseGateSnapshot{true, 0.0F}.pack());
+        const auto nan_fallback = NoiseGateSnapshot::unpack(
+            NoiseGateSnapshot{false, std::numeric_limits<float>::quiet_NaN()}.pack()
+        );
+        assert(clamped_low.enabled && clamped_low.threshold_db == -65.0F);
+        assert(clamped_high.enabled && clamped_high.threshold_db == -15.0F);
+        assert(!nan_fallback.enabled && nan_fallback.threshold_db == -38.0F);
+    }
+
+    std::puts("noise gate expander attenuation, rapid open, hold tail, and clamping passed");
+}
+
+void verify_automatic_gain_dsp_bypass_invariant() {
+    constexpr uint32_t block_frames = 320;
+    constexpr float rate = 16000.0F;
+
+    {
+        vm_audio_stream stream(16000, block_frames, 4, true, 4.0F, false, 80.0F, true);
+        stream.voice_processing = false;
+        vm_audio_set_noise_gate(&stream, true, -38.0F);
+        bool observed = false;
+        stream.observe_dsp_for_test = [&](const DspSnapshot &dsp) {
+            assert(dsp.gain == 4.0F && dsp.soft_limiter);
+            observed = true;
+        };
+
+        const float quiet_peak = std::pow(10.0F, -64.0F / 20.0F) * std::sqrt(2.0F);
+        for (uint32_t i = 0; i < block_frames; ++i) {
+            stream.pending[i] = quiet_peak * std::sin(2.0F * static_cast<float>(M_PI) * 1000.0F * i / rate);
+        }
+        publish_pending(&stream, block_frames);
+        assert(observed);
+        int16_t pcm[block_frames];
+        uint32_t frames = 0;
+        float rms = 0.0F;
+        assert(vm_audio_read(&stream, pcm, block_frames, &frames, &rms, 0, nullptr, 0) == VM_AUDIO_READ_DATA);
+        assert(frames == block_frames);
+        int16_t max_quiet_abs = 0;
+        for (uint32_t i = 0; i < block_frames; ++i) {
+            max_quiet_abs = std::max<int16_t>(max_quiet_abs, static_cast<int16_t>(std::abs(pcm[i])));
+        }
+        assert(max_quiet_abs < 25);
+
+        for (uint32_t i = 0; i < block_frames; ++i) {
+            stream.pending[i] = 0.05F * std::sin(2.0F * static_cast<float>(M_PI) * 500.0F * i / rate);
+        }
+        publish_pending(&stream, block_frames);
+        assert(vm_audio_read(&stream, pcm, block_frames, &frames, &rms, 0, nullptr, 0) == VM_AUDIO_READ_DATA);
+        assert(frames == block_frames);
+        int16_t max_speech_abs = 0;
+        for (uint32_t i = 160; i < block_frames; ++i) {
+            max_speech_abs = std::max<int16_t>(max_speech_abs, static_cast<int16_t>(std::abs(pcm[i])));
+        }
+        assert(max_speech_abs > 5500);
+    }
+
+    {
+        vm_audio_stream stream(16000, block_frames, 4, true, 4.0F, false, 80.0F, true);
+        stream.voice_processing = true;
+        vm_audio_set_noise_gate(&stream, true, -38.0F);
+        bool observed = false;
+        stream.observe_dsp_for_test = [&](const DspSnapshot &dsp) {
+            assert(dsp.gain == 1.0F && !dsp.soft_limiter);
+            observed = true;
+        };
+
+        std::fill_n(stream.pending.data(), block_frames, 0.002F);
+        stream.pending[block_frames - 1] = 0.95F;
+        publish_pending(&stream, block_frames);
+        assert(observed);
+        int16_t pcm[block_frames];
+        uint32_t frames = 0;
+        float rms = 0.0F;
+        assert(vm_audio_read(&stream, pcm, block_frames, &frames, &rms, 0, nullptr, 0) == VM_AUDIO_READ_DATA);
+        assert(frames == block_frames);
+        assert(pcm[0] == static_cast<int16_t>(0.002F * 32767.0F));
+        assert(pcm[block_frames - 1] == static_cast<int16_t>(0.95F * 32767.0F));
+    }
+
+    std::puts("automatic_gain DSP bypass invariant passed");
+}
+
 }  // namespace
 
 int main() {
@@ -1346,5 +1514,7 @@ int main() {
         verify_warm_resume_fault_codes();
         verify_late_resume_failure_drains_full_ring();
         verify_hal_standby_splice_and_wipe();
+        verify_noise_gate_expander();
+        verify_automatic_gain_dsp_bypass_invariant();
     }
 }

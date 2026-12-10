@@ -95,6 +95,10 @@ fn yes() -> bool {
     true
 }
 
+fn default_noise_gate_threshold_db() -> f32 {
+    -38.0
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Dsp {
@@ -103,6 +107,10 @@ pub struct Dsp {
     pub highpass_enabled: bool,
     pub highpass_hz: f32,
     pub soft_limiter: bool,
+    #[serde(default)]
+    pub noise_gate_enabled: bool,
+    #[serde(default = "default_noise_gate_threshold_db")]
+    pub noise_gate_threshold_db: f32,
 }
 impl Default for Dsp {
     fn default() -> Self {
@@ -112,6 +120,8 @@ impl Default for Dsp {
             highpass_enabled: true,
             highpass_hz: 50.0,
             soft_limiter: true,
+            noise_gate_enabled: false,
+            noise_gate_threshold_db: default_noise_gate_threshold_db(),
         }
     }
 }
@@ -124,6 +134,11 @@ impl Dsp {
         ensure!(
             self.highpass_hz.is_finite() && (50.0..=500.0).contains(&self.highpass_hz),
             "high-pass frequency must be between 50 and 500 Hz"
+        );
+        ensure!(
+            self.noise_gate_threshold_db.is_finite()
+                && (-65.0..=-15.0).contains(&self.noise_gate_threshold_db),
+            "noise gate threshold must be finite and between -65 and -15 dBFS"
         );
         Ok(())
     }
@@ -161,6 +176,7 @@ type ListDevices = unsafe extern "C" fn(*mut c_char, usize) -> i32;
 type Authorization = unsafe extern "C" fn() -> i32;
 type Transliterate = unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> i32;
 type SetDsp = unsafe extern "C" fn(*mut c_void, f32, bool, f32, bool);
+type SetNoiseGate = unsafe extern "C" fn(*mut c_void, bool, f32);
 type Read = unsafe extern "C" fn(
     *mut c_void,
     *mut i16,
@@ -430,6 +446,7 @@ struct NativeSymbols {
     authorization: Option<Authorization>,
     transliterate: Option<Transliterate>,
     set_dsp: Option<SetDsp>,
+    set_noise_gate: Option<SetNoiseGate>,
     controls: Mutex<Controls>,
     diagnostics: Mutex<NativeDiagnostics>,
     route_epoch: Option<unsafe extern "C" fn() -> u64>,
@@ -603,6 +620,10 @@ impl NativeSymbols {
                     .map(|v| *v),
                 set_dsp: library
                     .get::<SetDsp>(b"vm_audio_set_dsp\0")
+                    .ok()
+                    .map(|v| *v),
+                set_noise_gate: library
+                    .get::<SetNoiseGate>(b"vm_audio_set_noise_gate\0")
                     .ok()
                     .map(|v| *v),
                 controls: Mutex::default(),
@@ -1146,6 +1167,9 @@ fn create_handle<'a>(
     if let Some(enable) = symbols.enable_pcm_rms {
         unsafe { enable(raw) };
     }
+    if let Some(set_gate) = symbols.set_noise_gate {
+        unsafe { set_gate(raw, dsp.noise_gate_enabled, dsp.noise_gate_threshold_db) };
+    }
     Ok(Handle {
         raw,
         symbols,
@@ -1252,6 +1276,9 @@ fn capture(
                         dsp.highpass_hz,
                         dsp.soft_limiter,
                     );
+                }
+                if let Some(set_gate) = symbols.set_noise_gate {
+                    set_gate(handle.raw, dsp.noise_gate_enabled, dsp.noise_gate_threshold_db);
                 }
                 symbols.promote_standby.unwrap()(
                     handle.raw,
@@ -1363,7 +1390,10 @@ fn capture(
                     dsp.highpass_enabled,
                     dsp.highpass_hz,
                     dsp.soft_limiter,
-                )
+                );
+                if let Some(set_gate) = symbols.set_noise_gate {
+                    set_gate(handle.raw, dsp.noise_gate_enabled, dsp.noise_gate_threshold_db);
+                }
             };
         }
         if (stop.is_cancelled() || route_changed) && !stopping {
@@ -1536,6 +1566,43 @@ mod tests {
             (1, -4096, 0.125),
         ]) {
             check(chunk, frames, sample, rms);
+        }
+    }
+
+    #[test]
+    fn dsp_noise_gate_defaults_serde_and_validation() {
+        let default = Dsp::default();
+        assert!(!default.noise_gate_enabled);
+        assert_eq!(default.noise_gate_threshold_db, -38.0);
+        default.validate().unwrap();
+
+        let legacy: Dsp = serde_json::from_value(json!({
+            "automatic_gain": false,
+            "gain": 2.0,
+            "highpass_enabled": true,
+            "highpass_hz": 120.0,
+            "soft_limiter": true
+        }))
+        .unwrap();
+        assert!(!legacy.noise_gate_enabled);
+        assert_eq!(legacy.noise_gate_threshold_db, -38.0);
+        legacy.validate().unwrap();
+
+        for valid in [-65.0, -38.0, -15.0] {
+            let dsp = Dsp {
+                noise_gate_enabled: true,
+                noise_gate_threshold_db: valid,
+                ..Dsp::default()
+            };
+            dsp.validate().unwrap();
+        }
+        for invalid in [-65.1, -14.9, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let dsp = Dsp {
+                noise_gate_enabled: true,
+                noise_gate_threshold_db: invalid,
+                ..Dsp::default()
+            };
+            assert!(dsp.validate().is_err(), "expected {invalid} to fail");
         }
     }
 }

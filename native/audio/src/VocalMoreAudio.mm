@@ -190,6 +190,97 @@ NSString *device_string(AudioDeviceID device, AudioObjectPropertySelector select
     return CFBridgingRelease(value);
 }
 
+UInt32 device_transport_type(AudioDeviceID device) noexcept {
+    if (device == kAudioObjectUnknown) return kAudioDeviceTransportTypeUnknown;
+    UInt32 transport = kAudioDeviceTransportTypeUnknown;
+    UInt32 bytes = sizeof(transport);
+    const AudioObjectPropertyAddress prop = {
+        kAudioDevicePropertyTransportType,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectGetPropertyData(device, &prop, 0, nullptr, &bytes, &transport) != noErr) {
+        return kAudioDeviceTransportTypeUnknown;
+    }
+    return transport;
+}
+
+NSString *device_transport_name(UInt32 transport) noexcept {
+    switch (transport) {
+        case kAudioDeviceTransportTypeBuiltIn:
+            return @"built_in";
+        case kAudioDeviceTransportTypeUSB:
+            return @"usb";
+        case kAudioDeviceTransportTypeBluetooth:
+        case kAudioDeviceTransportTypeBluetoothLE:
+            return @"bluetooth";
+        case kAudioDeviceTransportTypeThunderbolt:
+            return @"thunderbolt";
+        case kAudioDeviceTransportTypeDisplayPort:
+            return @"displayport";
+        case kAudioDeviceTransportTypeHDMI:
+            return @"hdmi";
+        case kAudioDeviceTransportTypePCI:
+            return @"pci";
+        case kAudioDeviceTransportTypeFireWire:
+            return @"firewire";
+        case kAudioDeviceTransportTypeAVB:
+            return @"avb";
+        case kAudioDeviceTransportTypeVirtual:
+            return @"virtual";
+        case kAudioDeviceTransportTypeAggregate:
+            return @"aggregate";
+        default:
+            return @"unknown";
+    }
+}
+
+std::optional<float> device_input_volume(AudioDeviceID device) noexcept {
+    if (device == kAudioObjectUnknown) return std::nullopt;
+    const AudioObjectPropertyAddress candidates[] = {
+        {kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+         kAudioObjectPropertyScopeInput,
+         kAudioObjectPropertyElementMain},
+        {kAudioDevicePropertyVolumeScalar,
+         kAudioObjectPropertyScopeInput,
+         kAudioObjectPropertyElementMain},
+        {kAudioDevicePropertyVolumeScalar,
+         kAudioObjectPropertyScopeInput,
+         1},
+    };
+    for (const auto &prop : candidates) {
+        if (!AudioObjectHasProperty(device, &prop)) continue;
+        Float32 volume = 0.0F;
+        UInt32 bytes = sizeof(volume);
+        if (AudioObjectGetPropertyData(device, &prop, 0, nullptr, &bytes, &volume) == noErr &&
+            std::isfinite(volume)) {
+            return std::clamp(static_cast<float>(volume), 0.0F, 1.0F);
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<bool> device_input_muted(AudioDeviceID device) noexcept {
+    if (device == kAudioObjectUnknown) return std::nullopt;
+    const AudioObjectPropertyAddress candidates[] = {
+        {kAudioDevicePropertyMute,
+         kAudioObjectPropertyScopeInput,
+         kAudioObjectPropertyElementMain},
+        {kAudioDevicePropertyMute,
+         kAudioObjectPropertyScopeInput,
+         1},
+    };
+    for (const auto &prop : candidates) {
+        if (!AudioObjectHasProperty(device, &prop)) continue;
+        UInt32 muted = 0;
+        UInt32 bytes = sizeof(muted);
+        if (AudioObjectGetPropertyData(device, &prop, 0, nullptr, &bytes, &muted) == noErr) {
+            return muted != 0;
+        }
+    }
+    return std::nullopt;
+}
+
 NSArray<NSDictionary *> *input_devices() {
     AudioObjectPropertyAddress address = {
         kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal,
@@ -208,11 +299,22 @@ NSArray<NSDictionary *> *input_devices() {
     for (AudioDeviceID device : devices) {
         const UInt32 channels = input_channel_count(device);
         if (channels == 0) continue;
-        [result addObject:@{@"index": @(device),
-                            @"name": device_string(device, kAudioObjectPropertyName) ?: @"",
-                            @"uid": device_string(device, kAudioDevicePropertyDeviceUID) ?: @"",
-                            @"is_default": @(device == default_device),
-                            @"max_input_channels": @(channels)}];
+        NSMutableDictionary *entry = [@{
+            @"index": @(device),
+            @"name": device_string(device, kAudioObjectPropertyName) ?: @"",
+            @"uid": device_string(device, kAudioDevicePropertyDeviceUID) ?: @"",
+            @"is_default": @(device == default_device),
+            @"max_input_channels": @(channels),
+            @"manufacturer": device_string(device, kAudioObjectPropertyManufacturer) ?: @"",
+            @"transport": device_transport_name(device_transport_type(device)),
+        } mutableCopy];
+        if (const auto volume = device_input_volume(device)) {
+            entry[@"input_volume"] = @(*volume);
+        }
+        if (const auto muted = device_input_muted(device)) {
+            entry[@"input_muted"] = @(*muted);
+        }
+        [result addObject:entry];
     }
     return result;
 }
@@ -259,21 +361,6 @@ uint32_t device_buffer_frame_size(AudioDeviceID device) noexcept {
         return 0;
     }
     return frames;
-}
-
-UInt32 device_transport_type(AudioDeviceID device) noexcept {
-    if (device == kAudioObjectUnknown) return kAudioDeviceTransportTypeUnknown;
-    UInt32 transport = kAudioDeviceTransportTypeUnknown;
-    UInt32 bytes = sizeof(transport);
-    const AudioObjectPropertyAddress prop = {
-        kAudioDevicePropertyTransportType,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    if (AudioObjectGetPropertyData(device, &prop, 0, nullptr, &bytes, &transport) != noErr) {
-        return kAudioDeviceTransportTypeUnknown;
-    }
-    return transport;
 }
 
 double device_nominal_sample_rate(AudioDeviceID device) noexcept {
@@ -1821,6 +1908,120 @@ private:
     static_assert(std::bit_cast<uint32_t>(kMaxCutoff) - kCutoffBase <= kCutoffMask);
 };
 
+struct NoiseGateSnapshot {
+    static constexpr float kDefaultThresholdDb = -38.0F;
+    static constexpr float kMinThresholdDb = -65.0F;
+    static constexpr float kMaxThresholdDb = -15.0F;
+
+    bool enabled = false;
+    float threshold_db = kDefaultThresholdDb;
+
+    static float sanitize_threshold_db(float value) noexcept {
+        if (!std::isfinite(value)) return kDefaultThresholdDb;
+        return std::clamp(value, kMinThresholdDb, kMaxThresholdDb);
+    }
+
+    uint64_t pack() const noexcept {
+        const float clamped = sanitize_threshold_db(threshold_db);
+        return static_cast<uint64_t>(std::bit_cast<uint32_t>(clamped))
+            | (enabled ? kEnabledFlag : 0);
+    }
+
+    static NoiseGateSnapshot unpack(uint64_t packed) noexcept {
+        return {
+            (packed & kEnabledFlag) != 0,
+            sanitize_threshold_db(std::bit_cast<float>(static_cast<uint32_t>(packed))),
+        };
+    }
+
+private:
+    static constexpr uint64_t kEnabledFlag = uint64_t{1} << 32;
+};
+
+struct NoiseGateExpander {
+    static constexpr float kRatio = 4.0F;
+    static constexpr float kKneeWidthDb = 6.0F;
+    static constexpr float kHalfKneeDb = kKneeWidthDb * 0.5F;
+    static constexpr float kFloorDb = -24.0F;
+    static constexpr float kFloorLinear = 0.063095734F;
+    static constexpr float kHysteresisDb = 2.0F;
+
+    float envelope = 0.0F;
+    float gain = kFloorLinear;
+    uint32_t hold_remaining = 0;
+    float configured_rate = 0.0F;
+    float env_attack = 0.0F;
+    float env_release = 0.0F;
+    float gain_attack = 0.0F;
+    float gain_release = 0.0F;
+    uint32_t hold_samples = 0;
+
+    void reset() noexcept {
+        envelope = 0.0F;
+        gain = kFloorLinear;
+        hold_remaining = 0;
+    }
+
+    void process_in_place(
+        float *samples,
+        uint32_t frames,
+        float sample_rate,
+        float raw_threshold_db
+    ) noexcept {
+        constexpr float kExpSlope = kRatio - 1.0F;
+        const float threshold_db = NoiseGateSnapshot::sanitize_threshold_db(raw_threshold_db);
+        const float rate = std::max(8000.0F, sample_rate);
+        if (rate != configured_rate) {
+            env_attack = std::exp(-1.0F / (0.003F * rate));
+            env_release = std::exp(-1.0F / (0.045F * rate));
+            gain_attack = std::exp(-1.0F / (0.003F * rate));
+            gain_release = std::exp(-1.0F / (0.140F * rate));
+            hold_samples = static_cast<uint32_t>(std::lround(0.160 * static_cast<double>(rate)));
+            if (hold_remaining > hold_samples) hold_remaining = hold_samples;
+            configured_rate = rate;
+        }
+
+        float env = envelope;
+        float g = gain;
+        uint32_t hold = hold_remaining;
+        for (uint32_t index = 0; index < frames; ++index) {
+            float sample = samples[index];
+            if (!std::isfinite(sample)) sample = 0.0F;
+            const float level = std::abs(sample);
+            const float env_coeff = level > env ? env_attack : env_release;
+            env = env_coeff * env + (1.0F - env_coeff) * level;
+            const float env_db = env > 1.0e-7F ? 20.0F * std::log10(env) : -140.0F;
+
+            float target_gain = 1.0F;
+            if (env_db >= threshold_db || (hold > 0 && env_db >= threshold_db - kHysteresisDb)) {
+                hold = hold_samples;
+            } else if (hold > 0) {
+                --hold;
+            } else {
+                const float under_db = threshold_db - env_db;
+                if (under_db > -kHalfKneeDb) {
+                    float gain_db = 0.0F;
+                    if (under_db >= kHalfKneeDb) {
+                        gain_db = -kExpSlope * under_db;
+                    } else {
+                        const float delta = under_db + kHalfKneeDb;
+                        gain_db = -kExpSlope * (delta * delta) / (2.0F * kKneeWidthDb);
+                    }
+                    gain_db = std::max(kFloorDb, gain_db);
+                    target_gain = std::max(kFloorLinear, std::exp(gain_db * 0.1151292546F));
+                }
+            }
+
+            const float gain_coeff = target_gain > g ? gain_attack : gain_release;
+            g = gain_coeff * g + (1.0F - gain_coeff) * target_gain;
+            samples[index] = sample * g;
+        }
+        envelope = env;
+        gain = g;
+        hold_remaining = hold;
+    }
+};
+
 void convert_float_to_pcm(
     const float *source,
     float *work,
@@ -1830,14 +2031,25 @@ void convert_float_to_pcm(
     float sample_rate,
     LowVoiceDynamics *dynamics,
     float &rms,
-    bool pcm_rms = false
+    bool pcm_rms = false,
+    const NoiseGateSnapshot *noise_gate = nullptr,
+    NoiseGateExpander *gate_expander = nullptr
 ) noexcept {
     const bool apply_gain = std::abs(dsp.gain - 1.0F) > 1.0e-6F;
+    const bool apply_gate = noise_gate != nullptr && noise_gate->enabled;
     if (!pcm_rms) vDSP_rmsqv(source, 1, &rms, frames);
     if (apply_gain) {
         vDSP_vsmul(source, 1, &dsp.gain, work, 1, frames);
-    } else if (dsp.soft_limiter && source != work) {
+    } else if ((apply_gate || dsp.soft_limiter) && source != work) {
         std::memcpy(work, source, frames * sizeof(float));
+    }
+    if (apply_gate) {
+        if (gate_expander != nullptr) {
+            gate_expander->process_in_place(work, frames, sample_rate, noise_gate->threshold_db);
+        } else {
+            NoiseGateExpander local_gate;
+            local_gate.process_in_place(work, frames, sample_rate, noise_gate->threshold_db);
+        }
     }
     if (dsp.soft_limiter) {
         if (dynamics != nullptr) {
@@ -1849,7 +2061,7 @@ void convert_float_to_pcm(
     }
     const float lower = -1.0F;
     const float upper = 1.0F;
-    vDSP_vclip(apply_gain || dsp.soft_limiter ? work : source, 1, &lower, &upper, work, 1, frames);
+    vDSP_vclip(apply_gain || apply_gate || dsp.soft_limiter ? work : source, 1, &lower, &upper, work, 1, frames);
     const float scale = 32767.0F;
     vDSP_vsmul(work, 1, &scale, work, 1, frames);
     vDSP_vfix16(work, 1, destination, 1, frames);
@@ -1900,6 +2112,7 @@ struct vm_audio_stream {
     NSString *__strong route_uid = nil;
     UInt32 route_channels = 0;
     std::atomic<uint64_t> dsp;
+    std::atomic<uint64_t> noise_gate_dsp{NoiseGateSnapshot{}.pack()};
 #ifdef VM_AUDIO_PIPELINE_PROBE
     std::function<void(const DspSnapshot &)> observe_dsp_for_test;
 #endif
@@ -1922,6 +2135,7 @@ struct vm_audio_stream {
     uint32_t pending_frames = 0;
     std::vector<int16_t> pcm_work;
     ButterworthHighpass4 highpass_filter;
+    NoiseGateExpander noise_gate;
     LowVoiceDynamics dynamics;
 
     std::atomic<bool> started{false};
@@ -2058,9 +2272,13 @@ void publish_pending(vm_audio_stream *stream, uint32_t frames) noexcept {
     }
     // Take one snapshot for the whole PCM block, including the final partial block.
     auto dsp = DspSnapshot::unpack(stream->dsp.load(std::memory_order_acquire));
-    if (stream->automatic_gain) {
+    auto noise_gate = NoiseGateSnapshot::unpack(
+        stream->noise_gate_dsp.load(std::memory_order_acquire)
+    );
+    if (stream->voice_processing && stream->automatic_gain) {
         dsp.gain = 1.0F;
         dsp.soft_limiter = false;
+        noise_gate.enabled = false;
     }
 #ifdef VM_AUDIO_PIPELINE_PROBE
     if (stream->observe_dsp_for_test) stream->observe_dsp_for_test(dsp);
@@ -2076,7 +2294,9 @@ void publish_pending(vm_audio_stream *stream, uint32_t frames) noexcept {
         static_cast<float>(stream->target_sample_rate),
         &stream->dynamics,
         rms,
-        stream->pcm_rms
+        stream->pcm_rms,
+        &noise_gate,
+        &stream->noise_gate
     );
     if (stream->first_pcm_latency_ns.load(std::memory_order_relaxed) == 0) {
         const uint64_t started = stream->start_time_ns.load(std::memory_order_acquire);
@@ -2447,6 +2667,7 @@ bool install_hal_session_locked(
     stream->first_pcm_published = false;
     stream->consume_preroll = false;
     stream->highpass_filter.reset();
+    stream->noise_gate.reset();
     stream->dynamics.reset();
     [stream->converter reset];
     stream->pcm_queue->reset(stream->two_phase);
@@ -2531,6 +2752,7 @@ bool install_session_locked(
     stream->first_pcm_published = false;
     stream->consume_preroll = false;
     stream->highpass_filter.reset();
+    stream->noise_gate.reset();
     stream->dynamics.reset();
     [stream->converter reset];
     stream->pcm_queue->reset(stream->two_phase);
@@ -3655,6 +3877,23 @@ void vm_audio_set_dsp(
     );
 }
 
+void vm_audio_set_noise_gate(
+    vm_audio_stream *stream,
+    bool enabled,
+    float threshold_db
+) {
+    if (stream == nullptr) {
+        return;
+    }
+    stream->noise_gate_dsp.store(
+        NoiseGateSnapshot{
+            enabled,
+            NoiseGateSnapshot::sanitize_threshold_db(threshold_db),
+        }.pack(),
+        std::memory_order_release
+    );
+}
+
 double vm_audio_source_sample_rate(vm_audio_stream *stream) {
     return stream == nullptr
         ? 0.0
@@ -3870,6 +4109,7 @@ int32_t vm_audio_promote_standby(
         stream->pending_frames = 0;
         stream->first_pcm_published = false;
         stream->highpass_filter.reset();
+        stream->noise_gate.reset();
         stream->dynamics.reset();
         [stream->converter reset];
         stream->pcm_queue->reset_keep_wake(stream->two_phase);
@@ -3996,6 +4236,33 @@ int32_t vm_audio_test_highpass(
         ButterworthHighpass4 filter(frames);
         filter.ensure_configured(static_cast<double>(sample_rate), static_cast<double>(cutoff_hz));
         filter.process_in_place(destination, frames);
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
+int32_t vm_audio_test_noise_gate(
+    const float *source,
+    uint32_t frames,
+    float sample_rate,
+    float threshold_db,
+    float *destination
+) {
+    if (source == nullptr || destination == nullptr || frames == 0 ||
+        frames > kMaximumNativeBufferFrames || !std::isfinite(sample_rate) ||
+        sample_rate < kMinimumSampleRate || sample_rate > kMaximumSampleRate) {
+        return -1;
+    }
+    try {
+        std::memcpy(destination, source, frames * sizeof(float));
+        NoiseGateExpander gate;
+        gate.process_in_place(
+            destination,
+            frames,
+            sample_rate,
+            NoiseGateSnapshot::sanitize_threshold_db(threshold_db)
+        );
         return 0;
     } catch (...) {
         return -1;

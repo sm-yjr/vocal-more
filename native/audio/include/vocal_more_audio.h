@@ -83,7 +83,8 @@ VM_AUDIO_EXPORT vm_audio_stream *vm_audio_create_configured(
     const char *input_device, uint32_t capture_channels,
     char *error_buffer, size_t error_capacity
 );
-// JSON array of {index,name,uid,is_default,max_input_channels}. A too-small
+// JSON array of {index,name,uid,is_default,max_input_channels,manufacturer,
+// transport} plus optional input_volume and input_muted. A too-small
 // destination returns -1; neither enumeration nor status requests permission.
 VM_AUDIO_EXPORT int32_t vm_audio_list_devices(char *json_buffer, size_t capacity);
 VM_AUDIO_EXPORT int32_t vm_audio_microphone_authorization(void);
@@ -197,6 +198,12 @@ VM_AUDIO_EXPORT void vm_audio_set_dsp(
     bool soft_limiter
 );
 
+VM_AUDIO_EXPORT void vm_audio_set_noise_gate(
+    vm_audio_stream *stream,
+    bool enabled,
+    float threshold_db
+);
+
 VM_AUDIO_EXPORT double vm_audio_source_sample_rate(vm_audio_stream *stream);
 VM_AUDIO_EXPORT bool vm_audio_agc_enabled(vm_audio_stream *stream);
 VM_AUDIO_EXPORT uint64_t vm_audio_dropped_blocks(vm_audio_stream *stream);
@@ -273,6 +280,14 @@ VM_AUDIO_EXPORT int32_t vm_audio_test_highpass(
     uint32_t frames,
     float sample_rate,
     float cutoff_hz,
+    float *destination
+);
+
+VM_AUDIO_EXPORT int32_t vm_audio_test_noise_gate(
+    const float *source,
+    uint32_t frames,
+    float sample_rate,
+    float threshold_db,
     float *destination
 );
 
