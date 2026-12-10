@@ -15,6 +15,8 @@
       "highpass_filter": true,
       "highpass_freq": 200,
       "soft_limiter": true,
+      "noise_gate": false,
+      "noise_gate_threshold_db": -38.0,
       "waveform_ceiling_dbfs": -6.0,
       "tail_padding_ms": 100
     },

@@ -635,6 +635,8 @@ impl Settings {
                 | "audio.highpass_filter"
                 | "audio.highpass_freq"
                 | "audio.soft_limiter"
+                | "audio.noise_gate"
+                | "audio.noise_gate_threshold_db"
                 | "audio.waveform_ceiling_dbfs"
         );
         if key.starts_with("audio.")
@@ -647,9 +649,14 @@ impl Settings {
         }
         match key {
             "restore_clipboard" => get(self.config(), "auto_paste") == false,
-            "audio.gain" | "audio.soft_limiter" => {
+            "audio.gain" | "audio.soft_limiter" | "audio.noise_gate" => {
                 get(self.config(), "audio.gain_mode") == "automatic"
                     && self.snapshot["audio_input_status"]["gain_control"] == "apple_agc"
+            }
+            "audio.noise_gate_threshold_db" => {
+                get(self.config(), "audio.noise_gate") == false
+                    || (get(self.config(), "audio.gain_mode") == "automatic"
+                        && self.snapshot["audio_input_status"]["gain_control"] == "apple_agc")
             }
             "audio.highpass_freq" => get(self.config(), "audio.highpass_filter") == false,
             "enable_polish" => self.native_asr(),
@@ -880,23 +887,7 @@ impl Settings {
         cx.notify();
     }
     pub(super) fn active_audio_preset(&self) -> Option<&'static str> {
-        if get(self.config(), "audio.gain_mode") != "manual"
-            || get(self.config(), "audio.highpass_filter") != true
-            || get(self.config(), "audio.soft_limiter") != true
-        {
-            return None;
-        }
-        let gain = get(self.config(), "audio.gain").as_f64()?;
-        let freq = get(self.config(), "audio.highpass_freq").as_f64()?;
-        if (gain - 8.0).abs() < 0.25 && (freq - 220.0).abs() < 5.0 {
-            Some("whisper")
-        } else if (gain - 6.0).abs() < 0.25 && (freq - 280.0).abs() < 5.0 {
-            Some("noisy")
-        } else if (gain - 4.0).abs() < 0.25 && (freq - 200.0).abs() < 5.0 {
-            Some("normal")
-        } else {
-            None
-        }
+        schema::active_audio_preset(self.config())
     }
     pub(super) fn active_dictation_scene_name(&self) -> Option<String> {
         let active_id = self.scenes.active_id?;
@@ -1062,6 +1053,9 @@ impl Settings {
         let mut rows = Vec::new();
         for (key, zh, en, show_when_null) in [
             ("device_name", "当前输入设备", "Active input", false),
+            ("device_profile", "设备类型", "Device profile", false),
+            ("device_transport", "连接方式", "Transport", false),
+            ("input_volume", "系统输入音量", "System input volume", false),
             ("phase", "采集状态", "Capture state", false),
             ("capture_channels", "采集声道", "Capture channels", false),
             ("processing_mode", "输入处理", "Input processing", false),
@@ -1072,6 +1066,7 @@ impl Settings {
                 "Effective gain control",
                 false,
             ),
+            ("noise_gate_effective", "智能降噪门", "Noise gate", false),
             (
                 "microphone_permission",
                 "麦克风权限",
@@ -1218,7 +1213,9 @@ impl Settings {
             Tab::Audio if matches_any("诊断 运行状态 丢块 diagnostics status") => {
                 (None, Some("audio-diagnostics"), None)
             }
-            Tab::Audio if matches_any("dsp 信号处理 高通 增益 尾音 限幅 引擎") => {
+            Tab::Audio
+                if matches_any("dsp 信号处理 高通 增益 尾音 限幅 引擎 降噪门 noise gate") =>
+            {
                 (None, Some("audio"), None)
             }
             Tab::Recognition if matches_any("端点 规格 model studio endpoint specs token") => {
@@ -1271,6 +1268,8 @@ impl Settings {
             | "audio.highpass_filter"
             | "audio.highpass_freq"
             | "audio.soft_limiter"
+            | "audio.noise_gate"
+            | "audio.noise_gate_threshold_db"
             | "audio.waveform_ceiling_dbfs"
             | "audio.tail_padding_ms" => Some("audio"),
             "asr.realtime_url" => Some("recognition"),
@@ -1782,24 +1781,7 @@ impl Settings {
         .detach();
     }
     pub(super) fn preset(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let (gain, freq) = match name {
-            "whisper" => (8., 220),
-            "noisy" => (6., 280),
-            _ => (4., 200),
-        };
-        self.apply_form_patch(
-            json!({
-                "audio": {
-                    "gain_mode": "manual",
-                    "gain": gain,
-                    "highpass_filter": true,
-                    "highpass_freq": freq,
-                    "soft_limiter": true,
-                }
-            }),
-            window,
-            cx,
-        );
+        self.apply_form_patch(schema::audio_preset_form_patch(name), window, cx);
     }
     pub(super) fn stage_delete(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((previous, _)) = self.pending_deletion.take() {

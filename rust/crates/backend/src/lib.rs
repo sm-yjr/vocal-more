@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 pub mod application;
+pub mod audio_profile;
 pub mod billing;
 pub mod catalog;
 pub mod coach;

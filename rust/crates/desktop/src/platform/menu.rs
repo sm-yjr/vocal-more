@@ -92,23 +92,7 @@ pub(super) fn menu_structure_fields(snapshot: &Value) -> [&Value; 15] {
 }
 
 fn audio_preset(config: &Value) -> Option<&'static str> {
-    let audio = &config["audio"];
-    let gain_mode = audio["gain_mode"].as_str().unwrap_or("manual");
-    if gain_mode != "manual" || audio["highpass_filter"] != true || audio["soft_limiter"] != true {
-        return None;
-    }
-    let gain = audio["gain"].as_f64().unwrap_or(0.0);
-    let frequency = audio["highpass_freq"].as_f64().unwrap_or(0.0);
-    [
-        ("whisper", 8.0, 220.0),
-        ("noisy", 6.0, 280.0),
-        ("normal", 4.0, 200.0),
-    ]
-    .into_iter()
-    .find_map(|(preset, target_gain, target_frequency)| {
-        ((gain - target_gain).abs() < 0.25 && (frequency - target_frequency).abs() < 5.0)
-            .then_some(preset)
-    })
+    crate::settings::schema::active_audio_preset(config)
 }
 
 fn menu(title: &str) -> Retained<AnyObject> {
@@ -266,8 +250,9 @@ impl Menu {
         if self.structure.iter().eq(structure) {
             if self.selected_audio_preset != preset {
                 self.selected_audio_preset = preset;
-                for (id, item) in ["whisper", "normal", "noisy"]
-                    .into_iter()
+                for (id, item) in crate::settings::schema::AUDIO_PRESETS
+                    .iter()
+                    .map(|spec| spec.id)
                     .zip(&self.audio_controls)
                 {
                     Self::check_item(item, preset == Some(id));
@@ -355,6 +340,7 @@ impl Menu {
             ),
             ("normal", "正常说话", "Normal Voice"),
             ("noisy", "嘈杂环境", "Noisy Room"),
+            ("cardioid", "心形麦降噪", "Cardioid Mic"),
         ] {
             let item = self.add(
                 &voice_scenes,

@@ -204,3 +204,36 @@ fn reduce_motion_uses_config_boolean_coercion() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn noise_gate_defaults_clamping_and_persistence() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("config.yaml");
+    let mut repo = ConfigRepository::open(&path)?;
+    assert_eq!(repo.config.get("audio.noise_gate"), &json!(false));
+    assert_eq!(
+        repo.config.get("audio.noise_gate_threshold_db"),
+        &json!(-38.0)
+    );
+
+    repo.update("audio.noise_gate", &json!(true))?;
+    repo.update("audio.noise_gate_threshold_db", &json!(-90.0))?;
+    assert_eq!(
+        repo.config.get("audio.noise_gate_threshold_db"),
+        &json!(-65.0)
+    );
+    repo.update("audio.noise_gate_threshold_db", &json!(-5.0))?;
+    assert_eq!(
+        repo.config.get("audio.noise_gate_threshold_db"),
+        &json!(-15.0)
+    );
+    repo.update("audio.noise_gate_threshold_db", &json!(-42.0))?;
+
+    let reloaded = ConfigRepository::open(&path)?;
+    assert_eq!(reloaded.config.get("audio.noise_gate"), &json!(true));
+    assert_eq!(
+        reloaded.config.get("audio.noise_gate_threshold_db"),
+        &json!(-42.0)
+    );
+    Ok(())
+}

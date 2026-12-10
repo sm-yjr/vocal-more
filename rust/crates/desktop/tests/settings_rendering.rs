@@ -1130,7 +1130,13 @@ mod macos {
         }
         match field.key {
             "restore_clipboard" => this.ensure_toggle("auto_paste", true)?,
-            "audio.gain" | "audio.soft_limiter" => this.select_index("audio.gain_mode", 1)?,
+            "audio.gain" | "audio.soft_limiter" | "audio.noise_gate" => {
+                this.select_index("audio.gain_mode", 1)?;
+            }
+            "audio.noise_gate_threshold_db" => {
+                this.select_index("audio.gain_mode", 1)?;
+                this.ensure_toggle("audio.noise_gate", true)?;
+            }
             "audio.highpass_freq" => this.ensure_toggle("audio.highpass_filter", true)?,
             "dictionary_learning.excluded_bundle_ids" => {
                 this.scroll_to("dict-tab-privacy")?;

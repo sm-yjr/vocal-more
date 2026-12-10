@@ -25,6 +25,8 @@ pub struct Recommendation {
     pub gain: f64,
     pub ceiling: f64,
     pub clamped: bool,
+    pub noise_gate: bool,
+    pub noise_gate_threshold_db: Option<f64>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Calibration {
@@ -140,20 +142,38 @@ pub fn recommend(
             gain: 8.0,
             ceiling: -6.0,
             clamped: true,
+            noise_gate: false,
+            noise_gate_threshold_db: None,
         });
     }
     let gain = gain.max(0.001);
     let raw = gain * 10_f64.powf((-14. - whisper) / 20.);
     let recommended = (raw.clamp(1., 50.) * 100.).round() / 100.;
-    let ceiling = (whisper + 20. * (recommended / gain).log10() + 2.)
-        .round()
-        .clamp(-30., 0.);
+    let delta_db = 20. * (recommended / gain).log10();
+    let post_noise = noise + delta_db;
+    let post_whisper = whisper + delta_db;
+    let ceiling = (post_whisper + 2.).round().clamp(-30., 0.);
+    let (noise_gate, noise_gate_threshold_db) = if whisper - noise >= 12. {
+        let threshold = (post_noise + 6.)
+            .min(post_whisper - 10.)
+            .round()
+            .clamp(-55., -24.);
+        if post_whisper - threshold >= 10. && threshold >= post_noise + 4. {
+            (true, Some(threshold))
+        } else {
+            (false, None)
+        }
+    } else {
+        (false, None)
+    };
     Ok(Recommendation {
         noise,
         whisper,
         gain: recommended,
         ceiling,
         clamped: !(1. ..=50.).contains(&raw),
+        noise_gate,
+        noise_gate_threshold_db,
     })
 }
 pub fn changes(result: &Recommendation, config: &Value) -> Vec<(&'static str, Value)> {
@@ -168,6 +188,12 @@ pub fn changes(result: &Recommendation, config: &Value) -> Vec<(&'static str, Va
     changes.push(("audio.waveform_ceiling_dbfs", json!(result.ceiling)));
     if get(config, "audio.soft_limiter") == false {
         changes.push(("audio.soft_limiter", json!(true)));
+    }
+    if result.noise_gate {
+        changes.push(("audio.noise_gate", json!(true)));
+        if let Some(threshold) = result.noise_gate_threshold_db {
+            changes.push(("audio.noise_gate_threshold_db", json!(threshold)));
+        }
     }
     changes
 }
@@ -249,5 +275,29 @@ mod tests {
         state.close();
         assert!(state.epoch > epoch);
         assert_eq!(state.phase, None);
+    }
+    #[test]
+    fn high_snr_enables_noise_gate_and_moderate_snr_leaves_it_off() {
+        let high_snr = recommend(&[0.001; 12], &[0.02; 12], 4.).unwrap();
+        assert!(high_snr.noise_gate);
+        assert_eq!(high_snr.noise_gate_threshold_db, Some(-34.0));
+        let edits = changes(&high_snr, &json!({"audio":{"highpass_freq":220}}));
+        assert!(edits.contains(&("audio.noise_gate", json!(true))));
+        assert!(edits.contains(&("audio.noise_gate_threshold_db", json!(-34.0))));
+
+        let moderate_snr = recommend(&[0.01; 12], &[0.025; 12], 1.).unwrap();
+        assert!(!moderate_snr.noise_gate);
+        assert_eq!(moderate_snr.noise_gate_threshold_db, None);
+        let edits = changes(&moderate_snr, &json!({"audio":{"highpass_freq":220}}));
+        assert!(!edits.iter().any(|(k, _)| *k == "audio.noise_gate"));
+        assert!(
+            !edits
+                .iter()
+                .any(|(k, _)| *k == "audio.noise_gate_threshold_db")
+        );
+
+        let low_snr = recommend(&[0.01; 12], &[0.012; 12], 1.).unwrap();
+        assert!(!low_snr.noise_gate);
+        assert_eq!(low_snr.noise_gate_threshold_db, None);
     }
 }

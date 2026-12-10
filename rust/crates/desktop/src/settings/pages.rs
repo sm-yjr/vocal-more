@@ -552,13 +552,23 @@ impl Settings {
                 )
             };
         }
-        if (key == "audio.gain" || key == "audio.soft_limiter")
-            && get(self.config(), "audio.gain_mode") == "automatic"
+        if matches!(
+            key,
+            "audio.gain" | "audio.soft_limiter" | "audio.noise_gate" | "audio.noise_gate_threshold_db"
+        ) && get(self.config(), "audio.gain_mode") == "automatic"
             && self.snapshot["audio_input_status"]["gain_control"] == "apple_agc"
         {
             return self.text(
                 "当前由 Apple 自动增益接管，切换为“手动软件增益”后可调整。",
                 "Managed by Apple AGC. Switch Gain control to Manual to adjust.",
+            );
+        }
+        if key == "audio.noise_gate_threshold_db"
+            && get(self.config(), "audio.noise_gate") == false
+        {
+            return self.text(
+                "开启“智能降噪门”后可调整门限阈值。",
+                "Enable Noise gate above to adjust the threshold.",
             );
         }
         if key == "audio.highpass_freq" && get(self.config(), "audio.highpass_filter") == false {
@@ -968,6 +978,7 @@ impl Settings {
                         ("whisper", "低声", "Whisper"),
                         ("normal", "正常", "Normal"),
                         ("noisy", "嘈杂", "Noisy"),
+                        ("cardioid", "心形麦", "Cardioid"),
                     ]
                     .into_iter()
                     .map(|(id, zh, en)| {
@@ -1840,6 +1851,16 @@ impl Settings {
                 (0x543b36, 0x49304e, 0xf4b4bf),
                 [8, 16, 24, 15, 20, 12, 21, 23, 13, 21, 14],
             ),
+            (
+                "cardioid",
+                "心形麦降噪",
+                "Cardioid Mic",
+                "+3 dB",
+                120,
+                (0xd7f3ea, 0xc7eadf, 0x136f63),
+                (0x1f3f3a, 0x223842, 0x8be4cf),
+                [2, 3, 5, 16, 22, 19, 14, 4, 2, 3, 2],
+            ),
         ];
         let preset_cards =
             presets
@@ -1945,6 +1966,122 @@ impl Settings {
         {
             mic_section = mic_section.child(banner(reason.to_owned(), Tone::Warning, cx));
         }
+        match input_status["profile_advisory"].as_str() {
+            Some("input_muted") => {
+                mic_section = mic_section.child(banner(
+                    self.text(
+                        "当前麦克风处于静音状态，请检查机身静音键或 macOS“声音 → 输入”静音设置。",
+                        "Microphone input is muted. Unmute the hardware button or check macOS Sound Input.",
+                    ),
+                    Tone::Danger,
+                    cx,
+                ));
+            }
+            Some(
+                advisory @ ("cardioid_voice_processing_active"
+                | "cardioid_gain_too_high"
+                | "cardioid_noise_gate_off"),
+            ) => {
+                let device_label = input_status["device_name"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(self.text("心形 USB 麦克风", "your cardioid USB microphone"));
+                let message = match advisory {
+                    "cardioid_voice_processing_active" => {
+                        if self.english() {
+                            format!(
+                                "Detected cardioid mic ({device_label}). Apple Voice Processing can interfere with directional pickup; apply the Cardioid preset to switch to low-latency capture."
+                            )
+                        } else {
+                            format!(
+                                "检测到心形/指向性麦克风（{device_label}）。Apple 语音处理可能干扰指向收音，建议一键适配心形麦预设并切回低延迟原生采集。"
+                            )
+                        }
+                    }
+                    "cardioid_gain_too_high" => {
+                        if self.english() {
+                            format!(
+                                "Detected cardioid mic ({device_label}). Software gain is currently high and may amplify room and keyboard noise; apply the Cardioid preset (+3 dB, 120 Hz HPF, noise gate)."
+                            )
+                        } else {
+                            format!(
+                                "检测到心形/指向性麦克风（{device_label}）。当前软件增益偏高，容易放大环境与键盘声，建议一键应用心形麦预设（+3 dB · 120 Hz 高通 · 智能降噪门）。"
+                            )
+                        }
+                    }
+                    _ => {
+                        if self.english() {
+                            format!(
+                                "Detected cardioid mic ({device_label}). Apply the Cardioid preset to enable the noise gate and suppress keyboard and fan noise between phrases."
+                            )
+                        } else {
+                            format!(
+                                "检测到心形/指向性麦克风（{device_label}）。建议一键适配心形麦预设以开启智能降噪门，抑制停顿时的键盘与风扇声。"
+                            )
+                        }
+                    }
+                };
+                mic_section = mic_section.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_2p5()
+                        .px_3()
+                        .py_2p5()
+                        .rounded(cx.theme().radius)
+                        .bg(cx.theme().yellow_light)
+                        .border_1()
+                        .border_color(cx.theme().yellow.opacity(0.36))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_start()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .pt_0p5()
+                                        .text_color(cx.theme().yellow)
+                                        .child(Icon::new(IconName::TriangleAlert).small()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .whitespace_normal()
+                                        .text_color(cx.theme().foreground)
+                                        .child(message),
+                                ),
+                        )
+                        .child(
+                            Button::new("apply-cardioid-adaptation")
+                                .small()
+                                .primary()
+                                .rounded(px(20.))
+                                .label(self.text("一键适配心形麦", "Apply Cardioid Preset"))
+                                .disabled(self.audio_busy())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.preset("cardioid", window, cx)
+                                })),
+                        ),
+                );
+            }
+            Some("cardioid_input_volume_high") => {
+                mic_section = mic_section.child(banner(
+                    self.text(
+                        "macOS 系统输入音量偏高（>92%）。建议在“系统设置 → 声音 → 输入”调至 60%–80%，避免无实体增益旋钮的指向性麦克风过载并保留最佳侧向隔音。",
+                        "macOS system input volume is high (>92%). Lower it to 60%–80% in System Settings → Sound → Input to prevent clipping and preserve off-axis rejection on cardioid mics.",
+                    ),
+                    Tone::Warning,
+                    cx,
+                ));
+            }
+            _ => {}
+        }
 
         // Collapsible Advanced Audio Engine, DSP & Diagnostics
         let gain_linear = get(self.config(), "audio.gain").as_f64().unwrap_or(2.0);
@@ -1952,6 +2089,10 @@ impl Settings {
             .as_f64()
             .unwrap_or(200.0);
         let hp_on = get(self.config(), "audio.highpass_filter") == true;
+        let gate_on = get(self.config(), "audio.noise_gate") == true;
+        let gate_db = get(self.config(), "audio.noise_gate_threshold_db")
+            .as_f64()
+            .unwrap_or(-38.0);
         let tail_ms = get(self.config(), "audio.tail_padding_ms")
             .as_u64()
             .unwrap_or(200);
@@ -1963,8 +2104,13 @@ impl Settings {
             self.english(),
         )
         .unwrap_or(self.text("低延迟", "Low latency"));
+        let gate_summary = if gate_on {
+            format!(" · {} {gate_db:.0} dBFS", self.text("降噪门", "Gate"))
+        } else {
+            String::new()
+        };
         let summary = format!(
-            "{backend_label} · {} · {} · {} {} ms",
+            "{backend_label} · {} · {}{gate_summary} · {} {} ms",
             if get(self.config(), "audio.gain_mode") == "automatic" {
                 self.text("自动增益", "Auto gain").to_owned()
             } else {
@@ -2018,6 +2164,8 @@ impl Settings {
                             "audio.highpass_filter",
                             "audio.highpass_freq",
                             "audio.soft_limiter",
+                            "audio.noise_gate",
+                            "audio.noise_gate_threshold_db",
                             "audio.tail_padding_ms",
                             "audio.waveform_ceiling_dbfs",
                         ],
@@ -3919,7 +4067,7 @@ impl Settings {
                 "配置文件 维护 首次设置 代理 外观 胶囊 主题 材质 proxy config file maintenance setup appearance capsule theme material"
             }
             Tab::Audio => {
-                "低声场景预设 低语校准 诊断 丢块 dsp 信号处理 高通 增益 触发键 Fn 快捷键 whisper presets calibration diagnostics trigger hotkeys"
+                "低声场景预设 低语校准 诊断 丢块 dsp 信号处理 高通 增益 触发键 Fn 快捷键 心形 降噪门 指向 雷蛇 whisper presets calibration diagnostics trigger hotkeys cardioid noise gate seiren"
             }
             Tab::Recognition => {
                 "自定义听写场景 端点 规格 自定义提示词 微调 细节 语气 风格 润色 model studio dictation scenes endpoint specs token custom prompts fine-tune tone persona polish"

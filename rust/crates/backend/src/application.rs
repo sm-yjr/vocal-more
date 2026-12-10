@@ -553,6 +553,11 @@ fn dsp(config: &Config) -> Dsp {
         highpass_enabled: config.get("audio.highpass_filter") == true,
         highpass_hz: config.get("audio.highpass_freq").as_f64().unwrap() as f32,
         soft_limiter: config.get("audio.soft_limiter") == true,
+        noise_gate_enabled: config.get("audio.noise_gate") == true,
+        noise_gate_threshold_db: config
+            .get("audio.noise_gate_threshold_db")
+            .as_f64()
+            .unwrap_or(-38.0) as f32,
     }
 }
 
@@ -997,7 +1002,14 @@ impl State {
                 native["standby_reason"].as_str(),
             )
         };
+        let profile = crate::audio_profile::classify_device(device);
+        let advisory = crate::audio_profile::evaluate_advisory(profile, device, cfg);
         let mut status = json!({"session_startup_timing_ms":timing.startup_timing_ms,"warm_prepared":native["warm_prepared"],"instant_capture":instant_capture,"standby_state":standby_state,"standby_reason":standby_reason,"phase":phase,"device_name":device.map(|d|d["name"].clone()).unwrap_or(json!("")),
+            "device_profile":profile.as_str(),
+            "device_transport":device.and_then(|d|d.get("transport")).cloned().unwrap_or(Value::Null),
+            "device_manufacturer":device.and_then(|d|d.get("manufacturer")).cloned().unwrap_or(Value::Null),
+            "input_volume":device.and_then(|d|d.get("input_volume")).cloned().unwrap_or(Value::Null),
+            "input_muted":device.and_then(|d|d.get("input_muted")).cloned().unwrap_or(Value::Null),
             "system_default":selected.is_null() || device.is_some_and(|d|d["is_default"]==true),
             "max_input_channels":device.map(|d|d["max_input_channels"].clone()).unwrap_or(json!(1)),"capture_channels":channels,
             "processing_mode":if voice {"macos_voice_processing"}else if channels>1 {"vocal_more_array"}else{"standard"},
@@ -1009,6 +1021,9 @@ impl State {
             "native_backend":"objective_cpp","output_sample_rate_hz":16000,"output_channels":1,"capture_block_frames":cfg.get("audio.blocksize"),
             "software_gain_effective":if software {cfg.get("audio.gain").clone()}else{Value::Null},
             "soft_limiter_effective":active.then_some(software && cfg.get("audio.soft_limiter")==true),
+            "noise_gate_effective":active.then_some(software && cfg.get("audio.noise_gate")==true),
+            "noise_gate_threshold_db":cfg.get("audio.noise_gate_threshold_db").clone(),
+            "profile_advisory":advisory.map(crate::audio_profile::ProfileAdvisory::as_str),
             "highpass_effective":active.then_some(cfg.get("audio.highpass_filter")==true),"fallback_reason":null,
             "last_session":native.get("last_session").cloned().unwrap_or(Value::Null)});
         if active {

@@ -394,6 +394,32 @@ pub const FIELDS: &[Field] = &[
         "Smoothly compress peaks and protect low-voice dynamics at high gain."
     ),
     field!(
+        "audio.noise_gate",
+        Audio,
+        "智能降噪门",
+        "Noise gate",
+        true,
+        Kind::Toggle,
+        "在停顿间隙平滑压低环境底噪、键盘与风扇声，不截断正常说话；适合心形/超心形桌面麦。",
+        "Smoothly attenuate ambient noise, keyboard clicks, and fan hum between words without clipping speech; ideal for cardioid desktop mics."
+    ),
+    field!(
+        "audio.noise_gate_threshold_db",
+        Audio,
+        "降噪门阈值",
+        "Noise gate threshold",
+        true,
+        Kind::Slider {
+            min: -60.,
+            max: -20.,
+            step: 1.,
+            unit: "dBFS",
+            gain_db: false
+        },
+        "低于该电平的背景噪声将被平滑衰减；心形麦推荐 -38 dBFS。",
+        "Background sounds below this level are smoothly attenuated; -38 dBFS is recommended for cardioid mics."
+    ),
+    field!(
         "audio.tail_padding_ms",
         Audio,
         "松键尾音宽限",
@@ -677,6 +703,8 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
             "audio.highpass_filter",
             "audio.highpass_freq",
             "audio.soft_limiter",
+            "audio.noise_gate",
+            "audio.noise_gate_threshold_db",
             "audio.waveform_ceiling_dbfs",
             "audio.tail_padding_ms",
         ],
@@ -797,6 +825,121 @@ pub const ACTIONS: &[&str] = &[
 pub fn get<'a>(config: &'a Value, key: &str) -> &'a Value {
     key.split('.').fold(config, |value, part| &value[part])
 }
+
+#[derive(Clone, Copy, Debug)]
+pub struct AudioPresetSpec {
+    pub id: &'static str,
+    pub gain: f64,
+    pub gain_tolerance: f64,
+    pub highpass_freq: i64,
+    pub noise_gate: bool,
+    pub noise_gate_threshold_db: Option<f64>,
+    pub capture_backend: Option<&'static str>,
+}
+
+pub const AUDIO_PRESETS: &[AudioPresetSpec] = &[
+    AudioPresetSpec {
+        id: "whisper",
+        gain: 8.0,
+        gain_tolerance: 0.25,
+        highpass_freq: 220,
+        noise_gate: false,
+        noise_gate_threshold_db: None,
+        capture_backend: None,
+    },
+    AudioPresetSpec {
+        id: "normal",
+        gain: 4.0,
+        gain_tolerance: 0.25,
+        highpass_freq: 200,
+        noise_gate: false,
+        noise_gate_threshold_db: None,
+        capture_backend: None,
+    },
+    AudioPresetSpec {
+        id: "noisy",
+        gain: 6.0,
+        gain_tolerance: 0.25,
+        highpass_freq: 280,
+        noise_gate: false,
+        noise_gate_threshold_db: None,
+        capture_backend: None,
+    },
+    AudioPresetSpec {
+        id: "cardioid",
+        gain: 1.41,
+        gain_tolerance: 0.2,
+        highpass_freq: 120,
+        noise_gate: true,
+        noise_gate_threshold_db: Some(-38.0),
+        capture_backend: Some("low_latency"),
+    },
+];
+
+fn resolve_audio_preset(name: &str) -> &'static AudioPresetSpec {
+    AUDIO_PRESETS
+        .iter()
+        .find(|spec| spec.id == name)
+        .unwrap_or(&AUDIO_PRESETS[1])
+}
+
+pub fn audio_preset_updates(name: &str) -> serde_json::Map<String, Value> {
+    let spec = resolve_audio_preset(name);
+    let mut updates = serde_json::Map::new();
+    updates.insert("audio.gain_mode".into(), json!("manual"));
+    updates.insert("audio.gain".into(), json!(spec.gain));
+    updates.insert("audio.highpass_filter".into(), json!(true));
+    updates.insert("audio.highpass_freq".into(), json!(spec.highpass_freq));
+    updates.insert("audio.soft_limiter".into(), json!(true));
+    updates.insert("audio.noise_gate".into(), json!(spec.noise_gate));
+    if let Some(threshold) = spec.noise_gate_threshold_db {
+        updates.insert("audio.noise_gate_threshold_db".into(), json!(threshold));
+    }
+    if let Some(backend) = spec.capture_backend {
+        updates.insert("audio.capture_backend".into(), json!(backend));
+    }
+    updates
+}
+
+pub fn audio_preset_form_patch(name: &str) -> Value {
+    let spec = resolve_audio_preset(name);
+    let mut audio = serde_json::Map::new();
+    audio.insert("gain_mode".into(), json!("manual"));
+    audio.insert("gain".into(), json!(spec.gain));
+    audio.insert("highpass_filter".into(), json!(true));
+    audio.insert("highpass_freq".into(), json!(spec.highpass_freq));
+    audio.insert("soft_limiter".into(), json!(true));
+    audio.insert("noise_gate".into(), json!(spec.noise_gate));
+    if let Some(threshold) = spec.noise_gate_threshold_db {
+        audio.insert("noise_gate_threshold_db".into(), json!(threshold));
+    }
+    if let Some(backend) = spec.capture_backend {
+        audio.insert("capture_backend".into(), json!(backend));
+    }
+    json!({ "audio": Value::Object(audio) })
+}
+
+pub fn active_audio_preset(config: &Value) -> Option<&'static str> {
+    if get(config, "audio.gain_mode") != "manual"
+        || get(config, "audio.highpass_filter") != true
+        || get(config, "audio.soft_limiter") != true
+    {
+        return None;
+    }
+    let gain = get(config, "audio.gain").as_f64()?;
+    let freq = get(config, "audio.highpass_freq").as_f64()?;
+    let noise_gate = get(config, "audio.noise_gate") == true;
+    let capture_backend = get(config, "audio.capture_backend").as_str();
+    AUDIO_PRESETS.iter().find_map(|spec| {
+        (spec.noise_gate == noise_gate
+            && spec
+                .capture_backend
+                .is_none_or(|backend| capture_backend == Some(backend))
+            && (gain - spec.gain).abs() < spec.gain_tolerance
+            && (freq - spec.highpass_freq as f64).abs() < 5.0)
+            .then_some(spec.id)
+    })
+}
 pub fn put(config: &mut Value, key: &str, value: Value) {
     let mut target = config;
     let mut parts = key.split('.').peekable();
@@ -871,6 +1014,43 @@ pub fn format_diagnostic_value(key: &str, value: &Value, english: bool) -> Strin
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| t("未检测到设备", "No input detected").into()),
+        "device_profile" => match value.as_str() {
+            Some("cardioid_usb") => t("心形/超心形 USB 麦克风", "Cardioid USB microphone").into(),
+            Some("external_usb") => t("外接 USB / 雷雳麦克风", "External USB microphone").into(),
+            Some("built_in") => t("内置麦克风", "Built-in microphone").into(),
+            Some("bluetooth") => t("蓝牙麦克风", "Bluetooth microphone").into(),
+            _ => t("通用输入设备", "Generic input").into(),
+        },
+        "device_transport" => match value.as_str() {
+            Some("usb") => "USB".into(),
+            Some("built_in") => t("内置", "Built-in").into(),
+            Some("bluetooth") => t("蓝牙", "Bluetooth").into(),
+            Some("thunderbolt") => t("雷雳", "Thunderbolt").into(),
+            Some("virtual") => t("虚拟设备", "Virtual").into(),
+            Some("aggregate") => t("聚合设备", "Aggregate").into(),
+            Some("pci") => "PCI".into(),
+            Some("hdmi") => "HDMI".into(),
+            Some("displayport") => "DisplayPort".into(),
+            Some("airplay") => "AirPlay".into(),
+            Some("continuity") => t("连续互通", "Continuity").into(),
+            Some(other) if !other.trim().is_empty() => other.to_owned(),
+            _ => "—".into(),
+        },
+        "input_volume" => value
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .map(|v| format!("{}%", (v.clamp(0., 1.) * 100.).round() as u64))
+            .unwrap_or_else(|| "—".into()),
+        "input_muted" => match value.as_bool() {
+            Some(true) => t("已静音", "Muted").into(),
+            Some(false) => t("正常", "Unmuted").into(),
+            None => "—".into(),
+        },
+        "noise_gate_effective" => match value.as_bool() {
+            Some(true) => t("已生效", "Active").into(),
+            Some(false) => t("未启用", "Off").into(),
+            None => "—".into(),
+        },
         "phase" => match value.as_str() {
             Some("starting") => t("启动中", "Starting").into(),
             Some("active" | "recording" | "mic_test") => t("采集中", "Active").into(),
@@ -1115,15 +1295,17 @@ pub fn format_calibration_value(key: &str, value: &Value, english: bool) -> Stri
             .as_f64()
             .map(|freq| format!("{freq:.0} Hz"))
             .unwrap_or_else(|| "—".into()),
-        "audio.waveform_ceiling_dbfs" => value
+        "audio.waveform_ceiling_dbfs" | "audio.noise_gate_threshold_db" => value
             .as_f64()
             .map(|db| format!("{db:.0} dBFS"))
             .unwrap_or_else(|| "—".into()),
-        "audio.highpass_filter" | "audio.soft_limiter" => match value.as_bool() {
-            Some(true) => t("开启", "On").into(),
-            Some(false) => t("关闭", "Off").into(),
-            None => "—".into(),
-        },
+        "audio.highpass_filter" | "audio.soft_limiter" | "audio.noise_gate" => {
+            match value.as_bool() {
+                Some(true) => t("开启", "On").into(),
+                Some(false) => t("关闭", "Off").into(),
+                None => "—".into(),
+            }
+        }
         _ => match value {
             Value::Bool(flag) => t(
                 if *flag { "开启" } else { "关闭" },
@@ -1462,6 +1644,42 @@ mod tests {
             format_calibration_value("audio.waveform_ceiling_dbfs", &json!(-12), true),
             "-12 dBFS"
         );
+        assert_eq!(
+            format_calibration_value("audio.noise_gate", &json!(true), false),
+            "开启"
+        );
+        assert_eq!(
+            format_calibration_value("audio.noise_gate", &json!(false), true),
+            "Off"
+        );
+        assert_eq!(
+            format_calibration_value("audio.noise_gate_threshold_db", &json!(-38.0), true),
+            "-38 dBFS"
+        );
+        assert_eq!(
+            format_diagnostic_value("device_profile", &json!("cardioid_usb"), false),
+            "心形/超心形 USB 麦克风"
+        );
+        assert_eq!(
+            format_diagnostic_value("device_profile", &json!("cardioid_usb"), true),
+            "Cardioid USB microphone"
+        );
+        assert_eq!(
+            format_diagnostic_value("device_transport", &json!("usb"), true),
+            "USB"
+        );
+        assert_eq!(
+            format_diagnostic_value("input_volume", &json!(0.68), true),
+            "68%"
+        );
+        assert_eq!(
+            format_diagnostic_value("input_muted", &json!(true), false),
+            "已静音"
+        );
+        assert_eq!(
+            format_diagnostic_value("noise_gate_effective", &json!(true), true),
+            "Active"
+        );
 
         // Model check status: localized, no empty error suffix on success, timeouts beat `model` word
         assert_eq!(
@@ -1493,6 +1711,47 @@ mod tests {
                 false
             ),
             "连接超时 · 5000 ms"
+        );
+    }
+
+    #[test]
+    fn canonical_audio_presets_roundtrip_updates_patches_and_detection() {
+        for preset in ["whisper", "normal", "noisy", "cardioid"] {
+            let patch = audio_preset_form_patch(preset);
+            let mut config = json!({
+                "audio": {
+                    "capture_backend": "low_latency"
+                }
+            });
+            for (k, v) in patch["audio"].as_object().unwrap() {
+                config["audio"][k] = v.clone();
+            }
+            assert_eq!(active_audio_preset(&config), Some(preset), "{preset}");
+
+            let updates = audio_preset_updates(preset);
+            let mut flat_config = json!({
+                "audio": {
+                    "capture_backend": "low_latency"
+                }
+            });
+            for (k, v) in updates {
+                put(&mut flat_config, &k, v);
+            }
+            assert_eq!(active_audio_preset(&flat_config), Some(preset), "{preset}");
+        }
+
+        let mut cardioid = audio_preset_form_patch("cardioid");
+        assert_eq!(active_audio_preset(&cardioid), Some("cardioid"));
+        cardioid["audio"]["capture_backend"] = json!("voice_processing");
+        assert_eq!(active_audio_preset(&cardioid), None);
+
+        let mut whisper = audio_preset_form_patch("whisper");
+        whisper["audio"]["noise_gate"] = json!(true);
+        assert_eq!(active_audio_preset(&whisper), None);
+
+        assert_eq!(
+            audio_preset_updates("unknown-preset"),
+            audio_preset_updates("normal")
         );
     }
     /// Extract actual persisted keys from the existing TypeScript form model,

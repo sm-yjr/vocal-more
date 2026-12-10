@@ -78,20 +78,10 @@ pub(crate) fn preserve_snapshot_config(cached: &Value, incoming: &mut Value) {
 pub(crate) fn canonicalize_command(method: &str, params: Value) -> (&str, Value) {
     match method {
         "platform_apply_audio_preset" => {
-            let (gain, freq) = match params["preset"].as_str() {
-                Some("whisper") => (8.0, 220),
-                Some("noisy") => (6.0, 280),
-                _ => (4.0, 200),
-            };
+            let preset = params["preset"].as_str().unwrap_or("normal");
             (
                 "set_config_batch",
-                json!({"updates":{
-                    "audio.gain_mode":"manual",
-                    "audio.gain":gain,
-                    "audio.highpass_filter":true,
-                    "audio.highpass_freq":freq,
-                    "audio.soft_limiter":true
-                }}),
+                json!({"updates": crate::settings::schema::audio_preset_updates(preset)}),
             )
         }
         "rejectAllDictionaryLearning" => ("reject_all_dictionary_learning", params),

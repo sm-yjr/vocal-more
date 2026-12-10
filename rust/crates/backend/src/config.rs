@@ -257,6 +257,7 @@ impl Config {
             | "audio.instant_capture"
             | "audio.highpass_filter"
             | "audio.soft_limiter"
+            | "audio.noise_gate"
             | "asr.use_dictionary_corpus"
             | "llm.enable_thinking"
             | "llm.structured"
@@ -299,11 +300,13 @@ impl Config {
                 }
             }
             "audio.gain"
+            | "audio.noise_gate_threshold_db"
             | "audio.waveform_ceiling_dbfs"
             | "llm.temperature"
             | "hotkey.double_tap_threshold" => {
                 let (min, max) = match key {
                     "audio.gain" => (10_f64.powf(-6.0 / 20.0), 50.0),
+                    "audio.noise_gate_threshold_db" => (-65.0, -15.0),
                     "audio.waveform_ceiling_dbfs" => (-30.0, 0.0),
                     "llm.temperature" => (0.0, 1.0),
                     _ => (0.15, 0.5),
