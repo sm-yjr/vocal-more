@@ -1455,7 +1455,7 @@
   },
   {
     "key": "asr.model",
-    "input": "qwen-audio-3.1-asr-flash-message",
+    "input": "qwen3.8-omni-flash-realtime",
     "changes": {}
   },
   {
@@ -4038,6 +4038,174 @@
     "changes": {}
   },
   {
+    "key": "semantic_memory.enabled",
+    "input": true,
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.enabled",
+    "input": null,
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.enabled",
+    "input": true,
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.enabled",
+    "input": false,
+    "changes": {
+      "semantic_memory.enabled": false
+    }
+  },
+  {
+    "key": "semantic_memory.enabled",
+    "input": 0,
+    "changes": {
+      "semantic_memory.enabled": false
+    }
+  },
+  {
+    "key": "semantic_memory.enabled",
+    "input": 1,
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.enabled",
+    "input": -10,
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.enabled",
+    "input": 999999,
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.enabled",
+    "input": 0.25,
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.enabled",
+    "input": "",
+    "changes": {
+      "semantic_memory.enabled": false
+    }
+  },
+  {
+    "key": "semantic_memory.enabled",
+    "input": "invalid",
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.enabled",
+    "input": "false",
+    "changes": {
+      "semantic_memory.enabled": false
+    }
+  },
+  {
+    "key": "semantic_memory.enabled",
+    "input": "yes",
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.enabled",
+    "input": "42.5",
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.enabled",
+    "input": [],
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.enabled",
+    "input": {},
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.model",
+    "input": "qwen4-max",
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.model",
+    "input": null,
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.model",
+    "input": true,
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.model",
+    "input": false,
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.model",
+    "input": 0,
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.model",
+    "input": 1,
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.model",
+    "input": -10,
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.model",
+    "input": 999999,
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.model",
+    "input": 0.25,
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.model",
+    "input": "",
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.model",
+    "input": "invalid",
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.model",
+    "input": "false",
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.model",
+    "input": "yes",
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.model",
+    "input": "42.5",
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.model",
+    "input": [],
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.model",
+    "input": {},
+    "changes": {}
+  },
+  {
     "key": "enable_polish",
     "input": true,
     "changes": {}
@@ -4483,7 +4651,7 @@
   },
   {
     "key": "screen_context_enabled",
-    "input": false,
+    "input": true,
     "changes": {}
   },
   {
@@ -4494,52 +4662,48 @@
   {
     "key": "screen_context_enabled",
     "input": true,
-    "changes": {
-      "screen_context_enabled": true
-    }
+    "changes": {}
   },
   {
     "key": "screen_context_enabled",
     "input": false,
-    "changes": {}
+    "changes": {
+      "screen_context_enabled": false
+    }
   },
   {
     "key": "screen_context_enabled",
     "input": 0,
-    "changes": {}
+    "changes": {
+      "screen_context_enabled": false
+    }
   },
   {
     "key": "screen_context_enabled",
     "input": 1,
-    "changes": {
-      "screen_context_enabled": true
-    }
+    "changes": {}
   },
   {
     "key": "screen_context_enabled",
     "input": -10,
-    "changes": {
-      "screen_context_enabled": true
-    }
+    "changes": {}
   },
   {
     "key": "screen_context_enabled",
     "input": 999999,
-    "changes": {
-      "screen_context_enabled": true
-    }
+    "changes": {}
   },
   {
     "key": "screen_context_enabled",
     "input": 0.25,
-    "changes": {
-      "screen_context_enabled": true
-    }
+    "changes": {}
   },
   {
     "key": "screen_context_enabled",
     "input": "",
-    "changes": {}
+    "changes": {
+      "screen_context_enabled": false
+    }
   },
   {
     "key": "screen_context_enabled",
@@ -4549,14 +4713,14 @@
   {
     "key": "screen_context_enabled",
     "input": "false",
-    "changes": {}
+    "changes": {
+      "screen_context_enabled": false
+    }
   },
   {
     "key": "screen_context_enabled",
     "input": "yes",
-    "changes": {
-      "screen_context_enabled": true
-    }
+    "changes": {}
   },
   {
     "key": "screen_context_enabled",
@@ -4840,7 +5004,9 @@
   {
     "key": "asr.model",
     "input": "qwen-audio-3.1-asr-flash-message",
-    "changes": {}
+    "changes": {
+      "asr.model": "qwen-audio-3.1-asr-flash-message"
+    }
   },
   {
     "key": "asr.model",
@@ -4860,9 +5026,7 @@
   {
     "key": "asr.model",
     "input": "qwen3.8-omni-flash-realtime",
-    "changes": {
-      "asr.model": "qwen3.8-omni-flash-realtime"
-    }
+    "changes": {}
   },
   {
     "key": "asr.model",
@@ -4957,6 +5121,60 @@
     "changes": {
       "asr.backend": "short_file",
       "asr.model": "qwen3-asr-flash"
+    }
+  },
+  {
+    "key": "llm.model",
+    "input": "qwen4-max",
+    "changes": {
+      "llm.model": "qwen4-max"
+    }
+  },
+  {
+    "key": "semantic_memory.model",
+    "input": "qwen3.8-flash",
+    "changes": {
+      "semantic_memory.model": "qwen3.8-flash"
+    }
+  },
+  {
+    "key": "semantic_memory.model",
+    "input": "qwen4-max",
+    "changes": {}
+  },
+  {
+    "key": "semantic_memory.model",
+    "input": "qwen3.8-max",
+    "changes": {
+      "semantic_memory.model": "qwen3.8-max"
+    }
+  },
+  {
+    "key": "semantic_memory.model",
+    "input": "qwen3.7-plus",
+    "changes": {
+      "semantic_memory.model": "qwen3.7-plus"
+    }
+  },
+  {
+    "key": "semantic_memory.model",
+    "input": "qwen3.7-flash",
+    "changes": {
+      "semantic_memory.model": "qwen3.7-flash"
+    }
+  },
+  {
+    "key": "semantic_memory.model",
+    "input": "qwen3.6-plus",
+    "changes": {
+      "semantic_memory.model": "qwen3.6-plus"
+    }
+  },
+  {
+    "key": "semantic_memory.model",
+    "input": "qwen3.5-plus",
+    "changes": {
+      "semantic_memory.model": "qwen3.5-plus"
     }
   },
   {

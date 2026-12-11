@@ -99,6 +99,9 @@ pub struct Settings {
     dirty_api_key: Option<u64>,
     scene_editor: Option<scenes::Editor>,
     pub(super) prompt_category: &'static str,
+    pub(super) memory_panel_open: bool,
+    pub(super) memory_note_input: Option<Entity<InputState>>,
+    pending_memory_note_draft: Option<(u64, String)>,
     pub(super) term: Option<Entity<InputState>>,
     pub(super) aliases: Option<Entity<InputState>>,
     dict: dictionary::State,
@@ -236,6 +239,9 @@ impl Settings {
             dirty_api_key: None,
             scene_editor: None,
             prompt_category: "output_type",
+            memory_panel_open: false,
+            memory_note_input: None,
+            pending_memory_note_draft: None,
             term: None,
             aliases: None,
             dict: dictionary::State::default(),
@@ -338,6 +344,24 @@ impl Settings {
         self.ensure_fields(|field| field.tab == tab, window, cx);
         if tab == Tab::Recognition && self.prompts.is_empty() {
             self.ensure_prompt_controls(window, cx);
+        }
+        if tab == Tab::Recognition && self.memory_note_input.is_none() {
+            let placeholder = self.text(
+                "例如：常写 Rust 与 GPUI，习惯直接简洁风格…",
+                "e.g. Writes Rust & GPUI, prefers concise phrasing…",
+            );
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+            cx.subscribe_in(
+                &input,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } => this.submit_memory_note(window, cx),
+                    _ => {}
+                },
+            )
+            .detach();
+            self.memory_note_input = Some(input);
         }
         match tab {
             Tab::History if self.filter.is_none() => {
@@ -1273,6 +1297,7 @@ impl Settings {
             | "audio.waveform_ceiling_dbfs"
             | "audio.tail_padding_ms" => Some("audio"),
             "asr.realtime_url" => Some("recognition"),
+            "semantic_memory.model" => Some("semantic-memory"),
             "llm.polish_mode" | "llm.structured" | "llm.tone" | "llm.persona" => {
                 Some("polish-style")
             }
@@ -1293,6 +1318,9 @@ impl Settings {
             self.dict.sub_tab = sub_tab;
         }
         if let Some(section) = target.disclosure {
+            if section == "semantic-memory" {
+                self.memory_panel_open = true;
+            }
             self.advanced_sections.insert(section, true);
         }
         if target.scroll_target.is_some() {
@@ -1301,13 +1329,45 @@ impl Settings {
         cx.notify();
     }
 
+    pub(super) fn submit_memory_note(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.memory_note_input.clone() else {
+            return;
+        };
+        let raw = input.read(cx).value().to_string();
+        let text = raw.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let request = self.action("addSemanticMemoryNote", json!({"text": text}), cx);
+        if request == 0 {
+            return;
+        }
+        self.pending_memory_note_draft = Some((request, raw));
+    }
+
+    pub(super) fn open_privacy_excluded_apps(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_to_target(
+            SearchTarget {
+                tab: Tab::Dictionary,
+                dict_sub_tab: Some(dictionary::DictionaryTab::Privacy),
+                disclosure: None,
+                scroll_target: None,
+            },
+            window,
+            cx,
+        );
+    }
+
     pub(super) fn action(&mut self, action: &str, params: Value, cx: &mut Context<Self>) -> u64 {
         let request = self.action_request(action, params);
         cx.notify();
         request
     }
     fn action_request(&mut self, action: &str, mut params: Value) -> u64 {
-        params["action"] = json!(action);
         let result = match action {
             "openMicrophoneSettings" => self
                 .commands
@@ -1325,7 +1385,23 @@ impl Settings {
             "checkForUpdates" => self
                 .commands
                 .request_checked("platform_check_updates", json!({})),
-            _ => self.commands.request_checked("ui_action", params),
+            "getSemanticMemory" => self.commands.request_checked("get_semantic_memory", params),
+            "deleteSemanticMemoryItem" => self
+                .commands
+                .request_checked("delete_semantic_memory_item", params),
+            "addSemanticMemoryNote" => self
+                .commands
+                .request_checked("add_semantic_memory_note", params),
+            "clearSemanticMemory" => self
+                .commands
+                .request_checked("clear_semantic_memory", params),
+            "refreshSemanticMemory" => self
+                .commands
+                .request_checked("refresh_semantic_memory", params),
+            _ => {
+                params["action"] = json!(action);
+                self.commands.request_checked("ui_action", params)
+            }
         };
         let request = match result {
             Ok(request) => request,
@@ -1397,6 +1473,11 @@ impl Settings {
                 self.shortcut_filter.as_ref(),
                 "筛选快捷键…",
                 "Filter Shortcuts…",
+            ),
+            (
+                self.memory_note_input.as_ref(),
+                "例如：常写 Rust 与 GPUI，习惯直接简洁风格…",
+                "e.g. Writes Rust & GPUI, prefers concise phrasing…",
             ),
         ] {
             if let Some(input) = input {
@@ -1920,8 +2001,23 @@ impl Settings {
                     );
                     self.on_dictionary_rpc_response(id, &action, &params["result"], window, cx);
                 }
+                if let Some((_, draft)) = self
+                    .pending_memory_note_draft
+                    .take_if(|(request, _)| *request == id)
+                    && let Some(input) = self.memory_note_input.clone()
+                    && input.read(cx).value().as_ref() == draft
+                {
+                    input.update(cx, |input, cx| input.set_value("", window, cx));
+                    changed = true;
+                }
                 if params["method"] == "snapshot" {
                     changed |= self.replace_snapshot(params["result"].clone(), window, cx);
+                }
+                if let Some(memory) = semantic_memory_rpc_result(
+                    params["method"].as_str().unwrap_or_default(),
+                    &params["result"],
+                ) {
+                    changed |= replace_value(&mut self.snapshot["semantic_memory"], memory);
                 }
                 if !changed {
                     return;
@@ -1929,6 +2025,8 @@ impl Settings {
             }
             "rpc_error" | "request_failed" => {
                 let id = params["request_id"].as_u64().unwrap_or_default();
+                self.pending_memory_note_draft
+                    .take_if(|(request, _)| *request == id);
                 let capture_failed = self.capture_begin_request == Some(id);
                 if capture_failed {
                     self.capture_begin_request = None;
@@ -2028,6 +2126,14 @@ impl Settings {
             }
             "environment_changed" => {
                 if !replace_value(&mut self.snapshot["environment_checks"], params) {
+                    return;
+                }
+            }
+            "semantic_memory_changed" => {
+                if !replace_value(&mut self.snapshot["semantic_memory"], params) {
+                    return;
+                }
+                if !matches!(self.tab, Tab::Recognition | Tab::Engine) {
                     return;
                 }
             }
@@ -2509,6 +2615,58 @@ fn merge_config_patch(target: &mut Value, patch: &Value) {
         } else {
             target.insert(key.clone(), value.clone());
         }
+    }
+}
+
+fn semantic_memory_rpc_result<'a>(method: &str, result: &'a Value) -> Option<&'a Value> {
+    match method {
+        "get_semantic_memory" | "refresh_semantic_memory" if result.is_object() => Some(result),
+        "add_semantic_memory_note" | "delete_semantic_memory_item" | "clear_semantic_memory" => {
+            result
+                .get("semantic_memory")
+                .filter(|value| value.is_object())
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod semantic_memory_rpc_tests {
+    use super::semantic_memory_rpc_result;
+    use serde_json::json;
+
+    #[test]
+    fn semantic_memory_rpc_result_extracts_direct_and_wrapped_views() {
+        let view = json!({"enabled": true, "digesting": true, "short_term": [], "long_term": []});
+        assert_eq!(
+            semantic_memory_rpc_result("get_semantic_memory", &view),
+            Some(&view)
+        );
+        assert_eq!(
+            semantic_memory_rpc_result("refresh_semantic_memory", &view),
+            Some(&view)
+        );
+        assert_eq!(
+            semantic_memory_rpc_result("refresh_semantic_memory", &json!(null)),
+            None
+        );
+
+        let wrapped = json!({"ok": true, "semantic_memory": view});
+        for method in [
+            "add_semantic_memory_note",
+            "delete_semantic_memory_item",
+            "clear_semantic_memory",
+        ] {
+            assert_eq!(
+                semantic_memory_rpc_result(method, &wrapped),
+                Some(&wrapped["semantic_memory"])
+            );
+            assert_eq!(
+                semantic_memory_rpc_result(method, &json!({"ok": true})),
+                None
+            );
+        }
+        assert_eq!(semantic_memory_rpc_result("other_method", &view), None);
     }
 }
 
@@ -3209,6 +3367,228 @@ mod tests {
         app.update_window(window, |_, window, _| window.remove_window())?;
         drop(input);
         drop(meter);
+        drop(settings);
+        app.run_until_parked();
+        Ok(())
+    }
+
+    #[test]
+    fn semantic_memory_events_and_actions_sync_cleanly() -> anyhow::Result<()> {
+        let data = tempfile::tempdir()?;
+        let (_driver, sink, ui) = BackendDriver::start(
+            vocal_more_backend::application::Options::new(data.path().into()),
+        )?;
+        let events = ui.events;
+        let mut app = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+        app.update(gpui_kit::init);
+        app.update(theme::install)?;
+        let mut config = json!({});
+        put(&mut config, "ui.onboarding_completed", json!(true));
+        put(&mut config, "semantic_memory.enabled", json!(true));
+        put(&mut config, "semantic_memory.model", json!("qwen4-max"));
+        let (window, settings) = app.update(|cx| {
+            super::open(
+                json!({
+                    "config": config,
+                    "initial_tab": "recognition",
+                    "llm_models": [
+                        {"id": "qwen4-max", "display_name": "Qwen 4 Max"},
+                        {"id": "qwen3.8-flash", "display_name": "Qwen 3.8 Flash"}
+                    ]
+                }),
+                sink,
+                cx,
+            )
+        })?;
+        let payload = json!({
+            "enabled": true,
+            "model": "qwen4-max",
+            "digesting": false,
+            "short_term": [
+                {"id": "s1", "kind": "topic", "text": "GPUI 设置页开发", "confidence": "high", "updated_at": 1700000000, "mentions": 2}
+            ],
+            "long_term": [
+                {"id": "l1", "kind": "user_note", "text": "偏好简洁中文表达", "updated_at": 1700000000, "manual": true}
+            ],
+            "pending_count": 1,
+            "last_short_term_at": 1700000000,
+            "last_long_term_at": 1700000000,
+            "last_error": null,
+            "total_digest_cost_cny": 0.0012,
+            "total_digest_runs": 2
+        });
+        app.update_window(window, |_, window, cx| {
+            settings.update(cx, |settings, cx| {
+                settings.on_event("semantic_memory_changed", &payload, window, cx);
+                assert_eq!(settings.snapshot["semantic_memory"], payload);
+                let note = settings
+                    .memory_note_input
+                    .clone()
+                    .expect("memory note input");
+                note.update(cx, |input, cx| {
+                    input.set_value("常用 Rust 与 GPUI", window, cx)
+                });
+                settings.submit_memory_note(window, cx);
+                // Draft remains intact until the backend confirms the write.
+                assert_eq!(note.read(cx).value().as_ref(), "常用 Rust 与 GPUI");
+                settings.action(
+                    "deleteSemanticMemoryItem",
+                    json!({"layer": "short_term", "id": "s1"}),
+                    cx,
+                );
+                settings.action("clearSemanticMemory", json!({"scope": "short_term"}), cx);
+                settings.action("refreshSemanticMemory", json!({}), cx);
+            });
+        })?;
+        let requests = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                UiEvent::Request(request) => Some(request),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|r| (r.method.clone(), r.params.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    "add_semantic_memory_note".to_owned(),
+                    json!({"text": "常用 Rust 与 GPUI"}),
+                ),
+                (
+                    "delete_semantic_memory_item".to_owned(),
+                    json!({"layer": "short_term", "id": "s1"}),
+                ),
+                (
+                    "clear_semantic_memory".to_owned(),
+                    json!({"scope": "short_term"}),
+                ),
+                ("refresh_semantic_memory".to_owned(), json!({})),
+            ]
+        );
+        let add_id = requests[0].id;
+        let delete_id = requests[1].id;
+        let clear_id = requests[2].id;
+        let refresh_id = requests[3].id;
+        app.update_window(window, |_, window, cx| {
+            settings.update(cx, |settings, cx| {
+                let note = settings
+                    .memory_note_input
+                    .clone()
+                    .expect("memory note input");
+                // 1. Rejection preserves the user's manual note draft.
+                settings.on_event(
+                    "rpc_error",
+                    &json!({"request_id": add_id, "message": "memory note rejected"}),
+                    window,
+                    cx,
+                );
+                assert_eq!(note.read(cx).value().as_ref(), "常用 Rust 与 GPUI");
+                assert!(settings.pending_memory_note_draft.is_none());
+
+                // 2. Resubmitting and receiving success clears the draft and updates snapshot.
+                settings.submit_memory_note(window, cx);
+                let retry_req = std::iter::from_fn(|| events.try_recv().ok())
+                    .find_map(|event| match event {
+                        UiEvent::Request(request)
+                            if request.method == "add_semantic_memory_note" =>
+                        {
+                            Some(request)
+                        }
+                        _ => None,
+                    })
+                    .expect("retry add_semantic_memory_note request");
+                assert_eq!(note.read(cx).value().as_ref(), "常用 Rust 与 GPUI");
+                let after_add = json!({
+                    "enabled": true,
+                    "digesting": false,
+                    "short_term": [],
+                    "long_term": [{"id": "l2", "kind": "user_note", "text": "常用 Rust 与 GPUI", "manual": true}]
+                });
+                settings.on_event(
+                    "rpc_response",
+                    &json!({
+                        "request_id": retry_req.id,
+                        "method": "add_semantic_memory_note",
+                        "result": {"ok": true, "semantic_memory": after_add}
+                    }),
+                    window,
+                    cx,
+                );
+                assert!(note.read(cx).value().is_empty());
+                assert_eq!(settings.snapshot["semantic_memory"], after_add);
+
+                // 3. Newer edits typed while awaiting RPC are never clobbered on success.
+                note.update(cx, |input, cx| input.set_value("第一条备注", window, cx));
+                settings.submit_memory_note(window, cx);
+                let edit_req = std::iter::from_fn(|| events.try_recv().ok())
+                    .find_map(|event| match event {
+                        UiEvent::Request(request)
+                            if request.method == "add_semantic_memory_note" =>
+                        {
+                            Some(request)
+                        }
+                        _ => None,
+                    })
+                    .expect("second add_semantic_memory_note request");
+                note.update(cx, |input, cx| {
+                    input.set_value("用户正在输入的新内容", window, cx)
+                });
+                settings.on_event(
+                    "rpc_response",
+                    &json!({
+                        "request_id": edit_req.id,
+                        "method": "add_semantic_memory_note",
+                        "result": {"ok": true, "semantic_memory": after_add}
+                    }),
+                    window,
+                    cx,
+                );
+                assert_eq!(note.read(cx).value().as_ref(), "用户正在输入的新内容");
+
+                // 4. delete / clear / refresh RPC responses all keep snapshot["semantic_memory"] current.
+                let after_delete = json!({"enabled": true, "digesting": false, "short_term": [], "long_term": []});
+                settings.on_event(
+                    "rpc_response",
+                    &json!({
+                        "request_id": delete_id,
+                        "method": "delete_semantic_memory_item",
+                        "result": {"ok": true, "deleted": true, "semantic_memory": after_delete}
+                    }),
+                    window,
+                    cx,
+                );
+                assert_eq!(settings.snapshot["semantic_memory"], after_delete);
+
+                let after_clear = json!({"enabled": true, "digesting": false, "short_term": [], "long_term": [], "pending_count": 0});
+                settings.on_event(
+                    "rpc_response",
+                    &json!({
+                        "request_id": clear_id,
+                        "method": "clear_semantic_memory",
+                        "result": {"ok": true, "scope": "short_term", "semantic_memory": after_clear}
+                    }),
+                    window,
+                    cx,
+                );
+                assert_eq!(settings.snapshot["semantic_memory"], after_clear);
+
+                let after_refresh = json!({"enabled": true, "digesting": true, "short_term": [], "long_term": [], "pending_count": 0});
+                settings.on_event(
+                    "rpc_response",
+                    &json!({
+                        "request_id": refresh_id,
+                        "method": "refresh_semantic_memory",
+                        "result": after_refresh
+                    }),
+                    window,
+                    cx,
+                );
+                assert_eq!(settings.snapshot["semantic_memory"], after_refresh);
+            });
+        })?;
+        app.update_window(window, |_, window, _| window.remove_window())?;
         drop(settings);
         app.run_until_parked();
         Ok(())

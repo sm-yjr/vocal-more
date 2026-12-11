@@ -192,7 +192,7 @@ class ASRConfig:
     """ASR configuration."""
 
     backend: ASRBackend = "realtime_ws"
-    model: str = "qwen-audio-3.1-asr-flash-message"
+    model: str = "qwen3.8-omni-flash-realtime"
     language: ASRLanguage = "auto"
     batch_mode: Literal["manual"] = "manual"
     realtime_url: str = ""
@@ -252,6 +252,14 @@ class NetworkConfig:
     """Application-level outbound network settings."""
 
     proxy_url: str = ""
+
+
+@dataclass
+class SemanticMemoryConfig:
+    """Semantic memory and intelligent context settings."""
+
+    enabled: bool = True
+    model: str = "qwen4-max"
 
 
 def _validate_custom_key(raw: object) -> Optional[dict]:
@@ -338,7 +346,13 @@ def _parse_llm_model(raw: str) -> str:
 def _parse_asr_model(raw: str) -> str:
     if raw and raw in ASR_MODEL_IDS:
         return raw
-    return "qwen-audio-3.1-asr-flash-message"
+    return "qwen3.8-omni-flash-realtime"
+
+
+def _parse_semantic_memory_model(raw: object) -> str:
+    if isinstance(raw, str) and raw in LLM_MODEL_IDS:
+        return raw
+    return "qwen4-max"
 
 
 def _parse_level(raw: str) -> Literal["minimal", "balanced", "strong"]:
@@ -441,12 +455,15 @@ class AppConfig:
         default_factory=DictionaryLearningConfig
     )
     network: NetworkConfig = field(default_factory=NetworkConfig)
+    semantic_memory: SemanticMemoryConfig = field(
+        default_factory=SemanticMemoryConfig
+    )
     enable_polish: bool = True
     auto_paste: bool = True
     streaming_paste: bool = False
     native_fast_paste: bool = True
     restore_clipboard: bool = True
-    screen_context_enabled: bool = False
+    screen_context_enabled: bool = True
     cursor_context_enabled: bool = True
     default_mode: str = "realtime_long"
     # None follows the release channel embedded in the app bundle. This keeps
@@ -462,6 +479,7 @@ class AppConfig:
         config = cls()
         ui_data = data.get("ui")
         audio_data = data.get("audio")
+        asr_data = data.get("asr")
         legacy_existing_config = bool(data)
 
         for key in (
@@ -487,6 +505,7 @@ class AppConfig:
             "ui",
             "dictionary_learning",
             "network",
+            "semantic_memory",
         ):
             section_data = data.get(section)
             if not isinstance(section_data, dict):
@@ -519,6 +538,24 @@ class AppConfig:
             or "gain_mode" not in audio_data
         ):
             config.audio.gain_mode = "manual"
+        # Upgrade pre-semantic-memory installations that were still on the
+        # previous default dictation model (or omitted asr.model) to Qwen3.8
+        # Omni with screen context enabled. Once semantic_memory is persisted,
+        # user model and screen-context choices always stick.
+        if legacy_existing_config and "semantic_memory" not in data:
+            persisted_asr_backend = (
+                asr_data.get("backend") if isinstance(asr_data, dict) else None
+            )
+            persisted_asr_model = (
+                asr_data.get("model") if isinstance(asr_data, dict) else None
+            )
+            if persisted_asr_backend in (None, "realtime_ws") and (
+                persisted_asr_model is None
+                or persisted_asr_model == "qwen-audio-3.1-asr-flash-message"
+            ):
+                config.asr.model = "qwen3.8-omni-flash-realtime"
+                config.asr.backend = "realtime_ws"
+                config.screen_context_enabled = True
         if (
             isinstance(audio_data, dict)
             and "capture_channels" not in audio_data
@@ -574,6 +611,7 @@ class AppConfig:
             "ui",
             "dictionary_learning",
             "network",
+            "semantic_memory",
         ):
             section_data = form_state.get(section)
             if not isinstance(section_data, dict):
@@ -650,6 +688,8 @@ class AppConfig:
             if field_name != "proxy_url":
                 raise ValueError(f"Unknown config key: network.{field_name}")
             self.network.proxy_url = _parse_proxy_url(value)
+        elif section == "semantic_memory":
+            self._apply_semantic_memory_update(field_name, value)
         else:
             raise ValueError(f"Unknown config section: {section}")
 
@@ -871,6 +911,17 @@ class AppConfig:
         else:
             raise ValueError(f"Unknown config key: dictionary_learning.{field_name}")
 
+    def _apply_semantic_memory_update(self, field_name: str, value: Any) -> None:
+        if field_name == "enabled":
+            self.semantic_memory.enabled = parse_bool(
+                value,
+                self.semantic_memory.enabled,
+            )
+        elif field_name == "model":
+            self.semantic_memory.model = _parse_semantic_memory_model(value)
+        else:
+            raise ValueError(f"Unknown config key: semantic_memory.{field_name}")
+
     def to_dict(self) -> dict:
         return {
             "api_key": self.api_key,
@@ -946,6 +997,10 @@ class AppConfig:
             "network": {
                 "proxy_url": self.network.proxy_url,
             },
+            "semantic_memory": {
+                "enabled": self.semantic_memory.enabled,
+                "model": self.semantic_memory.model,
+            },
 
             "enable_polish": self.enable_polish,
             "auto_paste": self.auto_paste,
@@ -989,6 +1044,7 @@ __all__ = [
     "NetworkConfig",
     "POLISH_PROMPT_OVERRIDE_CATEGORIES",
     "PolishOutputLanguage",
+    "SemanticMemoryConfig",
     "UIConfig",
     "VALID_DEFAULT_MODES",
     "VALID_HOTKEYS",
@@ -1003,6 +1059,7 @@ __all__ = [
     "_parse_output_language",
     "_parse_persona",
     "_parse_prompt_overrides",
+    "_parse_semantic_memory_model",
     "_parse_tone",
     "_validate_custom_key",
     "asr_model_handles_inline_polish",

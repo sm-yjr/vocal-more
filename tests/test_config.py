@@ -28,13 +28,16 @@ def test_config_load(tmp_path, monkeypatch):
     assert config.audio.input_device is None
     assert config.audio.gain_mode == "automatic"
     assert config.asr.backend == "realtime_ws"
-    assert config.asr.model == "qwen-audio-3.1-asr-flash-message"
+    assert config.asr.model == "qwen3.8-omni-flash-realtime"
     assert config.asr.language == "auto"
     assert config.asr.batch_mode == "manual"
     assert config.asr.realtime_url == ""
     assert config.native_fast_paste is True
     assert config.restore_clipboard is True
+    assert config.screen_context_enabled is True
     assert config.cursor_context_enabled is True
+    assert config.semantic_memory.enabled is True
+    assert config.semantic_memory.model == "qwen4-max"
     assert config.audio.tail_padding_ms == 100
     assert config.update_channel is None
     assert config.network.proxy_url == ""
@@ -1037,6 +1040,9 @@ def test_parse_llm_model_valid():
     """Test _parse_llm_model accepts valid catalog model IDs."""
     from vocal_more.config import _parse_llm_model
 
+    assert _parse_llm_model("qwen4-max") == "qwen4-max"
+    assert _parse_llm_model("qwen3.8-flash") == "qwen3.8-flash"
+    assert _parse_llm_model("qwen3.8-max") == "qwen3.8-max"
     assert _parse_llm_model("qwen3.7-plus") == "qwen3.7-plus"
     assert _parse_llm_model("qwen3.7-flash") == "qwen3.7-flash"
     assert _parse_llm_model("qwen3.6-plus") == "qwen3.6-plus"
@@ -1073,8 +1079,8 @@ def test_parse_asr_model_unknown_falls_back():
     """Test _parse_asr_model falls back to default for unknown IDs."""
     from vocal_more.config import _parse_asr_model
 
-    assert _parse_asr_model("bogus") == "qwen-audio-3.1-asr-flash-message"
-    assert _parse_asr_model("") == "qwen-audio-3.1-asr-flash-message"
+    assert _parse_asr_model("bogus") == "qwen3.8-omni-flash-realtime"
+    assert _parse_asr_model("") == "qwen3.8-omni-flash-realtime"
 
 
 def test_get_llm_model_info():
@@ -1096,6 +1102,13 @@ def test_get_llm_model_info():
         assert info["display_name"] == display_name
         assert info["api"] == "multimodal_conversation"
         assert info["supports_thinking"] is True
+
+    qwen4_info = get_llm_model_info("qwen4-max")
+    assert qwen4_info is not None
+    assert qwen4_info["display_name"] == "Qwen 4 Max"
+    assert qwen4_info["api"] == "multimodal_conversation"
+    assert qwen4_info["supports_thinking"] is True
+    assert qwen4_info["supports_reasoning_effort"] is True
 
     assert get_llm_model_info("nonexistent") is None
 
@@ -1399,3 +1412,111 @@ def test_structured_level_migrates_to_balanced(tmp_path, monkeypatch):
 
     loaded = Config.load()
     assert loaded.llm.level == "balanced"
+
+
+def test_fresh_defaults_enable_qwen38_omni_screen_context_and_semantic_memory():
+    from vocal_more.domain.config_models import AppConfig
+
+    config = AppConfig()
+    assert config.asr.backend == "realtime_ws"
+    assert config.asr.model == "qwen3.8-omni-flash-realtime"
+    assert config.screen_context_enabled is True
+    assert config.semantic_memory.enabled is True
+    assert config.semantic_memory.model == "qwen4-max"
+    assert config.to_dict()["semantic_memory"] == {
+        "enabled": True,
+        "model": "qwen4-max",
+    }
+
+
+def test_legacy_default_model_upgrades_once_and_preserves_custom_and_post_upgrade_choices():
+    from vocal_more.domain.config_models import AppConfig
+
+    # Legacy config on the previous default model (no semantic_memory key) upgrades once.
+    upgraded = AppConfig.from_dict(
+        {
+            "asr": {
+                "backend": "realtime_ws",
+                "model": "qwen-audio-3.1-asr-flash-message",
+            },
+            "screen_context_enabled": False,
+        }
+    )
+    assert upgraded.asr.backend == "realtime_ws"
+    assert upgraded.asr.model == "qwen3.8-omni-flash-realtime"
+    assert upgraded.screen_context_enabled is True
+    assert upgraded.semantic_memory.enabled is True
+    assert upgraded.semantic_memory.model == "qwen4-max"
+
+    # Reloading the upgraded config is idempotent.
+    assert AppConfig.from_dict(upgraded.to_dict()) == upgraded
+
+    # Legacy config with a custom model preserves that model untouched.
+    custom = AppConfig.from_dict(
+        {
+            "asr": {
+                "backend": "realtime_ws",
+                "model": "qwen-audio-3.1-asr-flash-streaming",
+            },
+            "screen_context_enabled": False,
+        }
+    )
+    assert custom.asr.model == "qwen-audio-3.1-asr-flash-streaming"
+    assert custom.screen_context_enabled is False
+
+    # Legacy explicit non-realtime backends without asr.model must NOT be overwritten to Omni.
+    short_file = AppConfig.from_dict(
+        {
+            "asr": {"backend": "short_file"},
+            "screen_context_enabled": False,
+        }
+    )
+    assert short_file.asr.backend == "short_file"
+    assert short_file.asr.model == "qwen-audio-3.1-asr-flash"
+    assert short_file.screen_context_enabled is False
+
+    omni_offline = AppConfig.from_dict(
+        {
+            "asr": {"backend": "omni_offline"},
+            "screen_context_enabled": False,
+        }
+    )
+    assert omni_offline.asr.backend == "omni_offline"
+    assert omni_offline.asr.model == "qwen3.8-omni-flash"
+    assert omni_offline.screen_context_enabled is False
+
+    # Post-upgrade config (semantic_memory present) keeps explicit choices across reloads.
+    post_upgrade = AppConfig.from_dict(
+        {
+            "asr": {
+                "backend": "realtime_ws",
+                "model": "qwen-audio-3.1-asr-flash-message",
+            },
+            "screen_context_enabled": False,
+            "semantic_memory": {"enabled": True, "model": "qwen3.8-max"},
+        }
+    )
+    assert post_upgrade.asr.model == "qwen-audio-3.1-asr-flash-message"
+    assert post_upgrade.screen_context_enabled is False
+
+
+def test_semantic_memory_model_accepts_valid_llm_models_and_falls_back():
+    from vocal_more.domain.config_models import AppConfig
+
+    config = AppConfig()
+    for model_id in (
+        "qwen3.8-flash",
+        "qwen4-max",
+        "qwen3.8-max",
+        "qwen3.7-plus",
+        "qwen3.5-plus",
+    ):
+        config.apply_update("semantic_memory.model", model_id)
+        assert config.semantic_memory.model == model_id
+
+    for invalid in ("nonexistent", "", 123, None):
+        config.apply_update("semantic_memory.model", invalid)
+        assert config.semantic_memory.model == "qwen4-max"
+
+    config.apply_update("semantic_memory.enabled", "false")
+    assert config.semantic_memory.enabled is False

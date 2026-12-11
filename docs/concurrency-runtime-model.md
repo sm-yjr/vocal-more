@@ -96,9 +96,13 @@ delivery writes the transcript to the clipboard immediately and displays a
 
 Core's outbound PCM queue enforces a byte/duration budget (6.4 s) isolated from
 latest-wins single-slot mailboxes for screen frames and cursor context.
-WebSocket sessions pre-warm connections in parallel with capture startup, send
-40 ms (`1280` byte) PCM frames matching native block cadence, wake immediately
-when cursor context arrives, and share a single Stop deadline across realtime
+WebSocket sessions pre-warm connections in parallel with capture startup,
+optionally align up to 60 ms on the network task only when the desktop host
+signals an in-flight cursor-context read (waking immediately on result or null
+resolution with zero audio/UI delay), send 40 ms (`1280` byte) PCM frames
+matching native block cadence, wake immediately when late cursor context arrives
+(forwarding `continue-task` for message ASR or refreshed `session.update` for
+Omni/conversation models), and share a single Stop deadline across realtime
 completion, file fallback, and optional polish (degrading to unpolished text on
 polish timeout). SSE streams resolve immediately when `finish_reason == "stop"`
 or `[DONE]` arrives without waiting on a trailing usage window.

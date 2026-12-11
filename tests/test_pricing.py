@@ -182,3 +182,24 @@ def test_qwen_audio_realtime_flash_uses_official_token_prices():
     )
     assert billing["pricing_basis"] == "token_usage"
     assert billing["cost_cny"] == 0.00363
+
+
+def test_qwen4_max_uses_beijing_flat_tier_pricing():
+    usage = {
+        "prompt_tokens": 500_000,
+        "completion_tokens": 10_000,
+        "total_tokens": 510_000,
+    }
+    for enable_thinking in (False, True):
+        billing = build_polish_billing(
+            model="qwen4-max",
+            enable_thinking=enable_thinking,
+            usage=usage,
+        )
+        assert billing is not None
+        assert billing["region"] == "cn-beijing"
+        assert billing["thinking_enabled"] is enable_thinking
+        assert billing["input_price_cny_per_million"] == 10.0
+        assert billing["output_price_cny_per_million"] == 30.0
+        assert billing["cost_breakdown_cny"] == {"input": 5.0, "output": 0.3}
+        assert billing["cost_cny"] == 5.3

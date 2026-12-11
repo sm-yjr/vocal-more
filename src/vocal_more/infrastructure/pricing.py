@@ -113,6 +113,14 @@ _TEXT_TIERED_PRICING = {
             "output": 2.7,
         },
     ],
+    "qwen4-max": [
+        {
+            "max_prompt_tokens": 1_000_000,
+            "input_non_thinking": 10.0,
+            "input_thinking": 10.0,
+            "output": 30.0,
+        },
+    ],
     "qwen3.8-max": [
         {
             "max_prompt_tokens": 1_000_000,

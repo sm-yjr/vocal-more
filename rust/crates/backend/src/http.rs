@@ -27,6 +27,11 @@ const MAX_EVENT_BYTES: usize = 1024 * 1024;
 const MULTIMODAL: &str = "/api/v1/services/aigc/multimodal-generation/generation";
 pub type TextCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
+pub(crate) fn semantic_memory_uses_low_reasoning(model: &str) -> bool {
+    crate::catalog::llm_model(model).is_some_and(|m| m["supports_reasoning_effort"] == true)
+        || model == "qwen4-max"
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Completion {
     pub text: String,
@@ -425,7 +430,7 @@ impl Provider {
     fn omni_payload(&self, model: &str, audio: Value) -> Value {
         let prompt = if self.config.get("enable_polish") == true {
             self.prompt(PromptKind::Inline)
-        } else if !self.scene.is_empty() {
+        } else if !self.scene.is_empty() || !self.semantic_memory_block.is_empty() {
             self.prompt(PromptKind::Native)
         } else {
             "请将以下音频准确转录为文字，直接输出转录结果。".into()
@@ -547,6 +552,53 @@ impl Provider {
         );
         response.model = self.config.get("llm.model").as_str().unwrap().into();
         Ok(response)
+    }
+
+    pub(crate) async fn call_semantic_memory_llm(
+        &self,
+        model: &str,
+        messages: Vec<Value>,
+        cancel: &CancellationToken,
+    ) -> Result<Completion> {
+        let use_low_reasoning = semantic_memory_uses_low_reasoning(model);
+        let parameters = if use_low_reasoning {
+            json!({
+                "enable_thinking": true,
+                "reasoning_effort": "low",
+                "max_tokens": 2048,
+                "result_format": "message",
+            })
+        } else {
+            json!({
+                "temperature": 0.1,
+                "enable_thinking": false,
+                "max_tokens": 1024,
+                "result_format": "message",
+            })
+        };
+        let payload = json!({
+            "model": model,
+            "input": {
+                "messages": messages,
+            },
+            "parameters": parameters,
+        });
+        let body = serde_json::to_vec(&payload)?;
+        let mut completion = self
+            .request_body(
+                MULTIMODAL,
+                body,
+                ResponseMode {
+                    streaming: false,
+                    compatible: false,
+                },
+                cancel,
+                Instant::now() + Duration::from_secs(45),
+                None,
+            )
+            .await?;
+        completion.model = model.into();
+        Ok(completion)
     }
 
     pub async fn request_json(

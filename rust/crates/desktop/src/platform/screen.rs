@@ -38,6 +38,10 @@ pub(crate) enum ScreenSource {
 
 pub(crate) type ScreenFingerprint = (ScreenSource, [u8; FINGERPRINT_LEN]);
 
+pub fn has_screen_capture_permission() -> bool {
+    unsafe { ffi::CGPreflightScreenCaptureAccess() }
+}
+
 /// Captures the active window in isolation. Invoke from a worker because
 /// native enumeration and capture have a shared deadline.
 pub fn capture_screen(request_permission: bool) -> Result<CapturedFrame> {
@@ -48,7 +52,7 @@ pub fn capture_changed_screen(
     request_permission: bool,
     previous: Option<&[u8; FINGERPRINT_LEN]>,
 ) -> Result<Option<CapturedFrame>> {
-    capture_frame(request_permission, |_, luma| {
+    capture_frame(request_permission, &[], |_, luma| {
         previous.is_some_and(|old| frames_visually_similar(old, luma))
     })
     .map(|frame| frame.map(|(frame, _)| frame))
@@ -57,8 +61,9 @@ pub fn capture_changed_screen(
 pub(crate) fn capture_context_frame(
     request_permission: bool,
     previous: Option<&ScreenFingerprint>,
+    excluded_bundle_ids: &[String],
 ) -> Result<Option<(CapturedFrame, ScreenSource)>> {
-    capture_frame(request_permission, |source, luma| {
+    capture_frame(request_permission, excluded_bundle_ids, |source, luma| {
         previous.is_some_and(|(old_source, old_luma)| {
             *old_source == source && frames_visually_similar(old_luma, luma)
         })
@@ -67,14 +72,15 @@ pub(crate) fn capture_context_frame(
 
 fn capture_frame(
     request_permission: bool,
+    excluded_bundle_ids: &[String],
     unchanged: impl FnOnce(ScreenSource, &[u8; FINGERPRINT_LEN]) -> bool,
 ) -> Result<Option<(CapturedFrame, ScreenSource)>> {
     autoreleasepool(|_| unsafe {
-        let target = frontmost_window();
+        let target = frontmost_window(excluded_bundle_ids);
         if target.is_none() {
             return Ok(None);
         }
-        if !ffi::CGPreflightScreenCaptureAccess() {
+        if !has_screen_capture_permission() {
             if request_permission {
                 ffi::CGRequestScreenCaptureAccess();
             }
@@ -82,7 +88,11 @@ fn capture_frame(
                 "Screen Recording permission required (System Settings -> Privacy & Security -> Screen Recording)"
             );
         }
-        let Some((image, source)) = capture_focused(target, || target, capture_window) else {
+        let Some((image, source)) = capture_focused(
+            target,
+            || frontmost_window(excluded_bundle_ids),
+            capture_window,
+        ) else {
             return Ok(None);
         };
         let source_width = ffi::CGImageGetWidth(image.as_ptr());
@@ -135,24 +145,24 @@ fn jpeg_len(data: &ffi::Owned) -> usize {
 }
 
 fn fit_jpeg<T>(mut encode: impl FnMut(f64, f64) -> Result<(T, usize)>) -> Result<T> {
-    const DEFAULT_QUALITY: f64 = 0.76;
+    const DEFAULT_QUALITY: f64 = 0.80;
     let (first, bytes) = encode(1.0, DEFAULT_QUALITY)?;
     if bytes <= MAX_JPEG_BYTES {
         return Ok(first);
     }
     drop(first);
     let ratio = MAX_JPEG_BYTES as f64 / bytes as f64;
-    // JPEG size roughly tracks pixel area and changes with quality. Share
-    // the reduction between them, with headroom for high-detail screens.
-    let scale = (0.94 * ratio.powf(0.35)).clamp(0.30, 0.95);
-    let quality = (DEFAULT_QUALITY * ratio.powf(0.30)).clamp(0.42, 0.72);
+    // JPEG size roughly tracks pixel area and changes with quality. Favor
+    // resolution slightly so Retina UI and code text remain legible.
+    let scale = (0.96 * ratio.powf(0.28)).clamp(0.42, 0.98);
+    let quality = (DEFAULT_QUALITY * ratio.powf(0.36)).clamp(0.46, 0.72);
     let (second, bytes) = encode(scale, quality)?;
     if bytes <= MAX_JPEG_BYTES {
         return Ok(second);
     }
     drop(second);
-    let fallback_scale = scale * (0.75 * (MAX_JPEG_BYTES as f64 / bytes as f64).sqrt());
-    let (fallback, bytes) = encode(fallback_scale, 0.34)?;
+    let fallback_scale = scale * (0.78 * (MAX_JPEG_BYTES as f64 / bytes as f64).sqrt());
+    let (fallback, bytes) = encode(fallback_scale, 0.36)?;
     anyhow::ensure!(
         bytes <= MAX_JPEG_BYTES,
         "屏幕内容过于复杂，无法压缩到模型的 190 KiB 限制"
@@ -374,15 +384,33 @@ struct FocusedWindow {
     bounds: ffi::Rect,
 }
 
-fn frontmost_window() -> Option<FocusedWindow> {
+fn should_skip_window_capture(
+    bundle_id: Option<&str>,
+    excluded_bundle_ids: &[String],
+    is_secure: bool,
+) -> bool {
+    is_secure
+        || bundle_id.is_some_and(|bundle| {
+            super::accessibility::is_excluded_bundle(bundle, excluded_bundle_ids)
+        })
+}
+
+fn frontmost_window(excluded_bundle_ids: &[String]) -> Option<FocusedWindow> {
     let workspace: Option<Retained<AnyObject>> =
         unsafe { msg_send![class(c"NSWorkspace"), sharedWorkspace] };
     let front_app: Option<Retained<AnyObject>> =
         workspace.and_then(|ws| unsafe { msg_send![&*ws, frontmostApplication] });
-    let front_pid: i32 = front_app
-        .map(|app| unsafe { msg_send![&*app, processIdentifier] })
-        .unwrap_or(0);
+    let front_app = front_app?;
+    let front_pid: i32 = unsafe { msg_send![&*front_app, processIdentifier] };
     let front_pid = external_foreground_pid(front_pid, std::process::id() as i32)?;
+    let bundle_id: Option<Retained<objc2_foundation::NSString>> =
+        unsafe { msg_send![&*front_app, bundleIdentifier] };
+    let bundle_id = bundle_id.map(|value| value.to_string());
+    let is_secure = !should_skip_window_capture(bundle_id.as_deref(), excluded_bundle_ids, false)
+        && super::accessibility::frontmost_is_secure(front_pid);
+    if should_skip_window_capture(bundle_id.as_deref(), excluded_bundle_ids, is_secure) {
+        return None;
+    }
 
     let list = unsafe {
         ffi::Owned::from_create(ffi::CGWindowListCopyWindowInfo(
@@ -640,8 +668,8 @@ fn scaled_dimensions(width: usize, height: usize) -> Option<(usize, usize)> {
         return None;
     }
     let scale = 1.0_f64
-        .min(1280.0 / width as f64)
-        .min(720.0 / height as f64);
+        .min(1920.0 / width as f64)
+        .min(1200.0 / height as f64);
     Some((
         (width as f64 * scale).round().max(1.0) as usize,
         (height as f64 * scale).round().max(1.0) as usize,
@@ -695,7 +723,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result, 3);
-        assert_eq!(attempts[0], (1.0, 0.76));
+        assert_eq!(attempts[0], (1.0, 0.80));
         assert!(
             attempts
                 .windows(2)
@@ -705,10 +733,44 @@ mod tests {
 
     #[test]
     fn bounds_preserve_aspect_without_upscaling() {
-        assert_eq!(scaled_dimensions(3840, 2160), Some((1280, 720)));
+        assert_eq!(scaled_dimensions(3840, 2160), Some((1920, 1080)));
+        assert_eq!(scaled_dimensions(2560, 1600), Some((1920, 1200)));
+        assert_eq!(scaled_dimensions(1200, 1920), Some((750, 1200)));
         assert_eq!(scaled_dimensions(100, 200), Some((100, 200)));
         assert_eq!(scaled_dimensions(0, 200), None);
-        assert_eq!(scaled_dimensions(1200, 1920), Some((450, 720)));
+    }
+
+    #[test]
+    fn should_skip_window_capture_enforces_excluded_apps_and_secure_fields() {
+        let excluded = vec![" com.1password.1password ".to_owned(), " ".to_owned()];
+        assert!(should_skip_window_capture(
+            Some("com.1password.1password"),
+            &excluded,
+            false
+        ));
+        assert!(should_skip_window_capture(
+            Some("Com.1Password.1Password"),
+            &excluded,
+            false
+        ));
+        assert!(should_skip_window_capture(
+            Some("com.1password.1password"),
+            &["Com.1Password.1Password".to_owned()],
+            false
+        ));
+        assert!(should_skip_window_capture(
+            Some("com.apple.Notes"),
+            &excluded,
+            true
+        ));
+        assert!(should_skip_window_capture(None, &excluded, true));
+        assert!(!should_skip_window_capture(
+            Some("com.apple.Notes"),
+            &excluded,
+            false
+        ));
+        assert!(!should_skip_window_capture(None, &excluded, false));
+        assert!(!should_skip_window_capture(Some(" "), &excluded, false));
     }
 
     #[test]
@@ -771,6 +833,42 @@ mod tests {
         };
         for focused in [None, Some(FocusedWindow { id: 43, ..target })] {
             assert_eq!(capture_focused(Some(target), || focused, Some), None);
+        }
+    }
+
+    #[test]
+    fn post_capture_revalidation_discards_frame_when_secure_or_excluded_gains_focus_mid_capture() {
+        let target = FocusedWindow {
+            id: 42,
+            bounds: rect(0.0, 0.0, 120.0, 80.0),
+        };
+        let excluded = vec!["com.1password.1password".to_owned()];
+        for (bundle_after, secure_after) in [
+            (Some("com.apple.Notes"), true),
+            (Some("Com.1Password.1Password"), false),
+        ] {
+            let captured = std::cell::Cell::new(false);
+            let revalidated = std::cell::Cell::new(false);
+            let result = capture_focused(
+                Some(target),
+                || {
+                    assert!(
+                        captured.get(),
+                        "focus recheck must run after window capture"
+                    );
+                    revalidated.set(true);
+                    (!should_skip_window_capture(bundle_after, &excluded, secure_after))
+                        .then_some(target)
+                },
+                |id| {
+                    assert_eq!(id, target.id);
+                    captured.set(true);
+                    Some(vec![0xff_u8, 0xd8, 0xff])
+                },
+            );
+            assert!(captured.get());
+            assert!(revalidated.get());
+            assert_eq!(result, None);
         }
     }
 

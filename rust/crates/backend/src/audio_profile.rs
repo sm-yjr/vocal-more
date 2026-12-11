@@ -74,11 +74,7 @@ pub fn classify_device(device: Option<&Value>) -> DeviceProfile {
     if transport == "bluetooth" {
         return DeviceProfile::Bluetooth;
     }
-    if transport == "built_in"
-        || BUILTIN_NAME_SIGNATURES
-            .iter()
-            .any(|sig| name.contains(sig))
-    {
+    if transport == "built_in" || BUILTIN_NAME_SIGNATURES.iter().any(|sig| name.contains(sig)) {
         return DeviceProfile::BuiltIn;
     }
     if CARDIOID_SIGNATURES
@@ -228,7 +224,8 @@ mod tests {
         );
         assert_eq!(ProfileAdvisory::InputMuted.as_str(), "input_muted");
 
-        let unmuted_builtin = json!({"name": "MacBook Pro Microphone", "input_muted": false, "input_volume": 1.0});
+        let unmuted_builtin =
+            json!({"name": "MacBook Pro Microphone", "input_muted": false, "input_volume": 1.0});
         assert_eq!(
             evaluate_advisory(DeviceProfile::BuiltIn, Some(&unmuted_builtin), &cfg),
             None

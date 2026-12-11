@@ -54,7 +54,8 @@ pub fn run_host_lifecycle_checks(cx: &mut App, data: &Path) -> Result<()> {
             authoritative_start_adopts_hands_free_in_place(host, &controls, cx)?;
             authoritative_start_retries_unshown_capsule(host, &controls, cx)?;
             delayed_snapshot_preserves_refreshed_devices(host, cx)?;
-            delayed_snapshot_preserves_current_config(host, cx)
+            delayed_snapshot_preserves_current_config(host, cx)?;
+            screen_context_start_honors_model_capability(host, &controls, cx)
         })();
         host.close(cx);
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -551,6 +552,78 @@ fn delayed_snapshot_preserves_current_config(
         }
     }
     println!("PASS delayed_snapshot_preserves_current_config");
+    Ok(())
+}
+
+fn screen_context_start_honors_model_capability(
+    host: &mut DesktopHost,
+    controls: &Controls,
+    cx: &mut Context<DesktopHost>,
+) -> Result<()> {
+    let previous_models = host.snapshot["asr_models"].clone();
+    let previous_model = host.snapshot["config"]["asr"]["model"].clone();
+    let previous_screen = host.snapshot["config"]["screen_context_enabled"].clone();
+
+    host.snapshot["asr_models"] = json!([
+        {"id": "qwen-audio-3.1-asr-flash-message", "supports_screen_context": false},
+        {"id": "qwen3.8-omni-flash-realtime", "supports_screen_context": true}
+    ]);
+    host.snapshot["config"]["screen_context_enabled"] = json!(true);
+
+    host.snapshot["config"]["asr"]["model"] = json!("qwen-audio-3.1-asr-flash-message");
+    let id = host.commands.send_control(ControlIntent::HotkeyPressed {
+        gesture_id: 1,
+        edge_ms: 1,
+        admitted_at: Instant::now(),
+    });
+    let ControlEvent::Intent(_, mut request) = controls.try_recv()?;
+    ensure!(request.id == id);
+    ensure!(!host.reserve_screen_context(&mut request));
+    ensure!(request.params.get("screen_context").is_none());
+    ensure!(host.screen.is_none());
+    host.control(request, cx);
+    ensure!(host.screen.is_none());
+    dispatch_control(
+        host,
+        controls,
+        ControlIntent::Cancel {
+            edge_ms: 2,
+            admitted_at: Instant::now(),
+        },
+        cx,
+    )?;
+    assert_idle(host)?;
+
+    host.snapshot["config"]["asr"]["model"] = json!("qwen3.8-omni-flash-realtime");
+    let id = host.commands.send_control(ControlIntent::HotkeyPressed {
+        gesture_id: 1,
+        edge_ms: 3,
+        admitted_at: Instant::now(),
+    });
+    let ControlEvent::Intent(_, mut request) = controls.try_recv()?;
+    ensure!(request.id == id);
+    ensure!(host.reserve_screen_context(&mut request));
+    ensure!(request.params["screen_context"] == json!(true));
+    ensure!(host.screen.as_ref().is_some_and(|s| s.request == id));
+    host.screen = None;
+    host.control(request, cx);
+    ensure!(host.screen.as_ref().is_some_and(|s| s.request == id));
+    dispatch_control(
+        host,
+        controls,
+        ControlIntent::Cancel {
+            edge_ms: 4,
+            admitted_at: Instant::now(),
+        },
+        cx,
+    )?;
+    ensure!(host.screen.is_none());
+    assert_idle(host)?;
+
+    host.snapshot["asr_models"] = previous_models;
+    host.snapshot["config"]["asr"]["model"] = previous_model;
+    host.snapshot["config"]["screen_context_enabled"] = previous_screen;
+    println!("PASS screen_context_start_honors_model_capability");
     Ok(())
 }
 

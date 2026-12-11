@@ -17,6 +17,7 @@ pub mod observation;
 pub mod persistence;
 pub mod provider;
 pub mod scenes;
+pub mod semantic_memory;
 pub mod text;
 pub mod wave;
 pub mod workflow;

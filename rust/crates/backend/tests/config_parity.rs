@@ -237,3 +237,142 @@ fn noise_gate_defaults_clamping_and_persistence() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn fresh_defaults_enable_qwen38_omni_screen_context_and_semantic_memory() {
+    let config = Config::default();
+    assert_eq!(config.get("asr.backend"), "realtime_ws");
+    assert_eq!(config.get("asr.model"), "qwen3.8-omni-flash-realtime");
+    assert_eq!(config.get("screen_context_enabled"), &json!(true));
+    assert_eq!(
+        config.get("semantic_memory"),
+        &json!({"enabled": true, "model": "qwen4-max"})
+    );
+}
+
+#[test]
+fn legacy_default_model_upgrades_once_and_respects_post_upgrade_choices() -> anyhow::Result<()> {
+    let legacy_default = Config::from_persisted(&json!({
+        "asr": {
+            "backend": "realtime_ws",
+            "model": "qwen-audio-3.1-asr-flash-message"
+        },
+        "screen_context_enabled": false
+    }));
+    assert_eq!(legacy_default.get("asr.backend"), "realtime_ws");
+    assert_eq!(
+        legacy_default.get("asr.model"),
+        "qwen3.8-omni-flash-realtime"
+    );
+    assert_eq!(legacy_default.get("screen_context_enabled"), &json!(true));
+    assert_eq!(
+        legacy_default.get("semantic_memory"),
+        &json!({"enabled": true, "model": "qwen4-max"})
+    );
+
+    // Reloading the upgraded config stays idempotent.
+    let reloaded_upgraded = Config::from_persisted(&legacy_default.0);
+    assert_eq!(reloaded_upgraded.0, legacy_default.0);
+
+    // Legacy custom model is preserved untouched.
+    let legacy_custom = Config::from_persisted(&json!({
+        "asr": {
+            "backend": "realtime_ws",
+            "model": "qwen-audio-3.1-asr-flash-streaming"
+        },
+        "screen_context_enabled": false
+    }));
+    assert_eq!(
+        legacy_custom.get("asr.model"),
+        "qwen-audio-3.1-asr-flash-streaming"
+    );
+    assert_eq!(legacy_custom.get("screen_context_enabled"), &json!(false));
+
+    // Legacy explicit non-realtime backends without asr.model must NOT be overwritten to Omni.
+    let legacy_short_file = Config::from_persisted(&json!({
+        "asr": {
+            "backend": "short_file"
+        },
+        "screen_context_enabled": false
+    }));
+    assert_eq!(legacy_short_file.get("asr.backend"), "short_file");
+    assert_eq!(
+        legacy_short_file.get("asr.model"),
+        "qwen-audio-3.1-asr-flash"
+    );
+    assert_eq!(
+        legacy_short_file.get("screen_context_enabled"),
+        &json!(false)
+    );
+
+    let legacy_omni_offline = Config::from_persisted(&json!({
+        "asr": {
+            "backend": "omni_offline"
+        },
+        "screen_context_enabled": false
+    }));
+    assert_eq!(legacy_omni_offline.get("asr.backend"), "omni_offline");
+    assert_eq!(legacy_omni_offline.get("asr.model"), "qwen3.8-omni-flash");
+    assert_eq!(
+        legacy_omni_offline.get("screen_context_enabled"),
+        &json!(false)
+    );
+
+    // ConfigRepository::open persists the semantic_memory marker on legacy upgrade once.
+    let legacy_dir = tempfile::tempdir()?;
+    let legacy_path = legacy_dir.path().join("config.yaml");
+    std::fs::write(
+        &legacy_path,
+        "asr:\n  backend: realtime_ws\n  model: qwen-audio-3.1-asr-flash-message\nscreen_context_enabled: false\n",
+    )?;
+    let opened_legacy = ConfigRepository::open(&legacy_path)?;
+    assert_eq!(
+        opened_legacy.config.get("asr.model"),
+        "qwen3.8-omni-flash-realtime"
+    );
+    assert_eq!(
+        opened_legacy.config.get("screen_context_enabled"),
+        &json!(true)
+    );
+    let persisted_yaml = std::fs::read_to_string(&legacy_path)?;
+    assert!(
+        persisted_yaml.contains("semantic_memory:"),
+        "expected legacy upgrade to persist semantic_memory marker: {persisted_yaml}"
+    );
+
+    // Once semantic_memory is persisted, user choices stick across reloads.
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("config.yaml");
+    let mut repo = ConfigRepository::open(&path)?;
+    repo.update("asr.model", &json!("qwen-audio-3.1-asr-flash-message"))?;
+    repo.update("screen_context_enabled", &json!(false))?;
+    let reloaded = ConfigRepository::open(&path)?;
+    assert_eq!(
+        reloaded.config.get("asr.model"),
+        "qwen-audio-3.1-asr-flash-message"
+    );
+    assert_eq!(reloaded.config.get("screen_context_enabled"), &json!(false));
+    Ok(())
+}
+
+#[test]
+fn semantic_memory_model_accepts_valid_llm_models_and_falls_back() -> anyhow::Result<()> {
+    let mut config = Config::default();
+    for valid in [
+        "qwen3.8-flash",
+        "qwen4-max",
+        "qwen3.8-max",
+        "qwen3.7-plus",
+        "qwen3.5-plus",
+    ] {
+        config.apply_update("semantic_memory.model", &json!(valid))?;
+        assert_eq!(config.get("semantic_memory.model"), valid);
+    }
+    for invalid in [json!("nonexistent"), json!(""), json!(123), Value::Null] {
+        config.apply_update("semantic_memory.model", &invalid)?;
+        assert_eq!(config.get("semantic_memory.model"), "qwen4-max");
+    }
+    config.apply_update("semantic_memory.enabled", &json!(false))?;
+    assert_eq!(config.get("semantic_memory.enabled"), &json!(false));
+    Ok(())
+}

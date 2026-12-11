@@ -39,7 +39,7 @@ use objc2_foundation::{
     NSArray, NSData, NSDistributedNotificationCenter, NSNotification, NSNotificationCenter,
     NSObjectProtocol, NSOperationQueue, NSString,
 };
-pub use screen::{MAX_JPEG_BYTES, capture_screen};
+pub use screen::{MAX_JPEG_BYTES, capture_screen, has_screen_capture_permission};
 use serde_json::{Value, json};
 use std::{
     cell::Cell,
@@ -340,7 +340,7 @@ impl Drop for SystemLifecycleObserver {
     }
 }
 
-fn excluded_bundle_ids(config: &Value) -> Vec<String> {
+pub(crate) fn excluded_bundle_ids(config: &Value) -> Vec<String> {
     config
         .pointer("/dictionary_learning/excluded_bundle_ids")
         .and_then(Value::as_array)
@@ -587,7 +587,7 @@ impl Platform {
             .as_ref()
             .map(|h| h.lock().unwrap().status())
             .unwrap_or(Value::Null);
-        json!({"accessibility":unsafe {ffi::AXIsProcessTrusted()},"screen_recording":unsafe {ffi::CGPreflightScreenCaptureAccess()},"hotkey_listener":diagnostics["running"]==true&&diagnostics["event_tap_enabled"]==true,"hotkeys":diagnostics,"updater":self.updater.status()})
+        json!({"accessibility":unsafe {ffi::AXIsProcessTrusted()},"screen_recording":screen::has_screen_capture_permission(),"hotkey_listener":diagnostics["running"]==true&&diagnostics["event_tap_enabled"]==true,"hotkeys":diagnostics,"updater":self.updater.status()})
     }
     pub fn activation_status(&self) -> Value {
         unsafe {
@@ -919,7 +919,7 @@ impl Platform {
             "open_screen_recording_settings" => {
                 unsafe { ffi::CGRequestScreenCaptureAccess() };
                 self.invalidate_status(true);
-                if !unsafe { ffi::CGPreflightScreenCaptureAccess() } {
+                if !screen::has_screen_capture_permission() {
                     open_url(
                         "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
                     )?;

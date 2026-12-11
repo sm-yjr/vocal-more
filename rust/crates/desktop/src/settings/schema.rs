@@ -462,8 +462,8 @@ pub const FIELDS: &[Field] = &[
     field!(
         "cursor_context_enabled",
         Recognition,
-        "光标上下文与动态热词",
-        "Cursor context & dynamic hotwords",
+        "读光标上下文",
+        "Read cursor context",
         false,
         Kind::Toggle,
         "开始听写时读取光标前后文、选中文本和窗口标题以提升术语和同音词准确率；自动跳过密码框与排除应用。",
@@ -472,12 +472,32 @@ pub const FIELDS: &[Field] = &[
     field!(
         "screen_context_enabled",
         Recognition,
-        "看屏幕说话",
-        "Screen context",
+        "看当前窗口",
+        "Active window visual context",
         false,
         Kind::Toggle,
-        "开启后自动切换多模态实时模型结合屏幕识别专有名词与代码，不会将屏幕内容粘贴为文本。",
-        "Automatically uses a screen-aware realtime model to recognize visible terms and code; never pastes screen text."
+        "听写时高清读取当前操作窗口的画面，帮助识别界面术语、代码与人名；仅在支持视觉的模型且已授权屏幕录制时生效，自动跳过密码框与排除应用。",
+        "Reads an HD snapshot of the active window during dictation to recognize visible terms and code; active on vision-capable models when Screen Recording is granted, skipping password fields and excluded apps."
+    ),
+    field!(
+        "semantic_memory.enabled",
+        Recognition,
+        "个人语义记忆",
+        "Personal semantic memory",
+        false,
+        Kind::Toggle,
+        "在后台空闲时由大模型提炼近期话题与长期偏好，提升专有名词与同音词准确率，不拖慢上屏；自动跳过隐私应用。",
+        "Asynchronously distills recent topics and long-term preferences in the background for higher accuracy without slowing paste; skips excluded apps."
+    ),
+    field!(
+        "semantic_memory.model",
+        Recognition,
+        "记忆整理模型",
+        "Memory reasoning model",
+        true,
+        Kind::Model,
+        "后台异步推理与纠偏使用的模型（默认 Qwen 4 Max，低思考强度），也可切换更轻量的 Flash 模型节省费用。",
+        "Model used for asynchronous background memory distillation (default Qwen 4 Max, low thinking effort); switch to Flash to reduce cost."
     ),
     field!(
         "asr.realtime_url",
@@ -630,11 +650,11 @@ pub const FIELDS: &[Field] = &[
         "dictionary_learning.excluded_bundle_ids",
         Dictionary,
         "隐私排除应用",
-        "Excluded applications",
+        "Privacy excluded apps",
         true,
         Kind::List,
-        "同时跳过自动词典学习与光标上下文读取；用逗号分隔 Bundle ID，失焦或按回车保存。",
-        "Skipped by both dictionary learning and cursor context; comma-separated bundle IDs, saves on blur or Enter."
+        "列入此名单的应用（如密码管理器、网银）将统一跳过窗口截屏、光标读取、语义记忆与自动词典学习。",
+        "Apps listed here (e.g., password managers, banking) are excluded from window screenshots, cursor context, semantic memory, and dictionary learning."
     ),
 ];
 
@@ -713,11 +733,17 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
         Tab::Recognition,
         "语音识别",
         "Speech Recognition",
+        &["asr.model", "asr.language"],
+    ),
+    (
+        Tab::Recognition,
+        "智能上下文",
+        "Smart Context",
         &[
-            "asr.model",
-            "asr.language",
-            "cursor_context_enabled",
             "screen_context_enabled",
+            "cursor_context_enabled",
+            "semantic_memory.enabled",
+            "semantic_memory.model",
         ],
     ),
     (
@@ -820,6 +846,11 @@ pub const ACTIONS: &[&str] = &[
     "stopRecording",
     "copyTranscript",
     "compactRecordingHistory",
+    "getSemanticMemory",
+    "deleteSemanticMemoryItem",
+    "addSemanticMemoryNote",
+    "clearSemanticMemory",
+    "refreshSemanticMemory",
 ];
 
 pub fn get<'a>(config: &'a Value, key: &str) -> &'a Value {
@@ -1889,5 +1920,49 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn smart_context_and_semantic_memory_schema_contract() {
+        let smart_section = SECTIONS
+            .iter()
+            .find(|(tab, zh, en, _)| {
+                *tab == Tab::Recognition && *zh == "智能上下文" && *en == "Smart Context"
+            })
+            .expect("Smart Context section must exist on Recognition tab");
+        assert_eq!(
+            smart_section.3,
+            &[
+                "screen_context_enabled",
+                "cursor_context_enabled",
+                "semantic_memory.enabled",
+                "semantic_memory.model",
+            ]
+        );
+        let enabled = FIELDS
+            .iter()
+            .find(|field| field.key == "semantic_memory.enabled")
+            .expect("semantic_memory.enabled field");
+        assert_eq!(enabled.tab, Tab::Recognition);
+        assert!(!enabled.advanced);
+        assert!(matches!(enabled.kind, Kind::Toggle));
+
+        let model = FIELDS
+            .iter()
+            .find(|field| field.key == "semantic_memory.model")
+            .expect("semantic_memory.model field");
+        assert_eq!(model.tab, Tab::Recognition);
+        assert!(model.advanced);
+        assert!(matches!(model.kind, Kind::Model));
+        assert!(model.hint_zh.contains("Qwen 4 Max"));
+        assert!(model.hint_en.contains("Qwen 4 Max"));
+
+        let excluded = FIELDS
+            .iter()
+            .find(|field| field.key == "dictionary_learning.excluded_bundle_ids")
+            .expect("excluded_bundle_ids field");
+        assert!(excluded.hint_zh.contains("窗口截屏"));
+        assert!(excluded.hint_zh.contains("语义记忆"));
+        assert!(excluded.hint_en.contains("window screenshots"));
+        assert!(excluded.hint_en.contains("semantic memory"));
     }
 }

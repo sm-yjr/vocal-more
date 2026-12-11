@@ -196,13 +196,117 @@ enum Pending {
     Prepare(Delivery),
     SnapshotForSettings(String, bool),
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextCaptureMode {
+    Full,
+    PrivacyOnly,
+}
+
+fn context_capture_mode(snapshot: &Value) -> Option<ContextCaptureMode> {
+    let config = &snapshot["config"];
+    if config["cursor_context_enabled"] == true {
+        Some(ContextCaptureMode::Full)
+    } else if config["semantic_memory"]["enabled"] == true
+        || config["screen_context_enabled"] == true
+    {
+        Some(ContextCaptureMode::PrivacyOnly)
+    } else {
+        None
+    }
+}
+
+fn privacy_only_snapshot(snapshot: &Value) -> Value {
+    let mut out = json!({
+        "app_bundle_id": snapshot["app_bundle_id"].as_str().unwrap_or(""),
+        "is_secure": snapshot["is_secure"] == true,
+        "excluded": snapshot["excluded"] == true,
+    });
+    if let Some(app_name) = snapshot["app_name"].as_str().filter(|s| !s.is_empty()) {
+        out["app_name"] = json!(app_name);
+    }
+    out
+}
+
 struct CursorContextSession {
     request: u64,
     epoch: u64,
+    mode: ContextCaptureMode,
     generation: Option<u64>,
     snapshot: Option<Value>,
 }
 impl CursorContextSession {
+    fn reserve(
+        slot: &mut Option<Self>,
+        request: &mut Request,
+        commands: &CommandSink,
+        mode: ContextCaptureMode,
+    ) -> bool {
+        if !commands.can_start_in_epoch(request.epoch)
+            || slot.as_ref().is_some_and(|ctx| ctx.epoch == request.epoch)
+        {
+            return false;
+        }
+        if mode == ContextCaptureMode::Full {
+            request.params["await_cursor_context"] = json!(true);
+        }
+        *slot = Some(Self {
+            request: request.id,
+            epoch: request.epoch,
+            mode,
+            generation: None,
+            snapshot: None,
+        });
+        true
+    }
+    fn complete_start(slot: &mut Option<Self>, id: u64, generation: Option<u64>) {
+        if let Some(ctx) = slot.as_mut().filter(|ctx| ctx.request == id) {
+            if generation.is_some() {
+                ctx.generation = generation;
+            } else {
+                *slot = None;
+            }
+        }
+    }
+    fn capture(slot: &mut Option<Self>, params: &Value, paste_epoch: u64) -> bool {
+        let Some(ctx) = slot.as_mut() else {
+            return false;
+        };
+        if !ctx.matches(&params["request_id"]) || ctx.epoch != paste_epoch {
+            return false;
+        }
+        let snapshot = &params["snapshot"];
+        ctx.snapshot = Some(if snapshot.is_object() {
+            match ctx.mode {
+                ContextCaptureMode::Full => snapshot.clone(),
+                ContextCaptureMode::PrivacyOnly => privacy_only_snapshot(snapshot),
+            }
+        } else {
+            Value::Null
+        });
+        true
+    }
+    fn fail_capture(slot: &mut Option<Self>, request: u64, epoch: u64) {
+        if let Some(ctx) = slot.as_mut()
+            && ctx.request == request
+            && ctx.epoch == epoch
+        {
+            ctx.snapshot = Some(Value::Null);
+        }
+    }
+    fn take_if_ready(slot: &mut Option<Self>, paste_epoch: u64) -> Option<(u64, Value)> {
+        let ctx = slot.as_mut()?;
+        if ctx.epoch != paste_epoch {
+            *slot = None;
+            return None;
+        }
+        let mode = ctx.mode;
+        let ready = ctx.take_ready()?;
+        *slot = None;
+        if mode == ContextCaptureMode::PrivacyOnly && ready.1.is_null() {
+            return None;
+        }
+        Some(ready)
+    }
     fn matches(&self, request_id: &Value) -> bool {
         request_id["request"].as_u64() == Some(self.request)
             && request_id["epoch"].as_u64() == Some(self.epoch)
@@ -299,6 +403,7 @@ struct ScreenJob {
     generation: Option<u64>,
     initial: bool,
     previous: Option<ScreenFingerprint>,
+    excluded_bundle_ids: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -337,8 +442,11 @@ impl ScreenWorker {
                     if receiver.is_closed() {
                         break;
                     }
-                    let frame =
-                        platform::screen::capture_context_frame(job.initial, job.previous.as_ref());
+                    let frame = platform::screen::capture_context_frame(
+                        false,
+                        job.previous.as_ref(),
+                        &job.excluded_bundle_ids,
+                    );
                     if latest.force_send(ScreenReply { job, frame }).is_err() {
                         break;
                     }
@@ -864,7 +972,7 @@ impl DesktopHost {
             epoch: u64,
             previous_generation: u64,
             need_paste_target: bool,
-            need_cursor_context: bool,
+            cursor_context_mode: Option<ContextCaptureMode>,
             need_screen_capture: bool,
         }
         // Phase 1: Pure in-memory reservation before waking the audio backend.
@@ -884,24 +992,26 @@ impl DesktopHost {
             let need_paste_target = self.session_paste_target.as_ref().is_none_or(|target| {
                 target.epoch != epoch || target.previous_generation != previous_generation
             });
-            let need_cursor_context = self.snapshot["config"]["cursor_context_enabled"] == true
-                && self.platform.is_some();
-            if need_cursor_context {
-                self.cursor_context = Some(CursorContextSession {
-                    request: request_id,
-                    epoch,
-                    generation: None,
-                    snapshot: None,
+            let cursor_context_mode = self
+                .platform
+                .is_some()
+                .then(|| context_capture_mode(&self.snapshot))
+                .flatten()
+                .filter(|&mode| {
+                    CursorContextSession::reserve(
+                        &mut self.cursor_context,
+                        &mut request,
+                        &self.commands,
+                        mode,
+                    )
                 });
-            }
-            let need_screen_capture = self.snapshot["config"]["screen_context_enabled"] == true
-                && ScreenSession::reserve(&mut self.screen, &mut request, &self.commands);
+            let need_screen_capture = self.reserve_screen_context(&mut request);
             Some(DeferredStartCapture {
                 request_id,
                 epoch,
                 previous_generation,
                 need_paste_target,
-                need_cursor_context,
+                cursor_context_mode,
                 need_screen_capture,
             })
         } else {
@@ -970,12 +1080,29 @@ impl DesktopHost {
             self.update_activity(cx);
         }
         if let Some(prep) = deferred_start {
-            if prep.need_cursor_context
+            if let Some(mode) = prep.cursor_context_mode
                 && self.commands.can_start_in_epoch(prep.epoch)
-                && let Some(platform) = &mut self.platform
             {
-                let _ = platform
-                    .capture_context(json!({"request": prep.request_id, "epoch": prep.epoch}));
+                let capture_id = match mode {
+                    ContextCaptureMode::Full => {
+                        json!({"request": prep.request_id, "epoch": prep.epoch})
+                    }
+                    ContextCaptureMode::PrivacyOnly => {
+                        json!({"request": prep.request_id, "epoch": prep.epoch, "privacy_only": true})
+                    }
+                };
+                let failed = self
+                    .platform
+                    .as_mut()
+                    .is_none_or(|platform| platform.capture_context(capture_id).is_err());
+                if failed {
+                    CursorContextSession::fail_capture(
+                        &mut self.cursor_context,
+                        prep.request_id,
+                        prep.epoch,
+                    );
+                    self.send_cursor_context();
+                }
             }
             if prep.need_screen_capture && self.commands.can_start_in_epoch(prep.epoch) {
                 self.capture_screen(true);
@@ -1279,7 +1406,7 @@ impl DesktopHost {
                     capsule.set_language(language(&self.snapshot));
                     capsule.set_placement(&self.snapshot["config"]);
                 }
-                if self.snapshot["config"]["screen_context_enabled"] != true {
+                if !self.screen_context_eligible() {
                     self.screen = None;
                 }
                 if let Some(platform) = &mut self.platform {
@@ -1313,6 +1440,7 @@ impl DesktopHost {
                 }
             }
             "dictionary_changed" => self.snapshot["dictionary"] = params.clone(),
+            "semantic_memory_changed" => self.snapshot["semantic_memory"] = params.clone(),
             "dictionary_learning_changed" => {
                 if !accept_learning_revision(&mut self.learning_snapshot_revision, &params) {
                     return;
@@ -1763,15 +1891,7 @@ impl DesktopHost {
         if ScreenSession::complete_start(&mut self.screen, id, generation) {
             let _ = self.wake.try_send(());
         }
-        if let Some(ctx) = &mut self.cursor_context
-            && ctx.request == id
-        {
-            if generation.is_some() {
-                ctx.generation = generation;
-            } else {
-                self.cursor_context = None;
-            }
-        }
+        CursorContextSession::complete_start(&mut self.cursor_context, id, generation);
         self.send_pending_screen_frame();
         self.send_cursor_context();
     }
@@ -1809,32 +1929,21 @@ impl DesktopHost {
         self.update_activity(cx);
     }
     fn cursor_context_captured(&mut self, params: &Value) {
-        let Some(ctx) = &mut self.cursor_context else {
-            return;
-        };
-        if !ctx.matches(&params["request_id"]) || ctx.epoch != self.commands.paste_epoch() {
-            return;
-        }
-        let snapshot = &params["snapshot"];
-        if snapshot.is_object() {
-            ctx.snapshot = Some(snapshot.clone());
+        if CursorContextSession::capture(
+            &mut self.cursor_context,
+            params,
+            self.commands.paste_epoch(),
+        ) {
             self.send_cursor_context();
-        } else {
-            self.cursor_context = None;
         }
     }
     fn send_cursor_context(&mut self) {
-        let Some(ctx) = &mut self.cursor_context else {
+        let Some((generation, snapshot)) = CursorContextSession::take_if_ready(
+            &mut self.cursor_context,
+            self.commands.paste_epoch(),
+        ) else {
             return;
         };
-        if ctx.epoch != self.commands.paste_epoch() {
-            self.cursor_context = None;
-            return;
-        }
-        let Some((generation, snapshot)) = ctx.take_ready() else {
-            return;
-        };
-        self.cursor_context = None;
         self.send(
             "update_session_context",
             json!({"generation": generation, "snapshot": snapshot}),
@@ -1998,7 +2107,23 @@ impl DesktopHost {
         self.deliveries.complete(delivery);
         self.next_delivery();
     }
+    fn screen_context_eligible(&self) -> bool {
+        screen_context_eligible(
+            &self.snapshot,
+            self.platform.is_none() || platform::screen::has_screen_capture_permission(),
+        )
+    }
+
+    fn reserve_screen_context(&mut self, request: &mut Request) -> bool {
+        self.screen_context_eligible()
+            && ScreenSession::reserve(&mut self.screen, request, &self.commands)
+    }
+
     fn capture_screen(&mut self, initial: bool) {
+        if !self.screen_context_eligible() {
+            self.screen = None;
+            return;
+        }
         let Some(screen) = &self.screen else {
             return;
         };
@@ -2024,6 +2149,7 @@ impl DesktopHost {
             generation: screen.generation,
             initial,
             previous: screen.dedup.0,
+            excluded_bundle_ids: platform::excluded_bundle_ids(&self.snapshot["config"]),
         };
         if self.screen_worker.is_none() {
             match ScreenWorker::new(self.wake.clone()) {
@@ -2071,6 +2197,9 @@ impl DesktopHost {
                 self.send_pending_screen_frame();
             }
             Ok(None) => {}
+            Err(error) if is_screen_permission_error(&error) => {
+                self.screen = None;
+            }
             Err(error) if job.initial => {
                 self.screen = None;
                 self.notify(&error.to_string());
@@ -2466,10 +2595,13 @@ impl DesktopHost {
         if self
             .screen_deadline(now)
             .is_some_and(|deadline| deadline <= now)
-            && let Some(screen) = &mut self.screen
         {
-            screen.last_capture = now;
-            self.capture_screen(false);
+            if !self.screen_context_eligible() {
+                self.screen = None;
+            } else if let Some(screen) = &mut self.screen {
+                screen.last_capture = now;
+                self.capture_screen(false);
+            }
         }
         self.check_driver_exit(cx);
         if let Some(error) = self.commands.take_overflow() {
@@ -2648,6 +2780,7 @@ fn settings_handles(method: &str) -> bool {
             | "environment_changed"
             | "dictionary_changed"
             | "dictionary_learning_changed"
+            | "semantic_memory_changed"
             | "recordings_changed"
             | "recording_deleted"
             | "recording_compaction_started"
@@ -2743,6 +2876,40 @@ fn capsule_mode(mode: &Value) -> &'static str {
     } else {
         "pushToTalk"
     }
+}
+
+fn selected_asr_model_supports_screen_context(snapshot: &Value) -> bool {
+    let asr_models = snapshot["asr_models"].as_array();
+    let all_asr_models = snapshot["all_asr_models"].as_array();
+    let has_catalog = asr_models.is_some_and(|models| !models.is_empty())
+        || all_asr_models.is_some_and(|models| !models.is_empty());
+    if !has_catalog {
+        return true;
+    }
+    let Some(selected) = snapshot["config"]["asr"]["model"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+    else {
+        return false;
+    };
+    asr_models
+        .into_iter()
+        .chain(all_asr_models)
+        .flatten()
+        .find(|model| model["id"].as_str() == Some(selected))
+        .is_some_and(|model| model["supports_screen_context"] == true)
+}
+
+fn screen_context_eligible(snapshot: &Value, has_permission: bool) -> bool {
+    snapshot["config"]["screen_context_enabled"] == true
+        && selected_asr_model_supports_screen_context(snapshot)
+        && has_permission
+}
+
+fn is_screen_permission_error(error: &anyhow::Error) -> bool {
+    error
+        .to_string()
+        .contains("Screen Recording permission required")
 }
 
 fn language(snapshot: &Value) -> &str {
@@ -3543,6 +3710,7 @@ mod tests {
             generation: None,
             initial: true,
             previous: None,
+            excluded_bundle_ids: Vec::new(),
         }
     }
 
@@ -3702,5 +3870,419 @@ mod tests {
         work.waiting_for_ax = None;
         assert!(!work.accepts_ax(&json!({"epoch":3,"generation":8})));
         assert!(!work.ax_expired(now + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn cursor_context_reserve_attaches_await_flag_and_ignores_revoked_starts() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let (_driver, commands, ui) = BackendDriver::start(Options::new(data.path().into()))?;
+        assert!(matches!(
+            ui.events.recv_blocking()?,
+            UiEvent::Backend { method, .. } if method == "initialized"
+        ));
+        while !matches!(ui.events.recv_blocking()?, UiEvent::Backend { method, .. } if method == "environment_changed")
+        {
+        }
+        let start = || -> Result<Request> {
+            let id = commands.request("start", json!({}));
+            let UiEvent::Request(request) = ui.events.try_recv()? else {
+                panic!("missing start request");
+            };
+            assert_eq!(request.id, id);
+            Ok(request)
+        };
+
+        let mut revoked = start()?;
+        commands.request("cancel", json!({}));
+        let mut cursor = None;
+        assert!(!CursorContextSession::reserve(
+            &mut cursor,
+            &mut revoked,
+            &commands,
+            ContextCaptureMode::Full,
+        ));
+        assert!(cursor.is_none());
+        assert!(revoked.params.get("await_cursor_context").is_none());
+
+        let mut first = start()?;
+        assert!(CursorContextSession::reserve(
+            &mut cursor,
+            &mut first,
+            &commands,
+            ContextCaptureMode::Full,
+        ));
+        assert_eq!(first.params["await_cursor_context"], json!(true));
+
+        let mut duplicate = start()?;
+        assert!(!CursorContextSession::reserve(
+            &mut cursor,
+            &mut duplicate,
+            &commands,
+            ContextCaptureMode::Full,
+        ));
+        assert!(duplicate.params.get("await_cursor_context").is_none());
+
+        CursorContextSession::complete_start(&mut cursor, first.id, None);
+        assert!(cursor.is_none());
+
+        let mut next = start()?;
+        assert!(CursorContextSession::reserve(
+            &mut cursor,
+            &mut next,
+            &commands,
+            ContextCaptureMode::Full,
+        ));
+        assert_eq!(next.params["await_cursor_context"], json!(true));
+        Ok(())
+    }
+
+    #[test]
+    fn privacy_only_context_capture_runs_without_await_delay_and_strips_cursor_text() -> Result<()>
+    {
+        assert_eq!(
+            context_capture_mode(&json!({
+                "config": {
+                    "cursor_context_enabled": false,
+                    "semantic_memory": {"enabled": false},
+                    "screen_context_enabled": false,
+                }
+            })),
+            None
+        );
+        assert_eq!(
+            context_capture_mode(&json!({
+                "config": {
+                    "cursor_context_enabled": true,
+                    "semantic_memory": {"enabled": false},
+                    "screen_context_enabled": false,
+                }
+            })),
+            Some(ContextCaptureMode::Full)
+        );
+        assert_eq!(
+            context_capture_mode(&json!({
+                "config": {
+                    "cursor_context_enabled": false,
+                    "semantic_memory": {"enabled": true},
+                    "screen_context_enabled": false,
+                }
+            })),
+            Some(ContextCaptureMode::PrivacyOnly)
+        );
+        assert_eq!(
+            context_capture_mode(&json!({
+                "config": {
+                    "cursor_context_enabled": false,
+                    "semantic_memory": {"enabled": false},
+                    "screen_context_enabled": true,
+                }
+            })),
+            Some(ContextCaptureMode::PrivacyOnly)
+        );
+
+        let data = tempfile::tempdir()?;
+        let (_driver, commands, ui) = BackendDriver::start(Options::new(data.path().into()))?;
+        assert!(matches!(
+            ui.events.recv_blocking()?,
+            UiEvent::Backend { method, .. } if method == "initialized"
+        ));
+        while !matches!(ui.events.recv_blocking()?, UiEvent::Backend { method, .. } if method == "environment_changed")
+        {
+        }
+        let start = || -> Result<Request> {
+            let id = commands.request("start", json!({}));
+            let UiEvent::Request(request) = ui.events.try_recv()? else {
+                panic!("missing start request");
+            };
+            assert_eq!(request.id, id);
+            Ok(request)
+        };
+
+        let mut cursor = None;
+        let mut req = start()?;
+        assert!(CursorContextSession::reserve(
+            &mut cursor,
+            &mut req,
+            &commands,
+            ContextCaptureMode::PrivacyOnly,
+        ));
+        // Must NOT delay audio/WS startup when cursor_context_enabled is false.
+        assert!(req.params.get("await_cursor_context").is_none());
+        CursorContextSession::complete_start(&mut cursor, req.id, Some(31));
+        assert!(CursorContextSession::capture(
+            &mut cursor,
+            &json!({
+                "request_id": {"request": req.id, "epoch": req.epoch},
+                "snapshot": {
+                    "app_bundle_id": "Com.1Password.1Password",
+                    "app_name": "1Password",
+                    "is_secure": true,
+                    "excluded": true,
+                    "window_title": "Vault",
+                    "before_cursor": "secret",
+                    "after_cursor": "more",
+                    "selected_text": "pin",
+                }
+            }),
+            commands.paste_epoch()
+        ));
+        assert_eq!(
+            CursorContextSession::take_if_ready(&mut cursor, commands.paste_epoch()),
+            Some((
+                31,
+                json!({
+                    "app_bundle_id": "Com.1Password.1Password",
+                    "app_name": "1Password",
+                    "is_secure": true,
+                    "excluded": true,
+                })
+            ))
+        );
+        assert!(cursor.is_none());
+
+        // Failed / null capture in PrivacyOnly mode resolves cleanly without sending a no-op RPC.
+        let mut req = start()?;
+        assert!(CursorContextSession::reserve(
+            &mut cursor,
+            &mut req,
+            &commands,
+            ContextCaptureMode::PrivacyOnly,
+        ));
+        CursorContextSession::fail_capture(&mut cursor, req.id, req.epoch);
+        CursorContextSession::complete_start(&mut cursor, req.id, Some(32));
+        assert_eq!(
+            CursorContextSession::take_if_ready(&mut cursor, commands.paste_epoch()),
+            None
+        );
+        assert!(cursor.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_context_null_and_failed_capture_resolve_once_generation_binds_and_respect_cancel()
+    -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let (_driver, commands, ui) = BackendDriver::start(Options::new(data.path().into()))?;
+        assert!(matches!(
+            ui.events.recv_blocking()?,
+            UiEvent::Backend { method, .. } if method == "initialized"
+        ));
+        while !matches!(ui.events.recv_blocking()?, UiEvent::Backend { method, .. } if method == "environment_changed")
+        {
+        }
+        let start = || -> Result<Request> {
+            let id = commands.request("start", json!({}));
+            let UiEvent::Request(request) = ui.events.try_recv()? else {
+                panic!("missing start request");
+            };
+            assert_eq!(request.id, id);
+            Ok(request)
+        };
+
+        let mut cursor = None;
+
+        // Null snapshot arriving before generation binds resolves as soon as generation arrives.
+        let mut req = start()?;
+        assert!(CursorContextSession::reserve(
+            &mut cursor,
+            &mut req,
+            &commands,
+            ContextCaptureMode::Full,
+        ));
+        assert!(CursorContextSession::capture(
+            &mut cursor,
+            &json!({"request_id": {"request": req.id, "epoch": req.epoch}, "snapshot": null}),
+            commands.paste_epoch()
+        ));
+        assert_eq!(
+            CursorContextSession::take_if_ready(&mut cursor, commands.paste_epoch()),
+            None
+        );
+        CursorContextSession::complete_start(&mut cursor, req.id, Some(17));
+        assert_eq!(
+            CursorContextSession::take_if_ready(&mut cursor, commands.paste_epoch()),
+            Some((17, Value::Null))
+        );
+        assert!(cursor.is_none());
+
+        // Null snapshot arriving after generation binds resolves immediately.
+        let mut req = start()?;
+        assert!(CursorContextSession::reserve(
+            &mut cursor,
+            &mut req,
+            &commands,
+            ContextCaptureMode::Full,
+        ));
+        CursorContextSession::complete_start(&mut cursor, req.id, Some(18));
+        assert!(CursorContextSession::capture(
+            &mut cursor,
+            &json!({"request_id": {"request": req.id, "epoch": req.epoch}, "snapshot": null}),
+            commands.paste_epoch()
+        ));
+        assert_eq!(
+            CursorContextSession::take_if_ready(&mut cursor, commands.paste_epoch()),
+            Some((18, Value::Null))
+        );
+        assert!(cursor.is_none());
+
+        // Failed capture_context resolves with null once generation binds.
+        let mut req = start()?;
+        assert!(CursorContextSession::reserve(
+            &mut cursor,
+            &mut req,
+            &commands,
+            ContextCaptureMode::Full,
+        ));
+        CursorContextSession::fail_capture(&mut cursor, req.id, req.epoch);
+        assert_eq!(
+            CursorContextSession::take_if_ready(&mut cursor, commands.paste_epoch()),
+            None
+        );
+        CursorContextSession::complete_start(&mut cursor, req.id, Some(19));
+        assert_eq!(
+            CursorContextSession::take_if_ready(&mut cursor, commands.paste_epoch()),
+            Some((19, Value::Null))
+        );
+        assert!(cursor.is_none());
+
+        // Cancel revokes the epoch so stale captures never send update_session_context.
+        let mut req = start()?;
+        assert!(CursorContextSession::reserve(
+            &mut cursor,
+            &mut req,
+            &commands,
+            ContextCaptureMode::Full,
+        ));
+        CursorContextSession::complete_start(&mut cursor, req.id, Some(20));
+        commands.request("cancel", json!({}));
+        assert!(!CursorContextSession::capture(
+            &mut cursor,
+            &json!({"request_id": {"request": req.id, "epoch": req.epoch}, "snapshot": null}),
+            commands.paste_epoch()
+        ));
+        assert_eq!(
+            CursorContextSession::take_if_ready(&mut cursor, commands.paste_epoch()),
+            None
+        );
+        assert!(cursor.is_none());
+
+        // Cancel after capture but before generation also drops the stale update.
+        let mut req = start()?;
+        assert!(CursorContextSession::reserve(
+            &mut cursor,
+            &mut req,
+            &commands,
+            ContextCaptureMode::Full,
+        ));
+        assert!(CursorContextSession::capture(
+            &mut cursor,
+            &json!({"request_id": {"request": req.id, "epoch": req.epoch}, "snapshot": {"app_name": "Notes"}}),
+            commands.paste_epoch()
+        ));
+        commands.request("cancel", json!({}));
+        CursorContextSession::complete_start(&mut cursor, req.id, Some(21));
+        assert_eq!(
+            CursorContextSession::take_if_ready(&mut cursor, commands.paste_epoch()),
+            None
+        );
+        assert!(cursor.is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn screen_context_eligibility_honors_model_capability_toggle_and_permission() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let (_driver, commands, ui) = BackendDriver::start(Options::new(data.path().into()))?;
+        assert!(matches!(
+            ui.events.recv_blocking()?,
+            UiEvent::Backend { method, .. } if method == "initialized"
+        ));
+        while !matches!(ui.events.recv_blocking()?, UiEvent::Backend { method, .. } if method == "environment_changed")
+        {
+        }
+        let start = || -> Result<Request> {
+            let id = commands.request("start", json!({}));
+            let UiEvent::Request(request) = ui.events.try_recv()? else {
+                panic!("missing start request");
+            };
+            assert_eq!(request.id, id);
+            Ok(request)
+        };
+
+        let models = json!([
+            {"id": "qwen-audio-3.1-asr-flash-message", "supports_screen_context": false},
+            {"id": "qwen-audio-3.1-asr-flash"},
+            {"id": "qwen3.8-omni-flash-realtime", "supports_screen_context": true}
+        ]);
+
+        let unsupported = json!({
+            "config": {
+                "screen_context_enabled": true,
+                "asr": {"model": "qwen-audio-3.1-asr-flash-message"}
+            },
+            "asr_models": models
+        });
+        assert!(!screen_context_eligible(&unsupported, true));
+        let mut req = start()?;
+        let mut screen = None;
+        assert!(
+            !(screen_context_eligible(&unsupported, true)
+                && ScreenSession::reserve(&mut screen, &mut req, &commands))
+        );
+        assert!(req.params.get("screen_context").is_none());
+        assert!(screen.is_none());
+
+        let omitted_flag = json!({
+            "config": {
+                "screen_context_enabled": true,
+                "asr": {"model": "qwen-audio-3.1-asr-flash"}
+            },
+            "asr_models": models
+        });
+        assert!(!screen_context_eligible(&omitted_flag, true));
+
+        let supported = json!({
+            "config": {
+                "screen_context_enabled": true,
+                "asr": {"model": "qwen3.8-omni-flash-realtime"}
+            },
+            "asr_models": models
+        });
+        assert!(!screen_context_eligible(&supported, false));
+        assert!(screen_context_eligible(&supported, true));
+        let mut req = start()?;
+        assert!(
+            screen_context_eligible(&supported, true)
+                && ScreenSession::reserve(&mut screen, &mut req, &commands)
+        );
+        assert_eq!(req.params["screen_context"], json!(true));
+        assert!(screen.is_some());
+
+        let minimal_fixture = json!({"config": {"screen_context_enabled": true}});
+        assert!(screen_context_eligible(&minimal_fixture, true));
+        assert!(!screen_context_eligible(
+            &json!({"config": {"screen_context_enabled": false}}),
+            true
+        ));
+
+        let from_all_models = json!({
+            "config": {
+                "screen_context_enabled": true,
+                "asr": {"model": "qwen3.8-omni-flash-realtime"}
+            },
+            "all_asr_models": [
+                {"id": "qwen3.8-omni-flash-realtime", "supports_screen_context": true}
+            ]
+        });
+        assert!(screen_context_eligible(&from_all_models, true));
+
+        assert!(is_screen_permission_error(&anyhow::anyhow!(
+            "Screen Recording permission required (System Settings -> Privacy & Security -> Screen Recording)"
+        )));
+        assert!(!is_screen_permission_error(&anyhow::anyhow!(
+            "屏幕帧 JPEG 编码失败"
+        )));
+        Ok(())
     }
 }

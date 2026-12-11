@@ -243,11 +243,10 @@ async fn degraded_transport_retains_subsequent_audio_until_user_finishes() -> Re
     let server = tokio::spawn(serve(listener, true, false, true));
     let dir = tempfile::tempdir()?;
     let mut host = Host::new(RecordingStore::open(dir.path()).await?, None, None);
+    let mut config = Config::default();
+    config.apply_update("asr.model", &json!("qwen-audio-3.1-asr-flash-message"))?;
     let generation = host
-        .start_external(
-            Source::Stream,
-            provider(Config::default(), &endpoint).external()?,
-        )
+        .start_external(Source::Stream, provider(config, &endpoint).external()?)
         .await?
         .generation;
     for _ in 0..3 {
@@ -889,8 +888,9 @@ fn qwen_audio_3_1_message_builds_super_hotwords_vad_tuning_and_dual_track_routin
     let mut config = Config::default();
     assert_eq!(
         config.get("asr.model").as_str(),
-        Some("qwen-audio-3.1-asr-flash-message")
+        Some("qwen3.8-omni-flash-realtime")
     );
+    config.apply_update("asr.model", &json!("qwen-audio-3.1-asr-flash-message"))?;
     config.apply_update("audio.gain_mode", &json!("manual"))?;
     config.apply_update("audio.gain", &json!(8.0))?;
     config.apply_update("audio.highpass_freq", &json!(220))?;
@@ -1019,7 +1019,8 @@ async fn qwen_audio_3_1_message_streams_continue_task_context_and_parses_token_u
         Ok::<_, anyhow::Error>(saw_continue)
     });
 
-    let config = Config::default();
+    let mut config = Config::default();
+    config.apply_update("asr.model", &json!("qwen-audio-3.1-asr-flash-message"))?;
     let provider = provider(config, &endpoint);
     let dir = tempfile::tempdir()?;
     let mut host = Host::new(RecordingStore::open(dir.path()).await?, None, None);
@@ -1051,6 +1052,116 @@ async fn qwen_audio_3_1_message_streams_continue_task_context_and_parses_token_u
     assert_eq!(status.usage["input_tokens"], 84);
     assert_eq!(status.usage["output_tokens"], 6);
     assert!(server.await??, "server must observe continue-task context");
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn qwen38_late_context_refreshes_session_update_before_commit_and_response() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("ws://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let mut socket =
+            accept_hdr_async(stream, |_: &Request, response: Response| Ok(response)).await?;
+        let first: Value = serde_json::from_str(next(&mut socket).await?.to_text()?)?;
+        ensure!(first["type"] == "session.update");
+        ensure!(
+            !first["session"]["instructions"]
+                .as_str()
+                .unwrap_or("")
+                .contains("LateOmniMarker"),
+            "initial session.update should not yet have late cursor context"
+        );
+        send(&mut socket, json!({"type": "session.updated"})).await?;
+
+        let mut saw_refreshed_before_commit = false;
+        let mut committed = false;
+        loop {
+            let event: Value = serde_json::from_str(next(&mut socket).await?.to_text()?)?;
+            match event["type"].as_str().unwrap_or("") {
+                "session.update" => {
+                    ensure!(!committed, "refreshed session.update arrived after commit");
+                    let instructions = event["session"]["instructions"].as_str().unwrap_or("");
+                    if instructions.contains("LateOmniMarker")
+                        && instructions.contains("上一轮提到 Tokio")
+                    {
+                        saw_refreshed_before_commit = true;
+                    }
+                    send(&mut socket, json!({"type": "session.updated"})).await?;
+                }
+                "input_audio_buffer.commit" => {
+                    committed = true;
+                    send(
+                        &mut socket,
+                        json!({
+                            "type": "conversation.item.input_audio_transcription.completed",
+                            "item_id": "input_1",
+                            "transcript": "检查 LateOmniMarker"
+                        }),
+                    )
+                    .await?;
+                }
+                "response.create" => {
+                    send(
+                        &mut socket,
+                        json!({
+                            "type": "response.done",
+                            "response": {
+                                "status": "completed",
+                                "output": [{"content": [{"type": "text", "text": "检查 LateOmniMarker。"}]}],
+                                "usage": {"input_tokens": 18, "output_tokens": 5}
+                            }
+                        }),
+                    )
+                    .await?;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        Ok::<_, anyhow::Error>(saw_refreshed_before_commit)
+    });
+
+    let mut config = Config::default();
+    config.apply_update("asr.model", &json!("qwen3.8-omni-flash-realtime"))?;
+    config.apply_update("enable_polish", &json!(true))?;
+    let provider = provider(config, &endpoint);
+    let dir = tempfile::tempdir()?;
+    let mut host = Host::new(RecordingStore::open(dir.path()).await?, None, None);
+    let generation = host
+        .start_external(Source::Stream, provider.external()?)
+        .await?
+        .generation;
+    while !host.status().asr_ready {
+        sleep(Duration::from_millis(2)).await;
+    }
+    host.update_context(
+        generation,
+        json!({
+            "resolved": true,
+            "cursor": {
+                "app_name": "Cursor",
+                "app_bundle_id": "com.todesktop.cursor",
+                "window_title": "provider.rs",
+                "before_cursor": "let marker = LateOmniMarker;",
+                "after_cursor": "",
+                "selected_text": ""
+            },
+            "recent_turns": ["上一轮提到 Tokio"]
+        }),
+    )?;
+    for _ in 0..3 {
+        host.append(generation, vec![1u8; 1280].into())?;
+    }
+    host.finish(generation)?;
+    let status = wait_terminal(&host, Duration::from_secs(3)).await?;
+    assert_eq!(status.phase, Phase::Completed, "{:?}", status.error);
+    assert_eq!(status.transcript, "检查 LateOmniMarker。");
+    assert!(
+        server.await??,
+        "server must receive a refreshed session.update with late cursor context before commit"
+    );
     host.shutdown().await?;
     Ok(())
 }

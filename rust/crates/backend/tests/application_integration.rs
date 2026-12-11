@@ -35,12 +35,15 @@ struct Fixture {
     ws: String,
     requests: Arc<Mutex<Vec<Value>>>,
     sessions: Arc<Mutex<Vec<Value>>>,
+    ws_messages: Arc<Mutex<Vec<Value>>>,
     fail_ws: Arc<AtomicBool>,
     stream_sentence: Arc<AtomicBool>,
     stall: Arc<AtomicBool>,
     arrived: Arc<Notify>,
     classification_gate: Arc<Mutex<Option<Arc<Notify>>>>,
     classification_failures: Arc<AtomicUsize>,
+    semantic_memory_gate: Arc<Mutex<Option<Arc<Notify>>>>,
+    semantic_memory_malformed: Arc<AtomicBool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 impl Drop for Fixture {
@@ -90,12 +93,15 @@ impl Fixture {
             ws: format!("ws://{}", ws.local_addr()?),
             requests: Arc::new(Mutex::new(vec![])),
             sessions: Arc::new(Mutex::new(vec![])),
+            ws_messages: Arc::new(Mutex::new(vec![])),
             fail_ws: Arc::new(AtomicBool::new(false)),
             stream_sentence: Arc::new(AtomicBool::new(false)),
             stall: Arc::new(AtomicBool::new(false)),
             arrived: Arc::new(Notify::new()),
             classification_gate: Arc::default(),
             classification_failures: Arc::default(),
+            semantic_memory_gate: Arc::default(),
+            semantic_memory_malformed: Arc::new(AtomicBool::new(false)),
             tasks: vec![],
         };
         let requests = fixture.requests.clone();
@@ -103,9 +109,11 @@ impl Fixture {
         let arrived = fixture.arrived.clone();
         let classification_gate = fixture.classification_gate.clone();
         let classification_failures = fixture.classification_failures.clone();
+        let semantic_memory_gate = fixture.semantic_memory_gate.clone();
+        let semantic_memory_malformed = fixture.semantic_memory_malformed.clone();
         fixture.tasks.push(tokio::spawn(async move {
             let mut clients=tokio::task::JoinSet::new();
-            loop {tokio::select!{client=http.accept()=>{let Ok((mut stream,_))=client else{break};let requests=requests.clone();let stall=stall.clone();let arrived=arrived.clone();let classification_gate=classification_gate.clone();let classification_failures=classification_failures.clone();
+            loop {tokio::select!{client=http.accept()=>{let Ok((mut stream,_))=client else{break};let requests=requests.clone();let stall=stall.clone();let arrived=arrived.clone();let classification_gate=classification_gate.clone();let classification_failures=classification_failures.clone();let semantic_memory_gate=semantic_memory_gate.clone();let semantic_memory_malformed=semantic_memory_malformed.clone();
                 clients.spawn(async move {
                     let (headers,payload)=request(&mut stream).await.unwrap();requests.lock().unwrap().push(payload.clone());arrived.notify_one();
                     if stall.load(Ordering::Relaxed){let mut byte=[0];let _=stream.read(&mut byte).await;return}
@@ -116,13 +124,45 @@ impl Fixture {
                         let _=stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                         return;
                     }
-                    let gate = if classify { classification_gate.lock().unwrap().clone() } else { None };
-                    if let Some(gate) = gate { gate.notified().await; }
                     let compatible=headers.contains("compatible-mode");
+                    let system_text = payload["input"]["messages"][0]["content"][0]["text"]
+                        .as_str()
+                        .unwrap_or("");
+                    let is_semantic_memory = system_text.contains("语义记忆提炼器")
+                        || system_text.contains("长期语义画像整理器");
+                    let gate = if classify {
+                        classification_gate.lock().unwrap().clone()
+                    } else if is_semantic_memory {
+                        semantic_memory_gate.lock().unwrap().clone()
+                    } else {
+                        None
+                    };
+                    if let Some(gate) = gate { gate.notified().await; }
                     let text=if classify {json!({"decision":"add","term":"GitHub","aliases":["github"],"term_type":"proper_name","confidence":0.02}).to_string()}
-                        else if matches!(payload["model"].as_str(), Some("qwen3.5-plus" | "qwen3.8-flash" | "qwen3.8-max")) {"润色后的Rust文本".into()}else{"文件里的rust文本".into()};
-                    let body=if compatible {json!({"choices":[{"message":{"content":text},"finish_reason":"stop"}],"usage":{"input_tokens":40,"output_tokens":8}})}
-                        else {json!({"output":{"choices":[{"message":{"content":[{"text":text}]},"finish_reason":"stop"}]},"usage":{"input_tokens":40,"output_tokens":8}})}.to_string();
+                        else if is_semantic_memory && semantic_memory_malformed.load(Ordering::Relaxed) {
+                            "this is not valid json".into()
+                        }
+                        else if system_text.contains("语义记忆提炼器") {
+                            json!({"items":[
+                                {"kind":"correction_hint","text":"Omni（易误听为欧米）","confidence":"high"},
+                                {"kind":"topic","text":"Vocal More 语义记忆开发","confidence":"high"},
+                                {"kind":"topic","text":"未印证的中置信猜测话题","confidence":"medium"}
+                            ]}).to_string()
+                        }
+                        else if system_text.contains("长期语义画像整理器") {
+                            json!({"items":[
+                                {"kind":"domain","text":"Rust 与 GPUI 桌面语音输入法开发"},
+                                {"kind":"style_preference","text":"专有名词保留英文原文"}
+                            ]}).to_string()
+                        }
+                        else if matches!(payload["model"].as_str(), Some("qwen3.5-plus" | "qwen3.8-flash" | "qwen3.8-max" | "qwen4-max")) {"润色后的Rust文本".into()}else{"文件里的rust文本".into()};
+                    let usage = if is_semantic_memory {
+                        json!({"input_tokens":1200,"output_tokens":200})
+                    } else {
+                        json!({"input_tokens":40,"output_tokens":8})
+                    };
+                    let body=if compatible {json!({"choices":[{"message":{"content":text},"finish_reason":"stop"}],"usage":usage})}
+                        else {json!({"output":{"choices":[{"message":{"content":[{"text":text}]},"finish_reason":"stop"}]},"usage":usage})}.to_string();
                     let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
                     let _=stream.write_all(response.as_bytes()).await;
                 });},_=clients.join_next(),if !clients.is_empty()=>{}}
@@ -131,14 +171,16 @@ impl Fixture {
         let broken = fixture.fail_ws.clone();
         let stream_sentence = fixture.stream_sentence.clone();
         let sessions = fixture.sessions.clone();
+        let ws_messages = fixture.ws_messages.clone();
         fixture.tasks.push(tokio::spawn(async move {
             let mut clients=tokio::task::JoinSet::new();
-            loop {tokio::select!{client=ws.accept()=>{let Ok((stream,_))=client else{break};let broken=broken.clone();let sessions=sessions.clone();
+            loop {tokio::select!{client=ws.accept()=>{let Ok((stream,_))=client else{break};let broken=broken.clone();let sessions=sessions.clone();let ws_messages=ws_messages.clone();
                 let mut send_sentence = stream_sentence.load(Ordering::Relaxed);
                 clients.spawn(async move {
                     let mut socket=accept_hdr_async(stream,|r:&Request,response:Response|{assert!(!r.headers().contains_key("authorization"));Ok(response)}).await.unwrap();
                     let first=socket.next().await.unwrap().unwrap();let first:Value=serde_json::from_str(first.to_text().unwrap()).unwrap();
                     sessions.lock().unwrap().push(first.clone());
+                    ws_messages.lock().unwrap().push(first.clone());
                     let recognition=first["header"]["action"]=="run-task";let task=first["header"]["task_id"].clone();
                     let ready=if recognition {json!({"header":{"event":"task-started","task_id":task}})}else{json!({"type":"session.updated"})};
                     socket.send(Message::Text(ready.to_string().into())).await.unwrap();
@@ -152,6 +194,7 @@ impl Fixture {
                             if socket.send(Message::Text(sentence.to_string().into())).await.is_err(){return}
                         }
                         let Ok(raw)=message.to_text() else{continue};let Ok(value)=serde_json::from_str::<Value>(raw) else{continue};
+                        ws_messages.lock().unwrap().push(value.clone());
                         let replies=if value["type"]=="input_audio_buffer.commit" {vec![json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"final","transcript":"原始的rust文本"})]}
                             else if value["type"]=="response.create" {vec![json!({"type":"response.done","response":{"status":"completed","output":[{"content":[{"type":"text","text":"生成的rust文本"}]}],"usage":{"input_tokens":20,"output_tokens":6}}})]}
                             else if value["header"]["action"]=="finish-task" {vec![json!({"header":{"event":"result-generated","task_id":task},"payload":{"output":{"sentence":{"sentence_end":true,"sentence_id":1,"text":"原始的rust文本"}}}}),json!({"header":{"event":"task-finished","task_id":task}})]}
@@ -382,6 +425,11 @@ async fn broken_realtime_falls_back_without_losing_audio_and_retry_is_independen
     fixture.fail_ws.store(true, Ordering::Relaxed);
     let temp = tempfile::tempdir()?;
     let app = fixture.app(temp.path()).await?;
+    app.call(
+        "set_asr_model",
+        json!({"model":"qwen-audio-3.1-asr-flash-message"}),
+    )
+    .await?;
     let mut events = app.subscribe();
     audio(&app).await?;
     let result = event(&mut events, "final_result").await?;
@@ -2548,6 +2596,11 @@ async fn message_asr_dual_track_and_cross_turn_context_work_end_to_end() -> Resu
     let fixture = Fixture::new().await?;
     let temp = tempfile::tempdir()?;
     let app = fixture.app(temp.path()).await?;
+    app.call(
+        "set_asr_model",
+        json!({"model":"qwen-audio-3.1-asr-flash-message"}),
+    )
+    .await?;
     let mut events = app.subscribe();
 
     // Turn 1: default qwen-audio-3.1-asr-flash-message with default minimal polish runs single-pass (no HTTP LLM call).
@@ -2696,6 +2749,11 @@ async fn excluded_and_unverified_dictations_do_not_enter_recent_context() -> Res
     let fixture = Fixture::new().await?;
     let temp = tempfile::tempdir()?;
     let app = fixture.app(temp.path()).await?;
+    app.call(
+        "set_asr_model",
+        json!({"model":"qwen-audio-3.1-asr-flash-message"}),
+    )
+    .await?;
     let mut events = app.subscribe();
     let allowed = "com.example.allowed";
     let private = "com.example.private";
@@ -3101,6 +3159,974 @@ async fn learning_wakes_again_after_structured_transient_http_failure() -> Resul
     assert!(retry);
     assert_eq!(applied["term"], "GitHub");
     assert_eq!(fixture.requests.lock().unwrap().len(), 2);
+    app.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn async_cursor_context_populates_first_run_task_super_hotwords_and_context() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let app = fixture.app(temp.path()).await?;
+    app.call(
+        "set_asr_model",
+        json!({"model":"qwen-audio-3.1-asr-flash-message"}),
+    )
+    .await?;
+    let mut events = app.subscribe();
+
+    let started = app
+        .call(
+            "start",
+            json!({
+                "source": {"kind": "stream"},
+                "await_cursor_context": true
+            }),
+        )
+        .await?;
+    // Simulate async macOS AX read completing 12ms after recording started.
+    tokio::time::sleep(Duration::from_millis(12)).await;
+    let update = app
+        .call(
+            "update_session_context",
+            json!({
+                "generation": started["generation"],
+                "snapshot": {
+                    "app_name": "Cursor",
+                    "app_bundle_id": "com.todesktop.230313mzl4w4u92",
+                    "window_title": "声学滤波设计 — provider.rs",
+                    "before_cursor": "检查 `ButterworthHighpass4` 与 「百炼」 在 Rust 中的表现",
+                    "after_cursor": "",
+                    "selected_text": "SpeechAnalyzer"
+                }
+            }),
+        )
+        .await?;
+    assert_eq!(update["accepted"], true);
+
+    finish_stream(&app, &started["generation"]).await?;
+    let _ = event(&mut events, "final_result").await?;
+
+    let first_run_task = fixture.sessions.lock().unwrap()[0].clone();
+    assert_eq!(
+        first_run_task["payload"]["model"],
+        "qwen-audio-3.1-asr-flash-message"
+    );
+    let vocab = first_run_task["payload"]["parameters"]["vocabulary"]
+        .as_object()
+        .expect("first run-task must include dynamic vocabulary");
+    assert_eq!(vocab.get("SpeechAnalyzer"), Some(&json!(50)));
+    assert_eq!(vocab.get("ButterworthHighpass4"), Some(&json!(50)));
+    assert_eq!(vocab.get("百炼"), Some(&json!(50)));
+    assert_eq!(vocab.get("Rust"), Some(&json!(50)));
+
+    let turns = first_run_task["payload"]["input"]["context"]
+        .as_array()
+        .expect("first run-task must include input.context");
+    assert!(
+        turns.iter().any(|turn| {
+            turn["content"][0]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("ButterworthHighpass4") && t.contains("声学滤波设计"))
+        }),
+        "first run-task missing async cursor context: {turns:?}"
+    );
+
+    idle(&app).await?;
+    app.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn async_cursor_context_null_snapshot_wakes_immediately_without_timeout() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let app = fixture.app(temp.path()).await?;
+    let mut events = app.subscribe();
+
+    let started_at = std::time::Instant::now();
+    let started = app
+        .call(
+            "start",
+            json!({
+                "source": {"kind": "stream"},
+                "await_cursor_context": true
+            }),
+        )
+        .await?;
+    let update = app
+        .call(
+            "update_session_context",
+            json!({
+                "generation": started["generation"],
+                "snapshot": null
+            }),
+        )
+        .await?;
+    assert_eq!(update["accepted"], false);
+
+    timeout(Duration::from_secs(2), async {
+        while fixture.sessions.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await?;
+    let elapsed = started_at.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(45),
+        "null snapshot should wake wait_for_initial_context immediately instead of waiting 60ms (took {elapsed:?})"
+    );
+
+    finish_stream(&app, &started["generation"]).await?;
+    let _ = event(&mut events, "final_result").await?;
+    idle(&app).await?;
+    app.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn semantic_memory_manual_notes_delete_clear_and_restart_persistence() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let app = fixture.app(temp.path()).await?;
+
+    let initial = app.call("snapshot", json!({})).await?;
+    assert_eq!(initial["semantic_memory"]["enabled"], true);
+    assert_eq!(initial["semantic_memory"]["model"], "qwen4-max");
+    assert_eq!(initial["semantic_memory"]["long_term"], json!([]));
+
+    let added = app
+        .call(
+            "add_semantic_memory_note",
+            json!({"text": "产品名称统一写作 Vocal More"}),
+        )
+        .await?;
+    assert_eq!(added["ok"], true);
+    let note_id = added["item"]["id"]
+        .as_str()
+        .context("manual note ID missing")?
+        .to_owned();
+    assert_eq!(added["item"]["manual"], true);
+
+    let added_camel = app
+        .call(
+            "addSemanticMemoryNote",
+            json!({"text": "技术栈以 Rust + GPUI Kit 为主"}),
+        )
+        .await?;
+    let note2_id = added_camel["item"]["id"]
+        .as_str()
+        .context("second manual note ID missing")?
+        .to_owned();
+
+    // Restart and verify persistence.
+    app.close().await?;
+    let reopened = fixture.app(temp.path()).await?;
+    let loaded = reopened.call("getSemanticMemory", json!({})).await?;
+    assert_eq!(loaded["long_term"].as_array().unwrap().len(), 2);
+    assert!(
+        loaded["long_term"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == note_id)
+    );
+
+    // Delete one item and verify persistence across restart.
+    let deleted = reopened
+        .call(
+            "delete_semantic_memory_item",
+            json!({"layer": "long_term", "id": note_id}),
+        )
+        .await?;
+    assert_eq!(deleted["deleted"], true);
+    reopened.close().await?;
+
+    let reopened2 = fixture.app(temp.path()).await?;
+    let after_delete = reopened2.call("get_semantic_memory", json!({})).await?;
+    assert_eq!(after_delete["long_term"].as_array().unwrap().len(), 1);
+    assert_eq!(after_delete["long_term"][0]["id"], note2_id);
+
+    // Clear all and verify persistence across restart.
+    let cleared = reopened2
+        .call("clearSemanticMemory", json!({"scope": "all"}))
+        .await?;
+    assert_eq!(cleared["ok"], true);
+    assert_eq!(cleared["semantic_memory"]["long_term"], json!([]));
+    reopened2.close().await?;
+
+    let reopened3 = fixture.app(temp.path()).await?;
+    let after_clear = reopened3.call("get_semantic_memory", json!({})).await?;
+    assert_eq!(after_clear["long_term"], json!([]));
+    assert_eq!(after_clear["short_term"], json!([]));
+    assert_eq!(after_clear["pending_count"], 0);
+    reopened3.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn semantic_memory_refresh_digests_with_qwen4_max_and_injects_high_confidence_only()
+-> Result<()> {
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let app = fixture.app(temp.path()).await?;
+    let mut events = app.subscribe();
+
+    // Run one dictation to generate a pending semantic memory signal.
+    let started = app
+        .call(
+            "start",
+            json!({
+                "source": {"kind": "stream"},
+                "cursor_context": {
+                    "app_name": "Cursor",
+                    "app_bundle_id": "com.todesktop.230313mzl4w4u92",
+                    "window_title": "semantic_memory.rs — vocal-more",
+                    "before_cursor": "pub struct SemanticMemoryState"
+                }
+            }),
+        )
+        .await?;
+    finish_stream(&app, &started["generation"]).await?;
+    let _ = event(&mut events, "final_result").await?;
+    let recorded_ev = event(&mut events, "semantic_memory_changed").await?;
+    assert_eq!(recorded_ev["pending_count"], 1);
+    assert_eq!(recorded_ev["digesting"], false);
+    idle(&app).await?;
+
+    let before_refresh = app.call("get_semantic_memory", json!({})).await?;
+    assert_eq!(before_refresh["pending_count"], 1);
+
+    // Manual refresh ignores 45s debounce and digests short-term + long-term immediately.
+    let refreshing = app.call("refresh_semantic_memory", json!({})).await?;
+    assert_eq!(refreshing["digesting"], true);
+    assert_eq!(refreshing["started"], true);
+
+    let started_ev = event(&mut events, "semantic_memory_changed").await?;
+    assert_eq!(started_ev["digesting"], true);
+
+    let updated = event(&mut events, "semantic_memory_changed").await?;
+    assert_eq!(updated["digesting"], false);
+    assert_eq!(updated["pending_count"], 0);
+    assert_eq!(updated["total_digest_runs"], 2);
+    assert!(
+        updated["total_digest_cost_cny"]
+            .as_f64()
+            .is_some_and(|cost| cost > 0.0),
+        "expected positive CNY digest cost: {updated}"
+    );
+    assert!(updated["last_error"].is_null());
+    assert_eq!(updated["short_term"].as_array().unwrap().len(), 3);
+    assert_eq!(updated["long_term"].as_array().unwrap().len(), 2);
+
+    // Verify DashScope multimodal HTTP requests used qwen4-max with low reasoning effort.
+    let requests = fixture.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2, "expected short-term and long-term calls");
+    for req in &requests {
+        assert_eq!(req["model"], "qwen4-max");
+        assert_eq!(req["parameters"]["enable_thinking"], true);
+        assert_eq!(req["parameters"]["reasoning_effort"], "low");
+        assert_eq!(req["parameters"]["result_format"], "message");
+    }
+
+    // Subsequent Omni Realtime dictation injects high-confidence short-term + long-term memory
+    // into session.update instructions while omitting medium-confidence items.
+    let sessions_before = fixture.sessions.lock().unwrap().len();
+    let started2 = app
+        .call("start", json!({"source": {"kind": "stream"}}))
+        .await?;
+    finish_stream(&app, &started2["generation"]).await?;
+    let _ = event(&mut events, "final_result").await?;
+    idle(&app).await?;
+
+    let session_update = fixture.sessions.lock().unwrap()[sessions_before].clone();
+    assert_eq!(session_update["type"], "session.update");
+    let instructions = session_update["session"]["instructions"]
+        .as_str()
+        .context("Omni Realtime session.update missing instructions")?;
+    assert!(
+        instructions.contains("Omni（易误听为欧米）"),
+        "high-confidence correction hint missing: {instructions}"
+    );
+    assert!(
+        instructions.contains("Vocal More 语义记忆开发"),
+        "high-confidence topic missing: {instructions}"
+    );
+    assert!(
+        instructions.contains("Rust 与 GPUI 桌面语音输入法开发"),
+        "long-term profile missing: {instructions}"
+    );
+    assert!(
+        !instructions.contains("未印证的中置信猜测话题"),
+        "medium-confidence item must NOT be injected into dictation prompt: {instructions}"
+    );
+
+    // Disabling semantic_memory stops prompt injection while keeping saved memory intact.
+    app.call(
+        "set_config",
+        json!({"key": "semantic_memory.enabled", "value": false}),
+    )
+    .await?;
+    let sessions_before_disabled = fixture.sessions.lock().unwrap().len();
+    let started3 = app
+        .call("start", json!({"source": {"kind": "stream"}}))
+        .await?;
+    finish_stream(&app, &started3["generation"]).await?;
+    let _ = event(&mut events, "final_result").await?;
+    idle(&app).await?;
+
+    let disabled_update = fixture.sessions.lock().unwrap()[sessions_before_disabled].clone();
+    let disabled_instructions = disabled_update["session"]["instructions"]
+        .as_str()
+        .unwrap_or("");
+    assert!(!disabled_instructions.contains("Omni（易误听为欧米）"));
+    assert!(!disabled_instructions.contains("Rust 与 GPUI 桌面语音输入法开发"));
+    let still_saved = app.call("get_semantic_memory", json!({})).await?;
+    assert_eq!(still_saved["enabled"], false);
+    assert_eq!(still_saved["long_term"].as_array().unwrap().len(), 2);
+
+    app.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn excluded_bundles_block_semantic_memory_signals_and_screen_frames() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let app = fixture.app(temp.path()).await?;
+    let mut events = app.subscribe();
+
+    let private = "com.1password.1password";
+    app.call(
+        "set_config",
+        json!({"key": "dictionary_learning.excluded_bundle_ids", "value": [private]}),
+    )
+    .await?;
+    app.call(
+        "add_semantic_memory_note",
+        json!({"text": "私密应用绝不应看到的记忆条目"}),
+    )
+    .await?;
+
+    let jpeg = STANDARD.encode([0xff, 0xd8, 0xff, 0xdb, 1, 2, 3, 0xff, 0xd9]);
+
+    // Case 1: Excluded bundle known at start().
+    let started = app
+        .call(
+            "start",
+            json!({
+                "source": {"kind": "stream"},
+                "screen_context": true,
+                "cursor_context": {
+                    "app_name": "1Password",
+                    "app_bundle_id": private,
+                    "window_title": "Vault"
+                }
+            }),
+        )
+        .await?;
+    let frame_resp = app
+        .call(
+            "append_screen_frame",
+            json!({"generation": started["generation"], "jpeg_base64": jpeg}),
+        )
+        .await?;
+    assert_eq!(frame_resp["accepted"], false);
+    finish_stream(&app, &started["generation"]).await?;
+    let _ = event(&mut events, "final_result").await?;
+    idle(&app).await?;
+
+    let session = fixture.sessions.lock().unwrap()[0].clone();
+    assert!(
+        session["session"].get("video").is_none(),
+        "excluded app must not enable screen video: {session}"
+    );
+    assert!(
+        !session["session"]["instructions"]
+            .as_str()
+            .unwrap_or("")
+            .contains("私密应用绝不应看到的记忆条目"),
+        "excluded app must not receive semantic memory"
+    );
+    assert_eq!(
+        app.call("get_semantic_memory", json!({})).await?["pending_count"],
+        0
+    );
+
+    // Case 2: Excluded bundle discovered asynchronously via update_session_context.
+    let started2 = app
+        .call(
+            "start",
+            json!({
+                "source": {"kind": "stream"},
+                "screen_context": true
+            }),
+        )
+        .await?;
+    let late = app
+        .call(
+            "update_session_context",
+            json!({
+                "generation": started2["generation"],
+                "snapshot": {
+                    "app_name": "1Password",
+                    "app_bundle_id": private,
+                    "window_title": "Vault"
+                }
+            }),
+        )
+        .await?;
+    assert_eq!(late["accepted"], false);
+    let late_frame = app
+        .call(
+            "append_screen_frame",
+            json!({"generation": started2["generation"], "jpeg_base64": jpeg}),
+        )
+        .await?;
+    assert_eq!(late_frame["accepted"], false);
+    finish_stream(&app, &started2["generation"]).await?;
+    let _ = event(&mut events, "final_result").await?;
+    idle(&app).await?;
+    assert_eq!(
+        app.call("get_semantic_memory", json!({})).await?["pending_count"],
+        0
+    );
+
+    app.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn default_omni_supports_screen_context_and_non_screen_model_is_not_hijacked() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let app = fixture.app(temp.path()).await?;
+    let mut events = app.subscribe();
+
+    let cfg = app.call("get_config", json!({})).await?;
+    assert_eq!(cfg["asr"]["model"], "qwen3.8-omni-flash-realtime");
+    assert_eq!(cfg["screen_context_enabled"], true);
+
+    let jpeg = STANDARD.encode([0xff, 0xd8, 0xff, 0xdb, 1, 2, 3, 0xff, 0xd9]);
+
+    // 1. Default Omni starts cleanly without screen_context.
+    let started_no_screen = app
+        .call(
+            "start",
+            json!({"source": {"kind": "stream"}, "screen_context": false}),
+        )
+        .await?;
+    finish_stream(&app, &started_no_screen["generation"]).await?;
+    let _ = event(&mut events, "final_result").await?;
+    idle(&app).await?;
+    assert!(
+        fixture.sessions.lock().unwrap()[0]["session"]
+            .get("video")
+            .is_none()
+    );
+
+    // 2. Default Omni starts cleanly with screen_context and accepts screen frames.
+    let started_with_screen = app
+        .call(
+            "start",
+            json!({"source": {"kind": "stream"}, "screen_context": true}),
+        )
+        .await?;
+    let accepted = app
+        .call(
+            "append_screen_frame",
+            json!({"generation": started_with_screen["generation"], "jpeg_base64": jpeg}),
+        )
+        .await?;
+    assert_eq!(accepted["accepted"], true);
+    finish_stream(&app, &started_with_screen["generation"]).await?;
+    let _ = event(&mut events, "final_result").await?;
+    idle(&app).await?;
+    assert_eq!(
+        fixture.sessions.lock().unwrap()[1]["session"]["video"]["input"]["representation_compact"],
+        "normal"
+    );
+
+    // 3. Switching to qwen-audio-3.1-asr-flash-message respects the user's chosen model
+    // even when screen_context=true is passed (never hijacked back to Omni).
+    app.call(
+        "set_asr_model",
+        json!({"model": "qwen-audio-3.1-asr-flash-message"}),
+    )
+    .await?;
+    let started_asr = app
+        .call(
+            "start",
+            json!({"source": {"kind": "stream"}, "screen_context": true}),
+        )
+        .await?;
+    assert!(
+        app.call(
+            "append_screen_frame",
+            json!({"generation": started_asr["generation"], "jpeg_base64": jpeg}),
+        )
+        .await
+        .is_err()
+    );
+    finish_stream(&app, &started_asr["generation"]).await?;
+    let _ = event(&mut events, "final_result").await?;
+    idle(&app).await?;
+
+    let session_asr = fixture.sessions.lock().unwrap()[2].clone();
+    assert_eq!(session_asr["header"]["action"], "run-task");
+    assert_eq!(
+        session_asr["payload"]["model"],
+        "qwen-audio-3.1-asr-flash-message"
+    );
+
+    app.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn secure_field_blocks_semantic_memory_and_screen_even_without_cursor_context() -> Result<()>
+{
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let app = fixture.app(temp.path()).await?;
+    let mut events = app.subscribe();
+
+    app.call(
+        "set_config",
+        json!({"key": "cursor_context_enabled", "value": false}),
+    )
+    .await?;
+    app.call(
+        "add_semantic_memory_note",
+        json!({"text": "密码框绝不能收到此记忆"}),
+    )
+    .await?;
+
+    let jpeg = STANDARD.encode([0xff, 0xd8, 0xff, 0xdb, 1, 2, 3, 0xff, 0xd9]);
+
+    // Case 1: is_secure: true known at start() with cursor_context_enabled == false.
+    let started = app
+        .call(
+            "start",
+            json!({
+                "source": {"kind": "stream"},
+                "screen_context": true,
+                "cursor_context": {
+                    "app_bundle_id": "com.apple.Notes",
+                    "is_secure": true
+                }
+            }),
+        )
+        .await?;
+    let frame_resp = app
+        .call(
+            "append_screen_frame",
+            json!({"generation": started["generation"], "jpeg_base64": jpeg}),
+        )
+        .await?;
+    assert_eq!(frame_resp["accepted"], false);
+    finish_stream(&app, &started["generation"]).await?;
+    let _ = event(&mut events, "final_result").await?;
+    idle(&app).await?;
+
+    let session = fixture.sessions.lock().unwrap()[0].clone();
+    assert!(session["session"].get("video").is_none());
+    assert!(
+        !session["session"]["instructions"]
+            .as_str()
+            .unwrap_or("")
+            .contains("密码框绝不能收到此记忆")
+    );
+    assert_eq!(
+        app.call("get_semantic_memory", json!({})).await?["pending_count"],
+        0
+    );
+
+    // Case 2: Late is_secure: true via update_session_context STILL applies when cursor_context_enabled == false.
+    let ws_before = fixture.ws_messages.lock().unwrap().len();
+    let started2 = app
+        .call(
+            "start",
+            json!({
+                "source": {"kind": "stream"},
+                "screen_context": true,
+                "screen_frame_base64": jpeg
+            }),
+        )
+        .await?;
+    let late = app
+        .call(
+            "update_session_context",
+            json!({
+                "generation": started2["generation"],
+                "snapshot": {
+                    "app_bundle_id": "com.apple.Notes",
+                    "is_secure": true
+                }
+            }),
+        )
+        .await?;
+    assert_eq!(late["accepted"], false);
+    let late_frame = app
+        .call(
+            "append_screen_frame",
+            json!({"generation": started2["generation"], "jpeg_base64": jpeg}),
+        )
+        .await?;
+    assert_eq!(late_frame["accepted"], false);
+    finish_stream(&app, &started2["generation"]).await?;
+    let _ = event(&mut events, "final_result").await?;
+    idle(&app).await?;
+
+    let ws_slice = fixture.ws_messages.lock().unwrap()[ws_before..].to_vec();
+    assert!(
+        !ws_slice
+            .iter()
+            .any(|msg| msg["type"] == "input_image_buffer.append"),
+        "queued screen frame must be dropped once is_secure exclusion arrives: {ws_slice:?}"
+    );
+    assert_eq!(
+        app.call("get_semantic_memory", json!({})).await?["pending_count"],
+        0
+    );
+
+    app.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_case_insensitive_exclusion_drops_queued_frames_and_invalidates_inflight_digest()
+-> Result<()> {
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let app = fixture.app(temp.path()).await?;
+    let mut events = app.subscribe();
+
+    let jpeg = STANDARD.encode([0xff, 0xd8, 0xff, 0xdb, 1, 2, 3, 0xff, 0xd9]);
+
+    // 1. Configure uppercase excluded bundle; lowercase snapshot must match case-insensitively
+    // and drop any already-queued initial screen frame.
+    app.call(
+        "set_config",
+        json!({"key": "dictionary_learning.excluded_bundle_ids", "value": ["COM.1PASSWORD.1PASSWORD"]}),
+    )
+    .await?;
+    let ws_before = fixture.ws_messages.lock().unwrap().len();
+    let started = app
+        .call(
+            "start",
+            json!({
+                "source": {"kind": "stream"},
+                "screen_context": true,
+                "await_cursor_context": true,
+                "screen_frame_base64": jpeg
+            }),
+        )
+        .await?;
+    let late = app
+        .call(
+            "update_session_context",
+            json!({
+                "generation": started["generation"],
+                "snapshot": {
+                    "app_name": "1Password",
+                    "app_bundle_id": "com.1password.1password",
+                    "window_title": "Vault"
+                }
+            }),
+        )
+        .await?;
+    assert_eq!(late["accepted"], false);
+    finish_stream(&app, &started["generation"]).await?;
+    let _ = event(&mut events, "final_result").await?;
+    idle(&app).await?;
+
+    let ws_slice = fixture.ws_messages.lock().unwrap()[ws_before..].to_vec();
+    assert!(
+        !ws_slice
+            .iter()
+            .any(|msg| msg["type"] == "input_image_buffer.append"),
+        "case-insensitive late exclusion must drop queued screen frame: {ws_slice:?}"
+    );
+    assert_eq!(
+        app.call("get_semantic_memory", json!({})).await?["pending_count"],
+        0
+    );
+
+    // 2. Adding an excluded bundle mid-recording transitions the active session to Excluded.
+    let started_live = app
+        .call(
+            "start",
+            json!({
+                "source": {"kind": "stream"},
+                "screen_context": true,
+                "cursor_context": {
+                    "app_bundle_id": "com.example.vault",
+                    "window_title": "Secrets"
+                }
+            }),
+        )
+        .await?;
+    app.call(
+        "set_config",
+        json!({"key": "dictionary_learning.excluded_bundle_ids", "value": ["COM.EXAMPLE.VAULT"]}),
+    )
+    .await?;
+    let rejected_frame = app
+        .call(
+            "append_screen_frame",
+            json!({"generation": started_live["generation"], "jpeg_base64": jpeg}),
+        )
+        .await?;
+    assert_eq!(rejected_frame["accepted"], false);
+    finish_stream(&app, &started_live["generation"]).await?;
+    let _ = event(&mut events, "final_result").await?;
+    idle(&app).await?;
+    assert_eq!(
+        app.call("get_semantic_memory", json!({})).await?["pending_count"],
+        0
+    );
+
+    // 3. Adding an excluded bundle mid-digest invalidates the in-flight digest and purges excluded signals.
+    for bundle in ["com.example.secret", "com.apple.Notes"] {
+        let s = app
+            .call(
+                "start",
+                json!({
+                    "source": {"kind": "stream"},
+                    "cursor_context": {
+                        "app_bundle_id": bundle,
+                        "window_title": "Doc"
+                    }
+                }),
+            )
+            .await?;
+        finish_stream(&app, &s["generation"]).await?;
+        let _ = event(&mut events, "final_result").await?;
+        idle(&app).await?;
+    }
+    assert_eq!(
+        app.call("get_semantic_memory", json!({})).await?["pending_count"],
+        2
+    );
+
+    let gate = Arc::new(Notify::new());
+    *fixture.semantic_memory_gate.lock().unwrap() = Some(gate.clone());
+    let refreshing = app.call("refresh_semantic_memory", json!({})).await?;
+    assert_eq!(refreshing["started"], true);
+    assert_eq!(refreshing["digesting"], true);
+    timeout(Duration::from_secs(3), fixture.arrived.notified()).await?;
+
+    // Exclude com.example.secret while the digest is in flight.
+    app.call(
+        "set_config",
+        json!({"key": "dictionary_learning.excluded_bundle_ids", "value": ["COM.EXAMPLE.SECRET"]}),
+    )
+    .await?;
+    *fixture.semantic_memory_gate.lock().unwrap() = None;
+    gate.notify_waiters();
+
+    // Wait for digest completion event with digesting == false.
+    let done = timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = event(&mut events, "semantic_memory_changed").await?;
+            if ev["digesting"] == false && ev["pending_count"] == 1 {
+                return Ok::<_, anyhow::Error>(ev);
+            }
+        }
+    })
+    .await??;
+    assert_eq!(done["short_term"], json!([]));
+    assert_eq!(done["long_term"], json!([]));
+    assert_eq!(done["pending_count"], 1);
+
+    // 4. Startup filtering purges any excluded pending signals already on disk.
+    app.close().await?;
+    let mut cfg =
+        vocal_more_backend::config::ConfigRepository::open(&temp.path().join("config.yaml"))?;
+    cfg.update(
+        "dictionary_learning.excluded_bundle_ids",
+        &json!(["COM.APPLE.NOTES"]),
+    )?;
+    let reopened = fixture.app(temp.path()).await?;
+    assert_eq!(
+        reopened.call("get_semantic_memory", json!({})).await?["pending_count"],
+        0
+    );
+    reopened.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleting_or_clearing_during_inflight_digest_prevents_resurrection_and_emits_idle()
+-> Result<()> {
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let app = fixture.app(temp.path()).await?;
+    let mut events = app.subscribe();
+
+    let note = app
+        .call("add_semantic_memory_note", json!({"text": "初始备注"}))
+        .await?;
+    let note_id = note["item"]["id"].as_str().unwrap().to_owned();
+    let s = app
+        .call(
+            "start",
+            json!({
+                "source": {"kind": "stream"},
+                "cursor_context": {"app_bundle_id": "com.apple.Notes", "window_title": "Test"}
+            }),
+        )
+        .await?;
+    finish_stream(&app, &s["generation"]).await?;
+    let _ = event(&mut events, "final_result").await?;
+    idle(&app).await?;
+
+    // Pause digest in flight, then delete the manual note before digest completes.
+    let gate = Arc::new(Notify::new());
+    *fixture.semantic_memory_gate.lock().unwrap() = Some(gate.clone());
+    let refreshing = app.call("refresh_semantic_memory", json!({})).await?;
+    assert_eq!(refreshing["digesting"], true);
+    timeout(Duration::from_secs(3), fixture.arrived.notified()).await?;
+
+    let deleted = app
+        .call(
+            "delete_semantic_memory_item",
+            json!({"layer": "long_term", "id": note_id}),
+        )
+        .await?;
+    assert_eq!(deleted["deleted"], true);
+    *fixture.semantic_memory_gate.lock().unwrap() = None;
+    gate.notify_waiters();
+
+    let after_delete = timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = event(&mut events, "semantic_memory_changed").await?;
+            if ev["digesting"] == false && ev["long_term"] == json!([]) {
+                return Ok::<_, anyhow::Error>(ev);
+            }
+        }
+    })
+    .await??;
+    assert_eq!(after_delete["short_term"], json!([]));
+    assert_eq!(after_delete["long_term"], json!([]));
+    assert_eq!(after_delete["pending_count"], 1);
+
+    // Pause digest in flight again, then clear("all") and confirm zero resurrection.
+    let gate2 = Arc::new(Notify::new());
+    *fixture.semantic_memory_gate.lock().unwrap() = Some(gate2.clone());
+    let refreshing2 = app.call("refresh_semantic_memory", json!({})).await?;
+    assert_eq!(refreshing2["digesting"], true);
+    timeout(Duration::from_secs(3), fixture.arrived.notified()).await?;
+
+    app.call("clear_semantic_memory", json!({"scope": "all"}))
+        .await?;
+    *fixture.semantic_memory_gate.lock().unwrap() = None;
+    gate2.notify_waiters();
+
+    let after_clear = timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = event(&mut events, "semantic_memory_changed").await?;
+            if ev["digesting"] == false
+                && ev["pending_count"] == 0
+                && ev["short_term"] == json!([])
+                && ev["long_term"] == json!([])
+            {
+                return Ok::<_, anyhow::Error>(ev);
+            }
+        }
+    })
+    .await??;
+    assert_eq!(after_clear["digesting"], false);
+    assert_eq!(after_clear["pending_count"], 0);
+    assert_eq!(after_clear["short_term"], json!([]));
+    assert_eq!(after_clear["long_term"], json!([]));
+
+    app.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn default_semantic_memory_keeps_observe_correction_off_and_bills_malformed_digest()
+-> Result<()> {
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let app = fixture.app(temp.path()).await?;
+    let mut events = app.subscribe();
+
+    // Default config has semantic_memory.enabled == true, dictionary_learning.enabled == false:
+    // paste_requested must have observe_correction == false (zero pre-paste AX overhead).
+    let started = audio(&app).await?;
+    let _ = event(&mut events, "final_result").await?;
+    let paste = event(&mut events, "paste_requested").await?;
+    assert_eq!(paste["generation"], started["generation"]);
+    assert_eq!(paste["observe_correction"], false);
+    idle(&app).await?;
+
+    // Enabling dictionary_learning turns observe_correction on.
+    app.call(
+        "set_config",
+        json!({"key": "dictionary_learning.enabled", "value": true}),
+    )
+    .await?;
+    let started2 = audio(&app).await?;
+    let _ = event(&mut events, "final_result").await?;
+    let paste2 = event(&mut events, "paste_requested").await?;
+    assert_eq!(paste2["generation"], started2["generation"]);
+    assert_eq!(paste2["observe_correction"], true);
+    idle(&app).await?;
+
+    // Malformed JSON response from digest LLM must still record billed API cost and surface last_error.
+    fixture
+        .semantic_memory_malformed
+        .store(true, Ordering::Relaxed);
+    let refreshed = app.call("refresh_semantic_memory", json!({})).await?;
+    assert_eq!(refreshed["started"], true);
+    let failed_ev = timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = event(&mut events, "semantic_memory_changed").await?;
+            if ev["digesting"] == false && ev["last_error"].is_string() {
+                return Ok::<_, anyhow::Error>(ev);
+            }
+        }
+    })
+    .await??;
+    assert!(
+        failed_ev["total_digest_cost_cny"]
+            .as_f64()
+            .is_some_and(|cost| cost > 0.0),
+        "malformed JSON digest must still bill API usage: {failed_ev}"
+    );
+    assert_eq!(failed_ev["pending_count"], 2);
+
+    // Explicit user memory edit rolls back and returns Err if semantic-memory.json cannot be written.
+    let mem_path = temp.path().join("semantic-memory.json");
+    let _ = std::fs::remove_file(&mem_path);
+    std::fs::create_dir(&mem_path)?;
+    let write_err = app
+        .call("add_semantic_memory_note", json!({"text": "不应假成功"}))
+        .await;
+    assert!(write_err.is_err(), "expected disk write failure error");
+    let mem_after = app.call("get_semantic_memory", json!({})).await?;
+    assert_eq!(mem_after["long_term"], json!([]));
+    std::fs::remove_dir(&mem_path)?;
+
+    // Once writable again, a subsequent explicit edit succeeds and clears persist errors.
+    let recovered = app
+        .call(
+            "add_semantic_memory_note",
+            json!({"text": "恢复后写入成功"}),
+        )
+        .await?;
+    assert_eq!(recovered["ok"], true);
+    assert_eq!(
+        recovered["semantic_memory"]["long_term"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
     app.close().await?;
     Ok(())
 }

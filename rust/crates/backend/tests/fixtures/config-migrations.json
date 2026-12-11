@@ -23,7 +23,7 @@
       },
       "asr": {
         "backend": "realtime_ws",
-        "model": "qwen-audio-3.1-asr-flash-message",
+        "model": "qwen3.8-omni-flash-realtime",
         "language": "auto",
         "batch_mode": "manual",
         "realtime_url": "",
@@ -66,12 +66,16 @@
       "network": {
         "proxy_url": ""
       },
+      "semantic_memory": {
+        "enabled": true,
+        "model": "qwen4-max"
+      },
       "enable_polish": true,
       "auto_paste": true,
       "streaming_paste": false,
       "native_fast_paste": true,
       "restore_clipboard": true,
-      "screen_context_enabled": false,
+      "screen_context_enabled": true,
       "cursor_context_enabled": true,
       "default_mode": "realtime_long",
       "update_channel": null
@@ -103,7 +107,7 @@
       },
       "asr": {
         "backend": "realtime_ws",
-        "model": "qwen-audio-3.1-asr-flash-message",
+        "model": "qwen3.8-omni-flash-realtime",
         "language": "auto",
         "batch_mode": "manual",
         "realtime_url": "",
@@ -146,12 +150,16 @@
       "network": {
         "proxy_url": ""
       },
+      "semantic_memory": {
+        "enabled": true,
+        "model": "qwen4-max"
+      },
       "enable_polish": true,
       "auto_paste": true,
       "streaming_paste": false,
       "native_fast_paste": true,
       "restore_clipboard": true,
-      "screen_context_enabled": false,
+      "screen_context_enabled": true,
       "cursor_context_enabled": true,
       "default_mode": "realtime_long",
       "update_channel": null
@@ -186,7 +194,7 @@
       },
       "asr": {
         "backend": "realtime_ws",
-        "model": "qwen-audio-3.1-asr-flash-message",
+        "model": "qwen3.8-omni-flash-realtime",
         "language": "auto",
         "batch_mode": "manual",
         "realtime_url": "",
@@ -229,12 +237,16 @@
       "network": {
         "proxy_url": ""
       },
+      "semantic_memory": {
+        "enabled": true,
+        "model": "qwen4-max"
+      },
       "enable_polish": true,
       "auto_paste": true,
       "streaming_paste": false,
       "native_fast_paste": true,
       "restore_clipboard": true,
-      "screen_context_enabled": false,
+      "screen_context_enabled": true,
       "cursor_context_enabled": true,
       "default_mode": "realtime_long",
       "update_channel": null
@@ -312,12 +324,16 @@
       "network": {
         "proxy_url": ""
       },
+      "semantic_memory": {
+        "enabled": true,
+        "model": "qwen4-max"
+      },
       "enable_polish": true,
       "auto_paste": true,
       "streaming_paste": false,
       "native_fast_paste": true,
       "restore_clipboard": true,
-      "screen_context_enabled": false,
+      "screen_context_enabled": true,
       "cursor_context_enabled": true,
       "default_mode": "realtime_long",
       "update_channel": null
@@ -351,7 +367,7 @@
       },
       "asr": {
         "backend": "realtime_ws",
-        "model": "qwen-audio-3.1-asr-flash-message",
+        "model": "qwen3.8-omni-flash-realtime",
         "language": "auto",
         "batch_mode": "manual",
         "realtime_url": "",
@@ -394,12 +410,16 @@
       "network": {
         "proxy_url": ""
       },
+      "semantic_memory": {
+        "enabled": true,
+        "model": "qwen4-max"
+      },
       "enable_polish": true,
       "auto_paste": true,
       "streaming_paste": false,
       "native_fast_paste": true,
       "restore_clipboard": true,
-      "screen_context_enabled": false,
+      "screen_context_enabled": true,
       "cursor_context_enabled": true,
       "default_mode": "realtime_long",
       "update_channel": null
@@ -431,7 +451,7 @@
       },
       "asr": {
         "backend": "realtime_ws",
-        "model": "qwen-audio-3.1-asr-flash-message",
+        "model": "qwen3.8-omni-flash-realtime",
         "language": "auto",
         "batch_mode": "manual",
         "realtime_url": "",
@@ -474,12 +494,16 @@
       "network": {
         "proxy_url": ""
       },
+      "semantic_memory": {
+        "enabled": true,
+        "model": "qwen4-max"
+      },
       "enable_polish": true,
       "auto_paste": true,
       "streaming_paste": false,
       "native_fast_paste": true,
       "restore_clipboard": true,
-      "screen_context_enabled": false,
+      "screen_context_enabled": true,
       "cursor_context_enabled": true,
       "default_mode": "realtime_long",
       "update_channel": null
@@ -515,7 +539,7 @@
       },
       "asr": {
         "backend": "realtime_ws",
-        "model": "qwen-audio-3.1-asr-flash-message",
+        "model": "qwen3.8-omni-flash-realtime",
         "language": "auto",
         "batch_mode": "manual",
         "realtime_url": "",
@@ -558,12 +582,16 @@
       "network": {
         "proxy_url": ""
       },
+      "semantic_memory": {
+        "enabled": true,
+        "model": "qwen4-max"
+      },
       "enable_polish": true,
       "auto_paste": true,
       "streaming_paste": false,
       "native_fast_paste": true,
       "restore_clipboard": true,
-      "screen_context_enabled": false,
+      "screen_context_enabled": true,
       "cursor_context_enabled": true,
       "default_mode": "realtime_long",
       "update_channel": null
@@ -603,6 +631,274 @@
       },
       "asr": {
         "backend": "realtime_ws",
+        "model": "qwen3.8-omni-flash-realtime",
+        "language": "auto",
+        "batch_mode": "manual",
+        "realtime_url": "",
+        "use_dictionary_corpus": true,
+        "extra_corpus_terms": []
+      },
+      "llm": {
+        "model": "qwen3.8-flash",
+        "temperature": 0.0,
+        "enable_thinking": false,
+        "max_tokens": 1024,
+        "polish_mode": "dictation",
+        "level": "minimal",
+        "structured": false,
+        "tone": "neutral",
+        "persona": "default",
+        "output_language": "auto",
+        "prompt_overrides": {}
+      },
+      "hotkey": {
+        "primary_key": "fn",
+        "fallback_key": "fn",
+        "double_tap_threshold": 0.3,
+        "active_hotkeys": [
+          "fn"
+        ],
+        "custom_key": null,
+        "custom_keys": []
+      },
+      "ui": {
+        "language": "zh",
+        "onboarding_completed": true,
+        "onboarding_skipped": false,
+        "advanced_settings": true
+      },
+      "dictionary_learning": {
+        "enabled": false,
+        "excluded_bundle_ids": []
+      },
+      "network": {
+        "proxy_url": ""
+      },
+      "semantic_memory": {
+        "enabled": true,
+        "model": "qwen4-max"
+      },
+      "enable_polish": true,
+      "auto_paste": true,
+      "streaming_paste": false,
+      "native_fast_paste": true,
+      "restore_clipboard": true,
+      "screen_context_enabled": true,
+      "cursor_context_enabled": true,
+      "default_mode": "realtime_long",
+      "update_channel": null
+    }
+  },
+  {
+    "input": {
+      "asr": {
+        "model": "qwen-audio-3.1-asr-flash-message",
+        "backend": "realtime_ws"
+      },
+      "screen_context_enabled": false
+    },
+    "expected": {
+      "api_key": "",
+      "audio": {
+        "sample_rate": 16000,
+        "channels": 1,
+        "capture_channels": 1,
+        "blocksize": 1280,
+        "input_device": null,
+        "capture_backend": "low_latency",
+        "instant_capture": true,
+        "gain_mode": "manual",
+        "gain": 2.0,
+        "highpass_filter": true,
+        "highpass_freq": 200,
+        "soft_limiter": true,
+        "noise_gate": false,
+        "noise_gate_threshold_db": -38.0,
+        "waveform_ceiling_dbfs": -6.0,
+        "tail_padding_ms": 100
+      },
+      "asr": {
+        "backend": "realtime_ws",
+        "model": "qwen3.8-omni-flash-realtime",
+        "language": "auto",
+        "batch_mode": "manual",
+        "realtime_url": "",
+        "use_dictionary_corpus": true,
+        "extra_corpus_terms": []
+      },
+      "llm": {
+        "model": "qwen3.8-flash",
+        "temperature": 0.0,
+        "enable_thinking": false,
+        "max_tokens": 1024,
+        "polish_mode": "dictation",
+        "level": "minimal",
+        "structured": false,
+        "tone": "neutral",
+        "persona": "default",
+        "output_language": "auto",
+        "prompt_overrides": {}
+      },
+      "hotkey": {
+        "primary_key": "fn",
+        "fallback_key": "fn",
+        "double_tap_threshold": 0.3,
+        "active_hotkeys": [
+          "fn"
+        ],
+        "custom_key": null,
+        "custom_keys": []
+      },
+      "ui": {
+        "language": "zh",
+        "onboarding_completed": true,
+        "onboarding_skipped": false,
+        "advanced_settings": true
+      },
+      "dictionary_learning": {
+        "enabled": false,
+        "excluded_bundle_ids": []
+      },
+      "network": {
+        "proxy_url": ""
+      },
+      "semantic_memory": {
+        "enabled": true,
+        "model": "qwen4-max"
+      },
+      "enable_polish": true,
+      "auto_paste": true,
+      "streaming_paste": false,
+      "native_fast_paste": true,
+      "restore_clipboard": true,
+      "screen_context_enabled": true,
+      "cursor_context_enabled": true,
+      "default_mode": "realtime_long",
+      "update_channel": null
+    }
+  },
+  {
+    "input": {
+      "asr": {
+        "model": "qwen-audio-3.1-asr-flash-streaming",
+        "backend": "realtime_ws"
+      },
+      "screen_context_enabled": false
+    },
+    "expected": {
+      "api_key": "",
+      "audio": {
+        "sample_rate": 16000,
+        "channels": 1,
+        "capture_channels": 1,
+        "blocksize": 1280,
+        "input_device": null,
+        "capture_backend": "low_latency",
+        "instant_capture": true,
+        "gain_mode": "manual",
+        "gain": 2.0,
+        "highpass_filter": true,
+        "highpass_freq": 200,
+        "soft_limiter": true,
+        "noise_gate": false,
+        "noise_gate_threshold_db": -38.0,
+        "waveform_ceiling_dbfs": -6.0,
+        "tail_padding_ms": 100
+      },
+      "asr": {
+        "backend": "realtime_ws",
+        "model": "qwen-audio-3.1-asr-flash-streaming",
+        "language": "auto",
+        "batch_mode": "manual",
+        "realtime_url": "",
+        "use_dictionary_corpus": true,
+        "extra_corpus_terms": []
+      },
+      "llm": {
+        "model": "qwen3.8-flash",
+        "temperature": 0.0,
+        "enable_thinking": false,
+        "max_tokens": 1024,
+        "polish_mode": "dictation",
+        "level": "minimal",
+        "structured": false,
+        "tone": "neutral",
+        "persona": "default",
+        "output_language": "auto",
+        "prompt_overrides": {}
+      },
+      "hotkey": {
+        "primary_key": "fn",
+        "fallback_key": "fn",
+        "double_tap_threshold": 0.3,
+        "active_hotkeys": [
+          "fn"
+        ],
+        "custom_key": null,
+        "custom_keys": []
+      },
+      "ui": {
+        "language": "zh",
+        "onboarding_completed": true,
+        "onboarding_skipped": false,
+        "advanced_settings": true
+      },
+      "dictionary_learning": {
+        "enabled": false,
+        "excluded_bundle_ids": []
+      },
+      "network": {
+        "proxy_url": ""
+      },
+      "semantic_memory": {
+        "enabled": true,
+        "model": "qwen4-max"
+      },
+      "enable_polish": true,
+      "auto_paste": true,
+      "streaming_paste": false,
+      "native_fast_paste": true,
+      "restore_clipboard": true,
+      "screen_context_enabled": false,
+      "cursor_context_enabled": true,
+      "default_mode": "realtime_long",
+      "update_channel": null
+    }
+  },
+  {
+    "input": {
+      "asr": {
+        "model": "qwen-audio-3.1-asr-flash-message",
+        "backend": "realtime_ws"
+      },
+      "screen_context_enabled": false,
+      "semantic_memory": {
+        "enabled": true,
+        "model": "qwen3.8-max"
+      }
+    },
+    "expected": {
+      "api_key": "",
+      "audio": {
+        "sample_rate": 16000,
+        "channels": 1,
+        "capture_channels": 1,
+        "blocksize": 1280,
+        "input_device": null,
+        "capture_backend": "low_latency",
+        "instant_capture": true,
+        "gain_mode": "manual",
+        "gain": 2.0,
+        "highpass_filter": true,
+        "highpass_freq": 200,
+        "soft_limiter": true,
+        "noise_gate": false,
+        "noise_gate_threshold_db": -38.0,
+        "waveform_ceiling_dbfs": -6.0,
+        "tail_padding_ms": 100
+      },
+      "asr": {
+        "backend": "realtime_ws",
         "model": "qwen-audio-3.1-asr-flash-message",
         "language": "auto",
         "batch_mode": "manual",
@@ -645,6 +941,10 @@
       },
       "network": {
         "proxy_url": ""
+      },
+      "semantic_memory": {
+        "enabled": true,
+        "model": "qwen3.8-max"
       },
       "enable_polish": true,
       "auto_paste": true,

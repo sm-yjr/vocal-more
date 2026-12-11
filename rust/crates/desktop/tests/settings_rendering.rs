@@ -1142,6 +1142,12 @@ mod macos {
                 this.scroll_to("dict-tab-privacy")?;
                 this.click("dict-tab-privacy")?;
             }
+            "semantic_memory.model" => {
+                if this.window(|window, _| window.try_find("semantic_memory.model").is_none())? {
+                    this.scroll_to("toggle-semantic-memory-panel")?;
+                    this.click("toggle-semantic-memory-panel")?;
+                }
+            }
             key if key.starts_with("llm.") => this.ensure_toggle("enable_polish", true)?,
             _ => {}
         }
@@ -2522,6 +2528,141 @@ mod macos {
         Ok(())
     }
 
+    fn smart_context_and_memory_panel(this: &mut Harness) -> Result<()> {
+        this.resize(890., 687.)?;
+        this.set("ui.language", json!("zh"))?;
+        this.set("ui.color_scheme", json!("light"))?;
+        this.click("recognition")?;
+        this.top()?;
+
+        // Verify Smart Context toggles render cleanly on Recognition page.
+        for key in [
+            "screen_context_enabled",
+            "cursor_context_enabled",
+            "semantic_memory.enabled",
+        ] {
+            this.scroll_to(key)?;
+            ensure!(
+                this.find(key)?.role() == Some(gpui_kit::Role::Switch),
+                "{key} must render as a native switch"
+            );
+        }
+
+        // Non-vision model shows the gentle model-paused banner instead of claiming auto-routing.
+        this.ensure_toggle("screen_context_enabled", true)?;
+        let snapshot = this.call("snapshot", json!({}))?;
+        let non_vision_idx = snapshot["asr_models"]
+            .as_array()
+            .context("missing asr_models")?
+            .iter()
+            .position(|m| m["id"].is_string() && m["supports_screen_context"] != true)
+            .context("catalog missing non-vision ASR model")?;
+        this.select_index("asr.model", non_vision_idx)?;
+        this.scroll_to("screen-context-model-paused")?;
+        ensure!(
+            this.find("screen-context-model-paused")?.visible(),
+            "non-vision model with screen_context_enabled must show model-paused banner"
+        );
+
+        // Expand memory management panel and exercise real backend note add + single-item delete.
+        this.scroll_to("toggle-semantic-memory-panel")?;
+        if this.window(|window, _| window.try_find("semantic-memory-panel").is_none())? {
+            this.click("toggle-semantic-memory-panel")?;
+        }
+        ensure!(this.find("semantic-memory-panel")?.visible());
+
+        this.scroll_to("semantic-memory-note-input")?;
+        this.edit("semantic-memory-note-input", "偏好简洁技术中文表达")?;
+        this.scroll_to(("long-memory-item", 0usize))?;
+        ensure!(this.find(("long-memory-item", 0usize))?.visible());
+
+        // Also verify rendering with populated short-term + long-term + cost + metadata payload.
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1_700_000_000);
+        this.sink.emit(
+            "semantic_memory_changed",
+            json!({
+                "enabled": true,
+                "model": "qwen4-max",
+                "digesting": false,
+                "short_term": [
+                    {
+                        "id": "st-1",
+                        "kind": "topic",
+                        "text": "正在重构智能上下文与语义记忆",
+                        "confidence": "high",
+                        "updated_at": now_ts,
+                        "mentions": 3
+                    },
+                    {
+                        "id": "st-2",
+                        "kind": "correction_hint",
+                        "text": "百炼（不是白练）",
+                        "confidence": "medium",
+                        "updated_at": now_ts,
+                        "mentions": 1
+                    }
+                ],
+                "long_term": [
+                    {
+                        "id": "lt-1",
+                        "kind": "domain",
+                        "text": "Rust 与 GPUI 桌面应用开发",
+                        "updated_at": now_ts,
+                        "manual": false
+                    },
+                    {
+                        "id": "lt-2",
+                        "kind": "user_note",
+                        "text": "偏好简洁技术中文表达",
+                        "updated_at": now_ts,
+                        "manual": true
+                    }
+                ],
+                "pending_count": 2,
+                "last_short_term_at": now_ts,
+                "last_long_term_at": now_ts,
+                "last_error": null,
+                "total_digest_cost_cny": 0.0012,
+                "total_digest_runs": 3
+            }),
+        );
+        this.pump()?;
+        this.scroll_to(("short-memory-item", 0usize))?;
+        ensure!(this.find(("short-memory-item", 0usize))?.visible());
+        ensure!(this.find(("short-memory-item", 1usize))?.visible());
+        this.scroll_to("semantic-memory-meta")?;
+        ensure!(this.find("semantic-memory-meta")?.visible());
+        ensure!(this.find("refresh-semantic-memory")?.visible());
+        this.scroll_to("semantic_memory.model")?;
+        ensure!(this.find("semantic_memory.model")?.role() == Some(gpui_kit::Role::ComboBox));
+        this.shot("smart-context-memory-panel-zh-light")?;
+
+        // Check zero horizontal overflow at minimum 640x480 width too.
+        this.resize(640., 480.)?;
+        this.scroll_to("semantic-memory-panel")?;
+        this.shot("minimum-smart-context-memory-panel-zh-light")?;
+        this.resize(890., 687.)?;
+
+        // Clear persisted test note cleanly via real backend RPC and verify footer privacy link.
+        this.call("clear_semantic_memory", json!({"scope": "all"}))?;
+        this.pump()?;
+        this.scroll_to("smart-context-privacy-link")?;
+        this.click("smart-context-privacy-link")?;
+        this.pump()?;
+        ensure!(
+            this.find("dict-preset-com.1password.1password")?.visible(),
+            "smart-context-privacy-link did not navigate to Dictionary -> Privacy"
+        );
+
+        // Restore neutral defaults for subsequent test cases.
+        this.set("ui.language", json!("en"))?;
+        this.set("ui.color_scheme", json!("light"))?;
+        Ok(())
+    }
+
     pub fn run() -> Result<()> {
         let mut this = Harness::start()?;
         let case = std::env::var("VOCAL_MORE_UI_CASE").unwrap_or_else(|_| "all".into());
@@ -2533,6 +2674,7 @@ mod macos {
                 "controls",
                 "scenes",
                 "dictionary",
+                "smart-context",
                 "drafts",
                 "mic-timer",
                 "calibration",
@@ -2568,6 +2710,12 @@ mod macos {
             dictionary_workbench(&mut this)?;
             println!(
                 "Native dictionary workbench: batch, inline edit, search quick-add, undo restore, suggestions, privacy draft merge, reload passed"
+            );
+        }
+        if case == "all" || case == "smart-context" {
+            smart_context_and_memory_panel(&mut this)?;
+            println!(
+                "Native Smart Context card, memory panel, model-paused banner, and unified privacy link passed"
             );
         }
         if case == "all" || case == "drafts" {

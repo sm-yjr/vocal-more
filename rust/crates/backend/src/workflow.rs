@@ -311,6 +311,7 @@ mod tests {
                 "ws://127.0.0.1:1",
             )?;
             let mut config = Config::default();
+            config.apply_update("asr.model", &json!("qwen-audio-3.1-asr-flash-message"))?;
             config.apply_update("enable_polish", &json!(true))?;
             let provider = Provider::new(config, vec![], "", endpoints, None);
             let peer = tokio::spawn(async move {

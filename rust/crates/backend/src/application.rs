@@ -15,6 +15,10 @@ use crate::{
     learning_store::{self, DictionarySnapshot, Job, LearningStore, LearningWorker},
     observation::{Observation, Progress},
     provider::{Endpoints, Provider},
+    semantic_memory::{
+        self, LongTermDigestOutput, PendingSignal, SemanticMemoryState, ShortTermDigestOutput,
+        SignalKind,
+    },
     workflow::{self, Outcome},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -233,6 +237,15 @@ enum Internal {
     Models(Value),
     Learning(Box<Job>, Result<(Decision, HashSet<String>)>),
     WakeLearning(Instant),
+    WakeSemanticMemory(u64),
+    SemanticMemoryFinished {
+        revision: u64,
+        signal_ids: Vec<String>,
+        billed_cost_cny: f64,
+        short_term: Option<Result<ShortTermDigestOutput>>,
+        long_term: Option<Result<LongTermDigestOutput>>,
+    },
+    SemanticMemoryPersistFailed(String),
     ObservationPoll(String, u64),
     Devices(u64, Result<Value>, Option<Reply>),
     ObservationProjected {
@@ -378,6 +391,20 @@ struct State {
     observation_poll_seq: u64,
     observation_timer: Option<AbortHandle>,
     recent_history: RecentHistory,
+    semantic_memory_path: PathBuf,
+    semantic_memory: SemanticMemoryState,
+    semantic_memory_prompt: Arc<str>,
+    semantic_memory_busy: bool,
+    semantic_memory_revision: u64,
+    semantic_memory_debounce_token: u64,
+    semantic_memory_deferred: bool,
+    semantic_memory_timer: Option<AbortHandle>,
+    semantic_memory_cancel: Option<CancellationToken>,
+    semantic_memory_persist: Arc<Mutex<(Option<SemanticMemoryState>, bool)>>,
+    semantic_memory_write_lock: Arc<Mutex<()>>,
+    semantic_memory_persist_error: Arc<Mutex<Option<String>>>,
+    last_semantic_memory_enabled: bool,
+    last_semantic_memory_model: String,
     started_at: Instant,
     standby_lifecycle: StandbyLifecycle,
 }
@@ -407,6 +434,27 @@ fn now() -> f64 {
         .unwrap_or_default()
         .as_secs_f64()
 }
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+fn cursor_snippet(cursor: Option<&context::CursorContext>) -> String {
+    let Some(cursor) = cursor else {
+        return String::new();
+    };
+    [
+        cursor.selected_text.as_str(),
+        cursor.before_cursor.as_str(),
+        cursor.after_cursor.as_str(),
+    ]
+    .into_iter()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join(" ")
+}
 fn required<'a>(params: &'a Value, key: &str) -> Result<&'a str> {
     params[key]
         .as_str()
@@ -422,7 +470,14 @@ fn rpc_method<'a>(method: &'a str, params: &Value) -> Result<&'a str> {
     if method == "ui_action" {
         ui_method(required(params, "action")?)
     } else {
-        Ok(method)
+        Ok(match method {
+            "getSemanticMemory" => "get_semantic_memory",
+            "deleteSemanticMemoryItem" => "delete_semantic_memory_item",
+            "addSemanticMemoryNote" => "add_semantic_memory_note",
+            "clearSemanticMemory" => "clear_semantic_memory",
+            "refreshSemanticMemory" => "refresh_semantic_memory",
+            _ => method,
+        })
     }
 }
 
@@ -586,6 +641,33 @@ impl Application {
             config.config.apply_update("api_key", &json!(key))?;
         }
         let dictionary_path = options.data_dir.join("dictionary.yaml");
+        let semantic_memory_path = options.data_dir.join("semantic-memory.json");
+        let semantic_now = unix_now();
+        let startup_excluded: Vec<String> = config
+            .config
+            .get("dictionary_learning.excluded_bundle_ids")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let mut semantic_memory = SemanticMemoryState::load(&semantic_memory_path, semantic_now);
+        let startup_purged = semantic_memory.purge_excluded(&startup_excluded);
+        let last_semantic_memory_enabled = config.config.get("semantic_memory.enabled") == true;
+        let last_semantic_memory_model = config
+            .config
+            .get("semantic_memory.model")
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(semantic_memory::DEFAULT_SEMANTIC_MEMORY_MODEL)
+            .to_owned();
+        let semantic_memory_prompt: Arc<str> = if last_semantic_memory_enabled {
+            Arc::from(semantic_memory.render_prompt_block(semantic_now))
+        } else {
+            Arc::from("")
+        };
         let (learning, dictionary) = LearningWorker::open(options.data_dir.clone(), now()).await?;
         crate::history::PreviewDirectory::cleanup_legacy_microphone_previews(&options.data_dir)?;
         let previews = options.data_dir.join(".previews");
@@ -672,11 +754,34 @@ impl Application {
             observation_poll_seq: 0,
             observation_timer: None,
             recent_history: RecentHistory::default(),
+            semantic_memory_path,
+            semantic_memory,
+            semantic_memory_prompt,
+            semantic_memory_busy: false,
+            semantic_memory_revision: 0,
+            semantic_memory_debounce_token: 0,
+            semantic_memory_deferred: false,
+            semantic_memory_timer: None,
+            semantic_memory_cancel: None,
+            semantic_memory_persist: Arc::new(Mutex::new((None, false))),
+            semantic_memory_write_lock: Arc::new(Mutex::new(())),
+            semantic_memory_persist_error: Arc::new(Mutex::new(None)),
+            last_semantic_memory_enabled,
+            last_semantic_memory_model,
             started_at: Instant::now(),
             standby_lifecycle: StandbyLifecycle::Initial,
         };
+        if startup_purged {
+            state.persist_semantic_memory();
+        }
         state.schedule_compaction();
         state.schedule_learning(Duration::ZERO);
+        if state.semantic_memory_config_enabled()
+            && state.key_present()
+            && state.semantic_memory.should_schedule_digest()
+        {
+            state.schedule_semantic_memory_digest();
+        }
         let mut core_commits = state.host.subscribe_commits();
         let mut preview_commits = state.preview.subscribe_commits();
         let mut history_failures = state.history.subscribe_failures();
@@ -869,17 +974,83 @@ impl State {
         );
         self.emit("audio_input_status", self.input_status());
         self.prepare_audio(false);
+        let excluded = self.excluded_bundle_ids();
         if self.config.config.get("cursor_context_enabled") != true {
             self.recent_history.clear();
         } else {
-            let excluded = self.excluded_bundle_ids();
             self.recent_history.purge_excluded(&excluded);
+        }
+        let mut memory_view_changed = false;
+        if self.semantic_memory.purge_excluded(&excluded) {
+            self.semantic_memory_revision = self.semantic_memory_revision.wrapping_add(1);
+            if let Some(cancel) = &self.semantic_memory_cancel {
+                cancel.cancel();
+            }
+            self.persist_semantic_memory();
+            memory_view_changed = true;
+        }
+        let active_newly_excluded = self.active.as_ref().is_some_and(|active| {
+            !active.microphone_test
+                && matches!(
+                    &active.context_origin,
+                    ContextOrigin::Allowed(bundle)
+                        if context::bundle_id_is_excluded(bundle, &excluded)
+                )
+        });
+        if active_newly_excluded {
+            let core_generation = {
+                let active = self.active.as_mut().unwrap();
+                active.context_origin = ContextOrigin::Excluded;
+                active.screen_context = false;
+                let provider = Arc::make_mut(&mut active.provider);
+                provider.disable_screen_context();
+                provider.set_recent_turns(Vec::new());
+                provider.set_cursor_context(None);
+                provider.set_semantic_memory_block(Arc::from(""));
+                active.core_generation
+            };
+            let _ = self.active_host().update_context(
+                core_generation,
+                json!({"resolved": true, "excluded": true, "cursor": null, "recent_turns": []}),
+            );
+        }
+        let sm_enabled = self.semantic_memory_config_enabled();
+        let sm_model = self.semantic_memory_model();
+        if sm_enabled != self.last_semantic_memory_enabled
+            || sm_model != self.last_semantic_memory_model
+        {
+            self.last_semantic_memory_enabled = sm_enabled;
+            self.last_semantic_memory_model = sm_model;
+            memory_view_changed = true;
+        }
+        if !sm_enabled {
+            self.semantic_memory_deferred = false;
+            self.abort_semantic_memory_timer();
+            if let Some(cancel) = &self.semantic_memory_cancel {
+                cancel.cancel();
+            }
+            self.semantic_memory_prompt = Arc::from("");
+        } else {
+            self.refresh_semantic_memory_prompt();
+            if self.key_present()
+                && !self.semantic_memory_busy
+                && self.semantic_memory.should_schedule_digest()
+                && self.semantic_memory_timer.is_none()
+            {
+                self.schedule_semantic_memory_digest();
+            }
+        }
+        if memory_view_changed {
+            self.emit(
+                "semantic_memory_changed",
+                self.semantic_memory_public_view(),
+            );
         }
         self.schedule_learning(Duration::ZERO);
         if self
             .observation
             .as_ref()
-            .is_some_and(|o| !self.learning_allowed(&json!({"app_bundle_id":o.bundle_id})))
+            .is_some_and(|o| !self.observation_allowed(&json!({"app_bundle_id":o.bundle_id})))
         {
             self.end_observation(None);
         }
@@ -1134,6 +1305,7 @@ impl State {
             "recordings":self.history.list(),"recording_storage":self.history.storage_summary(),
             "audio_input_status":self.input_status(),"environment_checks":self.environment(),"backend_data_dir":self.options.data_dir,
             "pending_pastes":pending_pastes,"last_result":self.last_result,
+            "semantic_memory":self.semantic_memory_public_view(),
             "devices_revision":self.device_applied}),
         )
     }
@@ -1262,12 +1434,40 @@ impl State {
                     context_origin = ContextOrigin::Allowed(ctx.app_bundle_id.clone());
                 }
                 provider.set_cursor_context(Some(ctx));
+            } else if let Some(bundle) = snapshot["app_bundle_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|bundle| !bundle.is_empty())
+            {
+                context_origin = ContextOrigin::Allowed(bundle.to_owned());
             }
         }
-        let screen_context = !microphone_test && params["screen_context"] == true;
+        if !microphone_test
+            && self.semantic_memory_config_enabled()
+            && !matches!(context_origin, ContextOrigin::Excluded)
+        {
+            let now = unix_now();
+            if self.semantic_memory.prune_expired(now) {
+                self.semantic_memory_prompt =
+                    Arc::from(self.semantic_memory.render_prompt_block(now));
+            }
+            if !self.semantic_memory_prompt.is_empty() {
+                provider.set_semantic_memory_block(Arc::clone(&self.semantic_memory_prompt));
+            }
+        }
+        if !microphone_test
+            && params["await_cursor_context"] == true
+            && provider.config.get("cursor_context_enabled") == true
+            && provider.cursor_context.is_none()
+            && !matches!(context_origin, ContextOrigin::Excluded)
+        {
+            provider.set_await_cursor_context(true);
+        }
+        let screen_context = !microphone_test
+            && params["screen_context"] == true
+            && provider.supports_screen_context()
+            && !matches!(context_origin, ContextOrigin::Excluded);
         let initial_screen_frame = if screen_context {
-            Arc::make_mut(&mut provider.config)
-                .apply_update("asr.model", &json!("qwen3.8-omni-flash-realtime"))?;
             provider.enable_screen_context()?;
             provider.context = [
                 provider.context.as_ref(),
@@ -1276,7 +1476,8 @@ impl State {
             .into_iter()
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
-            .join("\n").into();
+            .join("\n")
+            .into();
             initial_screen_image(params)?
         } else {
             None
@@ -1490,6 +1691,9 @@ impl State {
             let _ = self.provider("").prewarm_realtime();
         }
         self.schedule_compaction();
+        if std::mem::take(&mut self.semantic_memory_deferred) {
+            self.start_semantic_memory_digest(false);
+        }
     }
     fn schedule_compaction(&mut self) {
         if self.compacting {
@@ -1550,7 +1754,8 @@ impl State {
         self.paste_seq = seq;
         let data = json!({"token":id,"generation":self.generation,"paste_seq":seq,"text":text,"raw_text":raw,"recording_id":recording,
             "mode":self.mode,"streaming":false,"native_fast_paste":provider.config.get("native_fast_paste"),
-            "restore_clipboard":provider.config.get("restore_clipboard"),"observe_correction":provider.config.get("dictionary_learning.enabled")==true});
+            "restore_clipboard":provider.config.get("restore_clipboard"),
+            "observe_correction":provider.config.get("dictionary_learning.enabled")==true});
         self.pending_pastes.insert(id, data.clone());
         self.emit("paste_requested", data);
     }
@@ -2288,11 +2493,14 @@ impl State {
             }
             "append_screen_frame" => {
                 let active = self.active.as_ref().context("no active session")?;
-                ensure!(active.screen_context, "screen context is not active");
                 ensure!(
                     params["generation"].as_u64() == Some(active.generation),
                     "stale session generation"
                 );
+                if matches!(active.context_origin, ContextOrigin::Excluded) {
+                    return Ok(json!({"accepted":false}));
+                }
+                ensure!(active.screen_context, "screen context is not active");
                 let jpeg = appended_screen_image(&params)?;
                 let generation = active.core_generation;
                 self.active_host().append_image(generation, jpeg)?;
@@ -2305,36 +2513,66 @@ impl State {
                 };
                 if active.microphone_test
                     || params["generation"].as_u64() != Some(active.generation)
-                    || active.provider.config.get("cursor_context_enabled") != true
                 {
                     return Ok(json!({"accepted":false}));
                 }
                 let snapshot = &params["snapshot"];
-                let (cursor, recent) = if context::snapshot_is_excluded(snapshot, &excluded) {
+                let core_generation = active.core_generation;
+                if context::snapshot_is_excluded(snapshot, &excluded) {
                     active.context_origin = ContextOrigin::Excluded;
-                    (None, Vec::new())
-                } else if let Some(ctx) = context::parse_cursor_context(snapshot, &excluded)
+                    active.screen_context = false;
+                    let provider = Arc::make_mut(&mut active.provider);
+                    provider.disable_screen_context();
+                    provider.set_recent_turns(Vec::new());
+                    provider.set_cursor_context(None);
+                    provider.set_semantic_memory_block(Arc::from(""));
+                    let _ = self.active_host().update_context(
+                        core_generation,
+                        json!({"resolved": true, "excluded": true, "cursor": null, "recent_turns": []}),
+                    );
+                    return Ok(json!({"accepted": false}));
+                }
+                if matches!(active.context_origin, ContextOrigin::Excluded) {
+                    return Ok(json!({"accepted": false}));
+                }
+                if active.provider.config.get("cursor_context_enabled") != true {
+                    if let Some(bundle) = snapshot["app_bundle_id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|bundle| !bundle.is_empty())
+                    {
+                        active.context_origin = ContextOrigin::Allowed(bundle.to_owned());
+                    }
+                    return Ok(json!({"accepted": false}));
+                }
+                if let Some(ctx) = context::parse_cursor_context(snapshot, &excluded)
                     && !ctx.app_bundle_id.is_empty()
                 {
                     active.context_origin = ContextOrigin::Allowed(ctx.app_bundle_id.clone());
                     let recent = self
                         .recent_history
                         .recent_for(&ctx.app_bundle_id, Instant::now());
-                    (Some(ctx), recent)
-                } else {
-                    return Ok(json!({"accepted":false}));
-                };
-                let accepted = cursor.is_some();
-                let provider = Arc::make_mut(&mut active.provider);
-                provider.set_recent_turns(recent.clone());
-                provider.set_cursor_context(cursor.clone());
-                let core_generation = active.core_generation;
-                // The realtime provider accepts a cursor object as a replacement.
+                    let provider = Arc::make_mut(&mut active.provider);
+                    provider.set_recent_turns(recent.clone());
+                    provider.set_cursor_context(Some(ctx.clone()));
+                    let _ = self.active_host().update_context(
+                        core_generation,
+                        json!({"resolved": true, "cursor": ctx, "recent_turns": recent}),
+                    );
+                    return Ok(json!({"accepted": true}));
+                }
+                if let Some(bundle) = snapshot["app_bundle_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|bundle| !bundle.is_empty())
+                {
+                    active.context_origin = ContextOrigin::Allowed(bundle.to_owned());
+                }
                 let _ = self.active_host().update_context(
                     core_generation,
-                    json!({"cursor": cursor.unwrap_or_default(), "recent_turns": recent}),
+                    json!({"resolved": true, "cursor": null, "recent_turns": []}),
                 );
-                Ok(json!({"accepted":accepted}))
+                Ok(json!({"accepted": false}))
             }
             "claim_paste" => {
                 let token = required(&params, "token")?;
@@ -2383,7 +2621,7 @@ impl State {
                         self.emit("error", json!({"message":error.to_string()}));
                     }
                 }
-                if params["snapshot"].is_null() || !self.learning_allowed(&params["snapshot"]) {
+                if params["snapshot"].is_null() || !self.observation_allowed(&params["snapshot"]) {
                     return Ok(json!({"observation_id":null}));
                 }
                 let id = Uuid::new_v4().to_string();
@@ -2420,6 +2658,88 @@ impl State {
                 Ok(json!({"ok":true}))
             }
             "get_dictionary" => Ok(json!(self.dictionary.entries.as_ref())),
+            "get_semantic_memory" => Ok(self.semantic_memory_public_view()),
+            "add_semantic_memory_note" => {
+                let text = params["text"].as_str().unwrap_or("");
+                let previous = self.semantic_memory.clone();
+                let item = self.semantic_memory.add_manual_note(text, unix_now())?;
+                if let Err(error) = self.save_semantic_memory_sync() {
+                    self.semantic_memory = previous;
+                    return Err(error);
+                }
+                self.semantic_memory_revision = self.semantic_memory_revision.wrapping_add(1);
+                if self.semantic_memory_config_enabled() {
+                    self.refresh_semantic_memory_prompt();
+                }
+                let view = self.semantic_memory_public_view();
+                self.emit("semantic_memory_changed", view.clone());
+                Ok(json!({"ok":true,"item":item,"semantic_memory":view}))
+            }
+            "delete_semantic_memory_item" => {
+                let layer = required(&params, "layer")?;
+                let id = required(&params, "id")?;
+                let previous = self.semantic_memory.clone();
+                let deleted = self.semantic_memory.delete_item(layer, id);
+                if deleted {
+                    if let Err(error) = self.save_semantic_memory_sync() {
+                        self.semantic_memory = previous;
+                        return Err(error);
+                    }
+                    self.semantic_memory_revision = self.semantic_memory_revision.wrapping_add(1);
+                    if let Some(cancel) = &self.semantic_memory_cancel {
+                        cancel.cancel();
+                    }
+                    if self.semantic_memory_config_enabled() {
+                        self.refresh_semantic_memory_prompt();
+                    }
+                }
+                let view = self.semantic_memory_public_view();
+                if deleted {
+                    self.emit("semantic_memory_changed", view.clone());
+                }
+                Ok(json!({"ok":true,"deleted":deleted,"semantic_memory":view}))
+            }
+            "clear_semantic_memory" => {
+                let scope = params["scope"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("all");
+                ensure!(
+                    matches!(scope, "all" | "short_term" | "long_term"),
+                    "invalid semantic memory scope"
+                );
+                let previous = self.semantic_memory.clone();
+                self.semantic_memory.clear(scope);
+                if let Err(error) = self.save_semantic_memory_sync() {
+                    self.semantic_memory = previous;
+                    return Err(error);
+                }
+                self.semantic_memory_revision = self.semantic_memory_revision.wrapping_add(1);
+                self.semantic_memory_deferred = false;
+                self.abort_semantic_memory_timer();
+                if let Some(cancel) = &self.semantic_memory_cancel {
+                    cancel.cancel();
+                }
+                if self.semantic_memory_config_enabled() {
+                    self.refresh_semantic_memory_prompt();
+                } else {
+                    self.semantic_memory_prompt = Arc::from("");
+                }
+                let view = self.semantic_memory_public_view();
+                self.emit("semantic_memory_changed", view.clone());
+                Ok(json!({"ok":true,"scope":scope,"semantic_memory":view}))
+            }
+            "refresh_semantic_memory" => {
+                let started = self.start_semantic_memory_digest(true);
+                let mut view = self.semantic_memory_public_view();
+                if !started {
+                    self.emit("semantic_memory_changed", view.clone());
+                }
+                if let Some(obj) = view.as_object_mut() {
+                    obj.insert("started".into(), json!(started));
+                }
+                Ok(view)
+            }
             "list_recordings" | "get_recordings" => {
                 self.emit("recordings_changed",json!({"recordings":self.history.list(),"storage":self.history.storage_summary()}));
                 Ok(json!(self.history.list()))
@@ -2753,26 +3073,230 @@ impl State {
             let _ = internal.send(Internal::WakeLearning(deadline)).await;
         }));
     }
-    fn learning_allowed(&self, evidence: &Value) -> bool {
-        if self.config.config.get("dictionary_learning.enabled") != true
+    fn semantic_memory_config_enabled(&self) -> bool {
+        self.config.config.get("semantic_memory.enabled") == true
+    }
+    fn semantic_memory_model(&self) -> String {
+        self.config
+            .config
+            .get("semantic_memory.model")
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(semantic_memory::DEFAULT_SEMANTIC_MEMORY_MODEL)
+            .to_owned()
+    }
+    fn semantic_memory_public_view(&self) -> Value {
+        self.semantic_memory.public_view(
+            self.semantic_memory_config_enabled(),
+            &self.semantic_memory_model(),
+            self.semantic_memory_busy,
+            unix_now(),
+        )
+    }
+    fn refresh_semantic_memory_prompt(&mut self) {
+        let now = unix_now();
+        self.semantic_memory.prune_expired(now);
+        self.semantic_memory_prompt = Arc::from(self.semantic_memory.render_prompt_block(now));
+    }
+    fn save_semantic_memory_sync(&self) -> Result<()> {
+        let _write_guard = self.semantic_memory_write_lock.lock().unwrap();
+        self.semantic_memory_persist.lock().unwrap().0 = None;
+        self.semantic_memory
+            .save(&self.semantic_memory_path)
+            .context("cannot save semantic memory")?;
+        *self.semantic_memory_persist_error.lock().unwrap() = None;
+        Ok(())
+    }
+    fn persist_semantic_memory(&self) {
+        let mut guard = self.semantic_memory_persist.lock().unwrap();
+        guard.0 = Some(self.semantic_memory.clone());
+        if guard.1 {
+            return;
+        }
+        guard.1 = true;
+        drop(guard);
+        let persist = self.semantic_memory_persist.clone();
+        let write_lock = self.semantic_memory_write_lock.clone();
+        let persist_error = self.semantic_memory_persist_error.clone();
+        let internal = self.internal.clone();
+        let path = self.semantic_memory_path.clone();
+        self.blocking_jobs.spawn_blocking(move || {
+            loop {
+                let write_guard = write_lock.lock().unwrap();
+                let next = {
+                    let mut guard = persist.lock().unwrap();
+                    match guard.0.take() {
+                        Some(snapshot) => snapshot,
+                        None => {
+                            guard.1 = false;
+                            return;
+                        }
+                    }
+                };
+                let failure = match next.save(&path) {
+                    Ok(()) => {
+                        *persist_error.lock().unwrap() = None;
+                        None
+                    }
+                    Err(error) => {
+                        let message = format!("cannot save semantic memory: {error}");
+                        *persist_error.lock().unwrap() = Some(message.clone());
+                        Some(message)
+                    }
+                };
+                // Release the write lock before notifying the actor so a full internal queue
+                // cannot deadlock against a synchronous Settings edit waiting on `write_lock`.
+                drop(write_guard);
+                if let Some(message) = failure {
+                    let _ = internal.try_send(Internal::SemanticMemoryPersistFailed(message));
+                }
+            }
+        });
+    }
+    fn abort_semantic_memory_timer(&mut self) {
+        self.semantic_memory_debounce_token = self.semantic_memory_debounce_token.wrapping_add(1);
+        if let Some(timer) = self.semantic_memory_timer.take() {
+            timer.abort();
+        }
+    }
+    fn schedule_semantic_memory_digest(&mut self) {
+        self.abort_semantic_memory_timer();
+        if self.shutdown.is_cancelled()
+            || !self.semantic_memory_config_enabled()
             || !self.key_present()
-            || evidence["excluded"] == true
+        {
+            return;
+        }
+        let token = self.semantic_memory_debounce_token;
+        let internal = self.internal.clone();
+        let shutdown = self.shutdown.child_token();
+        self.semantic_memory_timer = Some(self.tasks.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {},
+                _ = tokio::time::sleep(Duration::from_secs(semantic_memory::DEBOUNCE_SECS)) => {
+                    let _ = internal.send(Internal::WakeSemanticMemory(token)).await;
+                }
+            }
+        }));
+    }
+    fn start_semantic_memory_digest(&mut self, force: bool) -> bool {
+        if self.active.is_some()
+            || self.semantic_memory_busy
+            || !self.key_present()
+            || (!force && !self.semantic_memory_config_enabled())
         {
             return false;
         }
-        let bundle = evidence["app_bundle_id"]
-            .as_str()
-            .map(str::trim)
-            .unwrap_or("");
-        bundle.is_empty()
-            || !self
-                .config
-                .config
-                .get("dictionary_learning.excluded_bundle_ids")
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|id| id == bundle)
+        let dictionary_terms: Vec<String> = self
+            .dictionary
+            .entries
+            .iter()
+            .map(|entry| entry.term.clone())
+            .collect();
+        let Some(snapshot) =
+            self.semantic_memory
+                .prepare_digest(dictionary_terms, unix_now(), force)
+        else {
+            return false;
+        };
+        self.abort_semantic_memory_timer();
+        self.semantic_memory_deferred = false;
+        self.semantic_memory_busy = true;
+        let revision = self.semantic_memory_revision;
+        let cancel = self.shutdown.child_token();
+        self.semantic_memory_cancel = Some(cancel.clone());
+        self.emit(
+            "semantic_memory_changed",
+            self.semantic_memory_public_view(),
+        );
+        let provider = self.provider("");
+        let model = self.semantic_memory_model();
+        let thinking = crate::http::semantic_memory_uses_low_reasoning(&model);
+        let internal = self.internal.clone();
+        self.tasks.spawn(async move {
+            let signal_ids = snapshot.signal_ids.clone();
+            let mut lt_snapshot = snapshot.clone();
+            let mut billed_cost_cny = 0.0_f64;
+            let short_term = if !snapshot.signals.is_empty() {
+                let messages = semantic_memory::build_short_term_messages(&snapshot);
+                let outcome = match provider
+                    .call_semantic_memory_llm(&model, messages, &cancel)
+                    .await
+                {
+                    Ok(completion) => {
+                        let cost = billing::polish(&model, thinking, &completion.usage)["cost_cny"]
+                            .as_f64()
+                            .unwrap_or(0.0);
+                        if cost.is_finite() && cost > 0.0 {
+                            billed_cost_cny += cost;
+                        }
+                        semantic_memory::parse_short_term_response(&completion.text)
+                    }
+                    Err(error) => Err(error),
+                };
+                if let Ok(ref output) = outcome {
+                    let mut preview = SemanticMemoryState {
+                        short_term: lt_snapshot.short_term.clone(),
+                        ..Default::default()
+                    };
+                    preview.apply_short_term_digest(&signal_ids, output.clone(), 0.0, unix_now());
+                    lt_snapshot.short_term = preview.short_term;
+                }
+                Some(outcome)
+            } else {
+                None
+            };
+            let short_term_failed = short_term.as_ref().is_some_and(Result::is_err);
+            let long_term =
+                if snapshot.run_long_term && !cancel.is_cancelled() && !short_term_failed {
+                    let messages = semantic_memory::build_long_term_messages(&lt_snapshot);
+                    let outcome = match provider
+                        .call_semantic_memory_llm(&model, messages, &cancel)
+                        .await
+                    {
+                        Ok(completion) => {
+                            let cost =
+                                billing::polish(&model, thinking, &completion.usage)["cost_cny"]
+                                    .as_f64()
+                                    .unwrap_or(0.0);
+                            if cost.is_finite() && cost > 0.0 {
+                                billed_cost_cny += cost;
+                            }
+                            semantic_memory::parse_long_term_response(&completion.text)
+                        }
+                        Err(error) => Err(error),
+                    };
+                    Some(outcome)
+                } else {
+                    None
+                };
+            let _ = internal
+                .send(Internal::SemanticMemoryFinished {
+                    revision,
+                    signal_ids,
+                    billed_cost_cny,
+                    short_term,
+                    long_term,
+                })
+                .await;
+        });
+        true
+    }
+    fn bundle_is_excluded(&self, evidence: &Value) -> bool {
+        context::snapshot_is_excluded(evidence, &self.excluded_bundle_ids())
+    }
+    fn observation_allowed(&self, evidence: &Value) -> bool {
+        self.learning_allowed(evidence)
+    }
+    fn semantic_memory_allowed(&self, evidence: &Value) -> bool {
+        self.semantic_memory_config_enabled() && !self.bundle_is_excluded(evidence)
+    }
+    fn learning_allowed(&self, evidence: &Value) -> bool {
+        self.config.config.get("dictionary_learning.enabled") == true
+            && self.key_present()
+            && !self.bundle_is_excluded(evidence)
     }
     fn learning_data(store: &LearningStore, id: Option<&str>, source: &str) -> Value {
         let job = id.and_then(|id| store.get(id).ok().flatten());
@@ -2903,6 +3427,11 @@ impl State {
         let id = active.recording_id.clone();
         let provider = active.provider.clone();
         let mode = active.mode.clone();
+        let is_excluded_origin = matches!(active.context_origin, ContextOrigin::Excluded);
+        let allowed_bundle = match &active.context_origin {
+            ContextOrigin::Allowed(bundle) => Some(bundle.clone()),
+            _ => None,
+        };
         let language = provider.config.get("asr.language").as_str().unwrap();
         let result = match outcome {
             DictationOutcome::ArchiveFailed(message) => Some(Err(anyhow::anyhow!(message))),
@@ -2946,10 +3475,11 @@ impl State {
                     start.elapsed(),
                 );
             }
+            let excluded = self.excluded_bundle_ids();
             if self.config.config.get("cursor_context_enabled") == true
-                && let ContextOrigin::Allowed(bundle) = &active.context_origin
+                && let Some(bundle) = allowed_bundle.as_deref()
                 && !bundle.is_empty()
-                && !self.excluded_bundle_ids().contains(bundle)
+                && !context::bundle_id_is_excluded(bundle, &excluded)
             {
                 self.recent_history
                     .record(&result.final_text, bundle, Instant::now());
@@ -2967,6 +3497,38 @@ impl State {
                     Some(id.clone()),
                     &provider,
                 );
+            }
+            if self.semantic_memory_config_enabled() && !is_excluded_origin {
+                let cursor = provider.cursor_context.as_deref();
+                let bundle = cursor
+                    .map(|c| c.app_bundle_id.as_str())
+                    .filter(|b| !b.is_empty())
+                    .or(allowed_bundle.as_deref())
+                    .unwrap_or("");
+                if !context::bundle_id_is_excluded(bundle, &excluded) {
+                    let now = unix_now();
+                    let signal = PendingSignal {
+                        id: Uuid::new_v4().to_string(),
+                        timestamp: now,
+                        kind: SignalKind::Dictation,
+                        app_bundle_id: bundle.to_owned(),
+                        app_name: cursor.map(|c| c.app_name.clone()).unwrap_or_default(),
+                        window_title: cursor.map(|c| c.window_title.clone()).unwrap_or_default(),
+                        raw_text: result.raw_text.clone(),
+                        final_text: result.final_text.clone(),
+                        cursor_snippet: cursor_snippet(cursor),
+                    };
+                    if self.semantic_memory.record_dictation(signal, now) {
+                        self.persist_semantic_memory();
+                        self.emit(
+                            "semantic_memory_changed",
+                            self.semantic_memory_public_view(),
+                        );
+                        if self.semantic_memory.should_schedule_digest() && self.key_present() {
+                            self.schedule_semantic_memory_digest();
+                        }
+                    }
+                }
             }
         }
         let recording = (Some(generation), id.as_str());
@@ -3211,6 +3773,126 @@ impl State {
                         self.schedule_learning(Duration::from_secs(1));
                         return Err(error);
                     }
+                }
+            }
+            Internal::WakeSemanticMemory(token) => {
+                if token != self.semantic_memory_debounce_token {
+                    return Ok(());
+                }
+                self.semantic_memory_timer = None;
+                if self.active.is_some() {
+                    if self.semantic_memory_config_enabled()
+                        && self.key_present()
+                        && self.semantic_memory.should_schedule_digest()
+                    {
+                        self.semantic_memory_deferred = true;
+                    }
+                } else {
+                    self.semantic_memory_deferred = false;
+                    self.start_semantic_memory_digest(false);
+                }
+            }
+            Internal::SemanticMemoryPersistFailed(message) => {
+                self.semantic_memory.last_error = Some(message);
+                self.emit(
+                    "semantic_memory_changed",
+                    self.semantic_memory_public_view(),
+                );
+            }
+            Internal::SemanticMemoryFinished {
+                revision,
+                signal_ids,
+                billed_cost_cny,
+                short_term,
+                long_term,
+            } => {
+                let cancelled = self
+                    .semantic_memory_cancel
+                    .take()
+                    .is_some_and(|token| token.is_cancelled());
+                self.semantic_memory_busy = false;
+                let billed_recorded = billed_cost_cny.is_finite() && billed_cost_cny > 0.0;
+                if billed_recorded {
+                    self.semantic_memory.record_digest_cost(billed_cost_cny);
+                }
+                if self.shutdown.is_cancelled() {
+                    self.semantic_memory
+                        .restore_in_flight_signals(&self.excluded_bundle_ids());
+                    if billed_recorded {
+                        self.persist_semantic_memory();
+                    }
+                    return Ok(());
+                }
+                let stale_revision = revision != self.semantic_memory_revision;
+                if cancelled || stale_revision {
+                    let excluded = self.excluded_bundle_ids();
+                    self.semantic_memory.restore_in_flight_signals(&excluded);
+                    self.persist_semantic_memory();
+                    self.emit(
+                        "semantic_memory_changed",
+                        self.semantic_memory_public_view(),
+                    );
+                    if self.semantic_memory_config_enabled()
+                        && self.key_present()
+                        && self.semantic_memory.should_schedule_digest()
+                    {
+                        self.schedule_semantic_memory_digest();
+                    }
+                    return Ok(());
+                }
+                let now = unix_now();
+                let mut error_message: Option<String> = None;
+                let mut short_term_failed = false;
+                if let Some(result) = short_term {
+                    match result {
+                        Ok(output) => {
+                            self.semantic_memory.apply_short_term_digest(
+                                &signal_ids,
+                                output,
+                                0.0,
+                                now,
+                            );
+                        }
+                        Err(error) => {
+                            short_term_failed = true;
+                            error_message = Some(error.to_string());
+                        }
+                    }
+                }
+                if short_term_failed {
+                    let excluded = self.excluded_bundle_ids();
+                    self.semantic_memory.restore_in_flight_signals(&excluded);
+                }
+                if let Some(result) = long_term {
+                    match result {
+                        Ok(output) => {
+                            self.semantic_memory
+                                .apply_long_term_digest(output, 0.0, now);
+                        }
+                        Err(error) => {
+                            error_message.get_or_insert_with(|| error.to_string());
+                        }
+                    }
+                }
+                if let Some(message) = error_message {
+                    self.semantic_memory.last_error = Some(message);
+                }
+                if self.semantic_memory_config_enabled() {
+                    self.refresh_semantic_memory_prompt();
+                } else {
+                    self.semantic_memory_prompt = Arc::from("");
+                }
+                self.persist_semantic_memory();
+                self.emit(
+                    "semantic_memory_changed",
+                    self.semantic_memory_public_view(),
+                );
+                if self.semantic_memory.last_error.is_none()
+                    && self.semantic_memory_config_enabled()
+                    && self.key_present()
+                    && self.semantic_memory.should_schedule_digest()
+                {
+                    self.schedule_semantic_memory_digest();
                 }
             }
             Internal::ObservationPoll(id, seq) => {
@@ -3642,6 +4324,10 @@ impl State {
         if let Some(timer) = self.learning_timer.take() {
             timer.abort();
         }
+        self.abort_semantic_memory_timer();
+        if let Some(cancel) = self.semantic_memory_cancel.take() {
+            cancel.cancel();
+        }
         self.claimed_paste = None;
         if let Some(active) = &self.active {
             active.cancel.cancel();
@@ -3684,11 +4370,25 @@ impl State {
             crate::history::PreviewDirectory::cleanup(&self.options.data_dir.join(".previews"));
         let history = self.history.close().await;
         let learning = self.learning.close().await;
-        let mut failures = [core, preview, preview_cleanup, history, learning, blocking]
-            .into_iter()
-            .filter_map(Result::err)
-            .map(|error| error.to_string())
-            .collect::<Vec<_>>();
+        let semantic_memory_persist = self
+            .semantic_memory_persist_error
+            .lock()
+            .unwrap()
+            .clone()
+            .map_or(Ok(()), |message| Err(anyhow::anyhow!(message)));
+        let mut failures = [
+            core,
+            preview,
+            preview_cleanup,
+            history,
+            learning,
+            blocking,
+            semantic_memory_persist,
+        ]
+        .into_iter()
+        .filter_map(Result::err)
+        .map(|error| error.to_string())
+        .collect::<Vec<_>>();
         let configuration_only = failures.is_empty();
         failures.extend(config.err().map(|error| error.to_string()));
         if durability_uncertain_writes > 0 {
@@ -3795,10 +4495,60 @@ impl State {
     }
 
     fn observation_progress(&mut self, correction: Option<ObservedCorrection>) -> Result<()> {
-        let Some(correction) = correction.filter(|item| self.learning_allowed(&item.evidence))
-        else {
+        let Some(correction) = correction else {
             return Ok(());
         };
+        if self.semantic_memory_allowed(&correction.evidence) {
+            let pasted = correction.evidence["pasted_text"]
+                .as_str()
+                .unwrap_or("")
+                .trim();
+            let raw = correction.evidence["raw_text"]
+                .as_str()
+                .unwrap_or("")
+                .trim();
+            let edited = correction.evidence["edited_text"]
+                .as_str()
+                .unwrap_or("")
+                .trim();
+            let before = if !pasted.is_empty() { pasted } else { raw };
+            if !before.is_empty() && !edited.is_empty() && before != edited {
+                let now = unix_now();
+                let signal = PendingSignal {
+                    id: Uuid::new_v4().to_string(),
+                    timestamp: now,
+                    kind: SignalKind::Correction,
+                    app_bundle_id: correction.evidence["app_bundle_id"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned(),
+                    app_name: correction.evidence["app_name"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned(),
+                    window_title: correction.evidence["window_title"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned(),
+                    raw_text: before.to_owned(),
+                    final_text: edited.to_owned(),
+                    cursor_snippet: String::new(),
+                };
+                if self.semantic_memory.record_correction(signal, now) {
+                    self.persist_semantic_memory();
+                    self.emit(
+                        "semantic_memory_changed",
+                        self.semantic_memory_public_view(),
+                    );
+                    if self.semantic_memory.should_schedule_digest() && self.key_present() {
+                        self.schedule_semantic_memory_digest();
+                    }
+                }
+            }
+        }
+        if !self.learning_allowed(&correction.evidence) {
+            return Ok(());
+        }
         ensure!(
             self.observation_writes < 16,
             "observation storage queue is full"
@@ -3848,6 +4598,11 @@ fn ui_method(action: &str) -> Result<&'static str> {
         "rejectAllDictionaryLearning" => "reject_all_dictionary_learning",
         "undoDictionaryLearning" => "undo_dictionary_learning",
         "clearDictionaryLearningHistory" => "clear_dictionary_learning_history",
+        "getSemanticMemory" => "get_semantic_memory",
+        "deleteSemanticMemoryItem" => "delete_semantic_memory_item",
+        "addSemanticMemoryNote" => "add_semantic_memory_note",
+        "clearSemanticMemory" => "clear_semantic_memory",
+        "refreshSemanticMemory" => "refresh_semantic_memory",
         "refreshDevices" => "refresh_devices",
         "refreshEnvironment" => "refresh_environment",
         "checkDashScopeModels" => "check_dashscope_models",

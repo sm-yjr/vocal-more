@@ -22,7 +22,7 @@
     },
     "asr": {
       "backend": "realtime_ws",
-      "model": "qwen-audio-3.1-asr-flash-message",
+      "model": "qwen3.8-omni-flash-realtime",
       "language": "auto",
       "batch_mode": "manual",
       "realtime_url": "",
@@ -65,12 +65,16 @@
     "network": {
       "proxy_url": ""
     },
+    "semantic_memory": {
+      "enabled": true,
+      "model": "qwen4-max"
+    },
     "enable_polish": true,
     "auto_paste": true,
     "streaming_paste": false,
     "native_fast_paste": true,
     "restore_clipboard": true,
-    "screen_context_enabled": false,
+    "screen_context_enabled": true,
     "cursor_context_enabled": true,
     "default_mode": "realtime_long",
     "update_channel": null
@@ -355,22 +359,6 @@
   ],
   "asr_models": [
     {
-      "id": "qwen-audio-3.1-asr-flash-message",
-      "display_name": "Qwen Audio 3.1 ASR Flash Message",
-      "transport": "realtime_ws",
-      "protocol": "audio_recognition",
-      "fallback_model": "qwen-audio-3.1-asr-flash",
-      "supports_transcription_params": false,
-      "input_audio_transcription_model": null,
-      "handles_inline_polish": false,
-      "supports_instant_hotwords": true,
-      "supports_super_hotwords": true,
-      "supports_native_disfluency_removal": true,
-      "supports_vad_tuning": true,
-      "supports_continue_context": true,
-      "pipeline": "hybrid_asr"
-    },
-    {
       "id": "qwen3.8-omni-flash-realtime",
       "display_name": "Qwen3.8 Omni Flash Realtime",
       "transport": "realtime_ws",
@@ -393,6 +381,22 @@
       "supports_vad_tuning": false,
       "supports_continue_context": false,
       "pipeline": "inline_generation"
+    },
+    {
+      "id": "qwen-audio-3.1-asr-flash-message",
+      "display_name": "Qwen Audio 3.1 ASR Flash Message",
+      "transport": "realtime_ws",
+      "protocol": "audio_recognition",
+      "fallback_model": "qwen-audio-3.1-asr-flash",
+      "supports_transcription_params": false,
+      "input_audio_transcription_model": null,
+      "handles_inline_polish": false,
+      "supports_instant_hotwords": true,
+      "supports_super_hotwords": true,
+      "supports_native_disfluency_removal": true,
+      "supports_vad_tuning": true,
+      "supports_continue_context": true,
+      "pipeline": "hybrid_asr"
     },
     {
       "id": "qwen-audio-3.1-asr-flash-streaming",
@@ -481,6 +485,13 @@
       "display_name": "Qwen 3.8 Flash",
       "api": "multimodal_conversation",
       "supports_thinking": true
+    },
+    {
+      "id": "qwen4-max",
+      "display_name": "Qwen 4 Max",
+      "api": "multimodal_conversation",
+      "supports_thinking": true,
+      "supports_reasoning_effort": true
     },
     {
       "id": "qwen3.8-max",
@@ -1323,6 +1334,14 @@
           "input_non_thinking": 0.8,
           "input_thinking": 0.8,
           "output": 2.7
+        }
+      ],
+      "qwen4-max": [
+        {
+          "max_prompt_tokens": 1000000,
+          "input_non_thinking": 10.0,
+          "input_thinking": 10.0,
+          "output": 30.0
         }
       ],
       "qwen3.8-max": [

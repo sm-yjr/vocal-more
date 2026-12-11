@@ -369,13 +369,16 @@ impl Field {
         }
     }
 
-    fn access(&self, web_is_editable: impl FnOnce() -> Result<bool, ()>) -> FieldAccess {
-        if is_secure_marker(&self.role)
+    fn is_secure(&self) -> bool {
+        is_secure_marker(&self.role)
             || self
                 .subrole
                 .as_ref()
                 .is_ok_and(|value| is_secure_marker(value))
-        {
+    }
+
+    fn access(&self, web_is_editable: impl FnOnce() -> Result<bool, ()>) -> FieldAccess {
+        if self.is_secure() {
             return FieldAccess::Secure;
         }
         match self.role.as_str() {
@@ -424,6 +427,28 @@ fn app_focus(app_ref: ffi::Ref, deadline: Instant) -> (Option<ffi::Owned>, Optio
     .ok()
     .flatten();
     (None, focused_element)
+}
+
+pub(crate) fn frontmost_is_secure(pid: i32) -> bool {
+    if pid <= 0 || !unsafe { ffi::AXIsProcessTrusted() } {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_millis(50);
+    let Some(app) = (unsafe { ffi::Owned::from_create(ffi::AXUIElementCreateApplication(pid)) })
+    else {
+        return false;
+    };
+    let Some(element) = optional_ax_object_slot(
+        attribute_slot(app.as_ptr(), "AXFocusedUIElement", deadline),
+        app.as_ptr(),
+        "AXFocusedUIElement",
+        deadline,
+    )
+    .ok()
+    .flatten() else {
+        return false;
+    };
+    Field::classify(element.as_ptr(), deadline).is_secure()
 }
 
 pub(super) fn classify_target(
@@ -504,9 +529,12 @@ fn app_identity(pid: i32) -> (String, String) {
     }
 }
 
-fn is_excluded_bundle(bundle: &str, excluded: &[String]) -> bool {
+pub(super) fn is_excluded_bundle(bundle: &str, excluded: &[String]) -> bool {
     let bundle = bundle.trim();
-    !bundle.is_empty() && excluded.iter().any(|id| id.trim() == bundle)
+    !bundle.is_empty()
+        && excluded
+            .iter()
+            .any(|id| id.trim().eq_ignore_ascii_case(bundle))
 }
 
 fn observation_if_allowed<T>(
@@ -627,11 +655,44 @@ fn cursor_context_if_allowed(
     read()
 }
 
-fn cursor_context_snapshot(deadline: Instant, excluded: &[String]) -> Value {
-    if !unsafe { ffi::AXIsProcessTrusted() }
-        || remaining_timeout(deadline, Instant::now()).is_none()
-    {
+fn frontmost_app_identity() -> Option<(String, String)> {
+    unsafe {
+        let workspace: Option<objc2::rc::Retained<AnyObject>> =
+            msg_send![class(c"NSWorkspace"), sharedWorkspace];
+        let app: Option<objc2::rc::Retained<AnyObject>> =
+            workspace.and_then(|ws| msg_send![&*ws, frontmostApplication]);
+        let app = app?;
+        let pid: i32 = msg_send![&*app, processIdentifier];
+        if pid <= 0 || pid == std::process::id() as i32 {
+            return None;
+        }
+        let bundle: Option<objc2::rc::Retained<objc2_foundation::NSString>> =
+            msg_send![&*app, bundleIdentifier];
+        let name: Option<objc2::rc::Retained<objc2_foundation::NSString>> =
+            msg_send![&*app, localizedName];
+        Some((
+            bundle.map(|v| v.to_string()).unwrap_or_default(),
+            name.map(|v| v.to_string()).unwrap_or_default(),
+        ))
+    }
+}
+
+fn cursor_context_snapshot(deadline: Instant, excluded: &[String], privacy_only: bool) -> Value {
+    if remaining_timeout(deadline, Instant::now()).is_none() {
         return Value::Null;
+    }
+    if !unsafe { ffi::AXIsProcessTrusted() } {
+        return frontmost_app_identity()
+            .filter(|(bundle, _)| is_excluded_bundle(bundle, excluded))
+            .map(|(bundle, app_name)| {
+                json!({
+                    "is_secure": false,
+                    "excluded": true,
+                    "app_bundle_id": bundle,
+                    "app_name": app_name,
+                })
+            })
+            .unwrap_or(Value::Null);
     }
     let Some(system) = (unsafe { ffi::Owned::from_create(ffi::AXUIElementCreateSystemWide()) })
     else {
@@ -669,6 +730,17 @@ fn cursor_context_snapshot(deadline: Instant, excluded: &[String]) -> Value {
         {
             return Value::Null;
         }
+        if privacy_only {
+            let is_secure = focused_el
+                .as_ref()
+                .is_some_and(|el| Field::classify(el.as_ptr(), deadline).is_secure());
+            return json!({
+                "is_secure": is_secure,
+                "excluded": false,
+                "app_bundle_id": bundle,
+                "app_name": app_name,
+            });
+        }
         let access = focused_el.as_ref().map_or(FieldAccess::NonText, |el| {
             Field::classify(el.as_ptr(), deadline).access_on(el.as_ptr(), deadline)
         });
@@ -682,7 +754,11 @@ fn cursor_context_snapshot(deadline: Instant, excluded: &[String]) -> Value {
 
         let text = focused_el
             .as_ref()
-            .and_then(|element| access.read_text(|| cursor_text(element.as_ptr(), deadline)))
+            .map(|element| match access {
+                FieldAccess::Text => cursor_text(element.as_ptr(), deadline),
+                FieldAccess::NonText => non_text_cursor_context(element.as_ptr(), deadline),
+                FieldAccess::Secure => unreachable!("blocked access already returned"),
+            })
             .unwrap_or_default();
         let window_title = focused_app
             .as_ref()
@@ -704,37 +780,127 @@ fn cursor_context_snapshot(deadline: Instant, excluded: &[String]) -> Value {
 const CONTEXT_WINDOW: usize = 300;
 const SELECTED_LIMIT: usize = 200;
 
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct CursorText {
     before: String,
     after: String,
     selected: String,
 }
 
-fn cursor_text(element: ffi::Ref, deadline: Instant) -> CursorText {
-    let Ok([range, length]) = batch(
+fn decode_selected_prefix(units: &[u16]) -> Option<String> {
+    let text: String = decode_window(units).chars().take(SELECTED_LIMIT).collect();
+    (!text.is_empty()).then_some(text)
+}
+
+fn selected_text_from_cf_string(ptr: ffi::Ref) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    unsafe {
+        if ffi::CFGetTypeID(ptr) != ffi::CFStringGetTypeID() {
+            return None;
+        }
+        let total = ffi::CFStringGetLength(ptr);
+        if total <= 0 {
+            return None;
+        }
+        let take = total.min((2 * SELECTED_LIMIT) as isize);
+        let mut units = vec![0_u16; take as usize];
+        ffi::CFStringGetCharacters(
+            ptr,
+            ffi::Range {
+                location: 0,
+                length: take,
+            },
+            units.as_mut_ptr(),
+        );
+        decode_selected_prefix(&units)
+    }
+}
+
+fn selected_text_attribute(element: ffi::Ref, deadline: Instant) -> Option<String> {
+    let value = attribute(element, "AXSelectedText", deadline)?;
+    selected_text_from_cf_string(value.as_ptr())
+}
+
+fn fill_selected_text(
+    mut text: CursorText,
+    range: Option<ffi::Range>,
+    read_selected: impl FnOnce() -> Option<String>,
+) -> CursorText {
+    if text.selected.is_empty()
+        && range.is_none_or(|r| r.length > 0)
+        && let Some(selected) = read_selected()
+    {
+        text.selected = selected.chars().take(SELECTED_LIMIT).collect();
+    }
+    text
+}
+
+fn cursor_metadata(
+    element: ffi::Ref,
+    deadline: Instant,
+) -> Option<(Option<ffi::Range>, Option<isize>)> {
+    let [range, length] = batch(
         element,
         ["AXSelectedTextRange", "AXNumberOfCharacters"],
         deadline,
-    ) else {
-        return CursorText::default();
-    };
-    let Ok(range) = range_slot(range) else {
-        return CursorText::default();
-    };
-    let Ok(length) = length_slot(length) else {
-        return CursorText::default();
-    };
+    )
+    .ok()?;
+    Some((range_slot(range).ok()?, length_slot(length).ok()?))
+}
+
+fn read_cursor_context_text(
+    access: FieldAccess,
+    read_metadata: impl FnOnce() -> Option<(Option<ffi::Range>, Option<isize>)>,
+    read_window: impl FnOnce(ffi::Range, isize) -> Result<Option<CursorText>, ()>,
+    read_full_value: impl FnOnce(Option<isize>) -> Option<String>,
+    read_selected: impl FnOnce() -> Option<String>,
+) -> Option<CursorText> {
+    if access.is_blocked() {
+        return None;
+    }
+    let metadata = read_metadata();
+    let range = metadata.and_then(|(range, _)| range);
+    let length = metadata.and_then(|(_, length)| length);
+    let mut text = None;
     if let Some((range, length)) = range.zip(length) {
-        match cursor_window(element, range, length, deadline) {
-            Ok(Some(text)) => return text,
+        match read_window(range, length) {
+            Ok(Some(window)) => text = Some(window),
             Ok(None) => {}
-            Err(()) => return CursorText::default(),
+            Err(()) => text = Some(CursorText::default()),
         }
     }
-    full_value(element, length, 32_000, deadline)
-        .map(|value| cursor_text_from_value(&value, range))
-        .unwrap_or_default()
+    let text = match text {
+        Some(text) => text,
+        None if access == FieldAccess::Text && metadata.is_some() => read_full_value(length)
+            .map(|value| cursor_text_from_value(&value, range))
+            .unwrap_or_default(),
+        None => CursorText::default(),
+    };
+    Some(fill_selected_text(text, range, read_selected))
+}
+
+fn cursor_text(element: ffi::Ref, deadline: Instant) -> CursorText {
+    read_cursor_context_text(
+        FieldAccess::Text,
+        || cursor_metadata(element, deadline),
+        |range, length| cursor_window(element, range, length, deadline),
+        |length| full_value(element, length, 32_000, deadline),
+        || selected_text_attribute(element, deadline),
+    )
+    .unwrap_or_default()
+}
+
+fn non_text_cursor_context(element: ffi::Ref, deadline: Instant) -> CursorText {
+    read_cursor_context_text(
+        FieldAccess::NonText,
+        || cursor_metadata(element, deadline),
+        |range, length| cursor_window(element, range, length, deadline),
+        |_| unreachable!("non-text cursor context never reads AXValue"),
+        || selected_text_attribute(element, deadline),
+    )
+    .unwrap_or_default()
 }
 
 fn cursor_text_from_value(value: &str, range: Option<ffi::Range>) -> CursorText {
@@ -1132,7 +1298,8 @@ fn handle_ax_command(
             }
         }
         Command::CaptureContext(request_id, deadline) => {
-            let value = cursor_context_snapshot(deadline, excluded);
+            let privacy_only = request_id["privacy_only"] == true;
+            let value = cursor_context_snapshot(deadline, excluded, privacy_only);
             if current_epoch() {
                 commands.request("platform_event", json!({"method":"platform_cursor_context","params":{"request_id":request_id,"snapshot":value}}));
             }
@@ -1198,26 +1365,37 @@ impl Drop for AccessibilityWorker {
 mod tests {
     use super::*;
     #[test]
-    fn excluded_bundle_comparison_is_trimmed_and_exact() {
+    fn excluded_bundle_comparison_is_trimmed_and_case_insensitive() {
         let excluded = [" com.example.private ".into(), " ".into()];
         assert!(is_excluded_bundle(" com.example.private", &excluded));
+        assert!(is_excluded_bundle("com.example.Private", &excluded));
+        assert!(is_excluded_bundle(
+            "Com.1Password.1Password",
+            &["com.1password.1password".into()]
+        ));
+        assert!(is_excluded_bundle(
+            "com.1password.1password",
+            &["Com.1Password.1Password".into()]
+        ));
         assert!(!is_excluded_bundle("com.example.private.helper", &excluded));
-        assert!(!is_excluded_bundle("com.example.Private", &excluded));
         assert!(!is_excluded_bundle(" ", &excluded));
     }
 
     #[test]
     fn excluded_cursor_context_skips_ax_text_and_window_title() {
-        let bundle = "com.example.private";
-        let result = cursor_context_if_allowed(bundle, "Private", &[bundle.into()], || {
-            panic!("excluded cursor context reached its AX read")
-        });
-        assert_eq!(
-            result,
-            json!({"is_secure": false, "excluded": true, "app_bundle_id": bundle, "app_name": "Private"})
+        let bundle = "Com.1Password.1Password";
+        let result = cursor_context_if_allowed(
+            bundle,
+            "1Password",
+            &["com.1password.1password".into()],
+            || panic!("excluded cursor context reached its AX read"),
         );
         assert_eq!(
-            cursor_context_if_allowed(bundle, "Private", &[], || json!("allowed")),
+            result,
+            json!({"is_secure": false, "excluded": true, "app_bundle_id": bundle, "app_name": "1Password"})
+        );
+        assert_eq!(
+            cursor_context_if_allowed(bundle, "1Password", &[], || json!("allowed")),
             json!("allowed")
         );
     }
@@ -1524,5 +1702,192 @@ mod tests {
         assert_eq!(utf16_range("a🦀中b", 2, 1), None);
         assert_eq!(utf16_range("a🦀中b", 0, 9), None);
         assert_eq!(utf16_range("", 0, 0), Some((0, 0)));
+    }
+
+    #[test]
+    fn selected_text_fallback_reads_only_when_missing_and_truncates_safely() {
+        // Missing selection on range == None fills selected.
+        let filled = fill_selected_text(CursorText::default(), None, || Some("chosen".into()));
+        assert_eq!(filled.selected, "chosen");
+
+        // Missing selection on range.length > 0 fills selected.
+        let filled = fill_selected_text(
+            CursorText::default(),
+            Some(ffi::Range {
+                location: 10,
+                length: 6,
+            }),
+            || Some("chosen".into()),
+        );
+        assert_eq!(filled.selected, "chosen");
+
+        // Caret with range.length == 0 skips extra AXSelectedText read.
+        let skipped = fill_selected_text(
+            CursorText::default(),
+            Some(ffi::Range {
+                location: 10,
+                length: 0,
+            }),
+            || panic!("unexpected AXSelectedText read for empty selection"),
+        );
+        assert!(skipped.selected.is_empty());
+
+        // Already-captured selected text is never overwritten.
+        let preserved = fill_selected_text(
+            CursorText {
+                before: "pre".into(),
+                after: "post".into(),
+                selected: "existing".into(),
+            },
+            Some(ffi::Range {
+                location: 3,
+                length: 8,
+            }),
+            || panic!("unexpected AXSelectedText read when selected already present"),
+        );
+        assert_eq!(preserved.selected, "existing");
+
+        // Bounded CFString prefix read truncates huge selections and respects surrogate pairs.
+        let empty = ns("");
+        assert_eq!(
+            selected_text_from_cf_string(objc2::rc::Retained::as_ptr(&empty).cast()),
+            None
+        );
+        let null: objc2::rc::Retained<AnyObject> = unsafe { msg_send![class(c"NSNull"), null] };
+        assert_eq!(
+            selected_text_from_cf_string(objc2::rc::Retained::as_ptr(&null).cast()),
+            None
+        );
+
+        let huge_ascii = ns(&"a".repeat(100_000));
+        assert_eq!(
+            selected_text_from_cf_string(objc2::rc::Retained::as_ptr(&huge_ascii).cast()),
+            Some("a".repeat(SELECTED_LIMIT))
+        );
+
+        let huge_emoji = ns(&"🦀".repeat(250));
+        assert_eq!(
+            selected_text_from_cf_string(objc2::rc::Retained::as_ptr(&huge_emoji).cast()),
+            Some("🦀".repeat(SELECTED_LIMIT))
+        );
+
+        // 1 ASCII + 250 emoji => 400th UTF-16 unit bisects the 200th emoji surrogate pair.
+        let split_surrogate = ns(&format!("x{}", "🦀".repeat(250)));
+        let decoded =
+            selected_text_from_cf_string(objc2::rc::Retained::as_ptr(&split_surrogate).cast())
+                .unwrap();
+        assert_eq!(decoded, format!("x{}", "🦀".repeat(SELECTED_LIMIT - 1)));
+        assert!(!decoded.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn non_text_cursor_context_uses_bounded_window_and_selected_fallback_without_ax_value_while_secure_stays_blocked()
+     {
+        // Secure fields never execute any metadata, window, AXValue, or AXSelectedText reads.
+        let secure = read_cursor_context_text(
+            FieldAccess::Secure,
+            || panic!("secure field must not read metadata"),
+            |_, _| panic!("secure field must not read cursor window"),
+            |_| panic!("secure field must not read AXValue"),
+            || panic!("secure field must not read AXSelectedText"),
+        );
+        assert_eq!(secure, None);
+
+        // NonText contenteditable (e.g. Electron AXGroup/AXWebArea) uses bounded cursor_window
+        // and never touches AXValue.
+        let contenteditable = read_cursor_context_text(
+            FieldAccess::NonText,
+            || {
+                Some((
+                    Some(ffi::Range {
+                        location: 5,
+                        length: 4,
+                    }),
+                    Some(20),
+                ))
+            },
+            |_, _| {
+                Ok(Some(CursorText {
+                    before: "hello".into(),
+                    selected: "text".into(),
+                    after: "world".into(),
+                }))
+            },
+            |_| panic!("NonText must never read AXValue"),
+            || panic!("AXSelectedText not needed when window captured selection"),
+        );
+        assert_eq!(
+            contenteditable,
+            Some(CursorText {
+                before: "hello".into(),
+                selected: "text".into(),
+                after: "world".into(),
+            })
+        );
+
+        // NonText read-only browser / PDF / terminal falls back to AXSelectedText without AXValue.
+        let readonly_selection = read_cursor_context_text(
+            FieldAccess::NonText,
+            || Some((None, None)),
+            |_, _| panic!("window should not run without range/length"),
+            |_| panic!("NonText must never read AXValue"),
+            || Some("selected from pdf".into()),
+        );
+        assert_eq!(
+            readonly_selection,
+            Some(CursorText {
+                before: String::new(),
+                after: String::new(),
+                selected: "selected from pdf".into(),
+            })
+        );
+
+        // NonText with range.length == 0 and unsupported window skips both AXValue and AXSelectedText.
+        let non_text_caret = read_cursor_context_text(
+            FieldAccess::NonText,
+            || {
+                Some((
+                    Some(ffi::Range {
+                        location: 3,
+                        length: 0,
+                    }),
+                    Some(10),
+                ))
+            },
+            |_, _| Ok(None),
+            |_| panic!("NonText must never read AXValue"),
+            || panic!("empty selection must skip AXSelectedText"),
+        );
+        assert_eq!(non_text_caret, Some(CursorText::default()));
+
+        // Text field >32k chars (window unsupported + full_value skipped) still gets AXSelectedText
+        // when selection length > 0.
+        let large_file_selection = read_cursor_context_text(
+            FieldAccess::Text,
+            || {
+                Some((
+                    Some(ffi::Range {
+                        location: 40_000,
+                        length: 12,
+                    }),
+                    Some(50_000),
+                ))
+            },
+            |_, _| Ok(None),
+            |units| {
+                bounded_read(units, 32_000, || {
+                    panic!("oversized file must not read AXValue")
+                })
+            },
+            || Some("large selection".into()),
+        );
+        assert_eq!(
+            large_file_selection,
+            Some(CursorText {
+                before: String::new(),
+                after: String::new(),
+                selected: "large selection".into(),
+            })
+        );
     }
 }

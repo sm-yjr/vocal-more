@@ -1278,7 +1278,11 @@ fn capture(
                     );
                 }
                 if let Some(set_gate) = symbols.set_noise_gate {
-                    set_gate(handle.raw, dsp.noise_gate_enabled, dsp.noise_gate_threshold_db);
+                    set_gate(
+                        handle.raw,
+                        dsp.noise_gate_enabled,
+                        dsp.noise_gate_threshold_db,
+                    );
                 }
                 symbols.promote_standby.unwrap()(
                     handle.raw,
@@ -1392,7 +1396,11 @@ fn capture(
                     dsp.soft_limiter,
                 );
                 if let Some(set_gate) = symbols.set_noise_gate {
-                    set_gate(handle.raw, dsp.noise_gate_enabled, dsp.noise_gate_threshold_db);
+                    set_gate(
+                        handle.raw,
+                        dsp.noise_gate_enabled,
+                        dsp.noise_gate_threshold_db,
+                    );
                 }
             };
         }

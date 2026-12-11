@@ -14,6 +14,13 @@ LLM_MODEL_CATALOG = [
         "supports_thinking": True,
     },
     {
+        "id": "qwen4-max",
+        "display_name": "Qwen 4 Max",
+        "api": "multimodal_conversation",
+        "supports_thinking": True,
+        "supports_reasoning_effort": True,
+    },
+    {
         "id": "qwen3.8-max",
         "display_name": "Qwen 3.8 Max",
         "api": "multimodal_conversation",
@@ -263,12 +270,13 @@ for _model in ALL_ASR_MODELS:
         "cascade"
     )
 
-# Dual-track ordering: input-method specialist first (hotwords + native
-# disfluency removal + adaptive cascade), followed by latest Omni realtime
-# (multimodal + screen context), 3.1 streaming ASR, 3.5 Omni, and 3.1 realtime.
+# Dual-track ordering: latest Omni realtime first (multimodal + screen
+# context + inline polish), followed by input-method specialist (hotwords +
+# native disfluency removal + adaptive cascade), 3.1 streaming ASR, 3.5 Omni,
+# and 3.1 realtime.
 _DICTATION_MODEL_ORDER = (
-    "qwen-audio-3.1-asr-flash-message",
     "qwen3.8-omni-flash-realtime",
+    "qwen-audio-3.1-asr-flash-message",
     "qwen-audio-3.1-asr-flash-streaming",
     "qwen3.5-omni-plus-realtime",
     "qwen3.5-omni-flash-realtime",
@@ -284,7 +292,7 @@ DICTATION_MODEL_IDS = {model["id"] for model in ASR_MODEL_CATALOG}
 LLM_MODEL_IDS = {model["id"] for model in LLM_MODEL_CATALOG}
 ASR_MODEL_IDS = {model["id"] for model in ALL_ASR_MODELS}
 DEFAULT_ASR_MODEL_BY_BACKEND = {
-    "realtime_ws": "qwen-audio-3.1-asr-flash-message",
+    "realtime_ws": "qwen3.8-omni-flash-realtime",
     "short_file": "qwen-audio-3.1-asr-flash",
     "omni_offline": "qwen3.8-omni-flash",
 }
@@ -308,7 +316,7 @@ def asr_model_handles_inline_polish(model_id: str) -> bool:
 
 def default_asr_model_for_backend(backend: ASRBackend) -> str:
     """Return the default model for the provided backend."""
-    return DEFAULT_ASR_MODEL_BY_BACKEND.get(backend, "qwen-audio-3.1-asr-flash-message")
+    return DEFAULT_ASR_MODEL_BY_BACKEND.get(backend, "qwen3.8-omni-flash-realtime")
 
 
 def asr_model_uses_single_pass(model_id: str) -> bool:

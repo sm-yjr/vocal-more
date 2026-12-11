@@ -1,0 +1,313 @@
+schema_version: 1
+suite_id: vocal-more-context-accuracy-v1
+truth_version: "2026-12-11"
+description: >
+  上下文感知语音转写 A/B 评测集（16 条样本，覆盖 5 类真实 macOS 办公/开发场景：
+  IDE 代码标识符、单峰英文科技专有名词、中文专有名词/人名/同音词、只读窗口划词引用、
+  以及跨轮次术语一致性）。scripts/generate_context_eval_audio.sh 会使用 macOS say + ffmpeg
+  合成校准音频用于管线验证与相对 A/B 对比；如需真实声学评测，可直接将 16kHz 单声道 PCM16
+  真人录音放入相同的 eval/generated/context/<id>.wav 路径（默认不覆盖已有 WAV，仅在传入
+  --overwrite 时重新合成）。
+
+samples:
+  # ---------------------------------------------------------------------------
+  # 1. IDE / code identifiers (4 samples)
+  # ---------------------------------------------------------------------------
+  - id: ide_butterworth_filter
+    audio: generated/context/ide_butterworth_filter.wav
+    tts_voice: Tingting
+    tts_text: 把 ButterworthHighpass4 的截止频率调低一点，再检查 tail_padding_ms 参数。
+    reference_text: 把 ButterworthHighpass4 的截止频率调低一点，再检查 tail_padding_ms 参数。
+    expected_terms:
+      - ButterworthHighpass4
+      - tail_padding_ms
+    tags: [ide, code_identifier, mixed]
+    cursor_context:
+      app_name: Cursor
+      app_bundle_id: com.todesktop.230313mzl4w4u92
+      window_title: dsp.rs — vocal-more
+      before_cursor: "let filter = ButterworthHighpass4::new(sample_rate, cutoff_hz); // tail_padding_ms"
+      after_cursor: "\nfilter.process(&mut frame);"
+      selected_text: ""
+    screen_image: null
+
+  - id: ide_speech_analyzer
+    audio: generated/context/ide_speech_analyzer.wav
+    tts_voice: Tingting
+    tts_text: 这里优先走 SpeechAnalyzer，如果拿不到再回退到 AXSelectedTextRange。
+    reference_text: 这里优先走 SpeechAnalyzer，如果拿不到再回退到 AXSelectedTextRange。
+    expected_terms:
+      - SpeechAnalyzer
+      - AXSelectedTextRange
+    tags: [ide, code_identifier, mixed]
+    cursor_context:
+      app_name: Xcode
+      app_bundle_id: com.apple.dt.Xcode
+      window_title: AudioCapture.swift — VocalMore
+      before_cursor: "import Speech\nlet analyzer = SpeechAnalyzer(modules: [transcriber])\n// fallback AXSelectedTextRange"
+      after_cursor: ""
+      selected_text: ""
+    screen_image: null
+
+  - id: ide_provider_polish
+    audio: generated/context/ide_provider_polish.wav
+    tts_voice: Tingting
+    tts_text: 在 provider.rs 里改一下 needs_second_stage_polish 的判断条件。
+    reference_text: 在 provider.rs 里改一下 needs_second_stage_polish 的判断条件。
+    expected_terms:
+      - provider.rs
+      - needs_second_stage_polish
+    tags: [ide, code_identifier, mixed]
+    cursor_context:
+      app_name: Cursor
+      app_bundle_id: com.todesktop.230313mzl4w4u92
+      window_title: provider.rs — vocal-more
+      before_cursor: "pub fn needs_second_stage_polish(&self) -> bool {\n    // in provider.rs"
+      after_cursor: "\n}"
+      selected_text: ""
+    screen_image: null
+
+  - id: ide_en_tokio_channel
+    audio: generated/context/ide_en_tokio_channel.wav
+    tts_voice: Samantha
+    tts_text: Please verify update_session_context in application.rs before merging.
+    reference_text: Please verify update_session_context in application.rs before merging.
+    expected_terms:
+      - update_session_context
+      - application.rs
+    tags: [ide, code_identifier, en]
+    cursor_context:
+      app_name: Zed
+      app_bundle_id: dev.zed.Zed
+      window_title: application.rs — vocal-more
+      before_cursor: "let (tx, rx) = mpsc::channel(64);\n// handle update_session_context"
+      after_cursor: ""
+      selected_text: ""
+    screen_image: null
+
+  # ---------------------------------------------------------------------------
+  # 2. Single-hump English product/tech proper nouns (3 samples)
+  # ---------------------------------------------------------------------------
+  - id: tech_cursor_tokio_sparkle
+    audio: generated/context/tech_cursor_tokio_sparkle.wav
+    tts_voice: Tingting
+    tts_text: 我们在 Cursor 里用 Tokio 跑后台任务，再用 Sparkle 做自动更新。
+    reference_text: 我们在 Cursor 里用 Tokio 跑后台任务，再用 Sparkle 做自动更新。
+    expected_terms:
+      - Cursor
+      - Tokio
+      - Sparkle
+    tags: [proper_noun, single_hump_en, mixed]
+    cursor_context:
+      app_name: Discord
+      app_bundle_id: com.hnc.Discord
+      window_title: "#desktop-architecture — Discord"
+      before_cursor: "技术栈讨论：Cursor 桌面端里的 Tokio 异步运行时与 Sparkle 更新通道"
+      after_cursor: ""
+      selected_text: ""
+    screen_image: null
+
+  - id: tech_figma_linear
+    audio: generated/context/tech_figma_linear.wav
+    tts_voice: Tingting
+    tts_text: 把 Figma 里的最新组件链接贴到 Linear 的需求单下面。
+    reference_text: 把 Figma 里的最新组件链接贴到 Linear 的需求单下面。
+    expected_terms:
+      - Figma
+      - Linear
+    tags: [proper_noun, single_hump_en, mixed]
+    cursor_context:
+      app_name: Feishu
+      app_bundle_id: com.electron.lark
+      window_title: Q4 交互评审 — 飞书
+      before_cursor: "设计稿在 Figma，任务排期在 Linear，请确认本周交付范围。"
+      after_cursor: ""
+      selected_text: ""
+    screen_image: null
+
+  - id: tech_gemini_stripe
+    audio: generated/context/tech_gemini_stripe.wav
+    tts_voice: Tingting
+    tts_text: 先验证 Gemini 的流式延迟，再去联调 Stripe 的扣款回调。
+    reference_text: 先验证 Gemini 的流式延迟，再去联调 Stripe 的扣款回调。
+    expected_terms:
+      - Gemini
+      - Stripe
+    tags: [proper_noun, single_hump_en, mixed]
+    cursor_context:
+      app_name: Notion
+      app_bundle_id: notion.id
+      window_title: Billing & AI Integration — Notion
+      before_cursor: "接入 Gemini 模型能力，并通过 Stripe 完成订阅计费回调。"
+      after_cursor: ""
+      selected_text: ""
+    screen_image: null
+
+  # ---------------------------------------------------------------------------
+  # 3. Chinese proper nouns / person names / homophones (4 samples)
+  # ---------------------------------------------------------------------------
+  - id: zh_bailian_homophone
+    audio: generated/context/zh_bailian_homophone.wav
+    tts_voice: Tingting
+    tts_text: 这次线上转写统一切换到阿里云百炼的实时接口。
+    reference_text: 这次线上转写统一切换到阿里云百炼的实时接口。
+    expected_terms:
+      - 阿里云百炼
+    tags: [zh_proper_noun, homophone, zh]
+    cursor_context:
+      app_name: Notes
+      app_bundle_id: com.apple.Notes
+      window_title: 语音接入方案 — 备忘录
+      before_cursor: "模型平台选型：《阿里云百炼》实时语音转写与大模型润色"
+      after_cursor: ""
+      selected_text: ""
+    screen_image: null
+
+  - id: zh_feishu_bitable
+    audio: generated/context/zh_feishu_bitable.wav
+    tts_voice: Tingting
+    tts_text: 压测结果整理完以后直接同步到飞书多维表格里。
+    reference_text: 压测结果整理完以后直接同步到飞书多维表格里。
+    expected_terms:
+      - 飞书多维表格
+    tags: [zh_proper_noun, zh]
+    cursor_context:
+      app_name: Feishu
+      app_bundle_id: com.electron.lark
+      window_title: 需求池 — 飞书多维表格
+      before_cursor: "请同步更新「飞书多维表格」中的本周验收状态。"
+      after_cursor: ""
+      selected_text: ""
+    screen_image: null
+
+  - id: zh_lingxi_assistant
+    audio: generated/context/zh_lingxi_assistant.wav
+    tts_voice: Tingting
+    tts_text: 明天下午给客户演示灵犀助手的耳语输入效果。
+    reference_text: 明天下午给客户演示灵犀助手的耳语输入效果。
+    expected_terms:
+      - 灵犀助手
+    tags: [zh_proper_noun, homophone, zh]
+    cursor_context:
+      app_name: WeChat
+      app_bundle_id: com.tencent.xinWeChat
+      window_title: 产品讨论群 — 灵犀助手
+      before_cursor: "项目代号：「灵犀助手」低声语音输入体验优化"
+      after_cursor: ""
+      selected_text: ""
+    screen_image: null
+
+  - id: zh_person_name_homophone
+    audio: generated/context/zh_person_name_homophone.wav
+    tts_voice: Tingting
+    tts_text: 请周景明和林书瑶今天下班前确认一下评审纪要。
+    reference_text: 请周景明和林书瑶今天下班前确认一下评审纪要。
+    expected_terms:
+      - 周景明
+      - 林书瑶
+    tags: [zh_proper_noun, person_name, homophone, zh]
+    cursor_context:
+      app_name: Mail
+      app_bundle_id: com.apple.mail
+      window_title: 回复：关于架构评审 — 周景明
+      before_cursor: "收件人：周景明、林书瑶\n主题：《声学管线评审纪要》"
+      after_cursor: ""
+      selected_text: ""
+    screen_image: null
+
+  # ---------------------------------------------------------------------------
+  # 4. Selected-term reference / read-only window selection (3 samples)
+  # ---------------------------------------------------------------------------
+  - id: sel_browser_rfc
+    audio: generated/context/sel_browser_rfc.wav
+    tts_voice: Tingting
+    tts_text: 把这里的 input_audio_transcription 字段改成按需开启。
+    reference_text: 把这里的 input_audio_transcription 字段改成按需开启。
+    expected_terms:
+      - input_audio_transcription
+    tags: [selected_text, readonly_window, mixed]
+    cursor_context:
+      app_name: Arc
+      app_bundle_id: company.thebrowser.Browser
+      window_title: WebSocket Realtime API — Docs
+      before_cursor: ""
+      after_cursor: ""
+      selected_text: input_audio_transcription
+    screen_image: null
+
+  - id: sel_code_symbol
+    audio: generated/context/sel_code_symbol.wav
+    tts_voice: Tingting
+    tts_text: 给选中的 RecentHistory::recent_for 补一个过期时间单元测试。
+    reference_text: 给选中的 RecentHistory::recent_for 补一个过期时间单元测试。
+    expected_terms:
+      - "RecentHistory::recent_for"
+    tags: [selected_text, code_identifier, mixed]
+    cursor_context:
+      app_name: Cursor
+      app_bundle_id: com.todesktop.230313mzl4w4u92
+      window_title: context.rs — vocal-more
+      before_cursor: ""
+      after_cursor: ""
+      selected_text: "RecentHistory::recent_for"
+    screen_image: null
+
+  - id: sel_zh_project_phrase
+    audio: generated/context/sel_zh_project_phrase.wav
+    tts_voice: Tingting
+    tts_text: 把这段青禾智算平台的部署要求摘录到会议纪要里。
+    reference_text: 把这段青禾智算平台的部署要求摘录到会议纪要里。
+    expected_terms:
+      - 青禾智算平台
+    tags: [selected_text, readonly_window, zh]
+    cursor_context:
+      app_name: Safari
+      app_bundle_id: com.apple.Safari
+      window_title: 产品白皮书 — 预览
+      before_cursor: ""
+      after_cursor: ""
+      selected_text: 青禾智算平台
+    screen_image: null
+
+  # ---------------------------------------------------------------------------
+  # 5. Cross-turn terminology consistency (2 paired samples)
+  # ---------------------------------------------------------------------------
+  - id: xturn_qiming_t1
+    audio: generated/context/xturn_qiming_t1.wav
+    tts_voice: Tingting
+    tts_text: 沈知秋已经把启明声学引擎的新版本推到预发环境了。
+    reference_text: 沈知秋已经把启明声学引擎的新版本推到预发环境了。
+    expected_terms:
+      - 沈知秋
+      - 启明声学引擎
+    tags: [cross_turn, turn_1, zh_proper_noun, zh]
+    turn_group: qiming_release
+    turn_index: 1
+    cursor_context:
+      app_name: Slack
+      app_bundle_id: com.tinyspeck.slackmacgap
+      window_title: "#release-notes — Slack"
+      before_cursor: "项目代号：「启明声学引擎」，负责人：沈知秋"
+      after_cursor: ""
+      selected_text: ""
+    screen_image: null
+
+  - id: xturn_qiming_t2
+    audio: generated/context/xturn_qiming_t2.wav
+    tts_voice: Tingting
+    tts_text: 让沈知秋再核对一下启明声学引擎的延迟数据。
+    reference_text: 让沈知秋再核对一下启明声学引擎的延迟数据。
+    expected_terms:
+      - 沈知秋
+      - 启明声学引擎
+    tags: [cross_turn, turn_2, zh_proper_noun, zh]
+    turn_group: qiming_release
+    turn_index: 2
+    cursor_context:
+      app_name: Slack
+      app_bundle_id: com.tinyspeck.slackmacgap
+      window_title: "#release-notes — Slack"
+      before_cursor: ""
+      after_cursor: ""
+      selected_text: ""
+    screen_image: null

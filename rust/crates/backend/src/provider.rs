@@ -29,12 +29,14 @@ use vocal_more_core::{
     protocol::{self, Socket},
     runtime::{
         ExternalAsr, NetworkInput, NetworkReporter, NetworkUpdateSender, NetworkUpdates, PcmSender,
+        ScreenImage,
     },
 };
 
 pub const MAX_TEXT_BYTES: usize = 256 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const CURSOR_CONTEXT_STARTUP_WAIT: Duration = Duration::from_millis(60);
 
 #[derive(Clone)]
 pub struct Endpoints {
@@ -95,8 +97,10 @@ pub struct Provider {
     pub(crate) compiled_dict: Arc<CompiledDictionary>,
     pub(crate) http_pool: Arc<HttpClientPool>,
     pub(crate) scene: Arc<str>,
+    pub(crate) semantic_memory_block: Arc<str>,
     pub(crate) cursor_context: Option<Arc<CursorContext>>,
     pub(crate) recent_turns: Arc<Vec<String>>,
+    pub(crate) await_cursor_context: bool,
     pub endpoints: Arc<Endpoints>,
     screen_context: bool,
     key: Arc<str>,
@@ -143,8 +147,10 @@ impl Provider {
             http_pool: HttpClientPool::shared(),
             context: Arc::from(context.trim()),
             scene: Arc::from(""),
+            semantic_memory_block: Arc::from(""),
             cursor_context: None,
             recent_turns: Arc::default(),
+            await_cursor_context: false,
             endpoints: Arc::new(endpoints),
             screen_context: false,
             key: Arc::from(key),
@@ -228,20 +234,60 @@ impl Provider {
         self.screen_context = true;
         Ok(())
     }
+    pub fn disable_screen_context(&mut self) {
+        self.screen_context = false;
+    }
     pub fn set_cursor_context(&mut self, cursor: Option<CursorContext>) {
         self.cursor_context = cursor.map(Arc::new);
     }
     pub fn set_recent_turns(&mut self, turns: Vec<String>) {
         self.recent_turns = Arc::new(turns);
     }
+    pub fn set_await_cursor_context(&mut self, value: bool) {
+        self.await_cursor_context = value;
+    }
+    pub fn set_semantic_memory_block(&mut self, block: Arc<str>) {
+        self.semantic_memory_block = block;
+    }
     fn apply_context_update(&mut self, value: &Value) -> bool {
+        self.await_cursor_context = false;
         if let Some(obj) = value.as_object()
-            && obj.contains_key("cursor")
+            && (obj.contains_key("cursor") || obj.get("excluded") == Some(&Value::Bool(true)))
         {
-            let mut updated = false;
+            let mut changed = false;
+            let excluded = obj.get("excluded") == Some(&Value::Bool(true));
+            if excluded {
+                if self.screen_context {
+                    self.screen_context = false;
+                    changed = true;
+                }
+                if !self.semantic_memory_block.is_empty() {
+                    self.semantic_memory_block = Arc::from("");
+                    changed = true;
+                }
+            }
+            if excluded || obj.get("cursor").is_none_or(Value::is_null) {
+                let had_context = self.cursor_context.take().is_some();
+                let mut turns_changed = false;
+                if excluded {
+                    if !self.recent_turns.is_empty() {
+                        self.recent_turns = Arc::default();
+                        turns_changed = true;
+                    }
+                } else if let Some(turns) = obj.get("recent_turns").and_then(Value::as_array) {
+                    let next: Vec<String> = turns
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                    turns_changed = *self.recent_turns != next;
+                    self.recent_turns = Arc::new(next);
+                }
+                return had_context || turns_changed || changed;
+            }
             if let Ok(ctx) = serde_json::from_value::<CursorContext>(obj["cursor"].clone()) {
                 self.cursor_context = Some(Arc::new(ctx));
-                updated = true;
+                changed = true;
             }
             if let Some(turns) = obj.get("recent_turns").and_then(Value::as_array) {
                 self.recent_turns = Arc::new(
@@ -251,15 +297,77 @@ impl Provider {
                         .map(str::to_owned)
                         .collect(),
                 );
-                updated = true;
+                changed = true;
             }
-            return updated;
+            return changed;
         }
         if let Ok(ctx) = serde_json::from_value::<CursorContext>(value.clone()) {
             self.cursor_context = Some(Arc::new(ctx));
             return true;
         }
         false
+    }
+    async fn wait_for_initial_context(
+        &mut self,
+        updates: &mut NetworkUpdates,
+    ) -> Option<ScreenImage> {
+        if let Some(ctx) = updates.take_context() {
+            self.apply_context_update(&ctx);
+            if !self.screen_context {
+                let _ = updates.take_image();
+            }
+            self.await_cursor_context = false;
+            return None;
+        }
+        if !self.await_cursor_context || self.cursor_context.is_some() {
+            self.await_cursor_context = false;
+            return None;
+        }
+        let mut pending_image = None;
+        let deadline = Instant::now() + CURSOR_CONTEXT_STARTUP_WAIT;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if timeout(remaining, updates.changed()).await.is_err() {
+                break;
+            }
+            if let Some(ctx) = updates.take_context() {
+                self.apply_context_update(&ctx);
+                if !self.screen_context {
+                    pending_image = None;
+                    let _ = updates.take_image();
+                }
+                break;
+            }
+            if let Some(image) = updates.take_image()
+                && self.screen_context
+            {
+                pending_image = Some(image);
+            }
+        }
+        self.await_cursor_context = false;
+        if !self.screen_context {
+            let _ = updates.take_image();
+            return None;
+        }
+        pending_image
+    }
+    fn live_context_message(
+        &self,
+        recognition: bool,
+        conversation: bool,
+        wants_response: bool,
+        task: &str,
+    ) -> Option<Value> {
+        if recognition {
+            self.recognition_continue_context(task)
+        } else if conversation || wants_response {
+            Some(self.session_update())
+        } else {
+            None
+        }
     }
     pub fn corpus(&self) -> String {
         if self.config.get("asr.use_dictionary_corpus") != true {
@@ -342,9 +450,14 @@ impl Provider {
         vocabulary
     }
     pub fn recognition_context_turns(&self) -> Vec<Value> {
+        let abstract_context = [self.context.as_ref(), self.semantic_memory_block.as_ref()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
         context::build_recognition_context_turns(
             &self.scene,
-            &self.context,
+            &abstract_context,
             self.cursor_context.as_deref(),
             &self.recent_turns,
         )
@@ -402,11 +515,15 @@ impl Provider {
             self.cursor_context.as_deref(),
             &self.recent_turns,
         );
-        let full_context = [self.context.as_ref(), appendix.as_str()]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let full_context = [
+            self.context.as_ref(),
+            self.semantic_memory_block.as_ref(),
+            appendix.as_str(),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
         text::build_prompt_with_scene(
             &self.config,
             kind,
@@ -649,11 +766,18 @@ impl Provider {
         let mut input_finished = false;
         let rollover_window_start = rollover_bytes.saturating_sub(ROLLOVER_SILENCE_WINDOW_BYTES);
         let mut warm = None;
-        if let Some(ctx) = updates.take_context() {
-            self.apply_context_update(&ctx);
-        }
+        let initial_image = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("ASR cancelled"),
+            image = self.wait_for_initial_context(&mut updates) => image,
+        };
         let mut segment =
             SegmentFeed::spawn(&mut segments, self.clone(), &reporter, &cancel, 0, None);
+        if self.screen_context
+            && let Some(image) = initial_image
+        {
+            segment.updates.image(image);
+        }
 
         let mut buffered_text = 0;
         let mut buffered_raw = 0;
@@ -736,7 +860,11 @@ impl Provider {
                             input_finished = true;
                             drop(warm.take());
                         }
-                        Some(NetworkInput::Image(jpeg)) => segment.updates.image(jpeg),
+                        Some(NetworkInput::Image(jpeg)) => {
+                            if self.screen_context {
+                                segment.updates.image(jpeg);
+                            }
+                        }
                         Some(NetworkInput::Context(ctx)) => {
                             self.apply_context_update(&ctx);
                             let ctx = Arc::new(ctx);
@@ -838,7 +966,9 @@ impl Provider {
             self.apply_context_update(&context);
             segment.updates.context(context);
         }
-        if let Some(image) = updates.take_image() {
+        if let Some(image) = updates.take_image()
+            && self.screen_context
+        {
             segment.updates.image(image);
         }
     }
@@ -1031,14 +1161,11 @@ impl Provider {
         reporter: &NetworkReporter,
         admitted: watch::Sender<bool>,
     ) -> Result<RealtimeResult> {
-        if let Some(ctx) = updates.take_context() {
-            self.apply_context_update(&ctx);
-        }
+        let initial_image = self.wait_for_initial_context(updates).await;
         let task = uuid::Uuid::new_v4().simple().to_string();
         let recognition = self.model_info()["protocol"] == "audio_recognition";
         let conversation = self.model_info()["protocol"] == "realtime_conversation";
         let wants_response = self.wants_response();
-        let screen = self.supports_screen_context() && !recognition;
         let task_id = Value::String(task.clone());
         let (mut sink, mut stream) = socket.split();
         let (ready, ready_rx) = oneshot::channel();
@@ -1117,7 +1244,12 @@ impl Provider {
             reporter.ready();
             let mut pcm_frame = Vec::with_capacity(vocal_more_core::BLOCK_BYTES);
             let mut audio_sent = false;
-            let mut pending_image = None;
+            let mut pending_image = if self.screen_context && !recognition {
+                initial_image
+            } else {
+                let _ = updates.take_image();
+                None
+            };
             let interval = Duration::from_secs(15);
             let mut heartbeat = tokio::time::interval_at(Instant::now() + interval, interval);
             let mut total_bytes = 0_u64;
@@ -1131,19 +1263,34 @@ impl Provider {
                     }
                     next = input.recv(), if !finished => next,
                     _ = updates.changed(), if !finished => {
-                        if let Some(ctx) = updates.take_context()
-                            && self.apply_context_update(&ctx)
-                            && recognition
-                            && let Some(update) = self.recognition_continue_context(&task)
-                        {
-                            sink.send(Message::Text(update.to_string().into())).await?;
-                        }
-                        if let Some(image) = updates.take_image().or(pending_image.take()) {
-                            if screen && audio_sent {
-                                sink.send(protocol::image_message(&image.base64())?).await?;
-                            } else if screen {
-                                pending_image = Some(image);
+                        if let Some(ctx) = updates.take_context() {
+                            let changed = self.apply_context_update(&ctx);
+                            if !self.screen_context {
+                                pending_image = None;
+                                let _ = updates.take_image();
                             }
+                            if changed
+                                && let Some(update) = self.live_context_message(
+                                    recognition,
+                                    conversation,
+                                    wants_response,
+                                    &task,
+                                )
+                            {
+                                sink.send(Message::Text(update.to_string().into())).await?;
+                            }
+                        }
+                        if self.screen_context && !recognition {
+                            if let Some(image) = updates.take_image().or(pending_image.take()) {
+                                if audio_sent {
+                                    sink.send(protocol::image_message(&image.base64())?).await?;
+                                } else {
+                                    pending_image = Some(image);
+                                }
+                            }
+                        } else {
+                            pending_image = None;
+                            let _ = updates.take_image();
                         }
                         continue;
                     }
@@ -1175,28 +1322,79 @@ impl Provider {
                             if pcm_frame.len() == vocal_more_core::BLOCK_BYTES {
                                 sink.send(pcm_message(&pcm_frame, recognition)).await?;
                                 pcm_frame.clear();
-                                if !audio_sent
-                                    && screen
-                                    && let Some(image) =
-                                        updates.take_image().or(pending_image.take())
-                                {
-                                    sink.send(protocol::image_message(&image.base64())?).await?;
+                                if let Some(ctx) = updates.take_context() {
+                                    let changed = self.apply_context_update(&ctx);
+                                    if !self.screen_context {
+                                        pending_image = None;
+                                        let _ = updates.take_image();
+                                    }
+                                    if changed
+                                        && let Some(update) = self.live_context_message(
+                                            recognition,
+                                            conversation,
+                                            wants_response,
+                                            &task,
+                                        )
+                                    {
+                                        sink.send(Message::Text(update.to_string().into())).await?;
+                                    }
+                                }
+                                if !audio_sent {
+                                    if self.screen_context && !recognition {
+                                        if let Some(image) =
+                                            updates.take_image().or(pending_image.take())
+                                        {
+                                            sink.send(protocol::image_message(&image.base64())?)
+                                                .await?;
+                                        }
+                                    } else {
+                                        pending_image = None;
+                                        let _ = updates.take_image();
+                                    }
                                 }
                                 audio_sent = true;
                             }
                         }
                     }
-                    Some(NetworkInput::Image(image)) => pending_image = Some(image),
-                    Some(NetworkInput::Context(ctx)) => {
-                        self.apply_context_update(&ctx);
+                    Some(NetworkInput::Image(image)) => {
+                        if self.screen_context && !recognition {
+                            pending_image = Some(image);
+                        }
                     }
-                    Some(NetworkInput::Finish) => {
-                        if let Some(ctx) = updates.take_context()
-                            && self.apply_context_update(&ctx)
-                            && recognition
-                            && let Some(update) = self.recognition_continue_context(&task)
+                    Some(NetworkInput::Context(ctx)) => {
+                        let changed = self.apply_context_update(&ctx);
+                        if !self.screen_context {
+                            pending_image = None;
+                            let _ = updates.take_image();
+                        }
+                        if changed
+                            && let Some(update) = self.live_context_message(
+                                recognition,
+                                conversation,
+                                wants_response,
+                                &task,
+                            )
                         {
                             sink.send(Message::Text(update.to_string().into())).await?;
+                        }
+                    }
+                    Some(NetworkInput::Finish) => {
+                        if let Some(ctx) = updates.take_context() {
+                            let changed = self.apply_context_update(&ctx);
+                            if !self.screen_context {
+                                pending_image = None;
+                                let _ = updates.take_image();
+                            }
+                            if changed
+                                && let Some(update) = self.live_context_message(
+                                    recognition,
+                                    conversation,
+                                    wants_response,
+                                    &task,
+                                )
+                            {
+                                sink.send(Message::Text(update.to_string().into())).await?;
+                            }
                         }
                         if !pcm_frame.is_empty() {
                             if recognition && pcm_frame.len() < 1280 {
@@ -1205,11 +1403,13 @@ impl Provider {
                             sink.send(pcm_message(&pcm_frame, recognition)).await?;
                             audio_sent = true;
                         }
-                        if screen
-                            && audio_sent
-                            && let Some(image) = updates.take_image().or(pending_image.take())
-                        {
-                            sink.send(protocol::image_message(&image.base64())?).await?;
+                        if self.screen_context && !recognition && audio_sent {
+                            if let Some(image) = updates.take_image().or(pending_image.take()) {
+                                sink.send(protocol::image_message(&image.base64())?).await?;
+                            }
+                        } else {
+                            pending_image = None;
+                            let _ = updates.take_image();
                         }
                         finished = true;
                         let completion_budget = Duration::from_secs_f64(

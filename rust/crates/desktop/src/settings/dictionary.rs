@@ -2442,7 +2442,7 @@ impl Settings {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.text("隐私排除应用", "Excluded Applications")),
+                                    .child(self.text("隐私排除应用", "Privacy Excluded Apps")),
                             ),
                     )
                     .child(
@@ -2451,8 +2451,8 @@ impl Settings {
                             .whitespace_normal()
                             .text_color(cx.theme().muted_foreground)
                             .child(self.text(
-                                "列表中的应用将同时跳过自动词典学习与光标上下文读取；密码框始终自动跳过。",
-                                "Apps below are skipped by both automatic dictionary learning and cursor context; password fields are always skipped.",
+                                "列表中的应用将统一跳过窗口截屏、光标上下文读取、个人语义记忆与自动词典学习；密码框始终自动跳过。",
+                                "Apps listed here are excluded from window screenshots, cursor context, personal semantic memory, and automatic dictionary learning; password fields are always skipped.",
                             )),
                     ),
             )
@@ -2574,7 +2574,7 @@ impl Settings {
                                                         .id("dictionary_learning.excluded_bundle_ids")
                                                         .aria_label(this.text(
                                                             "隐私排除应用",
-                                                            "Excluded applications",
+                                                            "Privacy excluded apps",
                                                         ))
                                                         .accessibility_id(
                                                             "dictionary_learning.excluded_bundle_ids",

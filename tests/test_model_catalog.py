@@ -2,17 +2,19 @@
 
 from vocal_more.domain.model_catalog import (
     ASR_MODEL_CATALOG,
+    LLM_MODEL_CATALOG,
     asr_model_handles_inline_polish,
     asr_model_uses_single_pass,
     get_asr_model_info,
+    get_llm_model_info,
 )
 
 
 def test_dictation_choices_are_realtime_and_single_pass():
     ids = [model["id"] for model in ASR_MODEL_CATALOG]
     assert ids == [
-        "qwen-audio-3.1-asr-flash-message",
         "qwen3.8-omni-flash-realtime",
+        "qwen-audio-3.1-asr-flash-message",
         "qwen-audio-3.1-asr-flash-streaming",
         "qwen3.5-omni-plus-realtime",
         "qwen3.5-omni-flash-realtime",
@@ -21,12 +23,14 @@ def test_dictation_choices_are_realtime_and_single_pass():
     ]
     assert all(model["transport"] == "realtime_ws" for model in ASR_MODEL_CATALOG)
     assert all(asr_model_uses_single_pass(model_id) for model_id in ids)
-    assert not asr_model_handles_inline_polish(ids[0])
+    assert asr_model_handles_inline_polish(ids[0])
+    assert not asr_model_handles_inline_polish(ids[1])
     assert not asr_model_handles_inline_polish(ids[2])
-    assert get_asr_model_info(ids[0])["pipeline"] == "hybrid_asr"
-    assert get_asr_model_info(ids[0])["supports_super_hotwords"] is True
-    assert get_asr_model_info(ids[0])["supports_native_disfluency_removal"] is True
-    assert get_asr_model_info(ids[0])["supports_vad_tuning"] is True
+    assert get_asr_model_info(ids[0])["pipeline"] == "inline_generation"
+    assert get_asr_model_info(ids[1])["pipeline"] == "hybrid_asr"
+    assert get_asr_model_info(ids[1])["supports_super_hotwords"] is True
+    assert get_asr_model_info(ids[1])["supports_native_disfluency_removal"] is True
+    assert get_asr_model_info(ids[1])["supports_vad_tuning"] is True
     assert all(model["protocol"] for model in ASR_MODEL_CATALOG)
 
 
@@ -79,3 +83,17 @@ def test_legacy_fast_keeps_its_independent_dated_model_configuration():
     assert info["display_name"] == "Legacy Fast"
     assert info["supports_transcription_params"] is True
     assert info["input_audio_transcription_model"] is None
+
+
+def test_llm_catalog_includes_qwen4_max_with_reasoning_effort():
+    ids = [model["id"] for model in LLM_MODEL_CATALOG]
+    assert ids[:3] == ["qwen3.8-flash", "qwen4-max", "qwen3.8-max"]
+
+    info = get_llm_model_info("qwen4-max")
+    assert info == {
+        "id": "qwen4-max",
+        "display_name": "Qwen 4 Max",
+        "api": "multimodal_conversation",
+        "supports_thinking": True,
+        "supports_reasoning_effort": True,
+    }

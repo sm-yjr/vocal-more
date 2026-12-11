@@ -149,6 +149,21 @@ impl Config {
             if value["audio"].get("gain_mode").is_none() {
                 config.0["audio"]["gain_mode"] = json!("manual");
             }
+            if value.get("semantic_memory").is_none() {
+                let persisted_asr_backend = value["asr"].get("backend");
+                let persisted_asr_model = value["asr"].get("model");
+                let realtime_or_omitted = persisted_asr_backend.is_none_or(Value::is_null)
+                    || persisted_asr_backend.and_then(Value::as_str) == Some("realtime_ws");
+                if realtime_or_omitted
+                    && (persisted_asr_model.is_none_or(Value::is_null)
+                        || persisted_asr_model.and_then(Value::as_str)
+                            == Some("qwen-audio-3.1-asr-flash-message"))
+                {
+                    config.0["asr"]["model"] = json!("qwen3.8-omni-flash-realtime");
+                    config.0["asr"]["backend"] = json!("realtime_ws");
+                    config.0["screen_context_enabled"] = json!(true);
+                }
+            }
         }
         if value["audio"].get("capture_channels").is_none()
             && value["audio"].get("channels").is_some()
@@ -192,6 +207,7 @@ impl Config {
             "ui",
             "dictionary_learning",
             "network",
+            "semantic_memory",
         ] {
             let Some(fields) = value[section].as_object() else {
                 continue;
@@ -265,7 +281,8 @@ impl Config {
             | "ui.onboarding_skipped"
             | "ui.advanced_settings"
             | "ui.reduce_motion"
-            | "dictionary_learning.enabled" => {
+            | "dictionary_learning.enabled"
+            | "semantic_memory.enabled" => {
                 json!(boolean(value, current.as_bool().unwrap_or(false)))
             }
             "default_mode" => choice(value, &["walkie_talkie", "realtime_long"], "realtime_long"),
@@ -336,7 +353,7 @@ impl Config {
                     self.0["asr"]["model"] = json!(match backend.as_str().unwrap() {
                         "short_file" => "qwen-audio-3.1-asr-flash",
                         "omni_offline" => "qwen3.8-omni-flash",
-                        _ => "qwen-audio-3.1-asr-flash-message",
+                        _ => "qwen3.8-omni-flash-realtime",
                     });
                 }
                 backend
@@ -345,7 +362,7 @@ impl Config {
                 let id = value
                     .as_str()
                     .filter(|id| asr_model(id).is_some())
-                    .unwrap_or("qwen-audio-3.1-asr-flash-message");
+                    .unwrap_or("qwen3.8-omni-flash-realtime");
                 self.0["asr"]["backend"] = asr_model(id).unwrap()["transport"].clone();
                 json!(id)
             }
@@ -382,6 +399,12 @@ impl Config {
                     .map(|s| if s == "qwen-plus" { "qwen3.5-plus" } else { s })
                     .filter(|s| llm_model(s).is_some())
                     .unwrap_or("qwen3.8-flash")
+            ),
+            "semantic_memory.model" => json!(
+                value
+                    .as_str()
+                    .filter(|s| llm_model(s).is_some())
+                    .unwrap_or("qwen4-max")
             ),
             "llm.polish_mode" => choice(value, &["dictation", "prompt"], "dictation"),
             "llm.level" => {
@@ -596,9 +619,18 @@ pub struct ConfigRepository {
 impl ConfigRepository {
     pub fn open(path: &Path) -> Result<Self> {
         let raw = persistence::read_yaml(path)?;
+        let config = raw.as_ref().map(Config::from_persisted).unwrap_or_default();
+        if let Some(raw_value) = &raw
+            && raw_value.as_object().is_some_and(|m| !m.is_empty())
+            && raw_value.get("semantic_memory").is_none()
+            && config.0 != *raw_value
+            && let Ok(durability) = persistence::write_yaml_with_sync_hook(path, &config.0, None)
+        {
+            durability.warn_if_uncertain();
+        }
         Ok(Self {
             path: path.into(),
-            config: raw.as_ref().map(Config::from_persisted).unwrap_or_default(),
+            config,
         })
     }
     pub fn update(&mut self, key: &str, value: &Value) -> Result<()> {
