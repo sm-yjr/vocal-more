@@ -90,8 +90,8 @@ impl Settings {
         let mut content = panel(cx)
             .child(note(
                 self.text(
-                    "所选场景会在下次听写时发送给识别服务，帮助识别专有名词和同音词。也可以从菜单栏切换。",
-                    "The selected scene is sent to the recognition service on your next dictation to help with names and similar-sounding words. You can also switch from the menu bar.",
+                    "选中的场景会在下次听写时发给识别服务，帮助识别专有名词和同音词，也可在菜单栏切换。",
+                    "The selected scene is sent on your next dictation to help recognize names and similar-sounding words. You can also switch from the menu bar.",
                 ),
                 cx,
             ))
@@ -100,7 +100,7 @@ impl Settings {
                     .child(
                         Button::new("scene-none")
                             .small()
-                            .label(self.text("无场景", "No Scene"))
+                            .label(self.text("无场景", "No scene"))
                             .when(scenes.active_id.is_none(), |button| button.primary())
                             .disabled(busy || scenes.active_id.is_none())
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -110,7 +110,7 @@ impl Settings {
                     .child(
                         Button::new("scene-add")
                             .small()
-                            .label(self.text("新建场景", "New Scene"))
+                            .label(self.text("新建场景", "New scene"))
                             .disabled(busy || editing)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.edit_scene(None, window, cx);
@@ -144,7 +144,7 @@ impl Settings {
                                     .label(if active {
                                         self.text("使用中", "Active")
                                     } else {
-                                        self.text("使用此场景", "Use Scene")
+                                        self.text("使用此场景", "Use scene")
                                     })
                                     .when(active, |button| button.primary())
                                     .disabled(busy || active)
@@ -177,7 +177,7 @@ impl Settings {
                 content = content.child(self.scene_form(editor, busy, cx));
             }
         }
-        titled(self.text("自定义听写场景", "Dictation Scenes"), content, cx)
+        titled(self.text("听写场景", "Dictation scenes"), content, cx)
     }
 
     fn scene_form(&self, editor: &Editor, busy: bool, cx: &mut Context<Self>) -> Div {
@@ -194,7 +194,7 @@ impl Settings {
                 Button::new("scene-save")
                     .small()
                     .primary()
-                    .label(self.text("保存场景", "Save Scene"))
+                    .label(self.text("保存场景", "Save scene"))
                     .disabled(busy || !valid)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(editor) = &this.scene_editor {
@@ -225,9 +225,9 @@ impl Settings {
                     .small()
                     .danger()
                     .label(if confirm {
-                        self.text("确认删除", "Confirm Delete")
+                        self.text("确认删除", "Confirm delete")
                     } else {
-                        self.text("删除场景", "Delete Scene")
+                        self.text("删除场景", "Delete scene")
                     })
                     .disabled(busy)
                     .on_click(cx.listener(move |this, _, _, cx| {

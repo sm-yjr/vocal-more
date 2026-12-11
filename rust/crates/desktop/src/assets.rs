@@ -29,6 +29,7 @@ icon_assets!(
         House,
         Info,
         Keyboard,
+        Languages,
         ListPlus,
         Mic,
         Palette,

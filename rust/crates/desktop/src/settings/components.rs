@@ -521,32 +521,30 @@ pub fn localized_learning_term_type(term_type: &str, english: bool) -> Option<&'
 pub fn localized_learning_reason(code: &str, english: bool) -> Option<&'static str> {
     match (code, english) {
         ("awaiting_independent_correction", false) => {
-            Some("首次发现此修正；可手动立即加入，或在下次同类修正后自动加入")
+            Some("首次发现此修改，可立即加入，或在下次同类修改后自动加入")
         }
         ("awaiting_independent_correction", true) => {
-            Some("First occurrence; approve now or wait for a second matching edit")
+            Some("First occurrence. Approve now or wait for a second matching edit.")
         }
-        ("common_word_guard", false) => {
-            Some("属于常见中文易混同音词，已阻止自动替换以免误伤普通语句，仅可手动确认加入")
+        ("common_word_guard", false) => Some("常见同音词已阻止自动替换，仅可手动加入"),
+        ("common_word_guard", true) => {
+            Some("Common homophone pair. Blocked from auto-apply; approve manually.")
         }
-        ("common_word_guard", true) => Some(
-            "Common Chinese homophone pair; blocked from auto-apply to prevent over-replacement",
-        ),
-        ("previously_rejected", false) => Some("你曾忽略或撤销过该映射，需手动确认后才会加入"),
+        ("previously_rejected", false) => Some("此前忽略或撤销过，需手动确认后加入"),
         ("previously_rejected", true) => {
-            Some("Previously ignored or undone; manual approval required")
+            Some("Previously ignored or undone. Manual approval required.")
         }
         ("conflicting_corrections", false) => Some("该别名曾对应其他词条，需人工确认"),
         ("conflicting_corrections", true) => {
-            Some("Conflicts with an earlier mapping; review needed")
+            Some("Conflicts with an earlier mapping. Review needed.")
         }
-        ("same_term_correction", false) => Some("同音、近音或格式归一化匹配，已自动生效"),
+        ("same_term_correction", false) => Some("同音或格式匹配，已自动加入"),
         ("same_term_correction", true) => {
-            Some("Phonetic or formatting match; applied automatically")
+            Some("Phonetic or formatting match. Applied automatically.")
         }
-        ("repeated_correction", false) => Some("多次独立修正一致，已自动生效"),
+        ("repeated_correction", false) => Some("多次独立修改一致，已自动加入"),
         ("repeated_correction", true) => {
-            Some("Confirmed across separate edits; applied automatically")
+            Some("Confirmed across separate edits. Applied automatically.")
         }
         ("proper_noun_correction", false) => Some("识别为专有名词修正"),
         ("proper_noun_correction", true) => Some("Classified as a proper-noun correction"),

@@ -2569,6 +2569,7 @@ mod macos {
         if this.window(|window, _| window.try_find("semantic-memory-panel").is_none())? {
             this.click("toggle-semantic-memory-panel")?;
         }
+        this.scroll_to("semantic-memory-panel")?;
         ensure!(this.find("semantic-memory-panel")?.visible());
 
         this.scroll_to("semantic-memory-note-input")?;

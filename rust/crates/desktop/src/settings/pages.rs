@@ -311,7 +311,7 @@ impl Render for MicMeterView {
                 "步骤 2/2：请轻声朗读参考句（4.5 秒）",
                 "Step 2/2: Whisper the phrase (4.5 seconds)",
             ),
-            None => ("正在试音，请轻声说一句话…", "Listening — whisper a phrase…"),
+            None => ("正在试音，请轻声说一句话…", "Listening, whisper a phrase…"),
         };
         let heading = if self.phase.is_some() {
             div().text_sm().font_weight(FontWeight::SEMIBOLD)
@@ -530,26 +530,26 @@ impl Settings {
     fn field_hint(&self, key: &'static str, field: schema::Field) -> &'static str {
         if key == "api_key" && get(self.config(), "_api_key_set") == true {
             return self.text(
-                "密钥已安全保存。点击“显示”读取，或点击“清除”移除。",
-                "API key saved locally. Show reveals it; Clear removes it.",
+                "密钥已保存。点击“显示”查看，或点击“清除”移除。",
+                "API key saved locally. Click Show to view or Clear to remove.",
             );
         }
         if key == "enable_polish" && self.native_asr() {
             return self.text(
-                "当前识别模型为原生直出 ASR，已自动跳过二阶段润色。",
-                "Selected native ASR transcribes directly and skips second-stage polish.",
+                "当前识别模型直接输出文本，跳过二阶段润色。",
+                "This recognition model outputs directly and skips second-stage polish.",
             );
         }
         if key == "enable_polish" && self.hybrid_asr() {
             return if self.hybrid_needs_second_stage() {
                 self.text(
-                    "当前风格已自动级联二阶段润色模型；切回“原话轻修”可恢复单级极速直出。",
-                    "Current style cascades to the polish LLM; switch to Light Clean for single-pass speed.",
+                    "当前风格会调用二阶段润色模型。切回“原话轻修”可恢复单步输出。",
+                    "This style uses the polish model. Switch to Light clean for single-pass output.",
                 )
             } else {
                 self.text(
-                    "原话轻修模式由 3.1 输入法模型原生顺滑直出；切换结构化、风格或翻译时自动级联润色模型。",
-                    "Light Clean runs natively inside 3.1 ASR; structured, styled, or translated modes cascade automatically.",
+                    "原话轻修由 3.1 模型直接完成。切换结构化、风格或翻译时会自动调用润色模型。",
+                    "Light clean runs inside the 3.1 model. Structured, styled, or translated output uses the polish model.",
                 )
             };
         }
@@ -570,7 +570,7 @@ impl Settings {
         if key == "audio.noise_gate_threshold_db" && get(self.config(), "audio.noise_gate") == false
         {
             return self.text(
-                "开启“智能降噪门”后可调整门限阈值。",
+                "开启“降噪门”后可调整阈值。",
                 "Enable Noise gate above to adjust the threshold.",
             );
         }
@@ -705,7 +705,7 @@ impl Settings {
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(self.text("Vocal More 语音引擎", "Vocal More Engine")),
+                                .child(self.text("Vocal More", "Vocal More")),
                         )
                         .child(
                             div()
@@ -771,7 +771,7 @@ impl Settings {
                             .small()
                             .rounded(px(20.))
                             .icon(IconName::Info)
-                            .accessibility_label(self.text("音频设置", "Audio Settings"))
+                            .accessibility_label(self.text("音频设置", "Audio settings"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.switch_tab(Tab::Audio, window, cx)
                             })),
@@ -783,7 +783,7 @@ impl Settings {
             )
             .when(
                 recording || self.mic_playable || self.mic_error.is_some(),
-                |card| card.child(self.mic_card_body(cx)),
+                |card| card.child(self.mic_card_body(true, cx)),
             );
 
         let mut status = card(cx).gap_0().py_1();
@@ -796,8 +796,8 @@ impl Settings {
             ("accessibility", "辅助功能权限", "Accessibility permission"),
             (
                 "screen_recording",
-                "屏幕录制权限（看当前窗口）",
-                "Screen Recording (Window Context)",
+                "屏幕录制权限",
+                "Screen Recording permission",
             ),
             (
                 "hotkey_listener",
@@ -905,8 +905,8 @@ impl Settings {
                 .gap_2()
                 .child(div().flex_1().min_w_0().child(note(
                     self.text(
-                        "需要排查丢块、回声消除或采样率？",
-                        "Need to inspect drops, echo cancellation, or sample rates?",
+                        "排查丢块、回声消除或采样率",
+                        "Inspect drops, echo cancellation, or sample rates",
                     ),
                     cx,
                 )))
@@ -914,7 +914,7 @@ impl Settings {
                     Button::new("home-goto-audio-diagnostics")
                         .xsmall()
                         .ghost()
-                        .label(self.text("查看采集诊断 →", "Audio diagnostics →"))
+                        .label(self.text("查看采集诊断", "Audio diagnostics"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.navigate_to_target(
                                 SearchTarget {
@@ -953,7 +953,7 @@ impl Settings {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(cx.theme().muted_foreground)
-                            .child(self.text("声音场景", "Voice Scene")),
+                            .child(self.text("声音场景", "Voice scene")),
                     )
                     .child(
                         Button::new("home-open-audio")
@@ -968,7 +968,7 @@ impl Settings {
             .child(
                 Button::new("home-calibrate")
                     .xsmall()
-                    .label(self.text("低声校准", "Whisper Calibration"))
+                    .label(self.text("低声校准", "Whisper calibration"))
                     .disabled(self.audio_busy())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.calibration.open = true;
@@ -1005,35 +1005,41 @@ impl Settings {
 
         let polish_on = get(self.config(), "enable_polish") == true && !self.native_asr();
         let polish_summary = if self.native_asr() {
-            self.text("原生直出模型（已跳过）", "Native ASR (direct)")
+            self.text("模型直接输出", "Direct model output")
         } else if polish_on {
             let base = match self.active_polish_style() {
                 Some("structured") => self.text("清晰结构化", "Structured"),
                 Some("technical") => self.text("技术文档", "Technical"),
-                Some("chat") => self.text("轻松聊天", "Casual Chat"),
-                Some("prompt") => self.text("AI 提示词", "AI Prompt"),
-                Some("minimal") => self.text("原话轻修", "Light Clean"),
-                _ => self.text("自定义润色风格", "Custom polish style"),
+                Some("chat") => self.text("轻松聊天", "Casual chat"),
+                Some("prompt") => self.text("AI 提示词", "AI prompt"),
+                Some("minimal") => self.text("原话轻修", "Light clean"),
+                _ => self.text("自定义风格", "Custom style"),
             };
             if self.hybrid_asr() {
                 if self.hybrid_needs_second_stage() {
                     match self.active_polish_style() {
                         Some("structured") => {
-                            self.text("清晰结构化 · 联动润色", "Structured · +LLM")
+                            self.text("清晰结构化 · 润色模型", "Structured · Polish model")
                         }
-                        Some("technical") => self.text("技术文档 · 联动润色", "Technical · +LLM"),
-                        Some("chat") => self.text("轻松聊天 · 联动润色", "Casual Chat · +LLM"),
-                        Some("prompt") => self.text("AI 提示词 · 联动润色", "AI Prompt · +LLM"),
-                        _ => self.text("自定义风格 · 联动润色", "Custom · +LLM"),
+                        Some("technical") => {
+                            self.text("技术文档 · 润色模型", "Technical · Polish model")
+                        }
+                        Some("chat") => {
+                            self.text("轻松聊天 · 润色模型", "Casual chat · Polish model")
+                        }
+                        Some("prompt") => {
+                            self.text("AI 提示词 · 润色模型", "AI prompt · Polish model")
+                        }
+                        _ => self.text("自定义风格 · 润色模型", "Custom · Polish model"),
                     }
                 } else {
-                    self.text("原话轻修 · 原生极速", "Light Clean · Fast native")
+                    self.text("原话轻修 · 单步输出", "Light clean · Single pass")
                 }
             } else {
                 base
             }
         } else {
-            self.text("已关闭（原话直出）", "Off (raw transcript)")
+            self.text("已关闭", "Off")
         };
         let polish_card = card(cx)
             .flex_1()
@@ -1047,11 +1053,11 @@ impl Settings {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(cx.theme().muted_foreground)
-                            .child(self.text("智能润色", "Smart Polish")),
+                            .child(self.text("文本润色", "Polish")),
                     )
                     .child(
                         Switch::new("home-enable-polish")
-                            .accessibility_label(self.text("智能润色", "Smart Polish"))
+                            .accessibility_label(self.text("文本润色", "Polish"))
                             .checked(polish_on)
                             .disabled(self.native_asr())
                             .on_change(cx.listener(|this, checked, window, cx| {
@@ -1071,10 +1077,10 @@ impl Settings {
                     .ghost()
                     .justify_start()
                     .label(if let Some(scene) = &active_scene {
-                        SharedString::from(format!("{}: {scene} →", self.text("听写场景", "Scene")))
+                        SharedString::from(format!("{}: {scene}", self.text("听写场景", "Scene")))
                     } else {
                         SharedString::from(
-                            self.text("模型、场景与风格 →", "Model, scenes & style →"),
+                            self.text("模型、场景与风格", "Model, scenes, and style"),
                         )
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1096,11 +1102,11 @@ impl Settings {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(cx.theme().muted_foreground)
-                            .child(self.text("看当前窗口", "Window Context")),
+                            .child(self.text("看当前窗口", "Window context")),
                     )
                     .child(
                         Switch::new("home-screen-context")
-                            .accessibility_label(self.text("看当前窗口", "Window Context"))
+                            .accessibility_label(self.text("看当前窗口", "Window context"))
                             .checked(screen_on)
                             .on_change(cx.listener(|this, checked, window, cx| {
                                 this.set_config(
@@ -1117,11 +1123,11 @@ impl Settings {
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .child(if screen_on {
-                        self.text("窗口画面 + 光标上下文", "Window + cursor context")
+                        self.text("窗口画面与光标", "Window and cursor")
                     } else if cursor_on {
-                        self.text("读光标上下文", "Cursor context")
+                        self.text("光标上下文", "Cursor context")
                     } else {
-                        self.text("仅使用语音上下文", "Voice context only")
+                        self.text("仅使用语音", "Voice only")
                     }),
             )
             .child(
@@ -1130,19 +1136,16 @@ impl Settings {
                     .text_color(cx.theme().muted_foreground)
                     .child(if screen_on {
                         self.text(
-                            "仅在支持视觉的模型且已授权时生效，自动跳过隐私应用",
-                            "Active on vision models when granted; skips excluded apps",
+                            "仅支持视觉的模型生效，自动跳过排除应用。",
+                            "Active on vision models. Skips excluded apps.",
                         )
                     } else if cursor_on {
                         self.text(
-                            "读取当前输入框附近术语，自动跳过密码框",
-                            "Reads nearby terms; skips password fields",
+                            "读取光标附近术语，跳过密码框。",
+                            "Reads nearby terms and skips password fields.",
                         )
                     } else {
-                        self.text(
-                            "不抓取窗口画面，屏幕内容不会成为粘贴文本",
-                            "Window capture off; screen text is never pasted",
-                        )
+                        self.text("不读取窗口画面。", "Window capture is off.")
                     }),
             );
 
@@ -1170,13 +1173,13 @@ impl Settings {
                     div()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(self.text("最近转写", "Recent Transcripts")),
+                        .child(self.text("最近转写", "Recent transcripts")),
                 )
                 .child(
                     Button::new("home-view-history")
                         .xsmall()
                         .ghost()
-                        .label(self.text("查看全部 →", "View all →"))
+                        .label(self.text("查看全部", "View all"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.switch_tab(Tab::History, window, cx)
                         })),
@@ -1304,7 +1307,7 @@ impl Settings {
             .gap_4()
             .child(v_flex().gap_2p5().child(hero).child(quick_input))
             .child(titled(
-                self.text("系统权限", "System Permissions"),
+                self.text("系统权限", "System permissions"),
                 status,
                 cx,
             ))
@@ -1370,7 +1373,7 @@ impl Settings {
 
         // Lightweight single-line summary & storage bar
         let summary_bar = titled(
-            self.text("费用与存储", "Billing & Storage"),
+            self.text("费用与存储", "Billing and storage"),
             card(cx)
                 .gap_2()
                 .child(summary_strip(
@@ -1394,12 +1397,11 @@ impl Settings {
                                 .flex_1()
                                 .min_w_0()
                                 .gap_0p5()
-                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
-                                    self.text(
-                                        "音频无损压缩（FLAC）",
-                                        "Lossless audio compression (FLAC)",
+                                .child(
+                                    div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
+                                        self.text("无损音频压缩", "Lossless audio compression"),
                                     ),
-                                ))
+                                )
                                 .child(note(
                                     format!(
                                         "{} {}/{} · {} {} · {} {}",
@@ -1421,7 +1423,7 @@ impl Settings {
                                 .label(if self.compacting {
                                     self.text("正在压缩…", "Compressing…")
                                 } else {
-                                    self.text("立即压缩", "Compress Now")
+                                    self.text("立即压缩", "Compress now")
                                 })
                                 .disabled(
                                     self.compacting || number(&storage["recording_count"]) <= 3.,
@@ -1441,7 +1443,7 @@ impl Settings {
             .child(summary_bar)
             .child(toolbar)
             .child(section_heading(
-                self.text("最近录音", "Recent Recordings"),
+                self.text("最近录音", "Recent recordings"),
                 cx,
             ));
 
@@ -1641,15 +1643,14 @@ impl Settings {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(timestamp),
                             )
-                            .child(badge(
-                                localized_mode(mode, self.english()),
-                                Tone::Neutral,
-                                cx,
-                            ))
-                            .child(badge(model.to_owned(), Tone::Neutral, cx))
-                            .child(badge(
-                                format!("{}:{:02}", duration / 60, duration % 60),
-                                Tone::Neutral,
+                            .child(note(
+                                format!(
+                                    "{} · {} · {}:{:02}",
+                                    localized_mode(mode, self.english()),
+                                    model,
+                                    duration / 60,
+                                    duration % 60
+                                ),
                                 cx,
                             ))
                             .child(badge(status_label, status_tone, cx)),
@@ -1905,24 +1906,58 @@ impl Settings {
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .child(format!(
                                                     "{gain} · {freq} Hz{}",
-                                                    self.text(" 高通", " HPF")
+                                                    self.text(" 高通", " high-pass")
                                                 )),
                                         ),
                                 ),
                         )
                         .child(tile_caption(title, selected, cx))
                 });
-        let scene_section = titled(self.text("低声场景预设", "Low-Voice Presets"), card(cx)
-            .child(h_flex().gap_2p5().items_stretch().children(preset_cards))
-            .child(row_divider(cx))
-            .child(h_flex().justify_between().items_center().flex_wrap().gap_2()
-                .child(v_flex().flex_1().min_w_0().gap_1()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(self.text("低语校准", "Whisper calibration")))
-                    .child(note(self.text("通过 8 秒静默与轻声朗读，推荐增益与波形满幅电平。", "Use eight seconds of silence and soft speech to determine gain and waveform ceiling."), cx)))
-                .child(Button::new("calibrate-whisper").small().primary().rounded(px(20.))
-                    .label(self.text("开始校准", "Start Calibration"))
-                    .disabled(self.audio_busy())
-                    .on_click(cx.listener(|this, _, _, cx| { this.calibration.open = true; cx.notify(); })))), cx);
+        let scene_section = titled(
+            self.text("低声预设", "Low-voice presets"),
+            card(cx)
+                .child(h_flex().gap_2p5().items_stretch().children(preset_cards))
+                .child(row_divider(cx))
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(self.text("低声校准", "Whisper calibration")),
+                                )
+                                .child(note(
+                                    self.text(
+                                        "通过 8 秒静默和轻声朗读，测算增益与波形刻度。",
+                                        "Measure 8 seconds of silence and soft speech to set gain and waveform scale.",
+                                    ),
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            Button::new("calibrate-whisper")
+                                .small()
+                                .primary()
+                                .rounded(px(20.))
+                                .label(self.text("开始校准", "Start calibration"))
+                                .disabled(self.audio_busy())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.calibration.open = true;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+            cx,
+        );
 
         // Microphone selection + Live Test integrated card
         let input_status = &self.snapshot["audio_input_status"];
@@ -1976,8 +2011,8 @@ impl Settings {
             Some("input_muted") => {
                 mic_section = mic_section.child(banner(
                     self.text(
-                        "当前麦克风处于静音状态，请检查机身静音键或 macOS“声音 → 输入”静音设置。",
-                        "Microphone input is muted. Unmute the hardware button or check macOS Sound Input.",
+                        "当前麦克风已静音，请检查机身静音键或系统设置 > 声音 > 输入。",
+                        "Microphone input is muted. Check the hardware mute button or System Settings > Sound > Input.",
                     ),
                     Tone::Danger,
                     cx,
@@ -1996,33 +2031,33 @@ impl Settings {
                     "cardioid_voice_processing_active" => {
                         if self.english() {
                             format!(
-                                "Detected cardioid mic ({device_label}). Apple Voice Processing can interfere with directional pickup; apply the Cardioid preset to switch to low-latency capture."
+                                "Detected cardioid mic ({device_label}). Apple Voice Processing may interfere with directional pickup. Apply the Cardioid preset to switch to low-latency capture."
                             )
                         } else {
                             format!(
-                                "检测到心形/指向性麦克风（{device_label}）。Apple 语音处理可能干扰指向收音，建议一键适配心形麦预设并切回低延迟原生采集。"
+                                "检测到心形麦克风（{device_label}）。Apple 语音处理可能干扰指向收音，建议使用心形麦预设并切回低延迟采集。"
                             )
                         }
                     }
                     "cardioid_gain_too_high" => {
                         if self.english() {
                             format!(
-                                "Detected cardioid mic ({device_label}). Software gain is currently high and may amplify room and keyboard noise; apply the Cardioid preset (+3 dB, 120 Hz HPF, noise gate)."
+                                "Detected cardioid mic ({device_label}). Software gain is high and may amplify room and keyboard noise. Apply the Cardioid preset for +3 dB, 120 Hz high-pass, and noise gate."
                             )
                         } else {
                             format!(
-                                "检测到心形/指向性麦克风（{device_label}）。当前软件增益偏高，容易放大环境与键盘声，建议一键应用心形麦预设（+3 dB · 120 Hz 高通 · 智能降噪门）。"
+                                "检测到心形麦克风（{device_label}）。当前软件增益偏高，容易放大环境与键盘声，建议使用心形麦预设。"
                             )
                         }
                     }
                     _ => {
                         if self.english() {
                             format!(
-                                "Detected cardioid mic ({device_label}). Apply the Cardioid preset to enable the noise gate and suppress keyboard and fan noise between phrases."
+                                "Detected cardioid mic ({device_label}). Apply the Cardioid preset to turn on the noise gate and cut keyboard and fan noise between phrases."
                             )
                         } else {
                             format!(
-                                "检测到心形/指向性麦克风（{device_label}）。建议一键适配心形麦预设以开启智能降噪门，抑制停顿时的键盘与风扇声。"
+                                "检测到心形麦克风（{device_label}）。建议使用心形麦预设开启降噪门，减少停顿时的键盘和风扇声。"
                             )
                         }
                     }
@@ -2068,7 +2103,7 @@ impl Settings {
                                 .small()
                                 .primary()
                                 .rounded(px(20.))
-                                .label(self.text("一键适配心形麦", "Apply Cardioid Preset"))
+                                .label(self.text("应用心形麦预设", "Apply cardioid preset"))
                                 .disabled(self.audio_busy())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.preset("cardioid", window, cx)
@@ -2079,8 +2114,8 @@ impl Settings {
             Some("cardioid_input_volume_high") => {
                 mic_section = mic_section.child(banner(
                     self.text(
-                        "macOS 系统输入音量偏高（>92%）。建议在“系统设置 → 声音 → 输入”调至 60%–80%，避免无实体增益旋钮的指向性麦克风过载并保留最佳侧向隔音。",
-                        "macOS system input volume is high (>92%). Lower it to 60%–80% in System Settings → Sound → Input to prevent clipping and preserve off-axis rejection on cardioid mics.",
+                        "系统输入音量高于 92%。建议在系统设置 > 声音 > 输入调至 60% 至 80%，避免指向性麦克风削波。",
+                        "System input volume is above 92%. Lower it to 60% to 80% in System Settings > Sound > Input to avoid clipping on cardioid mics.",
                     ),
                     Tone::Warning,
                     cx,
@@ -2127,9 +2162,9 @@ impl Settings {
                 )
             },
             if hp_on {
-                format!("{} {hp_freq:.0} Hz", self.text("高通", "HPF"))
+                format!("{} {hp_freq:.0} Hz", self.text("高通", "High-pass"))
             } else {
-                self.text("高通关", "HPF Off").to_owned()
+                self.text("高通关", "High-pass off").to_owned()
             },
             self.text("尾音", "Tail"),
             tail_ms
@@ -2137,10 +2172,7 @@ impl Settings {
 
         let advanced_audio = self.disclosure(
             "audio",
-            self.text(
-                "采集引擎与信号处理（DSP）",
-                "Capture Engine & Signal Processing",
-            ),
+            self.text("采集引擎与信号处理", "Capture engine and signal processing"),
             summary,
             |this, cx| {
                 v_flex()
@@ -2148,7 +2180,7 @@ impl Settings {
                     .min_w_0()
                     .gap_2()
                     .child(disclosure_subheading(
-                        this.text("采集引擎与增益模式", "Capture Engine & Gain Mode"),
+                        this.text("采集引擎与增益", "Capture engine and gain"),
                         cx,
                     ))
                     .child(this.field_group(
@@ -2161,7 +2193,7 @@ impl Settings {
                     ))
                     .child(row_divider(cx))
                     .child(disclosure_subheading(
-                        this.text("信号处理参数", "Signal Processing Parameters"),
+                        this.text("信号处理参数", "Signal processing"),
                         cx,
                     ))
                     .child(this.field_group(
@@ -2191,7 +2223,7 @@ impl Settings {
         );
         let diagnostics = self.disclosure(
             "audio-diagnostics",
-            self.text("音频采集诊断", "Capture Diagnostics"),
+            self.text("音频采集诊断", "Capture diagnostics"),
             diag_summary,
             |this, cx| {
                 let rows = this.audio_diagnostic_rows();
@@ -2230,7 +2262,7 @@ impl Settings {
                         .child(
                             Button::new("export-diagnostics")
                                 .xsmall()
-                                .label(this.text("导出完整诊断包…", "Export Diagnostics…"))
+                                .label(this.text("导出完整诊断包…", "Export diagnostics…"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.export_diagnostics(cx);
                                 })),
@@ -2245,14 +2277,14 @@ impl Settings {
             .min_w_0()
             .gap_4()
             .child(titled(
-                self.text("输入设备", "Input Device"),
+                self.text("输入设备", "Input device"),
                 mic_section,
                 cx,
             ))
             .child(scene_section)
             .child(titled(
-                self.text("测试录音", "Test Recording"),
-                card(cx).child(self.mic_card_body(cx)),
+                self.text("测试录音", "Test recording"),
+                card(cx).child(self.mic_card_body(false, cx)),
                 cx,
             ))
             .child(self.advanced_divider(cx))
@@ -2274,20 +2306,21 @@ impl Settings {
             .label(if self.mic == MicState::Done {
                 self.text("重新试音", "Test again")
             } else {
-                self.text("测试录音", "Test Recording")
+                self.text("测试录音", "Test recording")
             })
             .disabled(self.audio_busy())
             .on_click(cx.listener(|this, _, _, cx| this.start_mic(cx)))
     }
 
-    fn mic_card_body(&self, cx: &mut Context<Self>) -> Div {
-        let mut test = v_flex()
-            .gap_2p5()
-            .p_3()
-            .rounded(cx.theme().radius)
-            .bg(cx.theme().secondary.opacity(0.45))
-            .border_1()
-            .border_color(cx.theme().border);
+    fn mic_card_body(&self, inset: bool, cx: &mut Context<Self>) -> Div {
+        let mut test = v_flex().gap_2p5().when(inset, |box_div| {
+            box_div
+                .p_3()
+                .rounded(cx.theme().radius)
+                .bg(cx.theme().secondary.opacity(0.45))
+                .border_1()
+                .border_color(cx.theme().border)
+        });
 
         if matches!(self.mic, MicState::Starting | MicState::Recording) {
             test = test.child(self.mic_meter.clone()).child(
@@ -2360,14 +2393,14 @@ impl Settings {
         if let Some(model) = selected_model {
             if model["pipeline"] == "hybrid_asr" {
                 cap_badges = cap_badges.child(badge(
-                    self.text("输入法专精 · 原生去口语", "Input-method native polish"),
+                    self.text("原生去口语", "Built-in cleanup"),
                     Tone::Success,
                     cx,
                 ));
                 badge_count += 1;
             } else if model["pipeline"] == "native_asr" {
                 cap_badges = cap_badges.child(badge(
-                    self.text("原生直出（跳过润色）", "Native direct"),
+                    self.text("直接输出", "Direct output"),
                     Tone::Warning,
                     cx,
                 ));
@@ -2379,14 +2412,14 @@ impl Settings {
             }
             if badge_count < 2 && model["supports_screen_context"] == true {
                 cap_badges = cap_badges.child(badge(
-                    self.text("支持看当前窗口", "Vision-capable"),
+                    self.text("支持读屏幕", "Reads screen"),
                     Tone::Primary,
                     cx,
                 ));
                 badge_count += 1;
             } else if badge_count < 2 && model["supports_super_hotwords"] == true {
                 cap_badges = cap_badges.child(badge(
-                    self.text("超级热词", "Super hotwords"),
+                    self.text("热词增强", "Hotword boost"),
                     Tone::Primary,
                     cx,
                 ));
@@ -2426,7 +2459,7 @@ impl Settings {
         };
         let advanced_recognition = self.disclosure(
             "recognition",
-            self.text("高级端点与模型规格", "Advanced Endpoint & Model Specs"),
+            self.text("端点与模型规格", "Endpoint and model specs"),
             advanced_summary,
             |this, cx| {
                 let english = this.english();
@@ -2436,7 +2469,7 @@ impl Settings {
                         .min_w_0()
                         .gap_2p5()
                         .child(disclosure_subheading(
-                            this.text("Model Studio 实时端点", "Model Studio Realtime Endpoint"),
+                            this.text("Model Studio 实时端点", "Model Studio realtime endpoint"),
                             cx,
                         ))
                         .child(readout(
@@ -2473,22 +2506,18 @@ impl Settings {
                     for (key, zh, en) in [
                         ("transport", "传输方式", "Transport"),
                         ("pipeline", "处理流水线", "Pipeline"),
-                        ("supports_super_hotwords", "超级热词", "Super hotwords"),
+                        ("supports_super_hotwords", "热词增强", "Hotword boost"),
                         (
                             "supports_native_disfluency_removal",
-                            "原生口语顺滑",
+                            "原生去口语",
                             "Native disfluency removal",
                         ),
-                        ("supports_screen_context", "看屏幕说话", "Screen context"),
+                        ("supports_screen_context", "看当前窗口", "Screen context"),
                         ("language_count", "支持语言", "Languages"),
                         ("chinese_dialect_count", "中文方言", "Chinese dialects"),
                         ("max_input_tokens", "上下文上限", "Context token limit"),
                         ("max_audio_seconds", "单次音频上限", "Max audio duration"),
-                        (
-                            "rollover_audio_seconds",
-                            "长录音无缝续接",
-                            "Rollover window",
-                        ),
+                        ("rollover_audio_seconds", "长录音续接", "Rollover window"),
                     ] {
                         if !model[key].is_null() {
                             specs = specs.child(readout(
@@ -2501,7 +2530,7 @@ impl Settings {
                     inner = inner
                         .child(row_divider(cx))
                         .child(disclosure_subheading(
-                            this.text("当前模型技术规格", "Selected Model Specifications"),
+                            this.text("当前模型规格", "Selected model specs"),
                             cx,
                         ))
                         .child(specs);
@@ -2515,12 +2544,12 @@ impl Settings {
             .w_full()
             .min_w_0()
             .child(titled(
-                self.text("语音识别", "Speech Recognition"),
+                self.text("语音识别", "Speech recognition"),
                 recognition_card,
                 cx,
             ))
             .child(titled(
-                self.text("智能上下文", "Smart Context"),
+                self.text("上下文", "Context"),
                 smart_context_card,
                 cx,
             ))
@@ -2554,8 +2583,8 @@ impl Settings {
                     .border_1()
                     .border_color(cx.theme().yellow.opacity(0.45))
                     .child(div().text_xs().whitespace_normal().child(self.text(
-                        "开启“屏幕录制”权限后才能高清读取当前操作窗口的画面；仅抓取当前窗口、不存截图。",
-                        "Grant Screen Recording permission to read an HD snapshot of the active window; nothing is saved.",
+                        "需要屏幕录制权限，仅读取当前窗口、不保存截图。",
+                        "Needs Screen Recording permission. Reads the active window only and saves no screenshots.",
                     )))
                     .child(
                         Button::new("ai-fix-screen-recording")
@@ -2597,8 +2626,8 @@ impl Settings {
                             .whitespace_normal()
                             .text_color(cx.theme().foreground)
                             .child(self.text(
-                                "当前所选模型不支持看屏幕，窗口视觉上下文已自动暂停；切回 Qwen3.8 Omni Flash Realtime 即可恢复。",
-                                "The selected model does not support screen vision, so active window visual context is paused; switch back to Qwen3.8 Omni Flash Realtime to resume.",
+                                "当前模型不支持读屏幕，切回 Qwen3.8 Omni Flash Realtime 可恢复。",
+                                "This model does not support screen vision. Switch to Qwen3.8 Omni Flash Realtime to resume.",
                             )),
                     ),
             );
@@ -2625,13 +2654,13 @@ impl Settings {
                     .border_1()
                     .border_color(cx.theme().yellow.opacity(0.45))
                     .child(div().text_xs().whitespace_normal().child(self.text(
-                        "开启“辅助功能”权限后才能读取光标前后文与选中术语。",
-                        "Grant Accessibility permission so cursor context can read nearby terms.",
+                        "需要辅助功能权限才能读取光标附近文本。",
+                        "Needs Accessibility permission to read text near the cursor.",
                     )))
                     .child(
                         Button::new("ai-fix-ax")
                             .xsmall()
-                            .label(self.text("打开辅助功能设置", "Accessibility Settings"))
+                            .label(self.text("授权辅助功能", "Grant Accessibility"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.action("openAccessibilitySettings", json!({}), cx);
                             })),
@@ -2651,13 +2680,13 @@ impl Settings {
         let memory_summary = if !apps.is_empty() || !long_term.is_empty() {
             if english {
                 format!(
-                    "{} app ledger(s) · {} global preference(s)",
+                    "{} app(s) · {} general preference(s)",
                     apps.len(),
                     long_term.len()
                 )
             } else {
                 format!(
-                    "已记住 {} 个应用台账 · {} 条全局偏好",
+                    "已记录 {} 个应用 · {} 条通用偏好",
                     apps.len(),
                     long_term.len()
                 )
@@ -2722,15 +2751,15 @@ impl Settings {
                         .whitespace_normal()
                         .text_color(cx.theme().muted_foreground)
                         .child(self.text(
-                            "隐私排除应用将统一跳过窗口截屏、光标读取、语义记忆与自动词典学习。",
-                            "Excluded apps are skipped by window screenshots, cursor context, semantic memory, and dictionary learning.",
+                            "名单中的应用会跳过窗口截屏、光标读取、语义记忆和自动词典学习。",
+                            "Excluded apps skip window screenshots, cursor context, semantic memory, and dictionary learning.",
                         )),
                 )
                 .child(
                     Button::new("smart-context-privacy-link")
                         .xsmall()
                         .ghost()
-                        .label(self.text("管理隐私排除应用 →", "Manage excluded apps →"))
+                        .label(self.text("管理排除应用", "Manage excluded apps"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_privacy_excluded_apps(window, cx);
                         })),
@@ -2771,14 +2800,14 @@ impl Settings {
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(cx.theme().foreground)
-                        .child(self.text("各应用专属台账", "App Memory Ledgers")),
+                        .child(self.text("应用记忆", "Per-app memory")),
                 )
                 .child(
                     Button::new("clear-app-ledgers")
                         .xsmall()
                         .ghost()
                         .disabled(apps.is_empty())
-                        .label(self.text("清空应用台账", "Clear app ledgers"))
+                        .label(self.text("清空应用记忆", "Clear app memory"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.action("clearSemanticMemory", json!({"scope": "apps"}), cx);
                         })),
@@ -2788,8 +2817,8 @@ impl Settings {
         if apps.is_empty() {
             apps_section = apps_section.child(note(
                 self.text(
-                    "完成几轮听写后，系统会在后台按应用自动沉淀专属上下文与常用术语，切到新的空白窗口也能自然衔接。",
-                    "Per-app ledgers build automatically in the background and carry over seamlessly when you open a new blank window.",
+                    "听写几轮后，会在后台按应用整理常用术语和当前上下文。",
+                    "After a few dictations, per-app terms and context are organized here in the background.",
                 ),
                 cx,
             ));
@@ -2930,12 +2959,9 @@ impl Settings {
                                 .min_w_0()
                                 .items_center()
                                 .gap_2()
-                                .px_2()
-                                .py_1()
-                                .rounded(cx.theme().radius)
-                                .bg(cx.theme().popover.opacity(0.65))
-                                .border_1()
-                                .border_color(cx.theme().border.opacity(0.5))
+                                .pt_1p5()
+                                .border_t_1()
+                                .border_color(cx.theme().border.opacity(0.45))
                                 .child(
                                     badge(self.text("焦点", "Focus"), Tone::Primary, cx)
                                         .flex_shrink_0(),
@@ -2950,8 +2976,11 @@ impl Settings {
                                 )
                                 .when(observing, |row| {
                                     row.child(
-                                        badge(self.text("观察中", "Observing"), Tone::Neutral, cx)
-                                            .flex_shrink_0(),
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(11.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(self.text("观察中", "Observing")),
                                     )
                                 })
                                 .child(
@@ -3001,12 +3030,9 @@ impl Settings {
                                 .min_w_0()
                                 .items_center()
                                 .gap_2()
-                                .px_2()
-                                .py_1()
-                                .rounded(cx.theme().radius)
-                                .bg(cx.theme().popover.opacity(0.65))
-                                .border_1()
-                                .border_color(cx.theme().border.opacity(0.5))
+                                .pt_1p5()
+                                .border_t_1()
+                                .border_color(cx.theme().border.opacity(0.45))
                                 .child(badge(kind_label, kind_tone, cx).flex_shrink_0())
                                 .child(
                                     div()
@@ -3018,8 +3044,11 @@ impl Settings {
                                 )
                                 .when(observing, |row| {
                                     row.child(
-                                        badge(self.text("观察中", "Observing"), Tone::Neutral, cx)
-                                            .flex_shrink_0(),
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(11.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(self.text("观察中", "Observing")),
                                     )
                                 })
                                 .child(
@@ -3065,14 +3094,14 @@ impl Settings {
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(cx.theme().foreground)
-                        .child(self.text("全局个人画像", "Global Profile")),
+                        .child(self.text("通用偏好", "General preferences")),
                 )
                 .child(
                     Button::new("clear-all-memory")
                         .xsmall()
                         .ghost()
                         .disabled(apps.is_empty() && long_term.is_empty())
-                        .label(self.text("清空全部记忆", "Clear all memory"))
+                        .label(self.text("清空全部", "Clear all"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.action("clearSemanticMemory", json!({"scope": "all"}), cx);
                         })),
@@ -3082,25 +3111,37 @@ impl Settings {
         if long_term.is_empty() {
             long_section = long_section.child(note(
                 self.text(
-                    "跨应用的身份背景、常用领域与表达习惯会自动沉淀到这里，也可以手动添加长期偏好。",
-                    "Cross-app identity, domain, and style preferences accumulate here automatically, or you can add notes manually.",
+                    "跨应用的常用领域和表达习惯会整理到这里，也可以手动添加。",
+                    "Cross-app domains and style habits appear here, or you can add notes manually.",
                 ),
                 cx,
             ));
         } else {
-            let mut list = v_flex().w_full().min_w_0().gap_1p5();
+            let mut list = v_flex()
+                .w_full()
+                .min_w_0()
+                .px_2p5()
+                .py_1()
+                .rounded(cx.theme().radius)
+                .bg(cx.theme().group_box.opacity(0.85))
+                .border_1()
+                .border_color(cx.theme().border.opacity(0.65));
             for (idx, item) in long_term.iter().enumerate() {
                 let id = item["id"].as_str().unwrap_or_default().to_owned();
                 let text = item["text"].as_str().unwrap_or_default().to_owned();
-                let kind_label = match item["kind"].as_str() {
-                    Some("identity") => self.text("身份", "Identity"),
-                    Some("domain") => self.text("领域", "Domain"),
-                    Some("term") => self.text("术语", "Term"),
-                    Some("style_preference") => self.text("风格", "Style"),
-                    Some("user_note") => self.text("笔记", "Note"),
-                    _ => self.text("偏好", "Preference"),
-                };
                 let manual = item["manual"] == true;
+                let (tag_label, tag_tone) = if manual {
+                    (self.text("手动", "Manual"), Tone::Primary)
+                } else {
+                    match item["kind"].as_str() {
+                        Some("identity") => (self.text("身份", "Identity"), Tone::Neutral),
+                        Some("domain") => (self.text("领域", "Domain"), Tone::Neutral),
+                        Some("term") => (self.text("术语", "Term"), Tone::Neutral),
+                        Some("style_preference") => (self.text("风格", "Style"), Tone::Success),
+                        Some("user_note") => (self.text("笔记", "Note"), Tone::Primary),
+                        _ => (self.text("偏好", "Preference"), Tone::Neutral),
+                    }
+                };
                 list = list.child(
                     h_flex()
                         .id(("long-memory-item", idx))
@@ -3109,19 +3150,12 @@ impl Settings {
                         .min_w_0()
                         .items_center()
                         .gap_2()
-                        .px_2p5()
                         .py_1p5()
-                        .rounded(cx.theme().radius)
-                        .bg(cx.theme().group_box.opacity(0.85))
-                        .border_1()
-                        .border_color(cx.theme().border.opacity(0.65))
-                        .child(badge(kind_label, Tone::Success, cx).flex_shrink_0())
-                        .when(manual, |row| {
-                            row.child(
-                                badge(self.text("手动", "Manual"), Tone::Primary, cx)
-                                    .flex_shrink_0(),
-                            )
+                        .when(idx > 0, |row| {
+                            row.border_t_1()
+                                .border_color(cx.theme().border.opacity(0.45))
                         })
+                        .child(badge(tag_label, tag_tone, cx).flex_shrink_0())
                         .child(
                             div()
                                 .flex_1()
@@ -3136,7 +3170,7 @@ impl Settings {
                                 .ghost()
                                 .icon(IconName::X)
                                 .accessibility_label(
-                                    self.text("删除全局偏好", "Delete global profile item"),
+                                    self.text("删除通用偏好", "Delete general preference"),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.action(
@@ -3189,7 +3223,7 @@ impl Settings {
                 format!("最近整理：{when}")
             });
         } else {
-            meta_parts.push(self.text("尚未整理", "Not distilled yet").to_owned());
+            meta_parts.push(self.text("尚未整理", "Not organized yet").to_owned());
         }
         if pending_count > 0 {
             meta_parts.push(if english {
@@ -3278,11 +3312,11 @@ impl Settings {
         let polish_disabled = self.native_asr();
         let style_bar = h_flex().gap_1p5().flex_wrap().children(
             [
-                ("minimal", "原话轻修", "Light Clean"),
+                ("minimal", "原话轻修", "Light clean"),
                 ("structured", "清晰结构化", "Structured"),
                 ("technical", "技术文档", "Technical"),
-                ("chat", "轻松聊天", "Casual Chat"),
-                ("prompt", "AI 提示词", "AI Prompt"),
+                ("chat", "轻松聊天", "Casual chat"),
+                ("prompt", "AI 提示词", "AI prompt"),
             ]
             .into_iter()
             .map(|(style_id, zh, en)| {
@@ -3307,8 +3341,8 @@ impl Settings {
         if self.native_asr() {
             polish_card = polish_card.child(banner(
                 self.text(
-                    "当前使用原生直出 ASR 模型，系统会跳过二阶段润色以获得更低延迟。",
-                    "Native ASR transcribes directly and skips second-stage polish.",
+                    "当前模型直接输出文本，跳过二阶段润色。",
+                    "This model outputs directly and skips second-stage polish.",
                 ),
                 Tone::Warning,
                 cx,
@@ -3320,11 +3354,9 @@ impl Settings {
             if self.hybrid_needs_second_stage() {
                 polish_card = polish_card.child(banner(
                     if self.english() {
-                        format!(
-                            "Active pipeline: 3.1 ASR transcription → {llm_model} second-stage polish."
-                        )
+                        format!("Transcribes with 3.1, then polishes with {llm_model}.")
                     } else {
-                        format!("当前链路：3.1 ASR 识别 → {llm_model} 二阶段深度润色。")
+                        format!("当前使用 3.1 识别，再由 {llm_model} 润色。")
                     },
                     Tone::Primary,
                     cx,
@@ -3332,8 +3364,8 @@ impl Settings {
             } else {
                 polish_card = polish_card.child(banner(
                     self.text(
-                        "当前链路：3.1 输入法模型原生单级顺滑（极速低延迟，自动跳过二阶段大模型）。",
-                        "Active pipeline: 3.1 Message native single-pass cleanup (lowest latency, skips second-stage LLM).",
+                        "当前由 3.1 模型单步输出，不调用二阶段润色模型。",
+                        "Runs in a single pass inside the 3.1 model without a second-stage LLM.",
                     ),
                     Tone::Success,
                     cx,
@@ -3351,7 +3383,7 @@ impl Settings {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(cx.theme().muted_foreground)
-                            .child(self.text("一键风格预设", "Quick Style Presets")),
+                            .child(self.text("风格预设", "Style presets")),
                     )
                     .child(style_bar),
             )
@@ -3387,7 +3419,7 @@ impl Settings {
         };
         let style_details = self.disclosure(
             "polish-style",
-            self.text("风格细节微调", "Fine-Tune Style"),
+            self.text("风格微调", "Style details"),
             format!("{mode_label} · {structured_label} · {tone_label} · {persona_label}"),
             |this, cx| {
                 this.field_group(
@@ -3425,17 +3457,14 @@ impl Settings {
 
         let advanced = self.disclosure(
             "polish",
-            self.text(
-                "高级润色模型与自定义提示词",
-                "Advanced Polish Model & Custom Prompts",
-            ),
+            self.text("润色模型与自定义提示词", "Polish model and custom prompts"),
             advanced_summary,
             |this, cx| {
                 let inner =
                     v_flex()
                         .gap_2p5()
                         .child(disclosure_subheading(
-                            this.text("模型与推理参数", "Model & Inference Parameters"),
+                            this.text("模型与参数", "Model and parameters"),
                             cx,
                         ))
                         .child(this.field_group(
@@ -3491,7 +3520,7 @@ impl Settings {
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(this.text("自定义提示词覆盖", "Custom Prompt Overrides")),
+                                .child(this.text("自定义提示词", "Custom prompt overrides")),
                         )
                         .child(categories)
                         .child(custom_switch)
@@ -3541,7 +3570,7 @@ impl Settings {
             .min_w_0()
             .child(polish_card)
             .child(titled(
-                self.text("润色风格", "Polish Style"),
+                self.text("润色风格", "Polish style"),
                 style_card,
                 cx,
             ))
@@ -3587,7 +3616,7 @@ impl Settings {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
-                            .child(self.text("Fn 键（按住 / 切换）", "Fn key (hold / toggle)")),
+                            .child(self.text("Fn 键", "Fn key")),
                     ),
                 )
                 .child(
@@ -3681,13 +3710,13 @@ impl Settings {
         if self.capture.active {
             let capture_msg = if self.capture.pending.is_some() {
                 self.text(
-                    "请再次按下同一修饰键以确认；按 Esc 取消录入。",
-                    "Press the same modifier again to confirm; Escape cancels.",
+                    "再按一次同一修饰键确认，按 Esc 取消。",
+                    "Press the same modifier again to confirm, or Esc to cancel.",
                 )
             } else {
                 self.text(
-                    "正在监听按键… 请按下触发键（单独修饰键需连按两次确认，Esc 取消）。",
-                    "Listening… Press a trigger key (bare modifiers need two presses; Escape cancels).",
+                    "正在监听按键… 按下要绑定的键。单独修饰键需连按两次，按 Esc 取消。",
+                    "Listening… Press a trigger key. Press a bare modifier twice, or Esc to cancel.",
                 )
             };
             trigger_card = trigger_card.child(banner(capture_msg, Tone::Primary, cx));
@@ -3704,8 +3733,8 @@ impl Settings {
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(self.text(
-                            "自定义触发键（最多 8 个，区分左右修饰键）",
-                            "Custom trigger keys (up to 8, left/right modifier aware)",
+                            "最多 8 个触发键，区分左右修饰键。",
+                            "Up to 8 trigger keys, distinguishing left and right modifiers.",
                         )),
                 )
                 .child(
@@ -3721,7 +3750,7 @@ impl Settings {
                             if capturing {
                                 "Cancel capture"
                             } else {
-                                "Record Shortcut"
+                                "Record shortcut"
                             },
                         ))
                         .disabled(!capturing && keys.len() >= 8)
@@ -3734,14 +3763,14 @@ impl Settings {
 
         v_flex().w_full().min_w_0().gap_5()
             .child(v_flex().gap_2()
-                .child(self.filter_input("shortcut-filter", self.shortcut_filter.as_ref().expect("shortcut controls"), self.text("筛选快捷键", "Filter Shortcuts"), cx))
+                .child(self.filter_input("shortcut-filter", self.shortcut_filter.as_ref().expect("shortcut controls"), self.text("筛选快捷键", "Filter shortcuts"), cx))
                 .child(note(self.text(
-                    "按住说话，松开结束。轻按一次进入免手持听写，再按一次结束。按 Esc 取消。",
+                    "按住说话，松开结束。轻按一次进入免提，再按一次结束。按 Esc 取消。",
                     "Hold to speak and release to finish. Tap once for hands-free, then tap again to finish. Press Esc to cancel."
                 ), cx)))
-            .when(fn_matches, |page| page.child(titled(self.text("内置热键", "Built-in Hotkeys"), built_in, cx)))
+            .when(fn_matches, |page| page.child(titled(self.text("内置热键", "Built-in hotkeys"), built_in, cx)))
             .when(!fn_matches && shown == 0, |page| page.child(note(self.text("没有匹配的快捷键", "No matching shortcuts"), cx)))
-            .child(titled(self.text("自定义触发键", "Custom Trigger Keys"), trigger_card, cx))
+            .child(titled(self.text("自定义触发键", "Custom trigger keys"), trigger_card, cx))
     }
 
     // -------------------------------------------------------------------------
@@ -3831,7 +3860,7 @@ impl Settings {
             ),
         );
         titled(
-            self.text("DashScope 服务连接", "DashScope Connection"),
+            self.text("DashScope 连接", "DashScope connection"),
             connection_card,
             cx,
         )
@@ -3866,7 +3895,7 @@ impl Settings {
                         Button::new("check-updates")
                             .small()
                             .rounded(px(20.))
-                            .label(self.text("立即检查", "Check Now"))
+                            .label(self.text("立即检查", "Check now"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.action("checkForUpdates", json!({}), cx);
                             })),
@@ -3875,14 +3904,14 @@ impl Settings {
             .child(row_divider(cx))
             .child(self.field_row("update_channel", false, cx));
         let dictation = titled(
-            self.text("听写与输入", "Dictation & Input"),
+            self.text("听写与输入", "Dictation and input"),
             card(cx)
                 .py_0()
                 .child(self.field_group(&["default_mode", "auto_paste"], cx)),
             cx,
         );
         let interface = titled(
-            self.text("界面与图标", "Interface & Icon"),
+            self.text("界面与图标", "Interface and icon"),
             card(cx)
                 .gap_2()
                 .child(self.field_row("ui.language", true, cx))
@@ -3905,7 +3934,7 @@ impl Settings {
         };
         let advanced_general = self.disclosure(
             "general",
-            self.text("高级粘贴、网络与维护", "Advanced Paste, Network & Maintenance"),
+            self.text("粘贴、网络与维护", "Paste, network, and maintenance"),
             proxy_summary.to_owned(),
             |this, cx| {
                 let inner = v_flex()
@@ -3913,13 +3942,13 @@ impl Settings {
                     .min_w_0()
                     .gap_2p5()
                     .child(disclosure_subheading(
-                        this.text("粘贴与网络", "Paste & Network"),
+                        this.text("粘贴与网络", "Paste and network"),
                         cx,
                     ))
                     .child(this.field_group(&["restore_clipboard", "network.proxy_url"], cx))
                     .child(row_divider(cx))
                     .child(disclosure_subheading(
-                        this.text("引导与配置文件", "Setup & Configuration File"),
+                        this.text("引导与配置文件", "Setup and config file"),
                         cx,
                     ));
 
@@ -3976,8 +4005,8 @@ impl Settings {
                     .child(maint_actions)
                     .child(note(
                         this.text(
-                            "日常使用无需直接编辑配置文件；仅在排查或迁移配置时按需打开。",
-                            "You rarely need to edit the configuration file directly; open it only for troubleshooting or migration.",
+                            "通常不需要手动编辑配置文件，排查问题或迁移配置时再打开。",
+                            "Open the config file directly only for troubleshooting or migration.",
                         ),
                         cx,
                     ))
@@ -4166,19 +4195,19 @@ impl Settings {
                 ),
             );
         }
-        let capsule = titled(self.text("悬浮胶囊", "Floating Capsule"), card(cx).gap_2p5()
+        let capsule = titled(self.text("悬浮胶囊", "Floating capsule"), card(cx).gap_2p5()
             .child(preview)
             .child(row_divider(cx))
             .child(h_flex().items_center().gap_3()
                 .child(v_flex().flex_1().min_w_0().gap_1()
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(self.text("胶囊位置", "Capsule position")))
-                    .child(note(self.text("免手持录音时可直接拖拽至自定义位置。", "Drag the capsule during hands-free recording to customize its position."), cx)))
+                    .child(note(self.text("免提录音时可直接拖动胶囊调整位置。", "Drag the capsule during hands-free recording to move it."), cx)))
                 .child(anchors))
             .child(row_divider(cx))
             .child(h_flex().justify_between().gap_2().items_center().flex_wrap()
                 .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(self.text("重置自定义位置", "Reset custom position")))
                 .child(Button::new("reset-capsule-position").small().rounded(px(20.))
-                    .label(self.text("恢复底部默认", "Restore bottom default"))
+                    .label(self.text("恢复底部默认", "Reset to bottom"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.apply_form_patch(json!({"ui": {
                             "capsule_position": "bottom", "capsule_custom_x": null, "capsule_custom_y": null
@@ -4207,9 +4236,9 @@ impl Settings {
     fn onboarding(&self, cx: &mut Context<Self>) -> Div {
         let step = self.onboarding_step.min(2);
         let step_defs = [
-            (0usize, "1. 连接服务", "1. Connect Service"),
+            (0usize, "1. 连接服务", "1. Connect service"),
             (1usize, "2. 系统权限", "2. Permissions"),
-            (2usize, "3. 低声体验", "3. Try Whisper"),
+            (2usize, "3. 低声试音", "3. Test whisper"),
         ];
 
         let stepper = h_flex()
@@ -4230,10 +4259,10 @@ impl Settings {
         let step_card = match step {
             0 => {
                 let mut step_one = titled_card(
-                    self.text("步骤 1 · 连接语音服务", "Step 1 · Connect Speech Service"),
+                    self.text("连接语音服务", "Connect speech service"),
                     Some(self.text(
-                        "输入 DashScope API Key 开启实时识别与智能润色，密钥仅保存在本机。",
-                        "Enter your DashScope API key for realtime ASR and polishing. Stored locally.",
+                        "输入 DashScope API Key 以启用识别与润色，密钥仅保存在本机。",
+                        "Enter your DashScope API key for recognition and polishing. Saved locally.",
                     )),
                     cx,
                 )
@@ -4317,13 +4346,10 @@ impl Settings {
             }
             1 => {
                 let mut permissions = titled_card(
-                    self.text(
-                        "步骤 2 · 授予 macOS 系统权限",
-                        "Step 2 · Grant macOS Permissions",
-                    ),
+                    self.text("授予系统权限", "Grant macOS permissions"),
                     Some(self.text(
-                        "仅用于低声拾音、全局 Fn 热键响应与自动粘贴识别结果；屏幕录制权限可选，仅抓取当前操作窗口，不存截图，自动跳过密码框与隐私应用，跳过也能立即使用。",
-                        "Used only for microphone capture, global Fn hotkeys, and auto-paste. Screen Recording is optional: captures only the active window with no screenshots saved, skips password fields and excluded apps, and can be skipped.",
+                        "麦克风与辅助功能用于录音、热键和自动粘贴。屏幕录制为可选项，跳过也能正常使用。",
+                        "Microphone and Accessibility enable capture, hotkeys, and auto-paste. Screen Recording is optional.",
                     )),
                     cx,
                 );
@@ -4336,11 +4362,7 @@ impl Settings {
                     ),
                     ("input_device", "输入设备", "Input device"),
                     ("accessibility", "辅助功能权限", "Accessibility permission"),
-                    (
-                        "screen_recording",
-                        "屏幕录制权限（可选）",
-                        "Screen Recording (optional)",
-                    ),
+                    ("screen_recording", "屏幕录制权限", "Screen Recording"),
                     ("hotkey_listener", "快捷键监听", "Hotkey listener"),
                 ] {
                     let ok = self.readiness(key);
@@ -4383,8 +4405,8 @@ impl Settings {
                                                         .whitespace_normal()
                                                         .text_color(cx.theme().muted_foreground)
                                                         .child(self.text(
-                                                            "可选 · 仅抓取当前操作窗口，不存截图，自动跳过密码框与隐私应用；跳过也能立即使用",
-                                                            "Optional · Active window only, no screenshots saved, skips password fields & excluded apps; ready to use if skipped",
+                                                            "仅读取当前窗口、不保存截图，自动跳过密码框与排除应用。",
+                                                            "Reads the active window only, saves no screenshots, and skips password fields and excluded apps.",
                                                         )),
                                                 )
                                             }),
@@ -4452,13 +4474,10 @@ impl Settings {
                 )
             }
             _ => titled_card(
-                self.text(
-                    "步骤 3 · 体验办公室低声输入",
-                    "Step 3 · Try Low-Voice Input",
-                ),
+                self.text("体验低声输入", "Try low-voice input"),
                 Some(self.text(
-                    "选择麦克风、启用低声预设并完成一次试音，确认轻声说话也能被清晰识别。",
-                    "Select a microphone, enable the whisper preset, and record a quick test.",
+                    "选择麦克风并试录一句，确认轻声说话可以清晰识别。",
+                    "Pick a microphone and record a short test to check quiet speech.",
                 )),
                 cx,
             )
@@ -4470,7 +4489,7 @@ impl Settings {
                     .child(
                         Button::new("onboarding-whisper-preset")
                             .small()
-                            .label(self.text("采用办公室低声预设", "Use whisper preset"))
+                            .label(self.text("使用低声预设", "Use whisper preset"))
                             .selected(self.active_audio_preset() == Some("whisper"))
                             .disabled(
                                 self.audio_busy()
@@ -4484,7 +4503,7 @@ impl Settings {
                     .child(
                         Button::new("onboarding-calibrate")
                             .small()
-                            .label(self.text("8 秒低声智能校准", "8s whisper calibration"))
+                            .label(self.text("8 秒低声校准", "8-second calibration"))
                             .disabled(self.audio_busy())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.calibration.open = true;
@@ -4492,7 +4511,7 @@ impl Settings {
                             })),
                     ),
             )
-            .child(self.mic_card_body(cx)),
+            .child(self.mic_card_body(true, cx)),
         };
 
         let missing = [
@@ -4577,10 +4596,7 @@ impl Settings {
                             div()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(self.text(
-                                    "三步完成配置，马上开始安静、流畅的桌面语音输入。",
-                                    "Three quick steps to start quiet, effortless voice input.",
-                                )),
+                                .child(self.text("三步完成基础配置。", "Three steps to finish setup.")),
                         ),
                 ),
             )
@@ -4613,10 +4629,10 @@ impl Settings {
     // -------------------------------------------------------------------------
     fn calibration_sheet(&self, cx: &mut Context<Self>) -> Div {
         let mut contents = titled_card(
-            self.text("8 秒低声智能校准", "8-Second Whisper Calibration"),
+            self.text("8 秒低声校准", "8-second whisper calibration"),
             Some(self.text(
-                "先保持房间安静 3 秒，再用日常轻声朗读：“今天的工作安排已经准备好了。”",
-                "Stay quiet for 3 seconds, then whisper: “My work plan for today is ready.”",
+                "先保持房间安静 3 秒，再轻声朗读：“今天的工作安排已经准备好了。”",
+                "Stay quiet for 3 seconds, then whisper: \"My work plan for today is ready.\"",
             )),
             cx,
         )
@@ -4673,8 +4689,8 @@ impl Settings {
                     if result.clamped {
                         contents = contents.child(banner(
                             self.text(
-                                "建议增益已限制在安全范围 1–50。",
-                                "Recommended gain was clamped to the safe range 1–50.",
+                                "建议增益已限制在 1 至 50 的安全范围内。",
+                                "Recommended gain was clamped to the safe range of 1 to 50.",
                             ),
                             Tone::Warning,
                             cx,
@@ -4805,14 +4821,14 @@ impl Settings {
 
     fn engine_state(&self, attention: usize) -> &'static str {
         if attention > 0 {
-            self.text("需要处理", "Needs Attention")
+            self.text("需要处理", "Needs attention")
         } else if matches!(
             self.snapshot["audio_input_status"]["processing_mode"].as_str(),
             Some("macos_voice_processing")
         ) {
             self.text("就绪 · Apple 语音处理", "Ready · Apple Voice Processing")
         } else {
-            self.text("就绪 · 低延迟", "Ready · Low Latency")
+            self.text("就绪 · 低延迟", "Ready · Low latency")
         }
     }
 
@@ -4831,7 +4847,7 @@ impl Settings {
             let (name, top, bottom, ink) = match tab {
                 Tab::General => (IconName::Settings, 0xaeb6bf, 0x7e8993, 0xffffff),
                 Tab::Audio => (IconName::AudioLines, 0x38adf9, 0x0969dc, 0xffffff),
-                Tab::Recognition => (IconName::Sparkles, 0xdf78fd, 0x923ed8, 0xffffff),
+                Tab::Recognition => (IconName::Languages, 0x6c6be0, 0x5250c8, 0xffffff),
                 Tab::Dictionary => (IconName::BookOpen, 0xff9b67, 0xee593d, 0xffffff),
                 Tab::History => (IconName::Clock, 0x56d7bb, 0x179b9f, 0xffffff),
                 Tab::Engine => unreachable!(),
@@ -4924,7 +4940,7 @@ impl Settings {
             .child(self.filter_input(
                 "settings-sidebar-search",
                 &self.sidebar_search,
-                self.text("搜索设置", "Search Settings"),
+                self.text("搜索设置", "Search settings"),
                 cx,
             ));
         let mut found = false;

@@ -1011,8 +1011,8 @@ impl Settings {
             (
                 Tone::Neutral,
                 self.text(
-                    "本地观察粘贴后的手动修正，自动跳过密码框与隐私排除应用。",
-                    "Observes local post-paste edits; skips password fields and excluded apps.",
+                    "在本机观察粘贴后的手动修改，跳过密码框和排除应用。",
+                    "Watches post-paste edits locally and skips password fields and excluded apps.",
                 )
                 .to_owned(),
                 false,
@@ -1021,8 +1021,8 @@ impl Settings {
             (
                 Tone::Warning,
                 self.text(
-                    "尚未配置 DashScope API Key，自动学习暂不会运行。",
-                    "DashScope API key is not configured; automatic learning is paused.",
+                    "尚未配置 DashScope API Key，自动学习已暂停。",
+                    "DashScope API key is not set. Automatic learning is paused.",
                 )
                 .to_owned(),
                 false,
@@ -1031,8 +1031,8 @@ impl Settings {
             (
                 Tone::Warning,
                 self.text(
-                    "自动粘贴已关闭；开启自动粘贴后才会观察粘贴后的手动修正。",
-                    "Auto-paste is off; enable auto-paste to observe post-paste edits.",
+                    "开启自动粘贴后才会观察粘贴后的修改。",
+                    "Enable auto-paste to watch post-paste edits.",
                 )
                 .to_owned(),
                 false,
@@ -1041,8 +1041,8 @@ impl Settings {
             (
                 Tone::Warning,
                 self.text(
-                    "需授予辅助功能权限才能观察粘贴后的手动修正。",
-                    "Accessibility permission is required to observe post-paste edits.",
+                    "需要辅助功能权限才能观察粘贴后的修改。",
+                    "Grant Accessibility permission to watch post-paste edits.",
                 )
                 .to_owned(),
                 true,
@@ -1050,18 +1050,14 @@ impl Settings {
         } else {
             let summary = if applied_count > 0 || review_count > 0 {
                 if self.english() {
-                    format!(
-                        "Active · {applied_count} learned, {review_count} waiting for review. Skips password fields & excluded apps."
-                    )
+                    format!("Active · {applied_count} learned, {review_count} waiting for review")
                 } else {
-                    format!(
-                        "运行中 · 已学 {applied_count} 条，{review_count} 条待审核；自动跳过密码框与排除应用。"
-                    )
+                    format!("运行中 · 已学 {applied_count} 条，{review_count} 条待审核")
                 }
             } else {
                 self.text(
-                    "运行中 · 本地观察粘贴后的手动修正，同音与格式纠错自动生效，自动跳过密码框。",
-                    "Active · Observes post-paste edits locally; phonetic & formatting fixes apply automatically.",
+                    "运行中 · 在本机观察粘贴后的修改，同音和格式纠错会自动加入。",
+                    "Active · Watches post-paste edits locally. Clear phonetic and formatting fixes apply automatically.",
                 )
                 .to_owned()
             };
@@ -1209,11 +1205,11 @@ impl Settings {
                 if excluded_count > 0 {
                     format!(
                         "{} · {}",
-                        self.text("隐私与文件", "Privacy & File"),
+                        self.text("隐私与文件", "Privacy and file"),
                         excluded_count
                     )
                 } else {
-                    self.text("隐私与文件", "Privacy & File").to_owned()
+                    self.text("隐私与文件", "Privacy and file").to_owned()
                 },
                 None,
                 cx,
@@ -1224,7 +1220,7 @@ impl Settings {
             .min_w_0()
             .gap_3()
             .child(titled(
-                self.text("自动学习词典", "Automatic Dictionary Learning"),
+                self.text("自动学习词典", "Automatic dictionary learning"),
                 top_bar,
                 cx,
             ))
@@ -1365,8 +1361,8 @@ impl Settings {
         if draft_exists {
             quick_add = quick_add.child(div().text_xs().text_color(cx.theme().primary).child(
                 self.text(
-                    "词条已存在：按回车或点击“追加别名”将合并新别名。",
-                    "Term already exists: submitting will merge any new aliases.",
+                    "词条已存在，按回车或点击“追加别名”会合并新别名。",
+                    "Term already exists. Submit to merge new aliases.",
                 ),
             ));
         }
@@ -1417,7 +1413,7 @@ impl Settings {
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(self.text("批量导入词条", "Batch Import Terms")),
+                                .child(self.text("批量导入词条", "Batch import terms")),
                         )
                         .child(
                             div()
@@ -1468,9 +1464,9 @@ impl Settings {
         if let Some(undo) = &self.dict.undo_deleted {
             let undo_entries = undo.removed.clone();
             let undo_text = if self.english() {
-                format!("Removed \"{}\". Restore within 8 seconds.", undo.label)
+                format!("Removed \"{}\". Undo within 8 seconds.", undo.label)
             } else {
-                format!("已移除词条「{}」，8 秒内可一键原位恢复。", undo.label)
+                format!("已移除「{}」，8 秒内可撤销。", undo.label)
             };
             container = container.child(
                 h_flex()
@@ -1559,8 +1555,8 @@ impl Settings {
                             .whitespace_normal()
                             .text_color(cx.theme().muted_foreground)
                             .child(self.text(
-                                "在上方输入专有名词、人名或项目代号并按回车即可添加；误识别别名可留空，单独词条也能提升语音识别命中率。",
-                                "Type a domain term, name, or acronym above and press Enter. Aliases are optional—standalone terms still boost recognition.",
+                                "在上方输入专有名词、人名或缩写后按回车即可添加。别名可留空，单独词条也能提升识别率。",
+                                "Type a term, name, or acronym above and press Enter. Aliases are optional; standalone terms still help recognition.",
                             )),
                     ),
             );
@@ -1949,7 +1945,7 @@ impl Settings {
                             .selected(active_filter == LearningFilter::History)
                             .label(format!(
                                 "{} ({})",
-                                self.text("处理中与历史", "Activity & History"),
+                                self.text("处理中与历史", "Activity and history"),
                                 history_records.len()
                             ))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2005,32 +2001,32 @@ impl Settings {
                         (
                             self.text("自动学习未开启", "Automatic learning is off"),
                             self.text(
-                                "开启上方“自动学习词典”后，系统会在你手动修正粘贴结果时自动识别专有名词建议。",
-                                "Turn on Automatic dictionary learning above to capture reusable terms from your post-paste edits.",
+                                "开启上方“自动学习词典”后，手动修改粘贴结果时会自动提取词条建议。",
+                                "Turn on Automatic dictionary learning above to suggest terms from your post-paste edits.",
                             ),
                         )
                     } else {
                         (
                             self.text("暂无待审核建议", "No suggestions waiting for review"),
                             self.text(
-                                "系统会在本机观察你的手动修正，高置信同音词会自动生效，需要确认的候选项会出现在这里。",
-                                "Local post-paste corrections are observed quietly; clear matches apply automatically and ambiguous ones appear here.",
+                                "本机观察手动修改时，明确的同音词会自动加入，需要确认的条目会显示在这里。",
+                                "Clear matches apply automatically, and ambiguous edits appear here for review.",
                             ),
                         )
                     }
                 }
                 LearningFilter::Applied => (
-                    self.text("还没有已加入的学习记录", "No learned entries added yet"),
+                    self.text("还没有已加入的学习记录", "No learned entries yet"),
                     self.text(
-                        "自动生效或你手动确认的词条都会显示在这里，并支持随时一键撤销。",
-                        "Terms added automatically or approved manually will appear here with one-click undo.",
+                        "自动加入或手动确认的词条会显示在这里，可随时撤销。",
+                        "Terms added automatically or approved manually appear here and can be undone.",
                     ),
                 ),
                 LearningFilter::History => (
                     self.text("暂无历史记录", "No activity or history records"),
                     self.text(
-                        "被本地规则忽略、已撤销或处理失败的记录会归档在这里，不会干扰词条库。",
-                        "Ignored, undone, or failed learning attempts are kept here out of your main term list.",
+                        "已忽略、已撤销或处理失败的记录会留在这里。",
+                        "Ignored, undone, and failed records stay here.",
                     ),
                 ),
             };
@@ -2180,7 +2176,7 @@ impl Settings {
                         .child(
                             Button::new(("editDictionaryLearning", orig_index))
                                 .xsmall()
-                                .label(self.text("编辑后加入", "Edit & Add"))
+                                .label(self.text("编辑后加入", "Edit and add"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.begin_review_edit(
                                         edit_id.clone(),
@@ -2296,7 +2292,7 @@ impl Settings {
                                             .xsmall()
                                             .primary()
                                             .disabled(busy || !can_save)
-                                            .label(self.text("确认加入", "Confirm & Add"))
+                                            .label(self.text("确认加入", "Confirm and add"))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.submit_review_edit(cx);
                                             })),
@@ -2334,7 +2330,7 @@ impl Settings {
             .gap_3()
             .child(filter_bar)
             .child(titled(
-                self.text("最近学习活动", "Recent Learning Activity"),
+                self.text("最近学习活动", "Recent learning activity"),
                 list_card,
                 cx,
             ))
@@ -2361,8 +2357,8 @@ impl Settings {
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(self.text(
-                        "尚未添加排除应用（系统密码框始终自动跳过）。",
-                        "No excluded applications yet (system password fields are always skipped).",
+                        "尚未添加排除应用，系统密码框始终自动跳过。",
+                        "No excluded apps yet. System password fields are always skipped.",
                     )),
             );
         } else {
@@ -2398,12 +2394,12 @@ impl Settings {
                 let count = custom_excluded.len();
                 let label = if english {
                     if count == 1 {
-                        "1 custom app (manage in Advanced)".to_owned()
+                        "1 custom app".to_owned()
                     } else {
-                        format!("{count} custom apps (manage in Advanced)")
+                        format!("{count} custom apps")
                     }
                 } else {
-                    format!("另含 {count} 个自定义应用（在下方高级中管理）")
+                    format!("另含 {count} 个自定义应用")
                 };
                 excluded_chips = excluded_chips.child(badge(label, Tone::Neutral, cx));
             }
@@ -2442,7 +2438,7 @@ impl Settings {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.text("隐私排除应用", "Privacy Excluded Apps")),
+                                    .child(self.text("隐私排除应用", "Privacy excluded apps")),
                             ),
                     )
                     .child(
@@ -2451,8 +2447,8 @@ impl Settings {
                             .whitespace_normal()
                             .text_color(cx.theme().muted_foreground)
                             .child(self.text(
-                                "列表中的应用将统一跳过窗口截屏、光标上下文读取、个人语义记忆与自动词典学习；密码框始终自动跳过。",
-                                "Apps listed here are excluded from window screenshots, cursor context, personal semantic memory, and automatic dictionary learning; password fields are always skipped.",
+                                "名单中的应用会跳过窗口截屏、光标读取、语义记忆和自动词典学习，密码框始终跳过。",
+                                "Listed apps skip window screenshots, cursor context, semantic memory, and dictionary learning. Password fields are always skipped.",
                             )),
                     ),
             )
@@ -2495,8 +2491,8 @@ impl Settings {
         let advanced_drawer = self.disclosure(
             "dictionary-advanced",
             self.text(
-                "手动 Bundle ID 与本地词典文件",
-                "Manual Bundle IDs & Local Dictionary File",
+                "手动 Bundle ID 与词典文件",
+                "Manual Bundle IDs and dictionary file",
             ),
             advanced_summary,
             |this, cx| {
@@ -2593,8 +2589,8 @@ impl Settings {
                                     .whitespace_normal()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(this.text(
-                                        "用逗号分隔多个 Bundle ID，失焦或按回车保存；与上方快捷开关实时同步。",
-                                        "Comma-separated Bundle IDs, saved on blur or Enter; stays in sync with the presets above.",
+                                        "用逗号分隔多个 Bundle ID，失焦或按回车保存。",
+                                        "Separate Bundle IDs with commas. Saves on blur or Enter.",
                                     )),
                             ),
                     )
@@ -2615,7 +2611,7 @@ impl Settings {
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(this.text("本地词典文件", "Local Dictionary File")),
+                                            .child(this.text("本地词典文件", "Local dictionary file")),
                                     )
                                     .child(
                                         div()
@@ -2623,8 +2619,8 @@ impl Settings {
                                             .whitespace_normal()
                                             .text_color(cx.theme().muted_foreground)
                                             .child(this.text(
-                                                "支持直接编辑 YAML 词典文件，保存后点击“重新加载词典”立即校验并生效。",
-                                                "Edit dictionary.yaml directly in your editor, then click Reload to validate and apply changes.",
+                                                "直接编辑 dictionary.yaml，保存后点击“重新加载词典”生效。",
+                                                "Edit dictionary.yaml directly, then click Reload dictionary to apply changes.",
                                             )),
                                     ),
                             )

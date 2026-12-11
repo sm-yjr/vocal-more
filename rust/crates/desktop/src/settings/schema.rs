@@ -36,7 +36,7 @@ impl Tab {
         let (zh, en) = match self {
             Self::Engine => ("概览", "Home"),
             Self::Audio => ("音频与快捷键", "Input"),
-            Self::Recognition => ("识别与润色", "AI"),
+            Self::Recognition => ("识别与润色", "Recognition"),
             Self::Dictionary => ("词典", "Dictionary"),
             Self::History => ("历史", "History"),
             Self::General => ("通用与外观", "General"),
@@ -181,8 +181,8 @@ pub const FIELDS: &[Field] = &[
         "DashScope API Key",
         false,
         Kind::Secret,
-        "仅在本机明确点击显示时读取已保存的密钥。",
-        "Read the saved key only when you explicitly choose Show."
+        "保存在本机，点击“显示”后才读取。",
+        "Stored locally. Click Show to view it."
     ),
     field!(
         "network.proxy_url",
@@ -191,8 +191,8 @@ pub const FIELDS: &[Field] = &[
         "Network proxy",
         true,
         Kind::Text,
-        "留空为直连；支持 http://host:port 和 socks5://host:port。",
-        "Leave blank for direct access; supports http://host:port and socks5://host:port."
+        "留空为直连，支持 http://host:port 和 socks5://host:port。",
+        "Leave blank for a direct connection. Supports http://host:port and socks5://host:port."
     ),
     field!(
         "ui.capsule_position",
@@ -205,8 +205,8 @@ pub const FIELDS: &[Field] = &[
             ("top", "顶部居中", "Top center"),
             ("custom", "记住拖拽位置", "Remember dragged")
         ]),
-        "选择胶囊默认停靠位置；在免提录音时可直接拖动胶囊调整。",
-        "Choose where the capsule appears; drag it during hands-free recording to customize."
+        "免提录音时可直接拖动胶囊调整位置。",
+        "Drag the capsule during hands-free recording to move it."
     ),
     field!(
         "ui.language",
@@ -215,8 +215,8 @@ pub const FIELDS: &[Field] = &[
         "Interface language",
         false,
         Kind::Choice(&[("zh", "简体中文", "简体中文"), ("en", "English", "English")]),
-        "立即切换菜单栏、悬浮胶囊与主窗口语言。",
-        "Immediately switch language across the menu bar, capsule, and main window."
+        "切换菜单栏、悬浮胶囊和设置窗口的语言。",
+        "Switch the language for the menu bar, capsule, and settings window."
     ),
     field!(
         "update_channel",
@@ -225,18 +225,18 @@ pub const FIELDS: &[Field] = &[
         "Update channel",
         false,
         Kind::Choice(&[("stable", "稳定版", "Stable"), ("beta", "Beta", "Beta")]),
-        "选择接收稳定版或 Beta 预发布更新。",
-        "Choose whether to receive stable or Beta prerelease updates."
+        "选择接收稳定版或 Beta 更新。",
+        "Receive stable or Beta updates."
     ),
     field!(
         "ui.advanced_settings",
         General,
-        "默认展开高级参数",
+        "默认展开高级选项",
         "Expand advanced sections",
         false,
         Kind::Toggle,
-        "打开各设置页时默认展开所有工程参数与诊断面板。",
-        "Keep advanced technical panels expanded by default across settings pages."
+        "打开设置页时默认展开高级参数和诊断信息。",
+        "Keep advanced controls and diagnostics expanded by default."
     ),
     field!(
         "default_mode",
@@ -246,10 +246,10 @@ pub const FIELDS: &[Field] = &[
         false,
         Kind::Choice(&[
             ("walkie_talkie", "按住说话", "Push to talk"),
-            ("realtime_long", "免提长录音", "Hands free")
+            ("realtime_long", "免提长录音", "Hands-free")
         ]),
-        "短按并松开进入免提；按住说话，松开结束。",
-        "Tap to latch hands free; hold to speak and release to finish."
+        "短按切换免提，按住说话、松开结束。",
+        "Tap to toggle hands-free. Hold to speak and release to finish."
     ),
     field!(
         "auto_paste",
@@ -258,8 +258,8 @@ pub const FIELDS: &[Field] = &[
         "Automatically paste results",
         false,
         Kind::Toggle,
-        "完成识别后输入到原来聚焦的应用。",
-        "Insert the completed result into the previously focused application."
+        "识别完成后自动粘贴到当前输入位置。",
+        "Paste the result into the active app when dictation finishes."
     ),
     field!(
         "restore_clipboard",
@@ -268,8 +268,8 @@ pub const FIELDS: &[Field] = &[
         "Restore clipboard",
         true,
         Kind::Toggle,
-        "粘贴后恢复此前的剪贴板内容。",
-        "Restore the previous clipboard content after pasting."
+        "粘贴后恢复原来的剪贴板内容。",
+        "Restore the previous clipboard contents after pasting."
     ),
     field!(
         "audio.input_device",
@@ -278,8 +278,8 @@ pub const FIELDS: &[Field] = &[
         "Input device",
         false,
         Kind::Device,
-        "选择系统默认设备或指定麦克风。",
-        "Use the system default or select a microphone."
+        "使用系统默认设备或指定麦克风。",
+        "Use the system default or pick a microphone."
     ),
     field!(
         "audio.capture_backend",
@@ -291,7 +291,7 @@ pub const FIELDS: &[Field] = &[
             (
                 "low_latency",
                 "低延迟原生采集",
-                "Low latency native capture"
+                "Low-latency native capture"
             ),
             (
                 "voice_processing",
@@ -299,18 +299,18 @@ pub const FIELDS: &[Field] = &[
                 "Apple Voice Processing"
             )
         ]),
-        "语音处理的实际状态和回退原因显示在运行状态中。",
-        "Runtime status reports actual processing and any fallback."
+        "实际运行模式和回退原因见下方音频采集诊断。",
+        "See Capture diagnostics below for the active mode and any fallback."
     ),
     field!(
         "audio.instant_capture",
         Audio,
-        "即时热待机采集（防吞字）",
+        "即时采集待机",
         "Instant capture standby",
         true,
         Kind::Toggle,
-        "听写后保持 90 秒低功耗内存预录窗口，连续说话不吞首字；超时、锁屏与休眠自动释放，冷启动与空闲不亮麦克风橙点。",
-        "Keep a 90 s RAM-only pre-roll burst window after dictation to eliminate startup clipping. Released automatically after idle timeout, sleep, or lock."
+        "听写后保留 90 秒内存预录，连续说话不漏首字。超时、锁屏或休眠后自动释放。",
+        "Keep a 90-second memory buffer after dictation so consecutive phrases do not clip. Releases on idle, lock, or sleep."
     ),
     field!(
         "audio.gain_mode",
@@ -322,8 +322,8 @@ pub const FIELDS: &[Field] = &[
             ("automatic", "自动增益", "Automatic gain"),
             ("manual", "手动软件增益", "Manual software gain")
         ]),
-        "低声输入可采用手动增益与高通滤波。",
-        "Manual gain with a high-pass filter helps low-voice input."
+        "低声输入建议用手动增益配合高通滤波。",
+        "Use manual gain with a high-pass filter for low-voice input."
     ),
     field!(
         "audio.gain",
@@ -338,8 +338,8 @@ pub const FIELDS: &[Field] = &[
             unit: "dB",
             gain_db: true
         },
-        "提高低声输入音量；避免将环境噪声放大过多。",
-        "Raise low-voice input while avoiding excessive room noise."
+        "放大低声人声，注意避免带入过多环境噪声。",
+        "Boost quiet speech without raising room noise too far."
     ),
     field!(
         "audio.waveform_ceiling_dbfs",
@@ -354,8 +354,8 @@ pub const FIELDS: &[Field] = &[
             unit: "dBFS",
             gain_db: false
         },
-        "只调整胶囊波形显示的满幅标尺。",
-        "Adjusts the capsule waveform scale."
+        "仅调整胶囊波形的满幅刻度。",
+        "Sets the full-scale level for the capsule waveform."
     ),
     field!(
         "audio.highpass_filter",
@@ -364,8 +364,8 @@ pub const FIELDS: &[Field] = &[
         "High-pass filter",
         true,
         Kind::Toggle,
-        "4 阶高通滤波，更彻底削减风扇、空调和桌面低频振动。",
-        "4th-order high-pass filter cuts fan, AC, and desk rumble."
+        "滤除风扇、空调和桌面振动等低频噪声。",
+        "Cut low-frequency rumble from fans, AC, and desk vibration."
     ),
     field!(
         "audio.highpass_freq",
@@ -380,28 +380,28 @@ pub const FIELDS: &[Field] = &[
             unit: "Hz",
             gain_db: false
         },
-        "过滤该频率以下的环境低频轰鸣。",
-        "Cuts low-frequency ambient rumble below this cutoff."
+        "滤除低于该频率的环境低频噪声。",
+        "Cut ambient rumble below this frequency."
     ),
     field!(
         "audio.soft_limiter",
         Audio,
         "动态压缩与软限幅",
-        "Dynamics & soft limiter",
+        "Dynamics and soft limiter",
         true,
         Kind::Toggle,
-        "提高增益时平滑压限峰值并保护低声动态，减少削波失真。",
-        "Smoothly compress peaks and protect low-voice dynamics at high gain."
+        "高增益下压限峰值，减少破音和削波。",
+        "Limit loud peaks at high gain to prevent clipping."
     ),
     field!(
         "audio.noise_gate",
         Audio,
-        "智能降噪门",
+        "降噪门",
         "Noise gate",
         true,
         Kind::Toggle,
-        "在停顿间隙平滑压低环境底噪、键盘与风扇声，不截断正常说话；适合心形/超心形桌面麦。",
-        "Smoothly attenuate ambient noise, keyboard clicks, and fan hum between words without clipping speech; ideal for cardioid desktop mics."
+        "停顿时压低底噪、键盘和风扇声，不截断说话。适合心形桌面麦。",
+        "Lower room, keyboard, and fan noise between phrases without cutting speech. Useful for cardioid desktop mics."
     ),
     field!(
         "audio.noise_gate_threshold_db",
@@ -416,8 +416,8 @@ pub const FIELDS: &[Field] = &[
             unit: "dBFS",
             gain_db: false
         },
-        "低于该电平的背景噪声将被平滑衰减；心形麦推荐 -38 dBFS。",
-        "Background sounds below this level are smoothly attenuated; -38 dBFS is recommended for cardioid mics."
+        "低于该电平的背景声会被压低，心形麦常用 -38 dBFS。",
+        "Sounds below this level are reduced. Cardioid mics usually work well around -38 dBFS."
     ),
     field!(
         "audio.tail_padding_ms",
@@ -432,8 +432,8 @@ pub const FIELDS: &[Field] = &[
             unit: "ms",
             gain_db: false
         },
-        "松开快捷键后继续采集尾音的时长，避免吞掉句末最后一个字。",
-        "Keep capturing briefly after key release to prevent clipped final syllables."
+        "松开快捷键后多录一小段，避免漏掉句尾字。",
+        "Keep recording briefly after key release so final syllables are not cut off."
     ),
     field!(
         "asr.model",
@@ -442,8 +442,8 @@ pub const FIELDS: &[Field] = &[
         "Recognition model",
         false,
         Kind::Model,
-        "模型列表和能力来自后端产品契约。",
-        "Models and capabilities come from the backend product contract."
+        "选择用于语音转文字的识别模型。",
+        "Choose the speech recognition model."
     ),
     field!(
         "asr.language",
@@ -456,8 +456,8 @@ pub const FIELDS: &[Field] = &[
             ("zh", "中文", "Chinese"),
             ("en", "英语", "English")
         ]),
-        "保持自动识别可流畅支持中英双语混说。",
-        "Automatic works best for bilingual Chinese and English dictation."
+        "自动识别支持中英双语混说。",
+        "Automatic handles mixed Chinese and English dictation."
     ),
     field!(
         "cursor_context_enabled",
@@ -466,18 +466,18 @@ pub const FIELDS: &[Field] = &[
         "Read cursor context",
         false,
         Kind::Toggle,
-        "开始听写时读取光标前后文、选中文本和窗口标题以提升术语和同音词准确率；自动跳过密码框与排除应用。",
-        "Read surrounding text, selection, and window title at dictation start for better terms; skips password fields and excluded apps."
+        "开始听写时读取光标附近文本、选中内容和窗口标题，提高术语准确率。",
+        "Read text near the cursor, the selection, and the window title to improve term accuracy."
     ),
     field!(
         "screen_context_enabled",
         Recognition,
         "看当前窗口",
-        "Active window visual context",
+        "Active window context",
         false,
         Kind::Toggle,
-        "听写时高清读取当前操作窗口的画面，帮助识别界面术语、代码与人名；仅在支持视觉的模型且已授权屏幕录制时生效，自动跳过密码框与排除应用。",
-        "Reads an HD snapshot of the active window during dictation to recognize visible terms and code; active on vision-capable models when Screen Recording is granted, skipping password fields and excluded apps."
+        "听写时读取当前窗口画面，帮助识别界面术语、代码和人名。需支持视觉的模型和屏幕录制权限。",
+        "Read the active window during dictation to recognize visible terms, code, and names. Requires a vision model and Screen Recording permission."
     ),
     field!(
         "semantic_memory.enabled",
@@ -486,18 +486,18 @@ pub const FIELDS: &[Field] = &[
         "Personal semantic memory",
         false,
         Kind::Toggle,
-        "在后台按应用整理专属记忆台账，并沉淀跨应用的全局个人画像，提升专有名词与上下文准确率且不拖慢上屏；自动跳过隐私应用。",
-        "Organizes per-app memory ledgers and a global profile in the background to improve terms and context accuracy without slowing paste; skips excluded apps."
+        "按应用记录常用术语和上下文，并在后台整理通用偏好，不拖慢上屏。",
+        "Save per-app terms and context in the background without delaying paste."
     ),
     field!(
         "semantic_memory.model",
         Recognition,
         "记忆整理模型",
-        "Memory reasoning model",
+        "Memory model",
         true,
         Kind::Model,
-        "后台异步推理与纠偏使用的模型（默认 Qwen 4 Max，低思考强度），也可切换更轻量的 Flash 模型节省费用。",
-        "Model used for asynchronous background memory distillation (default Qwen 4 Max, low thinking effort); switch to Flash to reduce cost."
+        "后台整理记忆使用的模型，默认 Qwen 4 Max，也可改用 Flash 模型降低费用。",
+        "Model used to organize memory in the background. Defaults to Qwen 4 Max, or switch to Flash to lower cost."
     ),
     field!(
         "asr.realtime_url",
@@ -506,8 +506,8 @@ pub const FIELDS: &[Field] = &[
         "Workspace realtime endpoint",
         true,
         Kind::Text,
-        "留空使用公共端点；空间地址必须为 wss://…maas.aliyuncs.com/api-ws/v1/realtime。",
-        "Leave blank for the public endpoint; workspace URLs must use wss://…maas.aliyuncs.com/api-ws/v1/realtime."
+        "留空使用公共端点。自定义端点须符合 wss://…maas.aliyuncs.com/api-ws/v1/realtime。",
+        "Leave blank for the public endpoint. Custom URLs must match wss://…maas.aliyuncs.com/api-ws/v1/realtime."
     ),
     field!(
         "enable_polish",
@@ -516,8 +516,8 @@ pub const FIELDS: &[Field] = &[
         "Enable polish",
         false,
         Kind::Toggle,
-        "清理口语词并按所选风格整理表达；3.1 输入法模型默认轻修模式走原生极速直出。",
-        "Clean filler words and refine output; 3.1 Message runs native single-pass cleanup in Light Clean mode."
+        "清理口语词并按所选风格整理文本。3.1 模型在原话轻修下直接一步输出。",
+        "Remove filler words and format output. The 3.1 model handles Light clean in a single pass."
     ),
     field!(
         "llm.polish_mode",
@@ -529,8 +529,8 @@ pub const FIELDS: &[Field] = &[
             ("dictation", "口述文本", "Dictation"),
             ("prompt", "提示词", "Prompt")
         ]),
-        "选择常规文本输出或结构化 AI 提示词模式。",
-        "Choose general dictation output or AI prompt mode."
+        "选择常规听写或 AI 提示词格式。",
+        "Choose standard dictation or AI prompt formatting."
     ),
     field!(
         "llm.output_language",
@@ -543,8 +543,8 @@ pub const FIELDS: &[Field] = &[
             ("zh", "中文", "Chinese"),
             ("en", "英语", "English")
         ]),
-        "可在润色时保持原语言或统一输出为中文/英文。",
-        "Keep spoken language or output consistently in Chinese or English."
+        "保留原语言，或统一输出为中文或英文。",
+        "Keep the spoken language or output in Chinese or English."
     ),
     field!(
         "llm.level",
@@ -557,8 +557,8 @@ pub const FIELDS: &[Field] = &[
             ("balanced", "适中", "Balanced"),
             ("strong", "深度", "Strong")
         ]),
-        "控制清理口语词与改写句式的力度。",
-        "Controls how strongly filler words and phrasing are refined."
+        "控制去口语词和改写句式的幅度。",
+        "How much to remove filler words and tighten phrasing."
     ),
     field!(
         "llm.structured",
@@ -567,8 +567,8 @@ pub const FIELDS: &[Field] = &[
         "Structured output",
         true,
         Kind::Toggle,
-        "按语义组织段落与列表。",
-        "Organize paragraphs and lists by meaning."
+        "按内容自动分段或列点。",
+        "Break long speech into paragraphs and lists."
     ),
     field!(
         "llm.tone",
@@ -581,8 +581,8 @@ pub const FIELDS: &[Field] = &[
             ("gentle", "温和", "Gentle"),
             ("direct", "直接", "Direct")
         ]),
-        "调整成文的情感色彩与直接程度。",
-        "Adjust the politeness and directness of polished text."
+        "调整输出文本的语气。",
+        "Set the tone of polished text."
     ),
     field!(
         "llm.persona",
@@ -597,8 +597,8 @@ pub const FIELDS: &[Field] = &[
             ("professional", "专业", "Professional"),
             ("chat", "聊天", "Chat")
         ]),
-        "匹配代码文档、商务沟通或日常聊天习惯。",
-        "Match technical docs, professional writing, or casual chat."
+        "匹配技术文档、工作沟通或日常聊天。",
+        "Match technical writing, work messages, or casual chat."
     ),
     field!(
         "llm.model",
@@ -607,8 +607,8 @@ pub const FIELDS: &[Field] = &[
         "Polish model",
         true,
         Kind::Model,
-        "用于第二阶段文本润色的大语言模型。",
-        "Language model used for second-stage text polishing."
+        "第二阶段文本润色使用的模型。",
+        "Model used for second-stage polishing."
     ),
     field!(
         "llm.temperature",
@@ -623,8 +623,8 @@ pub const FIELDS: &[Field] = &[
             unit: "",
             gain_db: false
         },
-        "较低温度输出更稳定克制，较高温度更具表达变化。",
-        "Lower values keep output faithful; higher values add variety."
+        "数值越低越贴近原话，越高表达变化越多。",
+        "Lower values stay closer to your words. Higher values vary phrasing more."
     ),
     field!(
         "llm.enable_thinking",
@@ -633,8 +633,8 @@ pub const FIELDS: &[Field] = &[
         "Thinking",
         true,
         Kind::Toggle,
-        "仅适用于支持深度思考的模型。",
-        "Available only for models that support thinking."
+        "仅对支持深度思考的模型生效。",
+        "Available only on models that support thinking."
     ),
     field!(
         "dictionary_learning.enabled",
@@ -643,8 +643,8 @@ pub const FIELDS: &[Field] = &[
         "Automatic dictionary learning",
         false,
         Kind::Toggle,
-        "仅在本机观察输入后的修正；排除敏感应用。",
-        "Observe corrections locally; exclude sensitive applications."
+        "在本机观察粘贴后的手动修改，自动排除敏感应用。",
+        "Watch post-paste edits locally and skip excluded apps."
     ),
     field!(
         "dictionary_learning.excluded_bundle_ids",
@@ -653,8 +653,8 @@ pub const FIELDS: &[Field] = &[
         "Privacy excluded apps",
         true,
         Kind::List,
-        "列入此名单的应用（如密码管理器、网银）将统一跳过窗口截屏、光标读取、语义记忆与自动词典学习。",
-        "Apps listed here (e.g., password managers, banking) are excluded from window screenshots, cursor context, semantic memory, and dictionary learning."
+        "名单中的应用会跳过窗口截屏、光标读取、语义记忆和自动词典学习。",
+        "Skip window screenshots, cursor context, semantic memory, and dictionary learning in these apps."
     ),
 ];
 
@@ -662,21 +662,21 @@ pub const FIELDS: &[Field] = &[
 pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
     (
         Tab::Engine,
-        "DashScope 服务连接",
-        "DashScope Connection",
+        "DashScope 连接",
+        "DashScope connection",
         &["api_key"],
     ),
     (Tab::General, "更新", "Updates", &["update_channel"]),
     (
         Tab::General,
         "听写与输入",
-        "Dictation & Input",
+        "Dictation and input",
         &["default_mode", "auto_paste"],
     ),
     (
         Tab::General,
         "界面与图标",
-        "Interface & Icon",
+        "Interface and icon",
         &["ui.language", "ui.app_icon", "ui.icon_visibility"],
     ),
     (
@@ -692,13 +692,13 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
     (
         Tab::General,
         "悬浮胶囊",
-        "Floating Capsule",
+        "Floating capsule",
         &["ui.capsule_position"],
     ),
     (
         Tab::General,
-        "高级粘贴、网络与维护",
-        "Advanced Paste, Network & Maintenance",
+        "粘贴、网络与维护",
+        "Paste, network, and maintenance",
         &[
             "restore_clipboard",
             "network.proxy_url",
@@ -708,13 +708,13 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
     (
         Tab::Audio,
         "输入设备",
-        "Input Device",
+        "Input device",
         &["audio.input_device"],
     ),
     (
         Tab::Audio,
-        "采集引擎与信号处理（DSP）",
-        "Capture Engine & Signal Processing",
+        "采集引擎与信号处理",
+        "Capture engine and signal processing",
         &[
             "audio.capture_backend",
             "audio.instant_capture",
@@ -732,13 +732,13 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
     (
         Tab::Recognition,
         "语音识别",
-        "Speech Recognition",
+        "Speech recognition",
         &["asr.model", "asr.language"],
     ),
     (
         Tab::Recognition,
-        "智能上下文",
-        "Smart Context",
+        "上下文",
+        "Context",
         &[
             "screen_context_enabled",
             "cursor_context_enabled",
@@ -748,20 +748,20 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
     ),
     (
         Tab::Recognition,
-        "高级端点与模型规格",
-        "Advanced Endpoint & Model Specs",
+        "端点与模型规格",
+        "Endpoint and model specs",
         &["asr.realtime_url"],
     ),
     (
         Tab::Recognition,
         "润色风格",
-        "Polish Style",
+        "Polish style",
         &["enable_polish", "llm.output_language", "llm.level"],
     ),
     (
         Tab::Recognition,
-        "风格细节微调",
-        "Fine-Tune Style",
+        "风格微调",
+        "Style details",
         &[
             "llm.polish_mode",
             "llm.structured",
@@ -771,14 +771,14 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
     ),
     (
         Tab::Recognition,
-        "高级润色模型与自定义提示词",
-        "Advanced Polish Model & Custom Prompts",
+        "润色模型与自定义提示词",
+        "Polish model and custom prompts",
         &["llm.model", "llm.temperature", "llm.enable_thinking"],
     ),
     (
         Tab::Dictionary,
         "自动学习与隐私",
-        "Automatic Learning & Privacy",
+        "Automatic learning and privacy",
         &[
             "dictionary_learning.enabled",
             "dictionary_learning.excluded_bundle_ids",
@@ -1138,7 +1138,7 @@ pub fn format_diagnostic_value(key: &str, value: &Value, english: bool) -> Strin
             Some("eligible" | "armed") => {
                 t("150ms 内存预录已激活", "150 ms RAM pre-roll active").into()
             }
-            Some("promoted") => t("已无缝切换至本次录音", "Promoted into active capture").into(),
+            Some("promoted") => t("已切换至本次录音", "Promoted into active capture").into(),
             Some("bluetooth_input" | "bluetooth") => t(
                 "蓝牙设备自动跳过以保护立体声音质",
                 "Bypassed for Bluetooth to preserve stereo output",
@@ -1252,8 +1252,8 @@ pub fn format_model_spec_value(key: &str, value: &Value, english: bool) -> Strin
             _ => t("自定义传输", "Custom transport").into(),
         },
         "pipeline" => match value.as_str() {
-            Some("hybrid_asr") => t("双轨混合（输入法专精）", "Hybrid (input-method)").into(),
-            Some("native_asr") => t("原生直出（跳过二阶段润色）", "Native direct").into(),
+            Some("hybrid_asr") => t("混合模式", "Hybrid").into(),
+            Some("native_asr") => t("直接输出", "Direct").into(),
             Some("cascade" | "two_stage" | "asr_llm") => {
                 t("识别 + 二阶段润色", "ASR + second-stage polish").into()
             }
@@ -1627,7 +1627,7 @@ mod tests {
         );
         assert_eq!(
             format_model_spec_value("pipeline", &json!("hybrid_asr"), false),
-            "双轨混合（输入法专精）"
+            "混合模式"
         );
         assert_eq!(
             format_model_spec_value("pipeline", &json!("cascade"), true),
@@ -1926,9 +1926,9 @@ mod tests {
         let smart_section = SECTIONS
             .iter()
             .find(|(tab, zh, en, _)| {
-                *tab == Tab::Recognition && *zh == "智能上下文" && *en == "Smart Context"
+                *tab == Tab::Recognition && *zh == "上下文" && *en == "Context"
             })
-            .expect("Smart Context section must exist on Recognition tab");
+            .expect("Context section must exist on Recognition tab");
         assert_eq!(
             smart_section.3,
             &[

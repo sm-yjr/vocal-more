@@ -347,8 +347,8 @@ impl Settings {
         }
         if tab == Tab::Recognition && self.memory_note_input.is_none() {
             let placeholder = self.text(
-                "例如：常写 Rust 与 GPUI，习惯直接简洁风格…",
-                "e.g. Writes Rust & GPUI, prefers concise phrasing…",
+                "例如：常写 Rust 与 GPUI，偏好简洁表达…",
+                "e.g. Writes Rust and GPUI, prefers concise phrasing…",
             );
             let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
             cx.subscribe_in(
@@ -1090,7 +1090,7 @@ impl Settings {
                 "Effective gain control",
                 false,
             ),
-            ("noise_gate_effective", "智能降噪门", "Noise gate", false),
+            ("noise_gate_effective", "降噪门", "Noise gate", false),
             (
                 "microphone_permission",
                 "麦克风权限",
@@ -1468,16 +1468,16 @@ impl Settings {
                 "搜索录音文本",
                 "Search recording text",
             ),
-            (Some(&self.sidebar_search), "搜索设置", "Search Settings"),
+            (Some(&self.sidebar_search), "搜索设置", "Search settings"),
             (
                 self.shortcut_filter.as_ref(),
                 "筛选快捷键…",
-                "Filter Shortcuts…",
+                "Filter shortcuts…",
             ),
             (
                 self.memory_note_input.as_ref(),
-                "例如：常写 Rust 与 GPUI，习惯直接简洁风格…",
-                "e.g. Writes Rust & GPUI, prefers concise phrasing…",
+                "例如：常写 Rust 与 GPUI，偏好简洁表达…",
+                "e.g. Writes Rust and GPUI, prefers concise phrasing…",
             ),
         ] {
             if let Some(input) = input {
