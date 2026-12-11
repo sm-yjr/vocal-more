@@ -141,7 +141,8 @@ def is_already_published(api, context: dict) -> bool:
 
 
 def verification_report_path(root: Path, context: dict) -> Path:
-    return root / "dist" / f"verification-{context['version']}-{context['source_sha'][:12]}.json"
+    slug = Version.parse(context["version"]).artifact_slug
+    return root / "dist" / f"verification-{slug}-{context['source_sha'][:12]}.json"
 
 
 def load_reusable_verification(dmg: Path, report_path: Path, context: dict) -> dict | None:
@@ -362,7 +363,8 @@ def run_local_release(
         print(f"    Reusing verified notarized DMG: {dmg.name}", flush=True)
 
     t0 = step("Generate Sparkle delta, sign appcast, and seal local candidate")
-    candidate_root = root / ".build/local-candidates" / f"{context['version']}-{context['source_sha'][:12]}"
+    slug = Version.parse(context["version"]).artifact_slug
+    candidate_root = root / ".build/local-candidates" / f"{slug}-{context['source_sha'][:12]}"
     candidate_dir = candidate_root / "candidate"
     backup_dir = candidate_root / "backup"
     if _reusable_local_candidate(candidate_dir, context, state, dmg):

@@ -96,28 +96,59 @@ def test_prebuilt_candidate_checks_draft_and_both_artifacts(tmp_path, monkeypatc
 @pytest.mark.parametrize("project,build,text,tag,channel,bundle,dmg", [
     ("0.6.0", 1, "0.6.0+1", "v0.6.0", "stable", "1", "Vocal-More-0.6.0.dmg"),
     ("0.6.1b12", 58, "0.6.1-beta.12+58", "v0.6.1-beta.12", "beta", "58", "Vocal-More-0.6.1-beta.12.dmg"),
+    ("0.9.7", "26.1211.21", "0.9.7 Build 26.1211.21", "v0.9.7", "stable", "26.1211.21", "Vocal-More-0.9.7.dmg"),
+    ("0.9.7b1", "26.1211.21", "0.9.7-beta.1 Build 26.1211.21", "v0.9.7-beta.1", "beta", "26.1211.21", "Vocal-More-0.9.7-beta.1.dmg"),
+    ("1.0.0", "28.0229.99", "1.0.0 Build 28.0229.99", "v1.0.0", "stable", "28.0229.99", "Vocal-More-1.0.0.dmg"),
 ])
 def test_version_contract(project, build, text, tag, channel, bundle, dmg):
     version = Version.project(project, build)
     assert version == Version.parse(text)
     assert (version.text, version.tag, version.channel, version.bundle_version, version.dmg_name) == (text, tag, channel, bundle, dmg)
+    assert " " not in version.artifact_slug
     assert version.pep440 == project
     assert Version.from_tag(tag).release == Version.from_tag(project).release == version.release
 
 
 def test_feed_order_follows_build_numbers_and_legacy_releases_come_first():
-    values = ["0.6.1-beta.1+5", "0.5.0", "0.6.0+4", "0.6.1+6", "0.5.0a9"]
-    assert sorted(values, key=lambda s: Version.any(s).order) == ["0.5.0a9", "0.5.0", "0.6.0+4", "0.6.1-beta.1+5", "0.6.1+6"]
+    values = [
+        "0.9.8 Build 27.0101.23",
+        "0.6.1-beta.1+5",
+        "0.5.0",
+        "0.9.7 Build 26.1211.22",
+        "0.6.0+4",
+        "0.9.6+20",
+        "0.9.7-beta.1 Build 26.1211.21",
+        "0.5.0a9",
+    ]
+    assert sorted(values, key=lambda s: Version.any(s).order) == [
+        "0.5.0a9",
+        "0.5.0",
+        "0.6.0+4",
+        "0.6.1-beta.1+5",
+        "0.9.6+20",
+        "0.9.7-beta.1 Build 26.1211.21",
+        "0.9.7 Build 26.1211.22",
+        "0.9.8 Build 27.0101.23",
+    ]
 
 
-@pytest.mark.parametrize("text", ["01.2.3+1", "1.2+1", "1.2.3", "1.2.3+0", "1.2.3-alpha.1+1", "1.2.3-beta.0+1",
-                                  "1.2.3-beta.256+1", "1.2.3b1+1", "1.2.3+local", "1.2.3+1;echo oops"])
+@pytest.mark.parametrize("text", [
+    "01.2.3+1", "1.2+1", "1.2.3", "1.2.3+0", "1.2.3-alpha.1+1", "1.2.3-beta.0+1",
+    "1.2.3-beta.256+1", "1.2.3b1+1", "1.2.3+local", "1.2.3+1;echo oops",
+    "0.9.7 Build 26.1301.21", "0.9.7 Build 26.0229.21", "0.9.7 Build 26.0230.21",
+    "0.9.7 Build 2026.1211.21", "0.9.7 Build 26.121.21", "0.9.7 Build 26.1211.0",
+    "0.9.7 Build 26.1211.01", "0.9.7 build 26.1211.21", "0.9.7 Build 21",
+])
 def test_invalid_versions_are_rejected(text):
     with pytest.raises(ReleaseError):
         Version.parse(text)
 
 
-@pytest.mark.parametrize("project,build", [("0.6.0a1", 1), ("0.6.0", 0), ("0.6.0", "1"), ("0.6.0", None), ("0.6.0rc1", 1)])
+@pytest.mark.parametrize("project,build", [
+    ("0.6.0a1", 1), ("0.6.0", 0), ("0.6.0", "1"), ("0.6.0", None), ("0.6.0rc1", 1),
+    ("0.9.7", "26.1301.21"), ("0.9.7", "26.0229.21"), ("0.9.7", "26.1211.0"),
+    ("0.9.7", "26.1211.01"), ("0.9.7", "2026.1211.21"), ("0.9.7", True),
+])
 def test_alpha_and_missing_build_are_rejected_in_pyproject(project, build):
     with pytest.raises(ReleaseError):
         Version.project(project, build)
@@ -132,14 +163,14 @@ def test_real_setup_embeds_the_correct_update_channel(monkeypatch, version, disp
     monkeypatch.delenv("VOCAL_MORE_BUILD_NUMBER", raising=False)
     root = Path(__file__).resolve().parents[1]
     build = tomllib.loads((root / "pyproject.toml").read_text())["tool"]["vocal-more"]["build"]
-    display = display.replace("+1", f"+{build}")
+    expected = Version.project(version, build)
     runpy.run_path(str(root / "packaging/macos/setup.py"))
     plist = captured["app"][0]["plist"]
-    assert plist["VocalMoreVersion"] == display
+    assert plist["VocalMoreVersion"] == expected.text
     assert plist["CFBundleShortVersionString"] == "0.4.18"
-    assert plist["CFBundleVersion"] == str(build)
-    assert plist["SUFeedURL"] == Version.parse(display).feed_url
-    assert plist["VocalMoreReleaseChannel"] == Version.parse(display).channel
+    assert plist["CFBundleVersion"] == expected.bundle_version
+    assert plist["SUFeedURL"] == expected.feed_url
+    assert plist["VocalMoreReleaseChannel"] == expected.channel
 
 
 def test_sealed_candidate_binds_source_notes_and_every_file(tmp_path, monkeypatch):
@@ -215,6 +246,7 @@ def test_current_run_needs_successful_candidate_gate(tmp_path, monkeypatch):
 
 def test_feed_items_must_carry_the_channel_their_version_names():
     assert feed_versions(xml_for("0.6.1-beta.1+2")) == [Version.parse("0.6.1-beta.1+2")]
+    assert feed_versions(xml_for("0.9.7-beta.1 Build 26.1211.21")) == [Version.parse("0.9.7-beta.1 Build 26.1211.21")]
     unmarked = xml_for("0.6.1-beta.1+2").replace(b"<sparkle:channel>beta</sparkle:channel>", b"")
     with pytest.raises(ReleaseError, match="Cross-channel"):
         feed_versions(unmarked)
@@ -223,12 +255,17 @@ def test_feed_items_must_carry_the_channel_their_version_names():
     renumbered = xml_for("0.6.0+1").replace(b"<sparkle:version>1<", b"<sparkle:version>2<")
     with pytest.raises(ReleaseError, match="build number"):
         feed_versions(renumbered)
+    renumbered_date = xml_for("0.9.7 Build 26.1211.21").replace(b"<sparkle:version>26.1211.21<", b"<sparkle:version>26.1211.22<")
+    with pytest.raises(ReleaseError, match="build number"):
+        feed_versions(renumbered_date)
 
 
 @pytest.mark.parametrize("previous,current", [
     ("0.6.0+1", "0.6.1+3"),
     ("0.6.1-beta.1+2", "0.6.1-beta.2+3"),
     ("0.6.1-beta.1+2", "0.6.1+3"),
+    ("0.9.6+20", "0.9.7 Build 26.1211.21"),
+    ("0.9.7-beta.1 Build 26.1211.21", "0.9.7-beta.2 Build 26.1212.22"),
 ])
 def test_sparkle_rewritten_previous_display_and_channel_are_restored(previous, current):
     old = xml_for(previous, keep=xml_for("0.5.1"))
@@ -265,6 +302,22 @@ def test_empty_notes_and_lock_version_mismatch_fail_preflight(tmp_path):
     (tmp_path / "uv.lock").write_text('[[package]]\nname="vocal-more"\nversion="0.6.1"\n')
     with pytest.raises(ReleaseError, match="uv.lock"):
         read_context(tmp_path, SOURCE)
+
+
+def test_read_context_and_artifact_prefix_support_date_build_format(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nversion="0.9.7"\nlicense="GPL-3.0-only"\n[tool.vocal-more]\nbuild="26.1211.21"\n'
+    )
+    (tmp_path / "uv.lock").write_text('[[package]]\nname="vocal-more"\nversion="0.9.7"\n')
+    notes = tmp_path / "docs/releases/0.9.7.md"
+    notes.parent.mkdir(parents=True)
+    notes.write_text("Date-stamped build release")
+    context = read_context(tmp_path, SOURCE)
+    assert (context["version"], context["release_tag"], context["dmg_name"]) == (
+        "0.9.7 Build 26.1211.21", "v0.9.7", "Vocal-More-0.9.7.dmg")
+    prefix = candidate.artifact_prefix(context)
+    assert " " not in prefix
+    assert prefix == f"release-candidate-0.9.7-build-26.1211.21-{SOURCE}-"
 
 
 def test_local_release_seal_works_outside_actions_and_never_bypasses_ci_checks(tmp_path, monkeypatch):

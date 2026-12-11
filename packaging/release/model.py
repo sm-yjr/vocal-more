@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import tomllib
@@ -19,7 +19,13 @@ SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 SPARKLE_PUBLIC_ED_KEY = "rX4Sp1huP0v763afpuPlVkpDuXYoMj/+2fNqnFFMHsk="
 # pyproject.toml [project].version: PEP 440 stable or beta. Alpha is retired.
 PROJECT = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:b([1-9]\d*))?")
-# Product version shown to users and stored in VocalMoreVersion: X.Y.Z+B or X.Y.Z-beta.N+B.
+# Product version shown to users and stored in VocalMoreVersion:
+# X.Y.Z Build yy.mmdd.buildno or X.Y.Z-beta.N Build yy.mmdd.buildno
+# (legacy 0.6–0.9.6 builds used X.Y.Z+B or X.Y.Z-beta.N+B).
+DATE_BUILD = re.compile(r"(\d{2})\.(\d{4})\.([1-9]\d*)")
+DISPLAY_BUILD = re.compile(
+    r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-beta\.([1-9]\d*))? Build (\d{2}\.\d{4}\.[1-9]\d*)"
+)
 DISPLAY = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-beta\.([1-9]\d*))?\+([1-9]\d*)")
 # Releases before 0.6.0 carried no build number: X.Y.Z, X.Y.ZaN or X.Y.ZbN.
 LEGACY = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:([ab])([1-9]\d*))?")
@@ -36,6 +42,27 @@ class ReleaseError(RuntimeError):
     """A release must stop, rather than silently select another artifact."""
 
 
+def parse_date_build(value: str) -> tuple[str, int]:
+    """Parse yy.mmdd.buildno into ('yy.mmdd', buildno), verifying a real calendar date."""
+    match = DATE_BUILD.fullmatch(value)
+    if not match:
+        raise ReleaseError(f"Unsupported build identifier: {value!r}; use yy.mmdd.buildno")
+    yy, mmdd, buildno = match.groups()
+    try:
+        date(2000 + int(yy), int(mmdd[:2]), int(mmdd[2:]))
+    except ValueError as exc:
+        raise ReleaseError(f"Invalid calendar date in build identifier: {value!r}") from exc
+    return f"{yy}.{mmdd}", int(buildno)
+
+
+def is_date_build(value: str) -> bool:
+    try:
+        parse_date_build(value)
+    except ReleaseError:
+        return False
+    return True
+
+
 @dataclass(frozen=True)
 class Version:
     major: int
@@ -43,27 +70,39 @@ class Version:
     patch: int
     stage: str = ""  # "" stable, "b" beta; "a" only for retired pre-0.6 alphas
     number: int = 0
-    build: int = 0  # 0 only for pre-0.6 releases and versions read from tags
+    build: int = 0  # global monotonic build number; 0 only for pre-0.6 releases and tag identities
+    build_date: str = ""  # "yy.mmdd" for date-stamped builds; "" for legacy builds
 
     @classmethod
     def project(cls, value: str, build: object) -> Version:
-        """The version pyproject.toml declares, with its build number."""
+        """The version pyproject.toml declares, with its build identifier."""
         match = PROJECT.fullmatch(value)
         if not match:
             raise ReleaseError(f"Unsupported project version: {value!r}; use X.Y.Z or X.Y.ZbN (alpha is retired)")
-        if type(build) is not int or build < 1:
-            raise ReleaseError("[tool.vocal-more].build must be a positive integer")
+        if isinstance(build, str):
+            build_date, buildno = parse_date_build(build)
+        elif type(build) is int and build >= 1:
+            build_date, buildno = "", build
+        else:
+            raise ReleaseError('[tool.vocal-more].build must be "yy.mmdd.buildno" or a legacy positive integer')
         major, minor, patch, number = match.groups()
-        return cls._checked(int(major), int(minor), int(patch), "b" if number else "", int(number or 0), build)
+        return cls._checked(int(major), int(minor), int(patch), "b" if number else "", int(number or 0), buildno, build_date)
 
     @classmethod
     def parse(cls, value: str) -> Version:
-        """A product version: X.Y.Z+B or X.Y.Z-beta.N+B."""
+        """A product version: X.Y.Z Build yy.mmdd.buildno (or legacy X.Y.Z+B)."""
+        match = DISPLAY_BUILD.fullmatch(value)
+        if match:
+            major, minor, patch, number, raw_build = match.groups()
+            build_date, buildno = parse_date_build(raw_build)
+            return cls._checked(int(major), int(minor), int(patch), "b" if number else "", int(number or 0), buildno, build_date)
         match = DISPLAY.fullmatch(value)
-        if not match:
-            raise ReleaseError(f"Unsupported product version: {value!r}; use X.Y.Z+B or X.Y.Z-beta.N+B")
-        major, minor, patch, number, build = match.groups()
-        return cls._checked(int(major), int(minor), int(patch), "b" if number else "", int(number or 0), int(build))
+        if match:
+            major, minor, patch, number, build = match.groups()
+            return cls._checked(int(major), int(minor), int(patch), "b" if number else "", int(number or 0), int(build), "")
+        raise ReleaseError(
+            f"Unsupported product version: {value!r}; use X.Y.Z Build yy.mmdd.buildno or X.Y.Z-beta.N Build yy.mmdd.buildno"
+        )
 
     @classmethod
     def legacy(cls, value: str) -> Version:
@@ -72,11 +111,11 @@ class Version:
         if not match:
             raise ReleaseError(f"Unsupported legacy version: {value!r}")
         major, minor, patch, stage, number = match.groups()
-        return cls._checked(int(major), int(minor), int(patch), stage or "", int(number or 0), 0)
+        return cls._checked(int(major), int(minor), int(patch), stage or "", int(number or 0), 0, "")
 
     @classmethod
     def any(cls, value: str) -> Version:
-        return cls.parse(value) if "+" in value else cls.legacy(value)
+        return cls.parse(value) if (" Build " in value or "+" in value) else cls.legacy(value)
 
     @classmethod
     def from_tag(cls, tag: str) -> Version:
@@ -87,10 +126,10 @@ class Version:
         return cls.legacy(value)
 
     @classmethod
-    def _checked(cls, major, minor, patch, stage, number, build) -> Version:
+    def _checked(cls, major, minor, patch, stage, number, build, build_date="") -> Version:
         if number > 255:
             raise ReleaseError("Beta sequence must be in 1..255")
-        return cls(major, minor, patch, stage, number, build)
+        return cls(major, minor, patch, stage, number, build, build_date)
 
     @property
     def base(self) -> str:
@@ -106,7 +145,16 @@ class Version:
 
     @property
     def text(self) -> str:
+        if self.build_date:
+            return f"{self.semver} Build {self.bundle_version}"
         return f"{self.semver}+{self.build}" if self.build else self.pep440
+
+    @property
+    def artifact_slug(self) -> str:
+        """Filesystem- and GitHub-artifact-safe identifier without spaces."""
+        if self.build_date:
+            return f"{self.semver}-build-{self.bundle_version}"
+        return self.text
 
     @property
     def release(self) -> tuple:
@@ -126,13 +174,27 @@ class Version:
         return self.major, self.minor, self.patch, {"a": 0, "b": 1, "": 2}[self.stage], self.number
 
     @property
+    def sparkle_key(self) -> tuple[int, ...]:
+        """Numeric component tuple matching Sparkle's SUStandardVersionComparator."""
+        if self.build_date:
+            yy, mmdd = self.build_date.split(".")
+            return int(yy), int(mmdd), self.build
+        return (self.build,) if self.build else ()
+
+    @property
     def order(self) -> tuple:
-        """Feed order: Sparkle compares build numbers; pre-0.6 releases sort first."""
-        return self.build, self.key
+        """Feed order: Sparkle compares CFBundleVersion; pre-0.6 releases sort first."""
+        return (1 if self.build else 0), self.sparkle_key, self.key
+
+    def is_newer_build_than(self, other: Version) -> bool:
+        """Both Sparkle's numeric comparison and the global buildno counter must strictly advance."""
+        return self.sparkle_key > other.sparkle_key and self.build > other.build
 
     @property
     def bundle_version(self) -> str:
         """CFBundleVersion and sparkle:version."""
+        if self.build_date:
+            return f"{self.build_date}.{self.build}"
         return str(self.build) if self.build else self.pep440
 
     @property

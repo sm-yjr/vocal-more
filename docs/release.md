@@ -89,18 +89,18 @@ git push origin "refs/tags/$RELEASE_TAG"
 
 ## 版本与通道
 
-产品版本采用 `x.y.z+构建号`：稳定版如 `0.6.0+1`，beta 如 `0.6.1-beta.1+58`。alpha 已停用。
+产品版本采用 `x.y.z Build yy.mmdd.buildno`：稳定版如 `0.9.7 Build 26.1211.21`，beta 如 `0.9.7-beta.1 Build 26.1211.21`（历史 `0.6–0.9.6` 版本为 `x.y.z+构建号`，feed 与发布链路保持向后兼容）。alpha 已停用。
 
-`pyproject.toml` 是唯一来源：`[project].version` 写 PEP 440 形式（`0.6.0` 或 `0.6.1b1`），`[tool.vocal-more].build` 写构建号；`uv.lock` 中本项目版本必须与 `[project].version` 一致。构建号是 stable 和 beta 共用的全局整数，每次发布都必须大于此前任何已发布的构建号，否则准备阶段以 `SUPERSEDED` 停止。
+`pyproject.toml` 是唯一来源：`[project].version` 写 PEP 440 形式（`0.9.7` 或 `0.9.7b1`），`[tool.vocal-more].build` 写字符串 `"yy.mmdd.buildno"`（例如 `"26.1211.21"`）；`uv.lock` 中本项目版本必须与 `[project].version` 一致。其中 `yy.mmdd` 为有效公历日期，`buildno` 是 stable 和 beta 共用的全局累计递增正整数（接续 `0.9.6` 的 `20`）。每次发布的 `yy.mmdd.buildno` 与 `buildno` 都必须严格大于此前任何已发布版本，否则准备阶段以 `SUPERSEDED` 停止。
 
 | 通道 | pyproject 版本 / 构建号 | 显示版本 | 发布说明 | tag | GitHub 标记 |
 | --- | --- | --- | --- | --- | --- |
-| stable | `0.6.0` / `1` | `0.6.0+1` | `docs/releases/0.6.0.md` | `v0.6.0` | 正式版，更新 Latest |
-| beta | `0.6.1b1` / `58` | `0.6.1-beta.1+58` | `docs/releases/0.6.1-beta.1.md` | `v0.6.1-beta.1` | prerelease，不更新 Latest |
+| stable | `0.9.7` / `"26.1211.21"` | `0.9.7 Build 26.1211.21` | `docs/releases/0.9.7.md` | `v0.9.7` | 正式版，更新 Latest |
+| beta | `0.9.7b1` / `"26.1211.21"` | `0.9.7-beta.1 Build 26.1211.21` | `docs/releases/0.9.7-beta.1.md` | `v0.9.7-beta.1` | prerelease，不更新 Latest |
 
-tag 和 DMG 名（`Vocal-More-0.6.1-beta.1.dmg`）不含构建号。beta 序号为 1～255。也接受裸 tag 和 PEP 440 别名，例如 `0.6.0`、`v0.6.1b1`；同一版本只能发布一次，推荐从准备到发布始终使用同一 tag 拼写，否则必须重新签署下载 URL。
+tag 和 DMG 名（`Vocal-More-0.9.7-beta.1.dmg`）不含构建号。beta 序号为 1～255。也接受裸 tag 和 PEP 440 别名，例如 `0.9.7`、`v0.9.7b1`；同一版本只能发布一次，推荐从准备到发布始终使用同一 tag 拼写，否则必须重新签署下载 URL。
 
-Info.plist：`CFBundleShortVersionString` 为 `x.y.z`，`CFBundleVersion` 为构建号（Sparkle 按它比较新旧），`VocalMoreVersion` 为显示版本，`VocalMoreReleaseChannel` 为 `stable` 或 `beta`。
+Info.plist：`CFBundleShortVersionString` 为 `x.y.z`，`CFBundleVersion` 为 `yy.mmdd.buildno`（Sparkle 按它逐段数值比较新旧，可从历史整数构建号 `20` 无缝升级到 `26.1211.21`），`VocalMoreVersion` 为显示版本，`VocalMoreReleaseChannel` 为 `stable` 或 `beta`。
 
 ### 升级规则
 
@@ -114,7 +114,7 @@ delta 只从同通道的上一个版本生成：稳定版基于上一稳定版�
 
 ## 日常发布步骤
 
-1. 更新 `pyproject.toml` 的版本并把 `[tool.vocal-more].build` 加一，同步 `uv.lock` 中 `vocal-more` 的版本，添加非空发布说明。仅改版本时不要接受无关的锁文件重写。完成常规测试后提交并推送到 `main`。
+1. 更新 `pyproject.toml` 的版本，并将 `[tool.vocal-more].build` 设为当日 `"yy.mmdd.buildno"`（`buildno` 在上一次发布基础上加一），同步 `uv.lock` 中 `vocal-more` 的版本，添加非空发布说明。仅改版本时不要接受无关的锁文件重写。完成常规测试后提交并推送到 `main`。
 2. 等待 **Prepare Release** 成功。Summary 的“候选已就绪”会给出完整 source SHA、预计 tag 和 artifact ID。候选准备由手动触发。
 3. 把 tag 指向该候选的完整 SHA。不要隐式使用本地 HEAD；候选准备后再改代码或说明需要新候选。
 4. 等待 **Release DMG** 完成，确认 Summary 显示发布完成及回执。只有公开 DMG/delta 和签名 feed 读回验证成功才算完成。

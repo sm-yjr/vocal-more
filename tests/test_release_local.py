@@ -343,3 +343,12 @@ def test_release_workflow_skips_publish_when_resolve_returns_noop():
     workflow = yaml.safe_load((root / ".github/workflows/release.yml").read_text(encoding="utf-8"))
     publisher_if = workflow["jobs"]["publish"]["if"]
     assert "needs.resolve.outputs.route != 'noop'" in publisher_if
+
+
+def test_verification_report_path_avoids_spaces_for_date_builds(tmp_path):
+    path = local.verification_report_path(
+        tmp_path,
+        {"version": "0.9.7 Build 26.1211.21", "source_sha": SOURCE},
+    )
+    assert " " not in path.name
+    assert path.name == f"verification-0.9.7-build-26.1211.21-{SOURCE[:12]}.json"

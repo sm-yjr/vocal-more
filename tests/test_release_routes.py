@@ -122,3 +122,37 @@ def test_feed_generation_marks_beta_normalizes_before_signing_and_verifies_delta
     assert any("--verify" in call and call[-1].endswith("appcast.xml") for call in calls)
     assert not api.writes
     assert stable
+
+
+def test_feed_generation_handles_date_build_delta_from_legacy_build(tmp_path, monkeypatch):
+    api = FakeGitHub()
+    previous, old_feed = previous_release(api, "0.9.6+20")
+    context, directory, _ = make_candidate(tmp_path, monkeypatch, "0.9.7 Build 26.1211.21", previous=previous, old_feed=old_feed)
+    (directory / "update.delta").unlink()
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("SPARKLE_PRIVATE_KEY", "test-private-input")
+    monkeypatch.setattr(feed.subprocess, "check_output", lambda *args, **kwargs: "/mock/sparkle\n")
+
+    def run(command, **kwargs):
+        if Path(command[0]).name == "generate_appcast":
+            assert command[command.index("--versions") + 1] == "26.1211.21"
+            updates = Path(command[-1])
+            xml = xml_for(context["version"], previous=previous["version"], keep=old_feed).decode()
+            new = xml[xml.rindex("<item>"):]
+            new_item = (
+                new.replace("0.9.7 Build 26.1211.21</sparkle:shortVersionString>", "0.9.7</sparkle:shortVersionString>")
+                .replace("update.delta", "Vocal%20More26.1211.21-20.delta")
+            )
+            (updates / "Vocal More26.1211.21-20.delta").write_bytes(b"delta")
+            (updates / "appcast.xml").write_text(xml.replace(new, new_item))
+        elif "--verify" not in command:
+            text = Path(command[-1]).read_text()
+            assert "<sparkle:shortVersionString>0.9.7 Build 26.1211.21</sparkle:shortVersionString>" in text
+            assert "<sparkle:version>26.1211.21</sparkle:version>" in text
+            assert "v0.9.7/Vocal.More26.1211.21-20.delta" in text
+
+    monkeypatch.setattr(feed.subprocess, "run", run)
+    monkeypatch.setattr(feed, "verify_delta", lambda *args: None)
+    state = feed.prepare(api, context, directory, root)
+    candidate.seal(directory, context, state)
+    assert (directory / "Vocal.More26.1211.21-20.delta").is_file()

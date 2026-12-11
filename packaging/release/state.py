@@ -5,7 +5,7 @@ from __future__ import annotations
 import xml.etree.ElementTree as ET
 
 from .github import named_asset
-from .model import SPARKLE_NS, ReleaseError, Version, sha256
+from .model import SPARKLE_NS, ReleaseError, Version, is_date_build, sha256
 
 
 def item_version(item) -> Version:
@@ -17,7 +17,7 @@ def item_version(item) -> Version:
     if not value:
         raise ReleaseError("Appcast item has no version")
     channel = (item.findtext(f"{{{SPARKLE_NS}}}channel") or "").strip() or "stable"
-    if value.isdigit():
+    if value.isdigit() or is_date_build(value):
         version = Version.parse((item.findtext(f"{{{SPARKLE_NS}}}shortVersionString") or "").strip())
         if version.bundle_version != value:
             raise ReleaseError("Appcast build number disagrees with its display version")
@@ -93,7 +93,7 @@ def baseline(api, context: dict, *, recovery_feed: bytes | None = None) -> tuple
         data = recovery_feed
     versions = feed_versions(data)
     others = [v for v in versions if v.release != target.release]
-    if others and newest(others).build >= target.build:
+    if any(not target.is_newer_build_than(v) for v in others):
         raise ReleaseError("SUPERSEDED: build number must exceed every published build")
     previous = releases[-1] if releases else None
     latest_feed = newest([v for v in others if v.channel == target.channel])
@@ -112,6 +112,9 @@ def baseline(api, context: dict, *, recovery_feed: bytes | None = None) -> tuple
     for release_id, tag in tags.items():
         version = Version(*release_id)
         tag_map[version.semver] = tag_map[version.pep440] = tag
+    for existing in versions:
+        if existing.build and existing.release in tags:
+            tag_map[existing.bundle_version] = tags[existing.release]
     tag_map[target.semver] = tag_map[target.pep440] = tag_map[target.bundle_version] = context["release_tag"]
     return {"feed_sha256": sha256(data), "previous": previous_info}, data, tag_map
 

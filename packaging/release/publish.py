@@ -22,7 +22,7 @@ from .model import (
     timestamp,
     write_json,
 )
-from .state import baseline, baseline_key, channel_feed, feed_versions, newest
+from .state import baseline, baseline_key, channel_feed, feed_versions
 
 
 def assert_tag(api, context: dict, *, allow_missing: bool = False, retry_missing: bool = False) -> bool:
@@ -102,7 +102,7 @@ def check_baseline(api, directory: Path, context: dict, manifest: dict) -> bool:
         return True
     versions = feed_versions(data)
     target = Version.parse(context["version"])
-    if versions and newest(versions).build >= target.build:
+    if any(not target.is_newer_build_than(v) for v in versions):
         raise ReleaseError("SUPERSEDED_OR_CONFLICTING_FEED")
     release = api.release(context["release_tag"])
     recovery = None

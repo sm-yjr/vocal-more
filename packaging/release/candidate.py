@@ -33,7 +33,8 @@ REQUIRED = {"release-notes.md", "verification.json", "appcast.xml", "baseline-ap
 
 
 def artifact_prefix(context: dict) -> str:
-    return f"release-candidate-{context['version']}-{context['source_sha']}-"
+    slug = Version.parse(context["version"]).artifact_slug
+    return f"release-candidate-{slug}-{context['source_sha']}-"
 
 
 def fetch_prebuilt(api, context: dict, root: Path, dmg_sha: str, report_sha: str) -> None:

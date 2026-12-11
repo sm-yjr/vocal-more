@@ -15,7 +15,9 @@ _RELEASE_ASSET_URL = re.compile(
     r"(?P<name>Vocal(?:-More-|%20More|\.More| More)\d[^\"<]*)"
 )
 # DMGs name the SemVer (0.6+) or PEP 440 (pre-0.6) version; Sparkle names
-# deltas after CFBundleVersion, which is the bare build number since 0.6.
+# deltas after CFBundleVersion, which is a bare build number (0.6–0.9.6) or
+# yy.mmdd.buildno thereafter.
+_DATE_BUILD = re.compile(r"\d{2}\.\d{4}\.[1-9]\d*")
 _ASSET_VERSION = re.compile(
     r"^Vocal(?:-More-|%20More|\.More| More)"
     r"(?P<version>\d+\.\d+\.\d+(?:[ab]\d+|-beta\.\d+)?|\d+(?=-))"
@@ -32,8 +34,10 @@ def normalize_appcast_urls(xml: str, *, tag_map: dict[str, str] | None = None) -
             return match.group(0)
         normalized_name = name.replace("%20", ".").replace(" ", ".")
         version = version_match.group("version")
-        # An unknown bare build belongs to an older item: keep its own release.
-        default = f"v{version}" if "." in version else match.group("tag")
+        # An unknown build identifier (bare integer or yy.mmdd.buildno) belongs
+        # to an older item's delta: keep its own release tag.
+        is_build_id = "." not in version or bool(_DATE_BUILD.fullmatch(version))
+        default = match.group("tag") if is_build_id else f"v{version}"
         tag = (tag_map or {}).get(version, default)
         if not re.fullmatch(_TAG, tag):
             raise ValueError(f"Invalid release tag: {tag}")

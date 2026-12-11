@@ -80,6 +80,33 @@ def test_build_number_must_exceed_every_published_build():
         baseline(api, {"version": "0.6.1+4", "channel": "stable", "feed_tag": "sparkle-feed", "release_tag": "v0.6.1"})
 
 
+def test_date_build_upgrades_legacy_integer_build_and_enforces_monotonic_date_and_counter(tmp_path, monkeypatch):
+    api = FakeGitHub()
+    _, old_feed = previous_release(api, "0.9.6+20")
+    # Global buildno must exceed 20 even though yy=26 > 20.
+    with pytest.raises(ReleaseError, match="build number"):
+        baseline(api, {"version": "0.9.7 Build 26.1211.20", "channel": "stable", "feed_tag": "sparkle-feed", "release_tag": "v0.9.7"})
+    state, _, _ = baseline(api, {"version": "0.9.7 Build 26.1211.21", "channel": "stable", "feed_tag": "sparkle-feed", "release_tag": "v0.9.7"})
+    assert state["previous"]["version"] == "0.9.6+20"
+    context, directory, _ = make_candidate(tmp_path, monkeypatch, "0.9.7 Build 26.1211.21", previous=state["previous"], old_feed=old_feed)
+    publish.stage(api, directory, context, tmp_path / "backup")
+    assert publish.commit(api, directory, context, read_public=no_network)["status"] == "PUBLISHED"
+    assert b'sparkle:deltaFrom="20"' in feed_bytes(api)
+    assert b"<sparkle:version>26.1211.21</sparkle:version>" in feed_bytes(api)
+    assert b"<sparkle:shortVersionString>0.9.7 Build 26.1211.21</sparkle:shortVersionString>" in feed_bytes(api)
+
+    # Date regression fails even if global buildno advances.
+    with pytest.raises(ReleaseError, match="build number"):
+        baseline(api, {"version": "0.9.8 Build 26.1210.22", "channel": "stable", "feed_tag": "sparkle-feed", "release_tag": "v0.9.8"})
+    # Non-advancing global buildno fails even if date advances.
+    with pytest.raises(ReleaseError, match="build number"):
+        baseline(api, {"version": "0.9.8 Build 26.1212.21", "channel": "stable", "feed_tag": "sparkle-feed", "release_tag": "v0.9.8"})
+    next_state, _, tag_map = baseline(api, {"version": "0.9.8 Build 26.1212.22", "channel": "stable", "feed_tag": "sparkle-feed", "release_tag": "v0.9.8"})
+    assert next_state["previous"]["version"] == "0.9.7 Build 26.1211.21"
+    assert tag_map["26.1211.21"] == "v0.9.7"
+    assert tag_map["26.1212.22"] == "v0.9.8"
+
+
 def test_failed_feed_rename_restores_baseline_and_can_resume(tmp_path, monkeypatch):
     api = FakeGitHub()
     previous, old_feed = previous_release(api, "0.6.1-beta.1+2")
