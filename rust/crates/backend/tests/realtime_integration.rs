@@ -1165,3 +1165,130 @@ async fn qwen38_late_context_refreshes_session_update_before_commit_and_response
     host.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn offline_omni_request_uses_native_prompt_when_recent_turns_or_cursor_present() -> Result<()>
+{
+    let mut config = Config::default();
+    config.apply_update("enable_polish", &json!(false))?;
+    let mut provider = Provider::new(
+        config,
+        vec![],
+        "",
+        Endpoints::loopback("http://127.0.0.1:1", "ws://127.0.0.1:1")?,
+        None,
+    );
+    let pcm = vec![0u8; 320];
+
+    // With no scene, memory, cursor, or recent turns, uses bare transcription prompt.
+    let bare = provider.omni_request("qwen3.5-omni-plus", &pcm)?;
+    let bare_prompt = bare["messages"][0]["content"].as_str().unwrap();
+    assert_eq!(
+        bare_prompt,
+        "请将以下音频准确转录为文字，直接输出转录结果。"
+    );
+
+    // With non-empty recent_turns (even with enable_polish == false), switches to Native prompt
+    // carrying the recent turns!
+    provider.set_recent_turns(vec!["上一轮聊到了 GPUI Kit 和 Vocal More".into()]);
+    let with_recent = provider.omni_request("qwen3.5-omni-plus", &pcm)?;
+    let recent_prompt = with_recent["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        recent_prompt.contains("GPUI Kit"),
+        "offline Omni must inject recent_turns via Native prompt: {recent_prompt}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_null_cursor_with_memory_and_recent_turns_updates_omni_session() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("ws://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let mut socket =
+            accept_hdr_async(stream, |_: &Request, response: Response| Ok(response)).await?;
+        let first: Value = serde_json::from_str(next(&mut socket).await?.to_text()?)?;
+        ensure!(first["type"] == "session.update");
+        send(&mut socket, json!({"type": "session.updated"})).await?;
+
+        let mut saw_memory_update = false;
+        loop {
+            let event: Value = serde_json::from_str(next(&mut socket).await?.to_text()?)?;
+            match event["type"].as_str().unwrap_or("") {
+                "session.update" => {
+                    let instructions = event["session"]["instructions"].as_str().unwrap_or("");
+                    if instructions.contains("当前应用（ChatGPT）焦点：设计语义记忆")
+                        && instructions.contains("上一句在空白窗口里提到 Antigravity")
+                    {
+                        saw_memory_update = true;
+                    }
+                    send(&mut socket, json!({"type": "session.updated"})).await?;
+                }
+                "input_audio_buffer.commit" => {
+                    send(
+                        &mut socket,
+                        json!({
+                            "type": "conversation.item.input_audio_transcription.completed",
+                            "item_id": "input_1",
+                            "transcript": "继续聊 Antigravity"
+                        }),
+                    )
+                    .await?;
+                }
+                "response.create" => {
+                    send(
+                        &mut socket,
+                        json!({
+                            "type": "response.done",
+                            "response": {
+                                "status": "completed",
+                                "output": [{"content": [{"type": "text", "text": "继续聊 Antigravity。"}]}],
+                                "usage": {"input_tokens": 18, "output_tokens": 5}
+                            }
+                        }),
+                    )
+                    .await?;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        Ok::<_, anyhow::Error>(saw_memory_update)
+    });
+
+    let mut config = Config::default();
+    config.apply_update("asr.model", &json!("qwen3.8-omni-flash-realtime"))?;
+    config.apply_update("enable_polish", &json!(true))?;
+    let provider = provider(config, &endpoint);
+    let dir = tempfile::tempdir()?;
+    let mut host = Host::new(RecordingStore::open(dir.path()).await?, None, None);
+    let generation = host
+        .start_external(Source::Stream, provider.external()?)
+        .await?
+        .generation;
+    while !host.status().asr_ready {
+        sleep(Duration::from_millis(2)).await;
+    }
+    host.update_context(
+        generation,
+        json!({
+            "resolved": true,
+            "cursor": null,
+            "recent_turns": ["上一句在空白窗口里提到 Antigravity"],
+            "semantic_memory_block": "个人语义记忆：\n- 当前应用（ChatGPT）焦点：设计语义记忆"
+        }),
+    )?;
+    for _ in 0..3 {
+        host.append(generation, vec![1u8; 1280].into())?;
+    }
+    host.finish(generation)?;
+    let status = wait_terminal(&host, Duration::from_secs(3)).await?;
+    assert_eq!(status.phase, Phase::Completed, "{:?}", status.error);
+    assert!(
+        server.await??,
+        "Omni must refresh session.update when cursor is null but semantic_memory_block/recent_turns arrived"
+    );
+    host.shutdown().await?;
+    Ok(())
+}

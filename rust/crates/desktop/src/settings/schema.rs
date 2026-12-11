@@ -486,8 +486,8 @@ pub const FIELDS: &[Field] = &[
         "Personal semantic memory",
         false,
         Kind::Toggle,
-        "在后台空闲时由大模型提炼近期话题与长期偏好，提升专有名词与同音词准确率，不拖慢上屏；自动跳过隐私应用。",
-        "Asynchronously distills recent topics and long-term preferences in the background for higher accuracy without slowing paste; skips excluded apps."
+        "在后台按应用整理专属记忆台账，并沉淀跨应用的全局个人画像，提升专有名词与上下文准确率且不拖慢上屏；自动跳过隐私应用。",
+        "Organizes per-app memory ledgers and a global profile in the background to improve terms and context accuracy without slowing paste; skips excluded apps."
     ),
     field!(
         "semantic_memory.model",

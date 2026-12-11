@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Privacy-bounded cursor context, dynamic technical hotword extraction, and
-//! short-lived cross-turn dictation history for ASR accuracy enhancement.
+//! Privacy-bounded cursor context and dynamic technical hotword extraction
+//! for ASR accuracy enhancement.
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    collections::{HashSet, VecDeque},
-    sync::LazyLock,
-    time::{Duration, Instant},
-};
+use std::{collections::HashSet, sync::LazyLock};
 
 pub const MAX_BEFORE_CURSOR_CHARS: usize = 200;
 pub const MAX_AFTER_CURSOR_CHARS: usize = 100;
@@ -17,8 +13,6 @@ pub const MAX_SELECTED_CHARS: usize = 200;
 pub const MAX_WINDOW_TITLE_CHARS: usize = 120;
 pub const MAX_CONTEXT_TURN_CHARS: usize = 400;
 pub const MAX_CONTEXT_TURNS: usize = 5;
-pub const MAX_RECENT_TURNS: usize = 3;
-pub const RECENT_TURN_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CursorContext {
@@ -43,100 +37,6 @@ impl CursorContext {
             && self.after_cursor.is_empty()
             && self.selected_text.is_empty()
     }
-}
-
-#[derive(Clone, Debug)]
-struct RecentTurn {
-    text: String,
-    app_bundle_id: String,
-    recorded_at: Instant,
-}
-
-/// Keeps the most recent completed dictations for cross-turn terminology consistency.
-#[derive(Debug, Default)]
-pub struct RecentHistory {
-    turns: VecDeque<RecentTurn>,
-}
-
-impl RecentHistory {
-    pub fn record(&mut self, text: &str, app_bundle_id: &str, now: Instant) {
-        let bundle = app_bundle_id.trim();
-        if bundle.is_empty() || text.trim().is_empty() {
-            return;
-        }
-        self.prune(now);
-        self.turns.push_back(RecentTurn {
-            text: normalized_tail(text, 350),
-            app_bundle_id: bundle.to_owned(),
-            recorded_at: now,
-        });
-        while self.turns.len() > MAX_RECENT_TURNS * 2 {
-            self.turns.pop_front();
-        }
-    }
-
-    pub fn recent_for(&self, app_bundle_id: &str, now: Instant) -> Vec<String> {
-        let bundle = app_bundle_id.trim();
-        if bundle.is_empty() {
-            return Vec::new();
-        }
-        let mut matched: Vec<String> = self
-            .turns
-            .iter()
-            .filter(|turn| now.saturating_duration_since(turn.recorded_at) <= RECENT_TURN_TTL)
-            .filter(|turn| {
-                !turn.app_bundle_id.is_empty() && turn.app_bundle_id.eq_ignore_ascii_case(bundle)
-            })
-            .map(|turn| turn.text.clone())
-            .collect();
-        if matched.len() > MAX_RECENT_TURNS {
-            matched.drain(..matched.len() - MAX_RECENT_TURNS);
-        }
-        matched
-    }
-
-    pub fn clear(&mut self) {
-        self.turns.clear();
-    }
-
-    pub fn purge_excluded(&mut self, excluded: &[String]) {
-        self.turns.retain(|turn| {
-            !turn.app_bundle_id.is_empty() && !bundle_id_is_excluded(&turn.app_bundle_id, excluded)
-        });
-    }
-
-    fn prune(&mut self, now: Instant) {
-        while let Some(front) = self.turns.front() {
-            if now.saturating_duration_since(front.recorded_at) > RECENT_TURN_TTL {
-                self.turns.pop_front();
-            } else {
-                break;
-            }
-        }
-    }
-}
-
-fn normalized_tail(input: &str, limit: usize) -> String {
-    let mut reverse = Vec::with_capacity(limit);
-    let mut space = false;
-    for ch in input.chars().rev() {
-        if ch.is_whitespace() {
-            space = !reverse.is_empty();
-            continue;
-        }
-        if space {
-            reverse.push(' ');
-            if reverse.len() == limit {
-                break;
-            }
-            space = false;
-        }
-        reverse.push(ch);
-        if reverse.len() == limit {
-            break;
-        }
-    }
-    reverse.into_iter().rev().collect()
 }
 
 fn collapse_whitespace(input: &str) -> String {
@@ -635,22 +535,29 @@ pub fn extract_dynamic_hotwords(ctx: &CursorContext, limit: usize) -> Vec<String
 }
 
 /// Build Bailian `input.context` messages (max 5 turns, <= 400 chars per turn)
-/// combining scene/app context, cursor surrounding text, and recent dictation turns.
+/// combining pinned scene/context, semantic memory, and cursor context with
+/// trimmed recent dictation turns.
 pub fn build_recognition_context_turns(
     scene: &str,
-    abstract_context: &str,
+    manual_context: &str,
+    semantic_memory: &str,
     cursor: Option<&CursorContext>,
     recent_turns: &[String],
 ) -> Vec<Value> {
-    let mut texts: Vec<String> = Vec::new();
+    let mut pinned: Vec<String> = Vec::new();
 
-    let base = [scene.trim(), abstract_context.trim()]
+    let base = [scene.trim(), manual_context.trim()]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
     if !base.is_empty() {
-        texts.push(take_head_chars(&base, MAX_CONTEXT_TURN_CHARS));
+        pinned.push(take_head_chars(&base, MAX_CONTEXT_TURN_CHARS));
+    }
+
+    let memory = semantic_memory.trim();
+    if !memory.is_empty() {
+        pinned.push(take_head_chars(memory, MAX_CONTEXT_TURN_CHARS));
     }
 
     if let Some(cursor) = cursor.filter(|c| !c.is_empty()) {
@@ -668,22 +575,23 @@ pub fn build_recognition_context_turns(
             parts.push(format!("光标后：{}", cursor.after_cursor));
         }
         if !parts.is_empty() {
-            texts.push(take_head_chars(&parts.join("\n"), MAX_CONTEXT_TURN_CHARS));
+            pinned.push(take_head_chars(&parts.join("\n"), MAX_CONTEXT_TURN_CHARS));
         }
     }
 
-    for turn in recent_turns {
-        let trimmed = turn.trim();
-        if !trimmed.is_empty() {
-            texts.push(take_head_chars(trimmed, MAX_CONTEXT_TURN_CHARS));
-        }
+    let recent_budget = MAX_CONTEXT_TURNS.saturating_sub(pinned.len());
+    let mut recent: Vec<String> = recent_turns
+        .iter()
+        .map(|turn| turn.trim())
+        .filter(|turn| !turn.is_empty())
+        .map(|turn| take_head_chars(turn, MAX_CONTEXT_TURN_CHARS))
+        .collect();
+    if recent.len() > recent_budget {
+        recent.drain(..recent.len() - recent_budget);
     }
 
-    if texts.len() > MAX_CONTEXT_TURNS {
-        texts.drain(..texts.len() - MAX_CONTEXT_TURNS);
-    }
-
-    texts
+    pinned.extend(recent);
+    pinned
         .into_iter()
         .map(|text| {
             json!({
@@ -779,18 +687,6 @@ mod tests {
         let mut flagged = excluded;
         flagged["excluded"] = json!(true);
         assert!(parse_cursor_context(&flagged, &[]).is_none());
-
-        let mut history = RecentHistory::default();
-        let now = Instant::now();
-        history.record("secret note", "Com.1Password.1Password", now);
-        history.record("public note", "com.apple.Notes", now);
-        history.purge_excluded(&["com.1password.1password".into()]);
-        assert!(
-            history
-                .recent_for("com.1password.1password", now)
-                .is_empty()
-        );
-        assert_eq!(history.recent_for("COM.APPLE.NOTES", now).len(), 1);
     }
 
     #[test]
@@ -814,62 +710,6 @@ mod tests {
         assert!(hotwords.iter().all(|w| is_valid_hotword(w)));
         assert!(!is_valid_hotword("一二三四五六七八九十一二三四五六"));
         assert!(!is_valid_hotword("one two three four five six seven eight"));
-    }
-
-    #[test]
-    fn recent_history_respects_ttl_app_scope_and_turn_limit() {
-        let mut history = RecentHistory::default();
-        let t0 = Instant::now();
-        history.record("第一句讨论 Qwen3.8", "com.app.a", t0);
-        history.record("别的软件内容", "com.app.b", t0 + Duration::from_secs(10));
-        history.record(
-            "第二句讨论 GPUI Kit",
-            "com.app.a",
-            t0 + Duration::from_secs(20),
-        );
-        history.record(
-            "第三句讨论 Butterworth",
-            "com.app.a",
-            t0 + Duration::from_secs(30),
-        );
-        history.record("第四句讨论热词", "com.app.a", t0 + Duration::from_secs(40));
-
-        let turns = history.recent_for("com.app.a", t0 + Duration::from_secs(50));
-        assert_eq!(turns.len(), 3);
-        assert_eq!(turns[0], "第二句讨论 GPUI Kit");
-        assert_eq!(turns[2], "第四句讨论热词");
-
-        let expired = history.recent_for("com.app.a", t0 + Duration::from_secs(400));
-        assert!(expired.is_empty());
-    }
-
-    #[test]
-    fn recent_history_requires_a_bundle_and_purges_excluded_turns() {
-        let mut history = RecentHistory::default();
-        let now = Instant::now();
-        history.record("Unverified text", "", now);
-        history.record("Unverified text", "   ", now);
-        history.record("   ", "com.example.allowed", now);
-        assert!(history.turns.is_empty());
-
-        history.record("Allowed text", " com.example.allowed ", now);
-        history.record("Previously allowed text", "com.example.excluded", now);
-        history.turns.push_back(RecentTurn {
-            text: "Old unverified text".into(),
-            app_bundle_id: String::new(),
-            recorded_at: now,
-        });
-
-        assert!(history.recent_for(" ", now).is_empty());
-        assert_eq!(
-            history.recent_for("com.example.allowed", now),
-            ["Allowed text"]
-        );
-        history.purge_excluded(&[]);
-        assert_eq!(history.turns.len(), 2);
-        history.purge_excluded(&["com.example.excluded".into()]);
-        assert_eq!(history.turns.len(), 1);
-        assert!(history.recent_for("com.example.excluded", now).is_empty());
     }
 
     #[test]
@@ -935,8 +775,9 @@ mod tests {
     }
 
     #[test]
-    fn recognition_context_caps_turns_and_char_limits() {
+    fn recognition_context_pins_scene_memory_and_cursor_while_trimming_oldest_recent_turns() {
         let long_scene = "a".repeat(600);
+        let memory_block = "个人语义记忆：\n- 全局画像：Rust 桌面语音输入法\n- 当前应用（Cursor）记忆：Omni（易误听为欧米）";
         let ctx = CursorContext {
             window_title: "main.rs".into(),
             before_cursor: "b".repeat(250),
@@ -947,12 +788,33 @@ mod tests {
             "turn2".into(),
             "turn3".into(),
             "turn4".into(),
+            "turn5".into(),
         ];
-        let turns = build_recognition_context_turns(&long_scene, "dev", Some(&ctx), &recent);
+        let turns =
+            build_recognition_context_turns(&long_scene, "dev", memory_block, Some(&ctx), &recent);
         assert_eq!(turns.len(), MAX_CONTEXT_TURNS);
-        for turn in &turns {
-            let text = turn["content"][0]["text"].as_str().unwrap();
+        let texts: Vec<&str> = turns
+            .iter()
+            .map(|turn| turn["content"][0]["text"].as_str().unwrap())
+            .collect();
+        for text in &texts {
             assert!(text.chars().count() <= MAX_CONTEXT_TURN_CHARS);
         }
+        assert!(texts[0].starts_with("aaaa"));
+        assert_eq!(texts[1], memory_block);
+        assert!(texts[2].contains("窗口：main.rs"));
+        assert_eq!(&texts[3..], &["turn4", "turn5"]);
+
+        // Empty semantic memory omits the memory turn and gives the extra slot to recent turns.
+        let turns_no_mem =
+            build_recognition_context_turns(&long_scene, "dev", "", Some(&ctx), &recent);
+        assert_eq!(turns_no_mem.len(), MAX_CONTEXT_TURNS);
+        let texts_no_mem: Vec<&str> = turns_no_mem
+            .iter()
+            .map(|turn| turn["content"][0]["text"].as_str().unwrap())
+            .collect();
+        assert!(texts_no_mem[0].starts_with("aaaa"));
+        assert!(texts_no_mem[1].contains("窗口：main.rs"));
+        assert_eq!(&texts_no_mem[2..], &["turn3", "turn4", "turn5"]);
     }
 }

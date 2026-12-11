@@ -1719,6 +1719,17 @@ impl DesktopHost {
     fn apply_snapshot(&mut self, params: &mut Value, cx: &mut Context<Self>) {
         let config_current = guard_config_snapshot(&self.snapshot, params);
         guard_learning_snapshot(&mut self.learning_snapshot_revision, &self.snapshot, params);
+        if let (Some(current_rev), Some(incoming_rev)) = (
+            self.snapshot["semantic_memory"]
+                .get("view_rev")
+                .and_then(Value::as_u64),
+            params["semantic_memory"]
+                .get("view_rev")
+                .and_then(Value::as_u64),
+        ) && incoming_rev < current_rev
+        {
+            params["semantic_memory"] = self.snapshot["semantic_memory"].clone();
+        }
         if devices_revision(params) < devices_revision(&self.snapshot) {
             for key in DEVICE_FIELDS {
                 params[key] = self.snapshot[key].clone();

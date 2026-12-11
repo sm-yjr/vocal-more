@@ -252,7 +252,10 @@ impl Provider {
     fn apply_context_update(&mut self, value: &Value) -> bool {
         self.await_cursor_context = false;
         if let Some(obj) = value.as_object()
-            && (obj.contains_key("cursor") || obj.get("excluded") == Some(&Value::Bool(true)))
+            && (obj.contains_key("cursor")
+                || obj.contains_key("recent_turns")
+                || obj.contains_key("semantic_memory_block")
+                || obj.get("excluded") == Some(&Value::Bool(true)))
         {
             let mut changed = false;
             let excluded = obj.get("excluded") == Some(&Value::Bool(true));
@@ -265,45 +268,55 @@ impl Provider {
                     self.semantic_memory_block = Arc::from("");
                     changed = true;
                 }
-            }
-            if excluded || obj.get("cursor").is_none_or(Value::is_null) {
-                let had_context = self.cursor_context.take().is_some();
-                let mut turns_changed = false;
-                if excluded {
-                    if !self.recent_turns.is_empty() {
-                        self.recent_turns = Arc::default();
-                        turns_changed = true;
-                    }
-                } else if let Some(turns) = obj.get("recent_turns").and_then(Value::as_array) {
-                    let next: Vec<String> = turns
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect();
-                    turns_changed = *self.recent_turns != next;
-                    self.recent_turns = Arc::new(next);
+                if self.cursor_context.take().is_some() {
+                    changed = true;
                 }
-                return had_context || turns_changed || changed;
+                if !self.recent_turns.is_empty() {
+                    self.recent_turns = Arc::default();
+                    changed = true;
+                }
+                return changed;
             }
-            if let Ok(ctx) = serde_json::from_value::<CursorContext>(obj["cursor"].clone()) {
-                self.cursor_context = Some(Arc::new(ctx));
-                changed = true;
+            if let Some(cursor_val) = obj.get("cursor") {
+                if cursor_val.is_null() {
+                    if self.cursor_context.take().is_some() {
+                        changed = true;
+                    }
+                } else if let Ok(ctx) = serde_json::from_value::<CursorContext>(cursor_val.clone())
+                {
+                    let next = Some(Arc::new(ctx));
+                    if self.cursor_context != next {
+                        self.cursor_context = next;
+                        changed = true;
+                    }
+                }
             }
             if let Some(turns) = obj.get("recent_turns").and_then(Value::as_array) {
-                self.recent_turns = Arc::new(
-                    turns
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect(),
-                );
+                let next: Vec<String> = turns
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                if *self.recent_turns != next {
+                    self.recent_turns = Arc::new(next);
+                    changed = true;
+                }
+            }
+            if let Some(block) = obj.get("semantic_memory_block").and_then(Value::as_str)
+                && self.semantic_memory_block.as_ref() != block
+            {
+                self.semantic_memory_block = Arc::from(block);
                 changed = true;
             }
             return changed;
         }
         if let Ok(ctx) = serde_json::from_value::<CursorContext>(value.clone()) {
-            self.cursor_context = Some(Arc::new(ctx));
-            return true;
+            let next = Some(Arc::new(ctx));
+            if self.cursor_context != next {
+                self.cursor_context = next;
+                return true;
+            }
+            return false;
         }
         false
     }
@@ -450,14 +463,10 @@ impl Provider {
         vocabulary
     }
     pub fn recognition_context_turns(&self) -> Vec<Value> {
-        let abstract_context = [self.context.as_ref(), self.semantic_memory_block.as_ref()]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
         context::build_recognition_context_turns(
             &self.scene,
-            &abstract_context,
+            &self.context,
+            &self.semantic_memory_block,
             self.cursor_context.as_deref(),
             &self.recent_turns,
         )
@@ -1741,6 +1750,37 @@ mod tests {
             total,
             json!({"input_tokens":22,"output_tokens":3,"input_tokens_details":{"audio_tokens":17}})
         );
+    }
+
+    #[test]
+    fn recognition_context_turns_keeps_per_app_memory_when_scene_is_400_chars() {
+        use super::{Arc, Config, CursorContext, Endpoints, Provider, context};
+        let mut provider = Provider::new(
+            Config::default(),
+            vec![],
+            "手工上下文",
+            Endpoints::default(),
+            None,
+        );
+        provider.scene = Arc::from("场".repeat(400));
+        let memory = "个人语义记忆：\n- 当前应用（Xcode）焦点：语义记忆开发\n- 当前应用（Xcode）记忆：Omni（易误听为欧米）";
+        provider.set_semantic_memory_block(Arc::from(memory));
+        provider.set_cursor_context(Some(CursorContext {
+            window_title: "semantic_memory.rs".into(),
+            ..Default::default()
+        }));
+        provider.set_recent_turns(vec!["t1".into(), "t2".into(), "t3".into()]);
+
+        let turns = provider.recognition_context_turns();
+        assert_eq!(turns.len(), context::MAX_CONTEXT_TURNS);
+        let texts: Vec<&str> = turns
+            .iter()
+            .map(|t| t["content"][0]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(texts[0].chars().count(), context::MAX_CONTEXT_TURN_CHARS);
+        assert_eq!(texts[1], memory);
+        assert!(texts[2].contains("semantic_memory.rs"));
+        assert_eq!(&texts[3..], &["t2", "t3"]);
     }
 }
 

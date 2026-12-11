@@ -2640,7 +2640,7 @@ impl Settings {
         }
 
         let memory = &self.snapshot["semantic_memory"];
-        let short_term = memory["short_term"]
+        let apps = memory["apps"]
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
@@ -2648,17 +2648,17 @@ impl Settings {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let memory_summary = if !short_term.is_empty() || !long_term.is_empty() {
+        let memory_summary = if !apps.is_empty() || !long_term.is_empty() {
             if english {
                 format!(
-                    "{} recent topic(s) · {} long-term preference(s)",
-                    short_term.len(),
+                    "{} app ledger(s) · {} global preference(s)",
+                    apps.len(),
                     long_term.len()
                 )
             } else {
                 format!(
-                    "已记住 {} 条近期话题 · {} 条长期偏好",
-                    short_term.len(),
+                    "已记住 {} 个应用台账 · {} 条全局偏好",
+                    apps.len(),
                     long_term.len()
                 )
             }
@@ -2702,8 +2702,7 @@ impl Settings {
             );
 
         if self.memory_panel_open {
-            smart_card =
-                smart_card.child(self.semantic_memory_panel(memory, short_term, long_term, cx));
+            smart_card = smart_card.child(self.semantic_memory_panel(memory, apps, long_term, cx));
         }
 
         smart_card.child(row_divider(cx)).child(
@@ -2742,7 +2741,7 @@ impl Settings {
     fn semantic_memory_panel(
         &self,
         memory: &Value,
-        short_term: &[Value],
+        apps: &[Value],
         long_term: &[Value],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -2750,18 +2749,19 @@ impl Settings {
         let digesting = memory["digesting"] == true;
         let pending_count = memory["pending_count"].as_u64().unwrap_or(0);
         let total_cost = memory["total_digest_cost_cny"].as_f64().unwrap_or(0.0);
-        let last_updated = memory["last_short_term_at"]
+        let last_updated = memory["last_compacted_at"]
             .as_f64()
             .unwrap_or(0.0)
-            .max(memory["last_long_term_at"].as_f64().unwrap_or(0.0));
+            .max(memory["last_dream_at"].as_f64().unwrap_or(0.0));
         let last_error = memory["last_error"]
             .as_str()
             .map(str::trim)
             .filter(|msg| !msg.is_empty());
 
-        let mut short_section = v_flex().w_full().min_w_0().gap_2().child(
+        let mut apps_section = v_flex().w_full().min_w_0().gap_2().child(
             h_flex()
                 .w_full()
+                .min_w_0()
                 .justify_between()
                 .items_center()
                 .gap_2()
@@ -2771,93 +2771,291 @@ impl Settings {
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(cx.theme().foreground)
-                        .child(self.text("近期在忙的事（短期记忆）", "Recent Focus (Short-Term)")),
+                        .child(self.text("各应用专属台账", "App Memory Ledgers")),
                 )
                 .child(
-                    Button::new("clear-short-term-memory")
+                    Button::new("clear-app-ledgers")
                         .xsmall()
                         .ghost()
-                        .disabled(short_term.is_empty())
-                        .label(self.text("清空短期", "Clear short-term"))
+                        .disabled(apps.is_empty())
+                        .label(self.text("清空应用台账", "Clear app ledgers"))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.action("clearSemanticMemory", json!({"scope": "short_term"}), cx);
+                            this.action("clearSemanticMemory", json!({"scope": "apps"}), cx);
                         })),
                 ),
         );
 
-        if short_term.is_empty() {
-            short_section = short_section.child(note(
+        if apps.is_empty() {
+            apps_section = apps_section.child(note(
                 self.text(
-                    "完成几轮听写后，后台会自动提炼近期话题与易错术语。",
-                    "After a few dictations, recent topics and tricky terms will appear here automatically.",
+                    "完成几轮听写后，系统会在后台按应用自动沉淀专属上下文与常用术语，切到新的空白窗口也能自然衔接。",
+                    "Per-app ledgers build automatically in the background and carry over seamlessly when you open a new blank window.",
                 ),
                 cx,
             ));
         } else {
-            let mut list = v_flex().w_full().min_w_0().gap_1p5();
-            for (idx, item) in short_term.iter().enumerate() {
-                let id = item["id"].as_str().unwrap_or_default().to_owned();
-                let text = item["text"].as_str().unwrap_or_default().to_owned();
-                let kind_label = match item["kind"].as_str() {
-                    Some("topic") => self.text("话题", "Topic"),
-                    Some("term") => self.text("术语", "Term"),
-                    Some("correction_hint") => self.text("纠偏", "Correction"),
-                    _ => self.text("近期", "Recent"),
+            let mut app_list = v_flex().w_full().min_w_0().gap_2();
+            let mut focus_item_counter = 0usize;
+            let mut durable_item_counter = 0usize;
+
+            for (app_idx, app) in apps.iter().enumerate() {
+                let bundle_id = app["app_bundle_id"].as_str().unwrap_or_default().to_owned();
+                let app_name = app["app_name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(if bundle_id.is_empty() {
+                        self.text("未命名应用", "Unknown app")
+                    } else {
+                        bundle_id.as_str()
+                    })
+                    .to_owned();
+                let focus = app["focus"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let durable = app["durable"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let recent_count = app["recent_count"].as_u64().unwrap_or(0);
+                let total_items = focus.len() + durable.len();
+                let count_meta = if total_items > 0 {
+                    if english {
+                        format!("{total_items} item(s)")
+                    } else {
+                        format!("{total_items} 条记忆")
+                    }
+                } else if recent_count > 0 {
+                    if english {
+                        format!("{recent_count} cached")
+                    } else {
+                        format!("缓存 {recent_count} 句")
+                    }
+                } else {
+                    self.text("整理中", "Organizing").to_owned()
                 };
-                let observing = item["confidence"] == "medium";
-                list = list.child(
-                    h_flex()
-                        .id(("short-memory-item", idx))
-                        .test_support()
-                        .w_full()
-                        .min_w_0()
-                        .items_center()
-                        .gap_2()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded(cx.theme().radius)
-                        .bg(cx.theme().group_box.opacity(0.85))
-                        .border_1()
-                        .border_color(cx.theme().border.opacity(0.65))
-                        .child(badge(kind_label, Tone::Primary, cx).flex_shrink_0())
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .whitespace_normal()
-                                .child(text),
-                        )
-                        .when(observing, |row| {
-                            row.child(
-                                badge(self.text("观察中", "Observing"), Tone::Neutral, cx)
-                                    .flex_shrink_0(),
+
+                let clear_bundle_id = bundle_id.clone();
+                let mut app_card = v_flex()
+                    .id(("app-ledger-card", app_idx))
+                    .test_support()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1p5()
+                    .p_2p5()
+                    .rounded(cx.theme().radius)
+                    .bg(cx.theme().group_box.opacity(0.85))
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.65))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .whitespace_normal()
+                                            .text_color(cx.theme().foreground)
+                                            .child(app_name),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(11.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(count_meta),
+                                    ),
                             )
-                        })
-                        .child(
-                            Button::new(("delete-short-memory", idx))
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::X)
-                                .accessibility_label(
-                                    self.text("删除短期记忆", "Delete short-term item"),
+                            .child(
+                                Button::new(("clear-app-ledger", app_idx))
+                                    .xsmall()
+                                    .ghost()
+                                    .label(self.text("清空", "Clear"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.action(
+                                            "clearSemanticMemory",
+                                            json!({
+                                                "scope": "app",
+                                                "app_bundle_id": clear_bundle_id
+                                            }),
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    );
+
+                if focus.is_empty() && durable.is_empty() {
+                    let pending_text = if recent_count > 0 {
+                        if english {
+                            format!(
+                                "{recent_count} recent turn(s) cached, organizing in background"
+                            )
+                        } else {
+                            format!("已缓存最近 {recent_count} 句上下文，后台整理中")
+                        }
+                    } else {
+                        self.text(
+                            "已记录待整理上下文，后台整理中",
+                            "Pending context recorded, organizing in background",
+                        )
+                        .to_owned()
+                    };
+                    app_card = app_card.child(note(pending_text, cx).w_full().min_w_0());
+                } else {
+                    for item in focus {
+                        let item_idx = focus_item_counter;
+                        focus_item_counter += 1;
+                        let id = item["id"].as_str().unwrap_or_default().to_owned();
+                        let text = item["text"].as_str().unwrap_or_default().to_owned();
+                        let observing = item["confidence"] == "medium";
+                        let item_bundle_id = bundle_id.clone();
+                        app_card = app_card.child(
+                            h_flex()
+                                .id(("app-focus-item", item_idx))
+                                .test_support()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .gap_2()
+                                .px_2()
+                                .py_1()
+                                .rounded(cx.theme().radius)
+                                .bg(cx.theme().popover.opacity(0.65))
+                                .border_1()
+                                .border_color(cx.theme().border.opacity(0.5))
+                                .child(
+                                    badge(self.text("焦点", "Focus"), Tone::Primary, cx)
+                                        .flex_shrink_0(),
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.action(
-                                        "deleteSemanticMemoryItem",
-                                        json!({"layer": "short_term", "id": id}),
-                                        cx,
-                                    );
-                                })),
-                        ),
-                );
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .whitespace_normal()
+                                        .child(text),
+                                )
+                                .when(observing, |row| {
+                                    row.child(
+                                        badge(self.text("观察中", "Observing"), Tone::Neutral, cx)
+                                            .flex_shrink_0(),
+                                    )
+                                })
+                                .child(
+                                    Button::new(("delete-app-focus", item_idx))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::X)
+                                        .accessibility_label(
+                                            self.text("删除焦点记忆", "Delete focus item"),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.action(
+                                                "deleteSemanticMemoryItem",
+                                                json!({
+                                                    "layer": "focus",
+                                                    "id": id,
+                                                    "app_bundle_id": item_bundle_id
+                                                }),
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        );
+                    }
+
+                    for item in durable {
+                        let item_idx = durable_item_counter;
+                        durable_item_counter += 1;
+                        let id = item["id"].as_str().unwrap_or_default().to_owned();
+                        let text = item["text"].as_str().unwrap_or_default().to_owned();
+                        let observing = item["confidence"] == "medium";
+                        let item_bundle_id = bundle_id.clone();
+                        let (kind_label, kind_tone) = match item["kind"].as_str() {
+                            Some("term") => (self.text("术语", "Term"), Tone::Neutral),
+                            Some("entity") => (self.text("对象", "Entity"), Tone::Neutral),
+                            Some("correction_hint") => {
+                                (self.text("纠偏", "Correction"), Tone::Warning)
+                            }
+                            Some("style_preference") => (self.text("风格", "Style"), Tone::Success),
+                            _ => (self.text("记忆", "Memory"), Tone::Neutral),
+                        };
+                        app_card = app_card.child(
+                            h_flex()
+                                .id(("app-durable-item", item_idx))
+                                .test_support()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .gap_2()
+                                .px_2()
+                                .py_1()
+                                .rounded(cx.theme().radius)
+                                .bg(cx.theme().popover.opacity(0.65))
+                                .border_1()
+                                .border_color(cx.theme().border.opacity(0.5))
+                                .child(badge(kind_label, kind_tone, cx).flex_shrink_0())
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .whitespace_normal()
+                                        .child(text),
+                                )
+                                .when(observing, |row| {
+                                    row.child(
+                                        badge(self.text("观察中", "Observing"), Tone::Neutral, cx)
+                                            .flex_shrink_0(),
+                                    )
+                                })
+                                .child(
+                                    Button::new(("delete-app-durable", item_idx))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::X)
+                                        .accessibility_label(
+                                            self.text("删除应用记忆", "Delete app memory item"),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.action(
+                                                "deleteSemanticMemoryItem",
+                                                json!({
+                                                    "layer": "durable",
+                                                    "id": id,
+                                                    "app_bundle_id": item_bundle_id
+                                                }),
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        );
+                    }
+                }
+
+                app_list = app_list.child(app_card);
             }
-            short_section = short_section.child(list);
+
+            apps_section = apps_section.child(app_list);
         }
 
         let mut long_section = v_flex().w_full().min_w_0().gap_2().child(
             h_flex()
                 .w_full()
+                .min_w_0()
                 .justify_between()
                 .items_center()
                 .gap_2()
@@ -2867,16 +3065,13 @@ impl Settings {
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(cx.theme().foreground)
-                        .child(self.text(
-                            "AI 对你的了解（长期偏好）",
-                            "What AI Knows About You (Long-Term)",
-                        )),
+                        .child(self.text("全局个人画像", "Global Profile")),
                 )
                 .child(
                     Button::new("clear-all-memory")
                         .xsmall()
                         .ghost()
-                        .disabled(short_term.is_empty() && long_term.is_empty())
+                        .disabled(apps.is_empty() && long_term.is_empty())
                         .label(self.text("清空全部记忆", "Clear all memory"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.action("clearSemanticMemory", json!({"scope": "all"}), cx);
@@ -2887,8 +3082,8 @@ impl Settings {
         if long_term.is_empty() {
             long_section = long_section.child(note(
                 self.text(
-                    "随着使用积累，系统会记住你的常用领域与表达习惯，也可以手动添加长期偏好。",
-                    "Long-term domain and style preferences accumulate over time, or you can add notes manually.",
+                    "跨应用的身份背景、常用领域与表达习惯会自动沉淀到这里，也可以手动添加长期偏好。",
+                    "Cross-app identity, domain, and style preferences accumulate here automatically, or you can add notes manually.",
                 ),
                 cx,
             ));
@@ -2898,6 +3093,7 @@ impl Settings {
                 let id = item["id"].as_str().unwrap_or_default().to_owned();
                 let text = item["text"].as_str().unwrap_or_default().to_owned();
                 let kind_label = match item["kind"].as_str() {
+                    Some("identity") => self.text("身份", "Identity"),
                     Some("domain") => self.text("领域", "Domain"),
                     Some("term") => self.text("术语", "Term"),
                     Some("style_preference") => self.text("风格", "Style"),
@@ -2940,7 +3136,7 @@ impl Settings {
                                 .ghost()
                                 .icon(IconName::X)
                                 .accessibility_label(
-                                    self.text("删除长期偏好", "Delete long-term item"),
+                                    self.text("删除全局偏好", "Delete global profile item"),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.action(
@@ -3070,7 +3266,7 @@ impl Settings {
             .bg(cx.theme().popover.opacity(0.65))
             .border_1()
             .border_color(cx.theme().border.opacity(0.75))
-            .child(short_section)
+            .child(apps_section)
             .child(row_divider(cx))
             .child(long_section)
             .child(row_divider(cx))

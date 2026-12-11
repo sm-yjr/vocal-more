@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Dual-layer semantic memory: ephemeral working memory + durable user profile.
+//! Per-app semantic memory ledgers, global profile, and two-tier compaction/dreaming.
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     path::Path,
 };
@@ -13,17 +13,28 @@ use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 pub const DEFAULT_SEMANTIC_MEMORY_MODEL: &str = "qwen4-max";
-pub const SEMANTIC_MEMORY_SCHEMA_VERSION: u32 = 1;
-pub const SHORT_TERM_TTL_SECS: u64 = 12 * 3600;
-pub const SHORT_TERM_BATCH_THRESHOLD: usize = 4;
-pub const LONG_TERM_CONSOLIDATION_THRESHOLD: u32 = 15;
-pub const LONG_TERM_MIN_INTERVAL_SECS: u64 = 12 * 3600;
+pub const SEMANTIC_MEMORY_SCHEMA_VERSION: u32 = 2;
+
+pub const MAX_APP_LEDGERS: usize = 32;
+pub const MAX_RECENT_UTTERANCES_PER_APP: usize = 3;
+pub const MAX_RECENT_UTTERANCE_CHARS: usize = 350;
+pub const MAX_PENDING_SIGNALS_PER_APP: usize = 16;
+pub const MAX_MICRO_BATCH_SIGNALS: usize = 8;
+pub const MAX_MICRO_APPS_PER_PASS: usize = 4;
+pub const MAX_APP_FOCUS_ITEMS: usize = 3;
+pub const FOCUS_STALE_SECS: u64 = 14 * 86400;
+pub const MAX_APP_DURABLE_ITEMS: usize = 12;
+pub const MAX_LONG_TERM_ITEMS: usize = 20;
+pub const MAX_AUTO_LONG_TERM_ITEMS: usize = 16;
+pub const MICRO_COMPACTION_THRESHOLD: usize = 4;
+pub const DREAM_COMPACTED_THRESHOLD: u32 = 15;
+pub const DREAM_MIN_INTERVAL_SECS: u64 = 12 * 3600;
+pub const COLD_LEDGER_PRUNE_SECS: u64 = 60 * 86400;
+pub const MAX_DAILY_MICRO_RUNS: u16 = 32;
+pub const MAX_DAILY_DREAM_RUNS: u16 = 4;
 pub const DEBOUNCE_SECS: u64 = 45;
-pub const MAX_SHORT_TERM_ITEMS: usize = 12;
-pub const MAX_LONG_TERM_ITEMS: usize = 16;
-pub const MAX_PENDING_SIGNALS: usize = 30;
-pub const MAX_SHORT_TERM_PROMPT_CHARS: usize = 260;
-pub const MAX_LONG_TERM_PROMPT_CHARS: usize = 220;
+pub const MAX_LONG_TERM_PROMPT_CHARS: usize = 150;
+pub const MAX_APP_LEDGER_PROMPT_CHARS: usize = 180;
 
 const MIN_DICTATION_CHARS: usize = 3;
 const MAX_SIGNAL_TEXT_CHARS: usize = 400;
@@ -34,74 +45,68 @@ const MAX_BUNDLE_ID_CHARS: usize = 160;
 const MAX_MANUAL_NOTE_CHARS: usize = 120;
 const MAX_DIGEST_ITEM_CHARS: usize = 80;
 const MAX_SNAPSHOT_DICTIONARY_TERMS: usize = 120;
+const MAX_DREAM_APPS: usize = 8;
 
 const PROMPT_HEADER: &str = "个人语义记忆（仅用于消歧同音词、人名、专有名词和贴合表达习惯；严禁复述或把记忆中未说出的内容脑补进本次输出）：";
 
-const SHORT_TERM_SYSTEM_PROMPT: &str = r#"你是语音输入法 Vocal More 的语义记忆提炼器。你的职责是从用户近期语音转写、人工纠错以及高可信上下文锚点中，提炼当前正在进行的工作上下文与专有名词消歧线索，供后续语音润色消歧使用。
+const APP_COMPACTION_SYSTEM_PROMPT: &str = r#"你是语音输入法 Vocal More 的应用记忆台账整理器。你的职责是基于单个应用（app_bundle_id / app_name）内近期语音转写、用户人工纠错与上下文锚点，增量维护该应用的当前焦点（focus）与持久台账（durable），供后续在该应用中语音输入时精准消歧。
 
-核心判断原则：
+核心整理原则：
 1. 严格区分信号可信度：
-   - 高可信锚点：用户人工纠错（kind="correction" 的 final_text 相对 raw_text 的改动）、当前窗口标题（window_title）、光标附近原文片段（cursor_snippet）、用户词典（dictionary_terms）。
-   - 低可信噪声源：普通语音转写文本（kind="dictation" 的 raw_text/final_text），其中可能包含同音词误听、中英混说误识别或口语断句噪声。
-2. 推断真实主题与还原误听专有名词：
-   - 结合窗口标题、光标片段、词典和连续多轮对话，判断用户当前正在处理的真实主题（kind="topic"）、确认的专有名词/项目名/人名（kind="term"），以及易误听消歧提示（kind="correction_hint"，格式如 "Omni（易误听为欧米）"）。
-3. 严控置信度，防止脏记忆污染后续听写：
-   - 只有被高可信锚点（纠错、窗口标题、光标原文、词典）印证，或在多轮上下文中反复一致出现的条目，才允许标记 confidence="high"。
-   - 仅单次出现、缺乏锚点印证的猜测性推断，一律标记 confidence="medium"（系统不会把 medium 条目直接注入听写提示词）。
-4. 保持增量维护与简洁克制：
-   - 输出完整的当前有效短期记忆列表：保留现有短期记忆中仍然相关的条目，更新或合并重复项，淘汰已经结束或无关的旧话题。
-   - 忽略寒暄、无信息量口语以及密码/密钥/验证码/Token 等敏感信息。
-   - 不要照搬长期画像中已经稳定的条目，除非本次有新的误听消歧线索。
+   - 高可信锚点：用户人工纠错（kind="correction" 的 final_text 相对 raw_text 改动）、当前窗口标题（window_title）、光标附近原文（cursor_snippet）、用户词典（dictionary_terms）。
+   - 低可信噪声源：普通语音转写文本（kind="dictation"），可能包含同音词误听或口语噪声。
+2. 两层应用台账职责：
+   - focus（最多 3 条）：该应用内当前正在推进的工作焦点或会话主题。保留仍在进行中的焦点，用新进展替换已完成或被覆盖的旧焦点。
+   - durable（最多 12 条）：该应用内跨会话复用的稳定事实，支持四种 kind：
+     - "term"：该应用常用专有名词、项目名、代码/产品术语。
+     - "entity"：该应用常联系的人名、团队、服务或对象实体。
+     - "correction_hint"：易误听消歧提示（格式如 "Omni（易误听为欧米）"）。
+     - "style_preference"：该应用特有的表达偏好（如代码评审简洁条目、英文沟通等）。
+3. 严控置信度与去重：
+   - 仅当条目被高可信锚点印证，或在同一应用多轮中一致复现时，标记 confidence="high"；单次无锚点猜测一律标记 confidence="medium"。
+   - 合并语义重复项；新事实与旧事实冲突时，以更新的事实覆盖旧条目。
+   - 严禁记录密码、密钥、Token、验证码、银行卡号或无信息量寒暄。
+   - 不要照搬 global_profile 中已有的条目，除非本次补充了新的误听消歧提示（correction_hint）。
 
 输出格式要求（严格遵守）：
 - 只输出合法 JSON 对象，不要包含任何解释文字。
-- 结构：{"items":[{"kind":"topic"|"term"|"correction_hint","text":"简短中文或中英双语表述","confidence":"high"|"medium"}]}
-- 最多 10 条，每条 text 精炼准确（建议不超过 40 字）。如果没有值得记录的内容，输出 {"items":[]}。"#;
+- 结构：{"focus":[{"text":"简短中文或中英双语表述","confidence":"high"|"medium"}],"durable":[{"kind":"term"|"entity"|"correction_hint"|"style_preference","text":"简短中文或中英双语表述","confidence":"high"|"medium"}]}
+- focus 最多 3 条，durable 最多 12 条，每条 text 精炼准确（建议不超过 40 字）。如果没有值得记录的内容，输出 {"focus":[],"durable":[]}。"#;
 
-const LONG_TERM_SYSTEM_PROMPT: &str = r#"你是语音输入法 Vocal More 的长期语义画像整理器。你的职责是将已有的自动长期画像、当前高置信度短期记忆以及近期信号（尤其是用户纠错）沉淀为跨天有效的个人长期画像。
+const DEEP_DREAM_SYSTEM_PROMPT: &str = r#"你是语音输入法 Vocal More 的跨应用深度记忆整理器。你的职责是从多个应用台账的高置信记忆与既有长期画像中，提炼跨应用稳定有效的全局个人画像（global_profile），并识别各应用中已明显过时或完成的焦点条目（retire_focus）。
 
-提炼原则：
-1. 只保留长期稳定、跨天可复用的信息：
-   - kind="domain"：用户长期从事的技术栈、行业领域或工作方向。
-   - kind="term"：高频复现的专有名词、产品名、项目名、团队术语或中英混用词汇。
-   - kind="style_preference"：稳定的表达偏好（如术语保留英文、偏好简洁书面语或结构化要点）。
-2. 严禁把一次性临时任务、当天偶发细节、情绪话或敏感凭证写入长期画像。
-3. 输入中的 manual_notes 为用户手工编写的备注，仅作去重与背景参考；不要在输出中重复已有 manual_notes 的内容。
-4. 合并语义重复的旧条目，保持条目精炼、无矛盾。
+核心整理原则：
+1. global_profile（最多 16 条自动条目）只保留跨应用、跨天稳定可复用的核心信息：
+   - kind="identity"：用户角色、职业身份或长期定位。
+   - kind="domain"：长期从事的技术栈、行业领域或工作方向。
+   - kind="term"：跨应用高频复现的专有名词、产品名、项目名或团队术语。
+   - kind="style_preference"：跨应用一致的稳定表达偏好。
+2. 严禁写入一次性临时任务、偶发口语、敏感凭证或单应用短暂细节。
+3. 输入中的 manual_notes 为用户手工编写的备注，仅作去重与背景参考；不要在 global_profile 中重复 manual_notes。
+4. 合并重复项，若存在新旧矛盾，以更新的高置信事实为准。
+5. source_apps 必须只填写输入 apps 列表中真实存在的 app_bundle_id，严禁编造 bundle ID。
+6. retire_focus 仅列出输入各应用 focus 列表中明显已结束、被替代或陈旧的条目（需精确匹配 app_bundle_id 与 id）。
 
 输出格式要求（严格遵守）：
 - 只输出合法 JSON 对象，不要包含任何解释文字。
-- 结构：{"items":[{"kind":"domain"|"term"|"style_preference","text":"简短中文或中英双语表述"}]}
-- 最多 12 条，每条 text 精炼准确（建议不超过 40 字）。如果没有可沉淀的内容，输出 {"items":[]}。"#;
+- 结构：{"global_profile":[{"kind":"identity"|"domain"|"term"|"style_preference","text":"简短表述","source_apps":["com.example.app"]}],"retire_focus":[{"app_bundle_id":"com.example.app","id":"focus-id"}]}
+- 如果没有可沉淀或淘汰的内容，输出 {"global_profile":[],"retire_focus":[]}。"#;
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ShortTermKind {
-    Topic,
-    Term,
-    CorrectionHint,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Confidence {
-    High,
-    Medium,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct ShortTermItem {
-    pub id: String,
-    pub kind: ShortTermKind,
-    pub text: String,
-    pub confidence: Confidence,
-    pub updated_at: u64,
-    pub mentions: u32,
+pub fn normalize_bundle_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_BUNDLE_ID_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum LongTermKind {
+    Identity,
     Domain,
     Term,
     StylePreference,
@@ -115,6 +120,42 @@ pub struct LongTermItem {
     pub text: String,
     pub updated_at: u64,
     pub manual: bool,
+    #[serde(default)]
+    pub source_apps: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppMemoryKind {
+    Focus,
+    Term,
+    Entity,
+    CorrectionHint,
+    StylePreference,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Confidence {
+    High,
+    Medium,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AppMemoryItem {
+    pub id: String,
+    pub kind: AppMemoryKind,
+    pub text: String,
+    pub confidence: Confidence,
+    pub updated_at: u64,
+    pub mentions: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RecentUtterance {
+    pub recording_id: String,
+    pub text: String,
+    pub timestamp: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +168,8 @@ pub enum SignalKind {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PendingSignal {
     pub id: String,
+    #[serde(default)]
+    pub recording_id: String,
     pub timestamp: u64,
     pub kind: SignalKind,
     pub app_bundle_id: String,
@@ -137,87 +180,274 @@ pub struct PendingSignal {
     pub cursor_snippet: String,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct AppLedger {
+    pub incarnation: String,
+    pub app_bundle_id: String,
+    pub app_name: String,
+    pub last_used_at: u64,
+    pub last_compacted_at: Option<u64>,
+    pub revision: u64,
+    pub recent_turns: VecDeque<RecentUtterance>,
+    pub pending_signals: VecDeque<PendingSignal>,
+    #[serde(skip)]
+    pub in_flight_signals: Vec<PendingSignal>,
+    pub focus: Vec<AppMemoryItem>,
+    pub durable: Vec<AppMemoryItem>,
+}
+
+impl AppLedger {
+    fn new(bundle_id: String, app_name: String, now: u64) -> Self {
+        let display_name = if app_name.is_empty() {
+            bundle_id.clone()
+        } else {
+            app_name
+        };
+        Self {
+            incarnation: Uuid::new_v4().to_string(),
+            app_bundle_id: bundle_id,
+            app_name: display_name,
+            last_used_at: now,
+            last_compacted_at: None,
+            revision: 0,
+            recent_turns: VecDeque::new(),
+            pending_signals: VecDeque::new(),
+            in_flight_signals: Vec::new(),
+            focus: Vec::new(),
+            durable: Vec::new(),
+        }
+    }
+
+    fn has_correction_signal(&self) -> bool {
+        self.pending_signals
+            .iter()
+            .any(|s| s.kind == SignalKind::Correction)
+            || self
+                .in_flight_signals
+                .iter()
+                .any(|s| s.kind == SignalKind::Correction)
+    }
+
+    fn pending_total(&self) -> usize {
+        self.pending_signals.len() + self.in_flight_signals.len()
+    }
+
+    fn push_pending_signal(&mut self, signal: PendingSignal) {
+        self.pending_signals.push_back(signal);
+        while self.pending_signals.len() > MAX_PENDING_SIGNALS_PER_APP {
+            if let Some(pos) = self
+                .pending_signals
+                .iter()
+                .position(|s| s.kind == SignalKind::Dictation)
+            {
+                self.pending_signals.remove(pos);
+            } else {
+                self.pending_signals.pop_front();
+            }
+        }
+    }
+
+    fn restore_in_flight(&mut self) {
+        if self.in_flight_signals.is_empty() {
+            return;
+        }
+        let restored = std::mem::take(&mut self.in_flight_signals);
+        let newer = std::mem::take(&mut self.pending_signals);
+        let mut combined = VecDeque::with_capacity(restored.len() + newer.len());
+        combined.extend(restored);
+        combined.extend(newer);
+        while combined.len() > MAX_PENDING_SIGNALS_PER_APP {
+            if let Some(pos) = combined
+                .iter()
+                .position(|s| s.kind == SignalKind::Dictation)
+            {
+                combined.remove(pos);
+            } else {
+                combined.pop_front();
+            }
+        }
+        self.pending_signals = combined;
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct DailyBudget {
+    pub utc_day: u64,
+    pub micro_runs: u16,
+    pub dream_runs: u16,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct SemanticMemoryState {
     pub schema_version: u32,
-    pub short_term: Vec<ShortTermItem>,
+    pub profile_revision: u64,
     pub long_term: Vec<LongTermItem>,
-    pub pending_signals: Vec<PendingSignal>,
-    #[serde(skip)]
-    pub in_flight_signals: Vec<PendingSignal>,
-    pub turns_since_long_term: u32,
-    pub last_short_term_at: Option<u64>,
-    pub last_long_term_at: Option<u64>,
+    pub apps: BTreeMap<String, AppLedger>,
+    pub compacted_since_dream: u32,
+    pub last_compacted_at: Option<u64>,
+    pub last_dream_at: Option<u64>,
     pub last_error: Option<String>,
     pub total_digest_cost_cny: f64,
     pub total_digest_runs: u32,
+    pub daily_budget: DailyBudget,
+    #[serde(skip)]
+    pub read_only_future_schema: bool,
 }
 
 impl Default for SemanticMemoryState {
     fn default() -> Self {
         Self {
             schema_version: SEMANTIC_MEMORY_SCHEMA_VERSION,
-            short_term: Vec::new(),
+            profile_revision: 0,
             long_term: Vec::new(),
-            pending_signals: Vec::new(),
-            in_flight_signals: Vec::new(),
-            turns_since_long_term: 0,
-            last_short_term_at: None,
-            last_long_term_at: None,
+            apps: BTreeMap::new(),
+            compacted_since_dream: 0,
+            last_compacted_at: None,
+            last_dream_at: None,
             last_error: None,
             total_digest_cost_cny: 0.0,
             total_digest_runs: 0,
+            daily_budget: DailyBudget::default(),
+            read_only_future_schema: false,
         }
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct DigestSnapshot {
+#[derive(Clone, Debug)]
+pub struct AppCompactionMeta {
+    pub app_bundle_id: String,
+    pub incarnation: String,
+    pub ledger_revision: u64,
+    pub profile_revision: u64,
     pub signal_ids: Vec<String>,
+    pub has_strong_anchor: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct AppCompactionSnapshot {
+    pub meta: AppCompactionMeta,
+    pub app_name: String,
     pub signals: Vec<PendingSignal>,
-    pub short_term: Vec<ShortTermItem>,
-    pub long_term: Vec<LongTermItem>,
+    pub existing_focus: Vec<AppMemoryItem>,
+    pub existing_durable: Vec<AppMemoryItem>,
+    pub global_profile: Vec<LongTermItem>,
     pub dictionary_terms: Vec<String>,
-    pub run_long_term: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct ShortTermDigestItem {
-    pub kind: ShortTermKind,
+pub struct FocusDigestItem {
+    pub text: String,
+    pub confidence: Confidence,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DurableDigestItem {
+    pub kind: AppMemoryKind,
     pub text: String,
     pub confidence: Confidence,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-pub struct ShortTermDigestOutput {
-    pub items: Vec<ShortTermDigestItem>,
+pub struct AppCompactionOutput {
+    pub focus: Vec<FocusDigestItem>,
+    pub durable: Vec<DurableDigestItem>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeepDreamAppInput {
+    pub app_bundle_id: String,
+    pub app_name: String,
+    pub incarnation: String,
+    pub revision: u64,
+    pub last_used_at: u64,
+    pub focus: Vec<AppMemoryItem>,
+    pub durable: Vec<AppMemoryItem>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeepDreamMeta {
+    pub profile_revision: u64,
+    pub participating_apps: Vec<(String, String, u64)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeepDreamSnapshot {
+    pub meta: DeepDreamMeta,
+    pub apps: Vec<DeepDreamAppInput>,
+    pub existing_long_term: Vec<LongTermItem>,
+    pub dictionary_terms: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct LongTermDigestItem {
+pub struct GlobalProfileDigestItem {
     pub kind: LongTermKind,
     pub text: String,
+    #[serde(default)]
+    pub source_apps: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RetireFocusRef {
+    pub app_bundle_id: String,
+    pub id: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-pub struct LongTermDigestOutput {
-    pub items: Vec<LongTermDigestItem>,
+pub struct DeepDreamOutput {
+    pub global_profile: Vec<GlobalProfileDigestItem>,
+    #[serde(default)]
+    pub retire_focus: Vec<RetireFocusRef>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PublicAppLedger {
+    pub app_bundle_id: String,
+    pub app_name: String,
+    pub last_used_at: u64,
+    pub last_compacted_at: Option<u64>,
+    pub pending_count: usize,
+    pub recent_count: usize,
+    pub focus: Vec<AppMemoryItem>,
+    pub durable: Vec<AppMemoryItem>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct PublicSemanticMemory {
+    pub schema_version: u32,
+    pub view_rev: u64,
     pub enabled: bool,
     pub model: String,
     pub digesting: bool,
-    pub short_term: Vec<ShortTermItem>,
-    pub long_term: Vec<LongTermItem>,
     pub pending_count: usize,
-    pub last_short_term_at: Option<u64>,
-    pub last_long_term_at: Option<u64>,
+    pub last_compacted_at: Option<u64>,
+    pub last_dream_at: Option<u64>,
     pub last_error: Option<String>,
     pub total_digest_cost_cny: f64,
     pub total_digest_runs: u32,
+    pub long_term: Vec<LongTermItem>,
+    pub apps: Vec<PublicAppLedger>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct V1LongTermItem {
+    id: String,
+    kind: String,
+    text: String,
+    updated_at: u64,
+    manual: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct V1SemanticMemoryState {
+    long_term: Vec<V1LongTermItem>,
+    last_long_term_at: Option<u64>,
+    total_digest_cost_cny: f64,
+    total_digest_runs: u32,
 }
 
 fn clean_inline(text: &str, max_chars: usize) -> String {
@@ -246,13 +476,31 @@ fn clean_inline(text: &str, max_chars: usize) -> String {
     out
 }
 
+fn clean_inline_tail(text: &str, max_chars: usize) -> String {
+    let collapsed = clean_inline(text, usize::MAX);
+    let total = collapsed.chars().count();
+    if total <= max_chars {
+        return collapsed;
+    }
+    collapsed
+        .chars()
+        .skip(total - max_chars)
+        .collect::<String>()
+        .trim_start()
+        .to_owned()
+}
+
 fn normalize_key(text: &str) -> String {
     let collapsed = clean_inline(text, usize::MAX);
     collapsed.nfc().case_fold().collect()
 }
 
-fn is_short_term_fresh(item: &ShortTermItem, now: u64) -> bool {
-    now.saturating_sub(item.updated_at) <= SHORT_TERM_TTL_SECS
+fn utc_day(now: u64) -> u64 {
+    now / 86400
+}
+
+fn is_focus_fresh(item: &AppMemoryItem, now: u64) -> bool {
+    now.saturating_sub(item.updated_at) <= FOCUS_STALE_SECS
 }
 
 fn sanitize_cost(cost: f64) -> f64 {
@@ -263,16 +511,202 @@ fn sanitize_cost(cost: f64) -> f64 {
     }
 }
 
-fn sanitize_signal(mut signal: PendingSignal, now: u64) -> PendingSignal {
+fn clean_dictionary_terms(dictionary_terms: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut cleaned_terms = Vec::new();
+    for term in dictionary_terms {
+        let cleaned = clean_inline(&term, MAX_DIGEST_ITEM_CHARS);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if seen.insert(normalize_key(&cleaned)) {
+            cleaned_terms.push(cleaned);
+            if cleaned_terms.len() >= MAX_SNAPSHOT_DICTIONARY_TERMS {
+                break;
+            }
+        }
+    }
+    cleaned_terms
+}
+
+fn signal_overlaps_dictionary(signal: &PendingSignal, folded_terms: &[String]) -> bool {
+    if folded_terms.is_empty() {
+        return false;
+    }
+    let raw_folded = normalize_key(&signal.raw_text);
+    let final_folded = normalize_key(&signal.final_text);
+    folded_terms.iter().any(|term| {
+        term.chars().count() >= 2
+            && (raw_folded.contains(term.as_str()) || final_folded.contains(term.as_str()))
+    })
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{2A6DF}'
+    )
+}
+
+fn is_non_cjk_alnum(ch: char) -> bool {
+    ch.is_alphanumeric() && !is_cjk_char(ch)
+}
+
+fn is_ascii_stopword(token: &str) -> bool {
+    matches!(
+        token,
+        "is" | "to"
+            | "in"
+            | "of"
+            | "on"
+            | "at"
+            | "or"
+            | "an"
+            | "as"
+            | "by"
+            | "it"
+            | "be"
+            | "we"
+            | "he"
+            | "do"
+            | "no"
+            | "so"
+            | "if"
+            | "up"
+            | "the"
+            | "and"
+            | "for"
+            | "are"
+            | "but"
+            | "not"
+            | "you"
+            | "all"
+            | "can"
+            | "was"
+            | "one"
+            | "our"
+            | "out"
+            | "has"
+            | "had"
+            | "use"
+    )
+}
+
+fn contains_latin_token(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs_start = start + pos;
+        let abs_end = abs_start + needle.len();
+        let before_ok = haystack[..abs_start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_non_cjk_alnum(c));
+        let after_ok = haystack[abs_end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_non_cjk_alnum(c));
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs_start + needle.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn collect_signal_corpus(signals: &[PendingSignal]) -> Vec<String> {
+    let mut corpus = Vec::new();
+    for signal in signals {
+        for field in [
+            signal.raw_text.as_str(),
+            signal.final_text.as_str(),
+            signal.window_title.as_str(),
+            signal.cursor_snippet.as_str(),
+        ] {
+            let folded = normalize_key(field);
+            if !folded.is_empty() {
+                corpus.push(folded);
+            }
+        }
+    }
+    corpus
+}
+
+fn batch_supports_candidate(candidate_key: &str, signal_corpus: &[String]) -> bool {
+    if candidate_key.is_empty() || signal_corpus.is_empty() {
+        return false;
+    }
+    if candidate_key.chars().count() >= 2 && signal_corpus.iter().any(|s| s.contains(candidate_key))
+    {
+        return true;
+    }
+
+    let mut ascii_token = String::new();
+    let mut cjk_run: Vec<char> = Vec::new();
+
+    let flush_ascii = |tok: &mut String| -> bool {
+        if tok.is_empty() {
+            return false;
+        }
+        let matched = tok.chars().count() >= 2
+            && !is_ascii_stopword(tok)
+            && signal_corpus
+                .iter()
+                .any(|s| contains_latin_token(s, tok.as_str()));
+        tok.clear();
+        matched
+    };
+
+    let flush_cjk = |run: &mut Vec<char>| -> bool {
+        if run.len() < 2 {
+            run.clear();
+            return false;
+        }
+        let mut bigram = String::with_capacity(8);
+        for pair in run.windows(2) {
+            bigram.clear();
+            bigram.push(pair[0]);
+            bigram.push(pair[1]);
+            if signal_corpus.iter().any(|s| s.contains(bigram.as_str())) {
+                run.clear();
+                return true;
+            }
+        }
+        run.clear();
+        false
+    };
+
+    for ch in candidate_key.chars() {
+        if is_cjk_char(ch) {
+            if flush_ascii(&mut ascii_token) {
+                return true;
+            }
+            cjk_run.push(ch);
+        } else if ch.is_alphanumeric() {
+            if flush_cjk(&mut cjk_run) {
+                return true;
+            }
+            ascii_token.push(ch);
+        } else if flush_ascii(&mut ascii_token) || flush_cjk(&mut cjk_run) {
+            return true;
+        }
+    }
+    flush_ascii(&mut ascii_token) || flush_cjk(&mut cjk_run)
+}
+
+fn sanitize_signal(mut signal: PendingSignal, bundle_id: String, now: u64) -> PendingSignal {
     if signal.id.trim().is_empty() {
         signal.id = Uuid::new_v4().to_string();
     } else {
         signal.id = signal.id.trim().to_string();
     }
+    signal.recording_id = clean_inline(&signal.recording_id, 128);
     if signal.timestamp == 0 {
         signal.timestamp = now;
     }
-    signal.app_bundle_id = clean_inline(&signal.app_bundle_id, MAX_BUNDLE_ID_CHARS);
+    signal.app_bundle_id = bundle_id;
     signal.app_name = clean_inline(&signal.app_name, MAX_APP_NAME_CHARS);
     signal.window_title = clean_inline(&signal.window_title, MAX_WINDOW_TITLE_CHARS);
     signal.raw_text = clean_inline(&signal.raw_text, MAX_SIGNAL_TEXT_CHARS);
@@ -281,38 +715,225 @@ fn sanitize_signal(mut signal: PendingSignal, now: u64) -> PendingSignal {
     signal
 }
 
+fn parse_v1_long_term_kind(raw: &str, manual: bool) -> LongTermKind {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "identity" => LongTermKind::Identity,
+        "domain" => LongTermKind::Domain,
+        "term" => LongTermKind::Term,
+        "style_preference" | "style" => LongTermKind::StylePreference,
+        "user_note" => LongTermKind::UserNote,
+        _ if manual => LongTermKind::UserNote,
+        _ => LongTermKind::Domain,
+    }
+}
+
 impl SemanticMemoryState {
     pub fn load(path: &Path, now: u64) -> Self {
         let Ok(meta) = fs::metadata(path) else {
             return Self::default();
         };
         if meta.len() > crate::persistence::MAX_DOCUMENT_BYTES {
-            return Self::default();
+            return Self {
+                read_only_future_schema: true,
+                last_error: Some(format!(
+                    "semantic memory file exceeds {} bytes; read-only fallback active",
+                    crate::persistence::MAX_DOCUMENT_BYTES
+                )),
+                ..Self::default()
+            };
         }
         let Ok(text) = fs::read_to_string(path) else {
             return Self::default();
         };
-        let Ok(mut state) = serde_json::from_str::<Self>(&text) else {
+        let Ok(raw_value) = serde_json::from_str::<Value>(&text) else {
             return Self::default();
         };
-        if state.schema_version == 0 {
-            state.schema_version = SEMANTIC_MEMORY_SCHEMA_VERSION;
-        } else if state.schema_version > SEMANTIC_MEMORY_SCHEMA_VERSION {
+        let Some(obj) = raw_value.as_object() else {
             return Self::default();
+        };
+
+        let version = obj
+            .get("schema_version")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+
+        if version > SEMANTIC_MEMORY_SCHEMA_VERSION as u64 {
+            return Self {
+                read_only_future_schema: true,
+                last_error: Some(format!(
+                    "semantic memory file uses newer schema version {version}; read-only fallback active"
+                )),
+                ..Self::default()
+            };
         }
-        state.total_digest_cost_cny = sanitize_cost(state.total_digest_cost_cny);
-        state.prune_expired(now);
+
+        let mut state = if version <= 1 {
+            let Ok(v1) = serde_json::from_value::<V1SemanticMemoryState>(raw_value) else {
+                return Self::default();
+            };
+            let mut long_term = Vec::new();
+            let mut seen = HashSet::new();
+            for item in v1.long_term {
+                let cleaned = clean_inline(&item.text, MAX_MANUAL_NOTE_CHARS);
+                if cleaned.is_empty() {
+                    continue;
+                }
+                if !seen.insert(normalize_key(&cleaned)) {
+                    continue;
+                }
+                let id = if item.id.trim().is_empty() {
+                    Uuid::new_v4().to_string()
+                } else {
+                    item.id.trim().to_string()
+                };
+                long_term.push(LongTermItem {
+                    id,
+                    kind: parse_v1_long_term_kind(&item.kind, item.manual),
+                    text: cleaned,
+                    updated_at: item.updated_at,
+                    manual: item.manual,
+                    source_apps: Vec::new(),
+                });
+                if long_term.len() >= MAX_LONG_TERM_ITEMS {
+                    break;
+                }
+            }
+            Self {
+                schema_version: SEMANTIC_MEMORY_SCHEMA_VERSION,
+                long_term,
+                last_dream_at: v1.last_long_term_at,
+                total_digest_cost_cny: sanitize_cost(v1.total_digest_cost_cny),
+                total_digest_runs: v1.total_digest_runs,
+                ..Self::default()
+            }
+        } else {
+            let Ok(mut parsed) = serde_json::from_value::<Self>(raw_value) else {
+                return Self::default();
+            };
+            parsed.schema_version = SEMANTIC_MEMORY_SCHEMA_VERSION;
+            parsed.read_only_future_schema = false;
+            parsed.total_digest_cost_cny = sanitize_cost(parsed.total_digest_cost_cny);
+
+            // Canonicalize bundle keys and enforce per-ledger invariants on load.
+            let raw_apps = std::mem::take(&mut parsed.apps);
+            for (raw_key, mut ledger) in raw_apps {
+                let candidate = if !ledger.app_bundle_id.is_empty() {
+                    ledger.app_bundle_id.as_str()
+                } else {
+                    raw_key.as_str()
+                };
+                let Some(bundle_id) = normalize_bundle_id(candidate) else {
+                    continue;
+                };
+                if ledger.incarnation.trim().is_empty() {
+                    ledger.incarnation = Uuid::new_v4().to_string();
+                }
+                ledger.app_bundle_id = bundle_id.clone();
+                ledger.app_name = clean_inline(&ledger.app_name, MAX_APP_NAME_CHARS);
+                if ledger.app_name.is_empty() {
+                    ledger.app_name = bundle_id.clone();
+                }
+                while ledger.recent_turns.len() > MAX_RECENT_UTTERANCES_PER_APP {
+                    ledger.recent_turns.pop_front();
+                }
+                while ledger.pending_signals.len() > MAX_PENDING_SIGNALS_PER_APP {
+                    if let Some(pos) = ledger
+                        .pending_signals
+                        .iter()
+                        .position(|s| s.kind == SignalKind::Dictation)
+                    {
+                        ledger.pending_signals.remove(pos);
+                    } else {
+                        ledger.pending_signals.pop_front();
+                    }
+                }
+                ledger.focus.truncate(MAX_APP_FOCUS_ITEMS);
+                ledger.durable.truncate(MAX_APP_DURABLE_ITEMS);
+                ledger.in_flight_signals.clear();
+                parsed.apps.insert(bundle_id, ledger);
+            }
+            parsed
+        };
+
+        state.prune_stale(now);
         state
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        let bytes = if self.in_flight_signals.is_empty() {
-            serde_json::to_vec_pretty(self).context("cannot serialize semantic memory state")?
+        ensure!(
+            !self.read_only_future_schema,
+            "refusing to overwrite semantic memory file written by a newer schema version"
+        );
+        let has_in_flight = self
+            .apps
+            .values()
+            .any(|ledger| !ledger.in_flight_signals.is_empty());
+
+        let mut working = if has_in_flight {
+            let mut copy = self.clone();
+            for ledger in copy.apps.values_mut() {
+                ledger.restore_in_flight();
+            }
+            Some(copy)
         } else {
-            let mut merged = self.clone();
-            merged.restore_in_flight_signals(&[]);
-            serde_json::to_vec_pretty(&merged).context("cannot serialize semantic memory state")?
+            None
         };
+
+        let mut bytes = serde_json::to_vec(working.as_ref().unwrap_or(self))
+            .context("cannot serialize semantic memory state")?;
+
+        if bytes.len() as u64 > crate::persistence::MAX_DOCUMENT_BYTES {
+            let trimmed = working.get_or_insert_with(|| self.clone());
+            // 1. Trim weak Dictation pending signals oldest-first across apps.
+            while bytes.len() as u64 > crate::persistence::MAX_DOCUMENT_BYTES {
+                let Some(key) = trimmed
+                    .apps
+                    .iter()
+                    .filter_map(|(k, l)| {
+                        l.pending_signals
+                            .iter()
+                            .position(|s| s.kind == SignalKind::Dictation)
+                            .map(|pos| (l.pending_signals[pos].timestamp, k.clone(), pos))
+                    })
+                    .min_by_key(|(ts, _, _)| *ts)
+                else {
+                    break;
+                };
+                if let Some(ledger) = trimmed.apps.get_mut(&key.1) {
+                    ledger.pending_signals.remove(key.2);
+                }
+                bytes = serde_json::to_vec(&*trimmed)
+                    .context("cannot serialize semantic memory state")?;
+            }
+            // 2. Evict only unprotected cold ledgers (no durable items, no fresh focus,
+            //    no pending/in-flight corrections, no in-flight signals).
+            let reference_now = trimmed
+                .apps
+                .values()
+                .map(|l| l.last_used_at)
+                .max()
+                .unwrap_or(0)
+                .max(trimmed.last_compacted_at.unwrap_or(0))
+                .max(trimmed.last_dream_at.unwrap_or(0));
+            while bytes.len() as u64 > crate::persistence::MAX_DOCUMENT_BYTES
+                && !trimmed.apps.is_empty()
+            {
+                if let Some(victim) =
+                    trimmed.pick_unprotected_save_eviction_candidate(reference_now)
+                {
+                    trimmed.apps.remove(&victim);
+                    bytes = serde_json::to_vec(&*trimmed)
+                        .context("cannot serialize semantic memory state")?;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        ensure!(
+            bytes.len() as u64 <= crate::persistence::MAX_DOCUMENT_BYTES,
+            "semantic memory document exceeds size limit"
+        );
         crate::persistence::atomic_write(path, &bytes)
     }
 
@@ -320,26 +941,159 @@ impl SemanticMemoryState {
         self.total_digest_cost_cny += sanitize_cost(cost_cny);
     }
 
+    fn rollover_daily_budget(&mut self, now: u64) {
+        let day = utc_day(now);
+        if self.daily_budget.utc_day != day {
+            self.daily_budget = DailyBudget {
+                utc_day: day,
+                micro_runs: 0,
+                dream_runs: 0,
+            };
+        }
+    }
+
+    pub fn can_run_micro(&self, now: u64) -> bool {
+        self.daily_budget.utc_day != utc_day(now)
+            || self.daily_budget.micro_runs < MAX_DAILY_MICRO_RUNS
+    }
+
+    pub fn can_run_dream(&self, now: u64) -> bool {
+        self.daily_budget.utc_day != utc_day(now)
+            || self.daily_budget.dream_runs < MAX_DAILY_DREAM_RUNS
+    }
+
+    fn pick_unprotected_save_eviction_candidate(&self, reference_now: u64) -> Option<String> {
+        self.apps
+            .iter()
+            .filter(|(_, l)| {
+                l.durable.is_empty()
+                    && !l
+                        .focus
+                        .iter()
+                        .any(|item| is_focus_fresh(item, reference_now))
+                    && !l.has_correction_signal()
+                    && l.in_flight_signals.is_empty()
+            })
+            .min_by_key(|(k, l)| (l.last_used_at, k.as_str()))
+            .map(|(k, _)| k.clone())
+    }
+
+    fn pick_eviction_candidate(&self, protect_bundle: Option<&str>) -> Option<String> {
+        self.apps
+            .iter()
+            .filter(|(k, _)| protect_bundle != Some(k.as_str()))
+            .min_by_key(|(k, l)| {
+                (
+                    !l.in_flight_signals.is_empty(),
+                    l.has_correction_signal(),
+                    !l.durable.is_empty(),
+                    !l.focus.is_empty(),
+                    l.last_used_at,
+                    k.as_str(),
+                )
+            })
+            .map(|(k, _)| k.clone())
+    }
+
+    fn enforce_app_ledger_cap(&mut self, protect_bundle: Option<&str>) -> bool {
+        let mut evicted = false;
+        while self.apps.len() > MAX_APP_LEDGERS {
+            let Some(victim) = self.pick_eviction_candidate(protect_bundle) else {
+                break;
+            };
+            self.apps.remove(&victim);
+            evicted = true;
+        }
+        evicted
+    }
+
+    pub fn prune_stale(&mut self, now: u64) -> bool {
+        let mut changed = false;
+        for ledger in self.apps.values_mut() {
+            let before = ledger.focus.len();
+            ledger.focus.retain(|item| is_focus_fresh(item, now));
+            if ledger.focus.len() != before {
+                changed = true;
+            }
+        }
+        let before_apps = self.apps.len();
+        self.apps.retain(|_, ledger| {
+            let is_cold = now.saturating_sub(ledger.last_used_at) > COLD_LEDGER_PRUNE_SECS;
+            let is_empty_value = ledger.durable.is_empty()
+                && ledger.focus.is_empty()
+                && !ledger.has_correction_signal()
+                && ledger.in_flight_signals.is_empty();
+            !(is_cold && is_empty_value)
+        });
+        if self.apps.len() != before_apps {
+            changed = true;
+        }
+        if self.enforce_app_ledger_cap(None) {
+            changed = true;
+        }
+        changed
+    }
+
     pub fn record_dictation(&mut self, signal: PendingSignal, now: u64) -> bool {
         if signal.kind == SignalKind::Correction {
             return self.record_correction(signal, now);
         }
-        let mut signal = sanitize_signal(signal, now);
+        let Some(bundle_id) = normalize_bundle_id(&signal.app_bundle_id) else {
+            return false;
+        };
+        let mut signal = sanitize_signal(signal, bundle_id.clone(), now);
         signal.kind = SignalKind::Dictation;
         let primary = if !signal.final_text.is_empty() {
-            &signal.final_text
+            signal.final_text.as_str()
         } else {
-            &signal.raw_text
+            signal.raw_text.as_str()
         };
         if primary.chars().count() < MIN_DICTATION_CHARS {
             return false;
         }
-        self.push_pending_signal(signal);
+        let utterance_text = clean_inline_tail(primary, MAX_RECENT_UTTERANCE_CHARS);
+        let app_name = signal.app_name.clone();
+        let recording_id = signal.recording_id.clone();
+        let signal_ts = signal.timestamp;
+
+        let ledger = self
+            .apps
+            .entry(bundle_id.clone())
+            .or_insert_with(|| AppLedger::new(bundle_id.clone(), app_name.clone(), now));
+        if !app_name.is_empty() {
+            ledger.app_name = app_name;
+        }
+        ledger.last_used_at = ledger.last_used_at.max(now);
+
+        if !recording_id.is_empty()
+            && let Some(existing) = ledger
+                .recent_turns
+                .iter_mut()
+                .find(|u| u.recording_id == recording_id)
+        {
+            existing.text = utterance_text;
+            existing.timestamp = signal_ts;
+        } else {
+            ledger.recent_turns.push_back(RecentUtterance {
+                recording_id,
+                text: utterance_text,
+                timestamp: signal_ts,
+            });
+            while ledger.recent_turns.len() > MAX_RECENT_UTTERANCES_PER_APP {
+                ledger.recent_turns.pop_front();
+            }
+        }
+
+        ledger.push_pending_signal(signal);
+        self.enforce_app_ledger_cap(Some(&bundle_id));
         true
     }
 
     pub fn record_correction(&mut self, signal: PendingSignal, now: u64) -> bool {
-        let mut signal = sanitize_signal(signal, now);
+        let Some(bundle_id) = normalize_bundle_id(&signal.app_bundle_id) else {
+            return false;
+        };
+        let mut signal = sanitize_signal(signal, bundle_id.clone(), now);
         signal.kind = SignalKind::Correction;
         if signal.raw_text.is_empty()
             || signal.final_text.is_empty()
@@ -347,135 +1101,644 @@ impl SemanticMemoryState {
         {
             return false;
         }
-        self.push_pending_signal(signal);
+        let app_name = signal.app_name.clone();
+        let recording_id = signal.recording_id.clone();
+        let replacement = clean_inline_tail(&signal.final_text, MAX_RECENT_UTTERANCE_CHARS);
+
+        let ledger = self
+            .apps
+            .entry(bundle_id.clone())
+            .or_insert_with(|| AppLedger::new(bundle_id.clone(), app_name.clone(), now));
+        if !app_name.is_empty() {
+            ledger.app_name = app_name;
+        }
+        ledger.last_used_at = ledger.last_used_at.max(now);
+
+        if !recording_id.is_empty()
+            && let Some(existing) = ledger
+                .recent_turns
+                .iter_mut()
+                .find(|u| u.recording_id == recording_id)
+        {
+            existing.text = replacement;
+            existing.timestamp = now;
+        }
+
+        ledger.push_pending_signal(signal);
+        self.enforce_app_ledger_cap(Some(&bundle_id));
         true
     }
 
-    fn push_pending_signal(&mut self, signal: PendingSignal) {
-        self.pending_signals.push(signal);
-        while self.pending_signals.len() > MAX_PENDING_SIGNALS {
-            if let Some(pos) = self
-                .pending_signals
-                .iter()
-                .position(|s| s.kind == SignalKind::Dictation)
-            {
-                self.pending_signals.remove(pos);
-            } else {
-                self.pending_signals.remove(0);
+    pub fn recent_turns_for(&self, bundle_id: &str) -> Vec<String> {
+        let Some(key) = normalize_bundle_id(bundle_id) else {
+            return Vec::new();
+        };
+        self.apps
+            .get(&key)
+            .map(|ledger| ledger.recent_turns.iter().map(|u| u.text.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    fn retract_long_term_sources(&mut self, mut is_removed: impl FnMut(&str) -> bool) -> bool {
+        let mut changed = false;
+        self.long_term.retain_mut(|item| {
+            if item.manual || item.source_apps.is_empty() {
+                return true;
             }
-        }
+            let before = item.source_apps.len();
+            item.source_apps.retain(|bundle| !is_removed(bundle));
+            if item.source_apps.len() != before {
+                changed = true;
+            }
+            !item.source_apps.is_empty()
+        });
+        changed
     }
 
     pub fn purge_excluded(&mut self, excluded_bundle_ids: &[String]) -> bool {
         if excluded_bundle_ids.is_empty() {
             return false;
         }
-        let before_pending = self.pending_signals.len();
-        self.pending_signals.retain(|s| {
-            !crate::context::bundle_id_is_excluded(&s.app_bundle_id, excluded_bundle_ids)
+        let before_apps = self.apps.len();
+        self.apps.retain(|bundle, _| {
+            !crate::context::bundle_id_is_excluded(bundle, excluded_bundle_ids)
         });
-        let before_in_flight = self.in_flight_signals.len();
-        self.in_flight_signals.retain(|s| {
-            !crate::context::bundle_id_is_excluded(&s.app_bundle_id, excluded_bundle_ids)
-        });
-        self.pending_signals.len() != before_pending
-            || self.in_flight_signals.len() != before_in_flight
-    }
-
-    pub fn restore_in_flight_signals(&mut self, excluded_bundle_ids: &[String]) {
-        if self.in_flight_signals.is_empty() {
-            return;
-        }
-        let mut restored: Vec<PendingSignal> = std::mem::take(&mut self.in_flight_signals)
-            .into_iter()
-            .filter(|s| {
-                !crate::context::bundle_id_is_excluded(&s.app_bundle_id, excluded_bundle_ids)
-            })
-            .collect();
-        if restored.is_empty() {
-            return;
-        }
-        let newer = std::mem::take(&mut self.pending_signals);
-        let capacity_for_restored = MAX_PENDING_SIGNALS.saturating_sub(newer.len());
-        while restored.len() > capacity_for_restored {
-            if let Some(pos) = restored
-                .iter()
-                .position(|s| s.kind == SignalKind::Dictation)
+        let apps_changed = self.apps.len() != before_apps;
+        let mut signals_changed = false;
+        for ledger in self.apps.values_mut() {
+            let before_pending = ledger.pending_signals.len();
+            ledger.pending_signals.retain(|signal| {
+                !crate::context::bundle_id_is_excluded(&signal.app_bundle_id, excluded_bundle_ids)
+            });
+            let before_in_flight = ledger.in_flight_signals.len();
+            ledger.in_flight_signals.retain(|signal| {
+                !crate::context::bundle_id_is_excluded(&signal.app_bundle_id, excluded_bundle_ids)
+            });
+            if ledger.pending_signals.len() != before_pending
+                || ledger.in_flight_signals.len() != before_in_flight
             {
-                restored.remove(pos);
-            } else {
-                restored.remove(0);
+                signals_changed = true;
             }
         }
-        restored.extend(newer);
-        self.pending_signals = restored;
+        let retracted = self.retract_long_term_sources(|bundle| {
+            crate::context::bundle_id_is_excluded(bundle, excluded_bundle_ids)
+        });
+        if apps_changed || signals_changed || retracted {
+            self.profile_revision = self.profile_revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
     }
 
-    pub fn should_schedule_digest(&self) -> bool {
-        self.pending_signals.len() >= SHORT_TERM_BATCH_THRESHOLD
-            || self
-                .pending_signals
-                .iter()
-                .any(|s| s.kind == SignalKind::Correction)
+    pub fn restore_in_flight_for_app(
+        &mut self,
+        bundle_id: &str,
+        incarnation: &str,
+        excluded_bundle_ids: &[String],
+    ) {
+        let Some(key) = normalize_bundle_id(bundle_id) else {
+            return;
+        };
+        if crate::context::bundle_id_is_excluded(&key, excluded_bundle_ids) {
+            self.apps.remove(&key);
+            return;
+        }
+        if let Some(ledger) = self.apps.get_mut(&key)
+            && ledger.incarnation == incarnation
+        {
+            ledger.restore_in_flight();
+        }
     }
 
-    pub fn needs_long_term_consolidation(&self, now: u64) -> bool {
-        self.turns_since_long_term
-            .saturating_add(self.pending_signals.len() as u32)
-            >= LONG_TERM_CONSOLIDATION_THRESHOLD
-            && self
-                .last_long_term_at
-                .is_none_or(|t| now.saturating_sub(t) >= LONG_TERM_MIN_INTERVAL_SECS)
+    pub fn restore_all_in_flight(&mut self, excluded_bundle_ids: &[String]) {
+        self.apps.retain(|bundle, _| {
+            !crate::context::bundle_id_is_excluded(bundle, excluded_bundle_ids)
+        });
+        for ledger in self.apps.values_mut() {
+            ledger.restore_in_flight();
+        }
     }
 
-    pub fn prepare_digest(
+    pub fn needs_deep_dream(&self, now: u64) -> bool {
+        if self.compacted_since_dream < DREAM_COMPACTED_THRESHOLD {
+            return false;
+        }
+        if self
+            .last_dream_at
+            .is_some_and(|t| now.saturating_sub(t) < DREAM_MIN_INTERVAL_SECS)
+        {
+            return false;
+        }
+        !self.long_term.is_empty()
+            || self.apps.values().any(|ledger| {
+                ledger
+                    .focus
+                    .iter()
+                    .any(|item| item.confidence == Confidence::High && is_focus_fresh(item, now))
+                    || ledger
+                        .durable
+                        .iter()
+                        .any(|item| item.confidence == Confidence::High)
+            })
+    }
+
+    pub fn should_schedule_digest(&self, now: u64) -> bool {
+        let micro_ready = self.can_run_micro(now)
+            && self.apps.values().any(|ledger| {
+                ledger.in_flight_signals.is_empty()
+                    && (ledger.pending_signals.len() >= MICRO_COMPACTION_THRESHOLD
+                        || ledger
+                            .pending_signals
+                            .iter()
+                            .any(|s| s.kind == SignalKind::Correction))
+            });
+        micro_ready || (self.can_run_dream(now) && self.needs_deep_dream(now))
+    }
+
+    pub fn prepare_micro_compaction(
         &mut self,
         dictionary_terms: Vec<String>,
         now: u64,
-        force_long_term: bool,
-    ) -> Option<DigestSnapshot> {
-        let fresh_short_term: Vec<ShortTermItem> = self
-            .short_term
-            .iter()
-            .filter(|item| is_short_term_fresh(item, now))
-            .cloned()
-            .collect();
-        if self.pending_signals.is_empty() && (!force_long_term || fresh_short_term.is_empty()) {
-            return None;
+        force: bool,
+    ) -> Vec<AppCompactionSnapshot> {
+        self.rollover_daily_budget(now);
+        if !force && !self.can_run_micro(now) {
+            return Vec::new();
         }
-        let mut seen_terms = HashSet::new();
-        let mut cleaned_terms = Vec::new();
-        for term in dictionary_terms {
-            let cleaned = clean_inline(&term, MAX_DIGEST_ITEM_CHARS);
-            if cleaned.is_empty() {
+        let max_apps = if force {
+            MAX_MICRO_APPS_PER_PASS
+        } else {
+            MAX_MICRO_APPS_PER_PASS
+                .min(MAX_DAILY_MICRO_RUNS.saturating_sub(self.daily_budget.micro_runs) as usize)
+        };
+        if max_apps == 0 {
+            return Vec::new();
+        }
+
+        let mut candidates: Vec<(bool, bool, u64, String)> = self
+            .apps
+            .iter()
+            .filter_map(|(bundle_id, ledger)| {
+                if !ledger.in_flight_signals.is_empty() || ledger.pending_signals.is_empty() {
+                    return None;
+                }
+                let has_corr = ledger
+                    .pending_signals
+                    .iter()
+                    .any(|s| s.kind == SignalKind::Correction);
+                let threshold_met = ledger.pending_signals.len() >= MICRO_COMPACTION_THRESHOLD;
+                if !force && !has_corr && !threshold_met {
+                    return None;
+                }
+                Some((
+                    has_corr,
+                    threshold_met,
+                    ledger.last_used_at,
+                    bundle_id.clone(),
+                ))
+            })
+            .collect();
+
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        candidates.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        candidates.truncate(max_apps);
+
+        let cleaned_terms = clean_dictionary_terms(dictionary_terms);
+        let folded_terms: Vec<String> = cleaned_terms.iter().map(|t| normalize_key(t)).collect();
+        let global_profile = self.long_term.clone();
+
+        let mut snapshots = Vec::with_capacity(candidates.len());
+        for (_, _, _, bundle_id) in candidates {
+            let Some(ledger) = self.apps.get_mut(&bundle_id) else {
                 continue;
-            }
-            if seen_terms.insert(normalize_key(&cleaned)) {
-                cleaned_terms.push(cleaned);
-                if cleaned_terms.len() >= MAX_SNAPSHOT_DICTIONARY_TERMS {
-                    break;
+            };
+            let take_count = ledger.pending_signals.len().min(MAX_MICRO_BATCH_SIGNALS);
+            let mut claimed = Vec::with_capacity(take_count);
+            for _ in 0..take_count {
+                if let Some(sig) = ledger.pending_signals.pop_front() {
+                    claimed.push(sig);
                 }
             }
+            if claimed.is_empty() {
+                continue;
+            }
+            let has_strong_anchor = claimed.iter().any(|s| {
+                s.kind == SignalKind::Correction
+                    || !s.window_title.is_empty()
+                    || !s.cursor_snippet.is_empty()
+                    || signal_overlaps_dictionary(s, &folded_terms)
+            });
+            let signal_ids = claimed.iter().map(|s| s.id.clone()).collect();
+            ledger.in_flight_signals = claimed.clone();
+
+            let existing_focus = ledger
+                .focus
+                .iter()
+                .filter(|item| is_focus_fresh(item, now))
+                .cloned()
+                .collect();
+            let existing_durable = ledger.durable.clone();
+
+            self.daily_budget.micro_runs = self.daily_budget.micro_runs.saturating_add(1);
+            snapshots.push(AppCompactionSnapshot {
+                meta: AppCompactionMeta {
+                    app_bundle_id: bundle_id,
+                    incarnation: ledger.incarnation.clone(),
+                    ledger_revision: ledger.revision,
+                    profile_revision: self.profile_revision,
+                    signal_ids,
+                    has_strong_anchor,
+                },
+                app_name: ledger.app_name.clone(),
+                signals: claimed,
+                existing_focus,
+                existing_durable,
+                global_profile: global_profile.clone(),
+                dictionary_terms: cleaned_terms.clone(),
+            });
         }
-        let run_long_term = force_long_term || self.needs_long_term_consolidation(now);
-        let claimed = std::mem::take(&mut self.pending_signals);
-        let signal_ids = claimed.iter().map(|s| s.id.clone()).collect();
-        self.in_flight_signals = claimed.clone();
-        Some(DigestSnapshot {
-            signal_ids,
-            signals: claimed,
-            short_term: fresh_short_term,
-            long_term: self.long_term.clone(),
-            dictionary_terms: cleaned_terms,
-            run_long_term,
+
+        snapshots
+    }
+
+    pub fn apply_app_compaction(
+        &mut self,
+        meta: &AppCompactionMeta,
+        output: AppCompactionOutput,
+        cost_cny: f64,
+        now: u64,
+    ) -> bool {
+        self.record_digest_cost(cost_cny);
+        if self.profile_revision != meta.profile_revision {
+            return false;
+        }
+        let Some(ledger) = self.apps.get_mut(&meta.app_bundle_id) else {
+            return false;
+        };
+        if ledger.incarnation != meta.incarnation || ledger.revision != meta.ledger_revision {
+            return false;
+        }
+
+        let consumed: HashSet<&str> = meta.signal_ids.iter().map(String::as_str).collect();
+        let consumed_signals: Vec<PendingSignal> = ledger
+            .in_flight_signals
+            .iter()
+            .filter(|s| consumed.contains(s.id.as_str()))
+            .cloned()
+            .collect();
+        let signal_corpus = collect_signal_corpus(&consumed_signals);
+        ledger
+            .in_flight_signals
+            .retain(|s| !consumed.contains(s.id.as_str()));
+        ledger
+            .pending_signals
+            .retain(|s| !consumed.contains(s.id.as_str()));
+
+        // Merge focus items with deterministic Evidence Gate.
+        let prev_focus: HashMap<String, AppMemoryItem> = ledger
+            .focus
+            .drain(..)
+            .filter(|item| is_focus_fresh(item, now))
+            .map(|item| (normalize_key(&item.text), item))
+            .collect();
+        let mut next_focus: Vec<AppMemoryItem> = Vec::new();
+        let mut focus_index: HashMap<String, usize> = HashMap::new();
+        for candidate in output.focus {
+            let text = clean_inline(&candidate.text, MAX_DIGEST_ITEM_CHARS);
+            if text.is_empty() {
+                continue;
+            }
+            let key = normalize_key(&text);
+            let prev = prev_focus.get(&key);
+            let supported = batch_supports_candidate(&key, &signal_corpus);
+            let mentions = match prev {
+                Some(p) if supported => p.mentions.saturating_add(1),
+                Some(p) => p.mentions,
+                None => 1,
+            };
+            let prev_high = prev.is_some_and(|p| p.confidence == Confidence::High);
+            let anchor_supports = meta.has_strong_anchor && (prev.is_none() || supported);
+            let gated_confidence = if candidate.confidence == Confidence::High
+                && (anchor_supports || prev_high || mentions >= 2)
+            {
+                Confidence::High
+            } else {
+                Confidence::Medium
+            };
+            if let Some(&idx) = focus_index.get(&key) {
+                if gated_confidence == Confidence::High {
+                    next_focus[idx].confidence = Confidence::High;
+                    next_focus[idx].text = text;
+                }
+                continue;
+            }
+            let id = prev
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let updated_at = match prev {
+                Some(p) if !supported => p.updated_at,
+                _ => now,
+            };
+            focus_index.insert(key, next_focus.len());
+            next_focus.push(AppMemoryItem {
+                id,
+                kind: AppMemoryKind::Focus,
+                text,
+                confidence: gated_confidence,
+                updated_at,
+                mentions,
+            });
+        }
+        cap_app_items(&mut next_focus, MAX_APP_FOCUS_ITEMS);
+        ledger.focus = next_focus;
+
+        // Merge durable items with deterministic Evidence Gate.
+        let prev_durable: HashMap<String, AppMemoryItem> = ledger
+            .durable
+            .drain(..)
+            .map(|item| (normalize_key(&item.text), item))
+            .collect();
+        let mut next_durable: Vec<AppMemoryItem> = Vec::new();
+        let mut durable_index: HashMap<String, usize> = HashMap::new();
+        for candidate in output.durable {
+            let text = clean_inline(&candidate.text, MAX_DIGEST_ITEM_CHARS);
+            if text.is_empty() {
+                continue;
+            }
+            let kind = match candidate.kind {
+                AppMemoryKind::Focus => AppMemoryKind::Entity,
+                other => other,
+            };
+            let key = normalize_key(&text);
+            let prev = prev_durable.get(&key);
+            let supported = batch_supports_candidate(&key, &signal_corpus);
+            let mentions = match prev {
+                Some(p) if supported => p.mentions.saturating_add(1),
+                Some(p) => p.mentions,
+                None => 1,
+            };
+            let prev_high = prev.is_some_and(|p| p.confidence == Confidence::High);
+            let anchor_supports = meta.has_strong_anchor && (prev.is_none() || supported);
+            let gated_confidence = if candidate.confidence == Confidence::High
+                && (anchor_supports || prev_high || mentions >= 2)
+            {
+                Confidence::High
+            } else {
+                Confidence::Medium
+            };
+            if let Some(&idx) = durable_index.get(&key) {
+                if gated_confidence == Confidence::High {
+                    next_durable[idx].confidence = Confidence::High;
+                    next_durable[idx].kind = kind;
+                    next_durable[idx].text = text;
+                }
+                continue;
+            }
+            let id = prev
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let updated_at = match prev {
+                Some(p) if !supported => p.updated_at,
+                _ => now,
+            };
+            durable_index.insert(key, next_durable.len());
+            next_durable.push(AppMemoryItem {
+                id,
+                kind,
+                text,
+                confidence: gated_confidence,
+                updated_at,
+                mentions,
+            });
+        }
+        cap_app_items(&mut next_durable, MAX_APP_DURABLE_ITEMS);
+        ledger.durable = next_durable;
+
+        ledger.last_compacted_at = Some(now);
+        self.last_compacted_at = Some(now);
+        self.compacted_since_dream = self
+            .compacted_since_dream
+            .saturating_add(consumed.len() as u32);
+        self.total_digest_runs = self.total_digest_runs.saturating_add(1);
+        self.last_error = None;
+        true
+    }
+
+    pub fn prepare_deep_dream(
+        &mut self,
+        dictionary_terms: Vec<String>,
+        now: u64,
+        force: bool,
+    ) -> Option<DeepDreamSnapshot> {
+        self.prune_stale(now);
+        self.rollover_daily_budget(now);
+        if !force && !self.needs_deep_dream(now) {
+            return None;
+        }
+        if !force && !self.can_run_dream(now) {
+            return None;
+        }
+
+        let mut app_inputs: Vec<DeepDreamAppInput> = self
+            .apps
+            .values()
+            .filter_map(|ledger| {
+                let fresh_focus: Vec<AppMemoryItem> = ledger
+                    .focus
+                    .iter()
+                    .filter(|item| item.confidence == Confidence::High && is_focus_fresh(item, now))
+                    .cloned()
+                    .collect();
+                let high_durable: Vec<AppMemoryItem> = ledger
+                    .durable
+                    .iter()
+                    .filter(|item| item.confidence == Confidence::High)
+                    .cloned()
+                    .collect();
+                if fresh_focus.is_empty() && high_durable.is_empty() {
+                    return None;
+                }
+                Some(DeepDreamAppInput {
+                    app_bundle_id: ledger.app_bundle_id.clone(),
+                    app_name: ledger.app_name.clone(),
+                    incarnation: ledger.incarnation.clone(),
+                    revision: ledger.revision,
+                    last_used_at: ledger.last_used_at,
+                    focus: fresh_focus,
+                    durable: high_durable,
+                })
+            })
+            .collect();
+
+        if app_inputs.is_empty() && self.long_term.is_empty() {
+            return None;
+        }
+
+        app_inputs.sort_by(|a, b| {
+            b.last_used_at
+                .cmp(&a.last_used_at)
+                .then_with(|| a.app_bundle_id.cmp(&b.app_bundle_id))
+        });
+        app_inputs.truncate(MAX_DREAM_APPS);
+
+        let participating_apps = app_inputs
+            .iter()
+            .map(|a| (a.app_bundle_id.clone(), a.incarnation.clone(), a.revision))
+            .collect();
+
+        self.daily_budget.dream_runs = self.daily_budget.dream_runs.saturating_add(1);
+        Some(DeepDreamSnapshot {
+            meta: DeepDreamMeta {
+                profile_revision: self.profile_revision,
+                participating_apps,
+            },
+            apps: app_inputs,
+            existing_long_term: self.long_term.clone(),
+            dictionary_terms: clean_dictionary_terms(dictionary_terms),
         })
     }
 
-    pub fn prune_expired(&mut self, now: u64) -> bool {
-        let before = self.short_term.len();
-        self.short_term
-            .retain(|item| is_short_term_fresh(item, now));
-        self.short_term.len() != before
+    pub fn apply_deep_dream(
+        &mut self,
+        meta: &DeepDreamMeta,
+        output: DeepDreamOutput,
+        excluded_bundle_ids: &[String],
+        cost_cny: f64,
+        now: u64,
+    ) -> bool {
+        self.record_digest_cost(cost_cny);
+        self.total_digest_runs = self.total_digest_runs.saturating_add(1);
+        if self.profile_revision != meta.profile_revision {
+            return false;
+        }
+        let all_participants_intact = meta.participating_apps.iter().all(|(bundle, inc, rev)| {
+            !crate::context::bundle_id_is_excluded(bundle, excluded_bundle_ids)
+                && self
+                    .apps
+                    .get(bundle)
+                    .is_some_and(|ledger| ledger.incarnation == *inc && ledger.revision == *rev)
+        });
+        if !all_participants_intact {
+            return false;
+        }
+
+        let participating_map: HashMap<&str, (&str, u64)> = meta
+            .participating_apps
+            .iter()
+            .map(|(bundle, inc, rev)| (bundle.as_str(), (inc.as_str(), *rev)))
+            .collect();
+
+        let valid_source_bundles: HashSet<&str> = meta
+            .participating_apps
+            .iter()
+            .map(|(bundle, _, _)| bundle.as_str())
+            .collect();
+
+        let mut manual_items = Vec::new();
+        let mut existing_auto: HashMap<String, LongTermItem> = HashMap::new();
+        for item in self.long_term.drain(..) {
+            if item.manual {
+                manual_items.push(item);
+            } else {
+                existing_auto.insert(normalize_key(&item.text), item);
+            }
+        }
+
+        let mut seen: HashSet<String> = manual_items
+            .iter()
+            .map(|item| normalize_key(&item.text))
+            .collect();
+
+        let auto_cap = MAX_LONG_TERM_ITEMS
+            .saturating_sub(manual_items.len())
+            .min(MAX_AUTO_LONG_TERM_ITEMS);
+        let mut auto_items = Vec::new();
+        for candidate in output.global_profile {
+            if auto_items.len() >= auto_cap {
+                break;
+            }
+            let text = clean_inline(&candidate.text, MAX_DIGEST_ITEM_CHARS);
+            if text.is_empty() {
+                continue;
+            }
+            let key = normalize_key(&text);
+            if seen.contains(&key) {
+                continue;
+            }
+            let kind = match candidate.kind {
+                LongTermKind::UserNote => LongTermKind::Domain,
+                other => other,
+            };
+            let prev = existing_auto.get(&key);
+            let mut source_seen = HashSet::new();
+            let mut source_apps: Vec<String> = Vec::new();
+            if let Some(prev_item) = prev {
+                for raw in &prev_item.source_apps {
+                    if let Some(bundle) = normalize_bundle_id(raw)
+                        && !crate::context::bundle_id_is_excluded(&bundle, excluded_bundle_ids)
+                        && source_seen.insert(bundle.clone())
+                    {
+                        source_apps.push(bundle);
+                    }
+                }
+            }
+            for raw in candidate.source_apps {
+                if let Some(bundle) = normalize_bundle_id(&raw)
+                    && valid_source_bundles.contains(bundle.as_str())
+                    && source_seen.insert(bundle.clone())
+                {
+                    source_apps.push(bundle);
+                }
+            }
+            let is_legacy_v1 = prev.is_some_and(|p| p.source_apps.is_empty());
+            if !is_legacy_v1 && source_apps.is_empty() {
+                continue;
+            }
+            seen.insert(key);
+            let id = prev
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            auto_items.push(LongTermItem {
+                id,
+                kind,
+                text,
+                updated_at: now,
+                manual: false,
+                source_apps,
+            });
+        }
+
+        manual_items.extend(auto_items);
+        self.long_term = manual_items;
+
+        for retire in output.retire_focus {
+            let Some(bundle_id) = normalize_bundle_id(&retire.app_bundle_id) else {
+                continue;
+            };
+            let Some(&(inc, rev)) = participating_map.get(bundle_id.as_str()) else {
+                continue;
+            };
+            if let Some(ledger) = self.apps.get_mut(&bundle_id)
+                && ledger.incarnation == inc
+                && ledger.revision == rev
+            {
+                ledger.focus.retain(|item| item.id != retire.id);
+            }
+        }
+
+        self.compacted_since_dream = 0;
+        self.last_dream_at = Some(now);
+        self.last_error = None;
+        true
     }
 
     pub fn add_manual_note(&mut self, text: &str, now: u64) -> Result<LongTermItem> {
@@ -495,6 +1758,8 @@ impl SemanticMemoryState {
             existing.kind = LongTermKind::UserNote;
             existing.manual = true;
             existing.updated_at = now;
+            existing.source_apps.clear();
+            self.profile_revision = self.profile_revision.wrapping_add(1);
             return Ok(existing.clone());
         }
         if self.long_term.len() >= MAX_LONG_TERM_ITEMS {
@@ -517,199 +1782,100 @@ impl SemanticMemoryState {
             text: cleaned,
             updated_at: now,
             manual: true,
+            source_apps: Vec::new(),
         };
         self.long_term.push(item.clone());
+        self.profile_revision = self.profile_revision.wrapping_add(1);
         Ok(item)
     }
 
-    pub fn delete_item(&mut self, layer: &str, id: &str) -> bool {
+    pub fn delete_item(&mut self, layer: &str, id: &str, app_bundle_id: Option<&str>) -> bool {
         match layer {
-            "short_term" => {
-                let before = self.short_term.len();
-                self.short_term.retain(|item| item.id != id);
-                self.short_term.len() != before
-            }
-            "long_term" => {
+            "long_term" | "global_profile" => {
                 let before = self.long_term.len();
                 self.long_term.retain(|item| item.id != id);
-                self.long_term.len() != before
+                if self.long_term.len() != before {
+                    self.profile_revision = self.profile_revision.wrapping_add(1);
+                    true
+                } else {
+                    false
+                }
+            }
+            "focus" => {
+                let Some(bundle) = app_bundle_id.and_then(normalize_bundle_id) else {
+                    return false;
+                };
+                let Some(ledger) = self.apps.get_mut(&bundle) else {
+                    return false;
+                };
+                let before = ledger.focus.len();
+                ledger.focus.retain(|item| item.id != id);
+                if ledger.focus.len() != before {
+                    ledger.revision = ledger.revision.wrapping_add(1);
+                    true
+                } else {
+                    false
+                }
+            }
+            "durable" => {
+                let Some(bundle) = app_bundle_id.and_then(normalize_bundle_id) else {
+                    return false;
+                };
+                let Some(ledger) = self.apps.get_mut(&bundle) else {
+                    return false;
+                };
+                let before = ledger.durable.len();
+                ledger.durable.retain(|item| item.id != id);
+                if ledger.durable.len() != before {
+                    ledger.revision = ledger.revision.wrapping_add(1);
+                    true
+                } else {
+                    false
+                }
             }
             _ => false,
         }
     }
 
-    pub fn clear(&mut self, scope: &str) {
+    pub fn clear(&mut self, scope: &str, app_bundle_id: Option<&str>) -> Result<()> {
         match scope {
-            "short_term" => {
-                self.short_term.clear();
-                self.pending_signals.clear();
-                self.in_flight_signals.clear();
-            }
-            "long_term" => {
-                self.long_term.clear();
-                self.turns_since_long_term = 0;
-            }
             "all" => {
-                self.short_term.clear();
                 self.long_term.clear();
-                self.pending_signals.clear();
-                self.in_flight_signals.clear();
-                self.turns_since_long_term = 0;
+                self.apps.clear();
+                self.compacted_since_dream = 0;
                 self.last_error = None;
+                self.read_only_future_schema = false;
+                self.profile_revision = self.profile_revision.wrapping_add(1);
+                Ok(())
             }
-            _ => {}
+            "long_term" | "global_profile" => {
+                self.long_term.clear();
+                self.compacted_since_dream = 0;
+                self.profile_revision = self.profile_revision.wrapping_add(1);
+                Ok(())
+            }
+            "app" => {
+                let bundle = app_bundle_id
+                    .and_then(normalize_bundle_id)
+                    .context("valid app_bundle_id is required for scope=app")?;
+                let removed = self.apps.remove(&bundle).is_some();
+                let retracted = self.retract_long_term_sources(|b| b == bundle);
+                if removed || retracted {
+                    self.profile_revision = self.profile_revision.wrapping_add(1);
+                }
+                Ok(())
+            }
+            "apps" => {
+                self.apps.clear();
+                self.retract_long_term_sources(|_| true);
+                self.profile_revision = self.profile_revision.wrapping_add(1);
+                Ok(())
+            }
+            _ => bail!("invalid semantic memory scope"),
         }
     }
 
-    pub fn apply_short_term_digest(
-        &mut self,
-        signal_ids: &[String],
-        output: ShortTermDigestOutput,
-        cost_cny: f64,
-        now: u64,
-    ) {
-        let digested_ids: HashSet<&str> = signal_ids.iter().map(String::as_str).collect();
-        self.in_flight_signals
-            .retain(|s| !digested_ids.contains(s.id.as_str()));
-        self.pending_signals
-            .retain(|s| !digested_ids.contains(s.id.as_str()));
-        self.turns_since_long_term = self
-            .turns_since_long_term
-            .saturating_add(digested_ids.len() as u32);
-        self.last_short_term_at = Some(now);
-        self.total_digest_cost_cny += sanitize_cost(cost_cny);
-        self.total_digest_runs = self.total_digest_runs.saturating_add(1);
-        self.last_error = None;
-
-        self.prune_expired(now);
-        if output.items.is_empty() {
-            return;
-        }
-
-        let existing_by_key: HashMap<String, ShortTermItem> = self
-            .short_term
-            .drain(..)
-            .map(|item| (normalize_key(&item.text), item))
-            .collect();
-
-        let mut deduped: Vec<ShortTermItem> = Vec::new();
-        let mut index_by_key: HashMap<String, usize> = HashMap::new();
-        for candidate in output.items {
-            let text = clean_inline(&candidate.text, MAX_DIGEST_ITEM_CHARS);
-            if text.is_empty() {
-                continue;
-            }
-            let key = normalize_key(&text);
-            if let Some(&idx) = index_by_key.get(&key) {
-                if candidate.confidence == Confidence::High {
-                    deduped[idx].confidence = Confidence::High;
-                    deduped[idx].kind = candidate.kind;
-                    deduped[idx].text = text;
-                }
-                continue;
-            }
-            let item = if let Some(prev) = existing_by_key.get(&key) {
-                ShortTermItem {
-                    id: prev.id.clone(),
-                    kind: candidate.kind,
-                    text,
-                    confidence: candidate.confidence,
-                    updated_at: now,
-                    mentions: prev.mentions.saturating_add(1),
-                }
-            } else {
-                ShortTermItem {
-                    id: Uuid::new_v4().to_string(),
-                    kind: candidate.kind,
-                    text,
-                    confidence: candidate.confidence,
-                    updated_at: now,
-                    mentions: 1,
-                }
-            };
-            index_by_key.insert(key, deduped.len());
-            deduped.push(item);
-        }
-
-        if deduped.len() > MAX_SHORT_TERM_ITEMS {
-            let mut high = Vec::new();
-            let mut medium = Vec::new();
-            for item in deduped {
-                match item.confidence {
-                    Confidence::High => high.push(item),
-                    Confidence::Medium => medium.push(item),
-                }
-            }
-            high.extend(medium);
-            high.truncate(MAX_SHORT_TERM_ITEMS);
-            deduped = high;
-        }
-
-        self.short_term = deduped;
-    }
-
-    pub fn apply_long_term_digest(
-        &mut self,
-        output: LongTermDigestOutput,
-        cost_cny: f64,
-        now: u64,
-    ) {
-        let mut manual_items = Vec::new();
-        let mut existing_auto: HashMap<String, LongTermItem> = HashMap::new();
-        for item in self.long_term.drain(..) {
-            if item.manual {
-                manual_items.push(item);
-            } else {
-                existing_auto.insert(normalize_key(&item.text), item);
-            }
-        }
-
-        let mut seen: HashSet<String> = manual_items
-            .iter()
-            .map(|item| normalize_key(&item.text))
-            .collect();
-
-        let auto_cap = MAX_LONG_TERM_ITEMS.saturating_sub(manual_items.len());
-        let mut auto_items = Vec::new();
-        for candidate in output.items {
-            if auto_items.len() >= auto_cap {
-                break;
-            }
-            let text = clean_inline(&candidate.text, MAX_DIGEST_ITEM_CHARS);
-            if text.is_empty() {
-                continue;
-            }
-            let key = normalize_key(&text);
-            if !seen.insert(key.clone()) {
-                continue;
-            }
-            let kind = match candidate.kind {
-                LongTermKind::UserNote => LongTermKind::Domain,
-                other => other,
-            };
-            let id = existing_auto
-                .get(&key)
-                .map(|prev| prev.id.clone())
-                .unwrap_or_else(|| Uuid::new_v4().to_string());
-            auto_items.push(LongTermItem {
-                id,
-                kind,
-                text,
-                updated_at: now,
-                manual: false,
-            });
-        }
-
-        manual_items.extend(auto_items);
-        self.long_term = manual_items;
-        self.turns_since_long_term = 0;
-        self.last_long_term_at = Some(now);
-        self.total_digest_cost_cny += sanitize_cost(cost_cny);
-        self.total_digest_runs = self.total_digest_runs.saturating_add(1);
-        self.last_error = None;
-    }
-
-    pub fn render_prompt_block(&self, now: u64) -> String {
+    pub fn render_prompt_block(&self, bundle_id: Option<&str>, now: u64) -> String {
         let mut long_refs: Vec<&LongTermItem> = self.long_term.iter().collect();
         long_refs.sort_by_key(|item| {
             let priority = if item.manual {
@@ -718,86 +1884,179 @@ impl SemanticMemoryState {
                 match item.kind {
                     LongTermKind::UserNote => 0,
                     LongTermKind::Term => 1,
-                    LongTermKind::Domain => 2,
-                    LongTermKind::StylePreference => 3,
+                    LongTermKind::Identity => 2,
+                    LongTermKind::Domain => 3,
+                    LongTermKind::StylePreference => 4,
                 }
             };
             (priority, std::cmp::Reverse(item.updated_at))
         });
 
-        let mut short_refs: Vec<&ShortTermItem> = self
-            .short_term
-            .iter()
-            .filter(|item| item.confidence == Confidence::High && is_short_term_fresh(item, now))
-            .collect();
-        short_refs.sort_by_key(|item| {
-            let priority = match item.kind {
-                ShortTermKind::CorrectionHint => 0,
-                ShortTermKind::Term => 1,
-                ShortTermKind::Topic => 2,
-            };
-            (
-                priority,
-                std::cmp::Reverse(item.updated_at),
-                std::cmp::Reverse(item.mentions),
-            )
-        });
-
         let long_line = format_budgeted_line(
-            "- 长期画像：",
+            "- 全局画像：",
             long_refs.into_iter().map(|i| i.text.as_str()),
             MAX_LONG_TERM_PROMPT_CHARS,
         );
-        let short_line = format_budgeted_line(
-            "- 近期上下文：",
-            short_refs.into_iter().map(|i| i.text.as_str()),
-            MAX_SHORT_TERM_PROMPT_CHARS,
-        );
 
-        if long_line.is_empty() && short_line.is_empty() {
+        let mut focus_line = String::new();
+        let mut durable_line = String::new();
+
+        if let Some(ledger) = bundle_id
+            .and_then(normalize_bundle_id)
+            .and_then(|key| self.apps.get(&key))
+        {
+            let label = if ledger.app_name.is_empty() {
+                ledger.app_bundle_id.as_str()
+            } else {
+                ledger.app_name.as_str()
+            };
+
+            let mut focus_refs: Vec<&AppMemoryItem> = ledger
+                .focus
+                .iter()
+                .filter(|item| item.confidence == Confidence::High && is_focus_fresh(item, now))
+                .collect();
+            focus_refs.sort_by_key(|item| {
+                (
+                    std::cmp::Reverse(item.updated_at),
+                    std::cmp::Reverse(item.mentions),
+                )
+            });
+
+            let mut durable_refs: Vec<&AppMemoryItem> = ledger
+                .durable
+                .iter()
+                .filter(|item| item.confidence == Confidence::High)
+                .collect();
+            durable_refs.sort_by_key(|item| {
+                let priority = match item.kind {
+                    AppMemoryKind::CorrectionHint => 0,
+                    AppMemoryKind::Term => 1,
+                    AppMemoryKind::Entity => 2,
+                    AppMemoryKind::StylePreference => 3,
+                    AppMemoryKind::Focus => 4,
+                };
+                (
+                    priority,
+                    std::cmp::Reverse(item.updated_at),
+                    std::cmp::Reverse(item.mentions),
+                )
+            });
+
+            let focus_prefix = format!("- 当前应用（{label}）焦点：");
+            let durable_prefix = format!("- 当前应用（{label}）记忆：");
+
+            let focus_budget = if durable_refs.is_empty() {
+                MAX_APP_LEDGER_PROMPT_CHARS
+            } else {
+                70.min(MAX_APP_LEDGER_PROMPT_CHARS)
+            };
+            focus_line = format_budgeted_line(
+                &focus_prefix,
+                focus_refs.into_iter().map(|i| i.text.as_str()),
+                focus_budget,
+            );
+            let remaining = MAX_APP_LEDGER_PROMPT_CHARS.saturating_sub(focus_line.chars().count());
+            durable_line = format_budgeted_line(
+                &durable_prefix,
+                durable_refs.into_iter().map(|i| i.text.as_str()),
+                remaining,
+            );
+        }
+
+        if long_line.is_empty() && focus_line.is_empty() && durable_line.is_empty() {
             return String::new();
         }
 
         let mut block = String::from(PROMPT_HEADER);
-        if !long_line.is_empty() {
-            block.push('\n');
-            block.push_str(&long_line);
-        }
-        if !short_line.is_empty() {
-            block.push('\n');
-            block.push_str(&short_line);
+        for line in [&long_line, &focus_line, &durable_line] {
+            if !line.is_empty() {
+                block.push('\n');
+                block.push_str(line);
+            }
         }
         block
     }
 
-    pub fn public_view(&self, enabled: bool, model: &str, digesting: bool, now: u64) -> Value {
+    pub fn public_view(
+        &self,
+        enabled: bool,
+        model: &str,
+        digesting: bool,
+        view_rev: u64,
+        now: u64,
+    ) -> Value {
         let model = model.trim();
         let resolved_model = if model.is_empty() {
             DEFAULT_SEMANTIC_MEMORY_MODEL.to_string()
         } else {
             model.to_string()
         };
-        let fresh_short_term: Vec<ShortTermItem> = self
-            .short_term
-            .iter()
-            .filter(|item| is_short_term_fresh(item, now))
-            .cloned()
+        let mut pending_count = 0usize;
+        let mut apps: Vec<PublicAppLedger> = self
+            .apps
+            .values()
+            .map(|ledger| {
+                let app_pending = ledger.pending_total();
+                pending_count += app_pending;
+                let fresh_focus: Vec<AppMemoryItem> = ledger
+                    .focus
+                    .iter()
+                    .filter(|item| is_focus_fresh(item, now))
+                    .cloned()
+                    .collect();
+                PublicAppLedger {
+                    app_bundle_id: ledger.app_bundle_id.clone(),
+                    app_name: ledger.app_name.clone(),
+                    last_used_at: ledger.last_used_at,
+                    last_compacted_at: ledger.last_compacted_at,
+                    pending_count: app_pending,
+                    recent_count: ledger.recent_turns.len(),
+                    focus: fresh_focus,
+                    durable: ledger.durable.clone(),
+                }
+            })
             .collect();
+        apps.sort_by(|a, b| {
+            b.last_used_at
+                .cmp(&a.last_used_at)
+                .then_with(|| a.app_bundle_id.cmp(&b.app_bundle_id))
+        });
+
         let view = PublicSemanticMemory {
+            schema_version: SEMANTIC_MEMORY_SCHEMA_VERSION,
+            view_rev,
             enabled,
             model: resolved_model,
             digesting,
-            short_term: fresh_short_term,
-            long_term: self.long_term.clone(),
-            pending_count: self.pending_signals.len() + self.in_flight_signals.len(),
-            last_short_term_at: self.last_short_term_at,
-            last_long_term_at: self.last_long_term_at,
+            pending_count,
+            last_compacted_at: self.last_compacted_at,
+            last_dream_at: self.last_dream_at,
             last_error: self.last_error.clone(),
             total_digest_cost_cny: sanitize_cost(self.total_digest_cost_cny),
             total_digest_runs: self.total_digest_runs,
+            long_term: self.long_term.clone(),
+            apps,
         };
         serde_json::to_value(view).unwrap_or_else(|_| json!({}))
     }
+}
+
+fn cap_app_items(items: &mut Vec<AppMemoryItem>, limit: usize) {
+    if items.len() <= limit {
+        return;
+    }
+    let mut high = Vec::new();
+    let mut medium = Vec::new();
+    for item in items.drain(..) {
+        match item.confidence {
+            Confidence::High => high.push(item),
+            Confidence::Medium => medium.push(item),
+        }
+    }
+    high.extend(medium);
+    high.truncate(limit);
+    *items = high;
 }
 
 fn format_budgeted_line<'a>(
@@ -839,23 +2098,29 @@ fn format_budgeted_line<'a>(
     if added == 0 { String::new() } else { line }
 }
 
-pub fn build_short_term_messages(snapshot: &DigestSnapshot) -> Vec<Value> {
+pub fn build_app_compaction_messages(snapshot: &AppCompactionSnapshot) -> Vec<Value> {
     let payload = json!({
+        "app_bundle_id": snapshot.meta.app_bundle_id,
+        "app_name": snapshot.app_name,
         "dictionary_terms": snapshot.dictionary_terms,
-        "existing_short_term": snapshot.short_term.iter().map(|i| json!({
+        "global_profile": snapshot.global_profile.iter().map(|i| json!({
+            "kind": i.kind,
+            "text": i.text,
+            "manual": i.manual,
+        })).collect::<Vec<_>>(),
+        "existing_focus": snapshot.existing_focus.iter().map(|i| json!({
+            "text": i.text,
+            "confidence": i.confidence,
+            "mentions": i.mentions,
+        })).collect::<Vec<_>>(),
+        "existing_durable": snapshot.existing_durable.iter().map(|i| json!({
             "kind": i.kind,
             "text": i.text,
             "confidence": i.confidence,
             "mentions": i.mentions,
         })).collect::<Vec<_>>(),
-        "existing_long_term": snapshot.long_term.iter().map(|i| json!({
-            "kind": i.kind,
-            "text": i.text,
-            "manual": i.manual,
-        })).collect::<Vec<_>>(),
         "signals": snapshot.signals.iter().map(|s| json!({
             "kind": s.kind,
-            "app_name": s.app_name,
             "window_title": s.window_title,
             "cursor_snippet": s.cursor_snippet,
             "raw_text": s.raw_text,
@@ -863,13 +2128,13 @@ pub fn build_short_term_messages(snapshot: &DigestSnapshot) -> Vec<Value> {
         })).collect::<Vec<_>>(),
     });
     let user_text = format!(
-        "请基于以下高可信锚点与近期信号，提炼或更新当前短期语义记忆，仅输出严格 JSON：\n{}",
+        "请基于以下单应用近期信号与已有台账，整理并更新该应用的 focus 与 durable 记忆，仅输出严格 JSON：\n{}",
         serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
     );
     vec![
         json!({
             "role": "system",
-            "content": [{"text": SHORT_TERM_SYSTEM_PROMPT}],
+            "content": [{"text": APP_COMPACTION_SYSTEM_PROMPT}],
         }),
         json!({
             "role": "user",
@@ -878,64 +2143,60 @@ pub fn build_short_term_messages(snapshot: &DigestSnapshot) -> Vec<Value> {
     ]
 }
 
-pub fn build_long_term_messages(snapshot: &DigestSnapshot) -> Vec<Value> {
+pub fn build_deep_dream_messages(snapshot: &DeepDreamSnapshot) -> Vec<Value> {
     let manual_notes: Vec<&str> = snapshot
-        .long_term
+        .existing_long_term
         .iter()
         .filter(|i| i.manual)
         .map(|i| i.text.as_str())
         .collect();
     let existing_auto: Vec<Value> = snapshot
-        .long_term
+        .existing_long_term
         .iter()
         .filter(|i| !i.manual)
         .map(|i| {
             json!({
                 "kind": i.kind,
                 "text": i.text,
+                "source_apps": i.source_apps,
             })
         })
         .collect();
-    let high_short_term: Vec<Value> = snapshot
-        .short_term
+    let apps: Vec<Value> = snapshot
+        .apps
         .iter()
-        .filter(|i| i.confidence == Confidence::High)
-        .map(|i| {
+        .map(|app| {
             json!({
-                "kind": i.kind,
-                "text": i.text,
-                "mentions": i.mentions,
-            })
-        })
-        .collect();
-    let recent_signals: Vec<Value> = snapshot
-        .signals
-        .iter()
-        .map(|s| {
-            json!({
-                "kind": s.kind,
-                "app_name": s.app_name,
-                "window_title": s.window_title,
-                "raw_text": s.raw_text,
-                "final_text": s.final_text,
+                "app_bundle_id": app.app_bundle_id,
+                "app_name": app.app_name,
+                "focus": app.focus.iter().map(|f| json!({
+                    "id": f.id,
+                    "text": f.text,
+                    "confidence": f.confidence,
+                    "mentions": f.mentions,
+                })).collect::<Vec<_>>(),
+                "durable": app.durable.iter().map(|d| json!({
+                    "kind": d.kind,
+                    "text": d.text,
+                    "mentions": d.mentions,
+                })).collect::<Vec<_>>(),
             })
         })
         .collect();
     let payload = json!({
         "manual_notes": manual_notes,
-        "existing_auto_long_term": existing_auto,
-        "high_confidence_short_term": high_short_term,
-        "recent_signals": recent_signals,
+        "existing_global_profile": existing_auto,
+        "apps": apps,
         "dictionary_terms": snapshot.dictionary_terms,
     });
     let user_text = format!(
-        "请基于以下已有画像、高置信短期记忆与近期信号，整理跨天有效的长期语义画像，仅输出严格 JSON：\n{}",
+        "请基于以下多应用台账与已有画像，整理跨应用全局画像并识别过时焦点，仅输出严格 JSON：\n{}",
         serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
     );
     vec![
         json!({
             "role": "system",
-            "content": [{"text": LONG_TERM_SYSTEM_PROMPT}],
+            "content": [{"text": DEEP_DREAM_SYSTEM_PROMPT}],
         }),
         json!({
             "role": "user",
@@ -985,12 +2246,13 @@ fn strip_code_fence(text: &str) -> &str {
     trimmed
 }
 
-fn parse_short_term_kind(raw: Option<&str>) -> ShortTermKind {
+fn parse_durable_kind(raw: Option<&str>) -> AppMemoryKind {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("topic") => ShortTermKind::Topic,
-        Some("term") => ShortTermKind::Term,
-        Some("correction_hint" | "correction" | "hint") => ShortTermKind::CorrectionHint,
-        _ => ShortTermKind::Topic,
+        Some("term") => AppMemoryKind::Term,
+        Some("entity") => AppMemoryKind::Entity,
+        Some("correction_hint" | "correction" | "hint") => AppMemoryKind::CorrectionHint,
+        Some("style_preference" | "style") => AppMemoryKind::StylePreference,
+        _ => AppMemoryKind::Term,
     }
 }
 
@@ -1003,6 +2265,7 @@ fn parse_confidence(raw: Option<&str>) -> Confidence {
 
 fn parse_long_term_kind(raw: Option<&str>) -> LongTermKind {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("identity") => LongTermKind::Identity,
         Some("domain") => LongTermKind::Domain,
         Some("term") => LongTermKind::Term,
         Some("style_preference" | "style") => LongTermKind::StylePreference,
@@ -1010,16 +2273,20 @@ fn parse_long_term_kind(raw: Option<&str>) -> LongTermKind {
     }
 }
 
-pub fn parse_short_term_response(raw: &str) -> Result<ShortTermDigestOutput> {
+pub fn parse_app_compaction_response(raw: &str) -> Result<AppCompactionOutput> {
     let root = extract_json_object(raw)?;
-    let arr = root
-        .get("items")
+    let focus_arr = root
+        .get("focus")
         .and_then(Value::as_array)
-        .context("short-term digest response missing items array")?;
+        .context("app compaction response missing focus array")?;
+    let durable_arr = root
+        .get("durable")
+        .and_then(Value::as_array)
+        .context("app compaction response missing durable array")?;
 
-    let mut items: Vec<ShortTermDigestItem> = Vec::new();
-    let mut index_by_key: HashMap<String, usize> = HashMap::new();
-    for entry in arr {
+    let mut focus: Vec<FocusDigestItem> = Vec::new();
+    let mut focus_index: HashMap<String, usize> = HashMap::new();
+    for entry in focus_arr {
         let Some(obj) = entry.as_object() else {
             continue;
         };
@@ -1030,41 +2297,70 @@ pub fn parse_short_term_response(raw: &str) -> Result<ShortTermDigestOutput> {
         if text.is_empty() {
             continue;
         }
-        let kind = parse_short_term_kind(obj.get("kind").and_then(Value::as_str));
         let confidence = parse_confidence(obj.get("confidence").and_then(Value::as_str));
         let key = normalize_key(&text);
-        if let Some(&idx) = index_by_key.get(&key) {
+        if let Some(&idx) = focus_index.get(&key) {
             if confidence == Confidence::High {
-                items[idx].confidence = Confidence::High;
-                items[idx].kind = kind;
-                items[idx].text = text;
+                focus[idx].confidence = Confidence::High;
+                focus[idx].text = text;
             }
             continue;
         }
-        index_by_key.insert(key, items.len());
-        items.push(ShortTermDigestItem {
-            kind,
-            text,
-            confidence,
-        });
-        if items.len() >= MAX_SHORT_TERM_ITEMS {
+        focus_index.insert(key, focus.len());
+        focus.push(FocusDigestItem { text, confidence });
+        if focus.len() >= MAX_APP_FOCUS_ITEMS {
             break;
         }
     }
 
-    Ok(ShortTermDigestOutput { items })
+    let mut durable: Vec<DurableDigestItem> = Vec::new();
+    let mut durable_index: HashMap<String, usize> = HashMap::new();
+    for entry in durable_arr {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let Some(raw_text) = obj.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        let text = clean_inline(raw_text, MAX_DIGEST_ITEM_CHARS);
+        if text.is_empty() {
+            continue;
+        }
+        let kind = parse_durable_kind(obj.get("kind").and_then(Value::as_str));
+        let confidence = parse_confidence(obj.get("confidence").and_then(Value::as_str));
+        let key = normalize_key(&text);
+        if let Some(&idx) = durable_index.get(&key) {
+            if confidence == Confidence::High {
+                durable[idx].confidence = Confidence::High;
+                durable[idx].kind = kind;
+                durable[idx].text = text;
+            }
+            continue;
+        }
+        durable_index.insert(key, durable.len());
+        durable.push(DurableDigestItem {
+            kind,
+            text,
+            confidence,
+        });
+        if durable.len() >= MAX_APP_DURABLE_ITEMS {
+            break;
+        }
+    }
+
+    Ok(AppCompactionOutput { focus, durable })
 }
 
-pub fn parse_long_term_response(raw: &str) -> Result<LongTermDigestOutput> {
+pub fn parse_deep_dream_response(raw: &str) -> Result<DeepDreamOutput> {
     let root = extract_json_object(raw)?;
-    let arr = root
-        .get("items")
+    let profile_arr = root
+        .get("global_profile")
         .and_then(Value::as_array)
-        .context("long-term digest response missing items array")?;
+        .context("deep dream response missing global_profile array")?;
 
-    let mut items: Vec<LongTermDigestItem> = Vec::new();
+    let mut global_profile: Vec<GlobalProfileDigestItem> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for entry in arr {
+    for entry in profile_arr {
         let Some(obj) = entry.as_object() else {
             continue;
         };
@@ -1080,13 +2376,58 @@ pub fn parse_long_term_response(raw: &str) -> Result<LongTermDigestOutput> {
             continue;
         }
         let kind = parse_long_term_kind(obj.get("kind").and_then(Value::as_str));
-        items.push(LongTermDigestItem { kind, text });
-        if items.len() >= MAX_LONG_TERM_ITEMS {
+        let mut source_seen = HashSet::new();
+        let source_apps = obj
+            .get("source_apps")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(normalize_bundle_id)
+            .filter(|b| source_seen.insert(b.clone()))
+            .collect();
+        global_profile.push(GlobalProfileDigestItem {
+            kind,
+            text,
+            source_apps,
+        });
+        if global_profile.len() >= MAX_AUTO_LONG_TERM_ITEMS {
             break;
         }
     }
 
-    Ok(LongTermDigestOutput { items })
+    let mut retire_focus = Vec::new();
+    if let Some(retire_arr) = root.get("retire_focus").and_then(Value::as_array) {
+        for entry in retire_arr {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            let Some(bundle) = obj
+                .get("app_bundle_id")
+                .and_then(Value::as_str)
+                .and_then(normalize_bundle_id)
+            else {
+                continue;
+            };
+            let Some(id) = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            retire_focus.push(RetireFocusRef {
+                app_bundle_id: bundle,
+                id: id.to_owned(),
+            });
+        }
+    }
+
+    Ok(DeepDreamOutput {
+        global_profile,
+        retire_focus,
+    })
 }
 
 #[cfg(test)]
@@ -1094,12 +2435,19 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    fn make_signal(id: &str, kind: SignalKind, raw: &str, final_text: &str) -> PendingSignal {
+    fn make_signal(
+        id: &str,
+        bundle: &str,
+        kind: SignalKind,
+        raw: &str,
+        final_text: &str,
+    ) -> PendingSignal {
         PendingSignal {
             id: id.to_string(),
+            recording_id: format!("rec-{id}"),
             timestamp: 1_000,
             kind,
-            app_bundle_id: "com.apple.dt.Xcode".to_string(),
+            app_bundle_id: bundle.to_string(),
             app_name: "Xcode".to_string(),
             window_title: "vocal-more — semantic_memory.rs".to_string(),
             raw_text: raw.to_string(),
@@ -1109,727 +2457,1026 @@ mod tests {
     }
 
     #[test]
-    fn load_falls_back_on_missing_or_corrupt_and_prunes_expired() {
+    fn normalize_bundle_id_validates_and_never_truncates() {
+        assert_eq!(
+            normalize_bundle_id("  Com.Apple.dt.Xcode  "),
+            Some("com.apple.dt.xcode".into())
+        );
+        assert_eq!(normalize_bundle_id(""), None);
+        assert_eq!(normalize_bundle_id("   "), None);
+        assert_eq!(normalize_bundle_id("com.app\n.bad"), None);
+        assert_eq!(normalize_bundle_id("com.app\0.bad"), None);
+        let exact = "a".repeat(MAX_BUNDLE_ID_CHARS);
+        assert_eq!(normalize_bundle_id(&exact), Some(exact));
+        let over = "a".repeat(MAX_BUNDLE_ID_CHARS + 1);
+        assert_eq!(normalize_bundle_id(&over), None);
+    }
+
+    #[test]
+    fn schema_v1_migrates_to_v2_and_unknown_future_schema_is_read_only() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("semantic-memory.json");
+
+        // Write a Schema v1 document with manual + auto long_term, global short_term, and pending signals.
+        let v1_doc = json!({
+            "schema_version": 1,
+            "short_term": [
+                {"id": "st-1", "kind": "topic", "text": "旧全局短期", "confidence": "high", "updated_at": 1000, "mentions": 2}
+            ],
+            "long_term": [
+                {"id": "lt-manual-1", "kind": "user_note", "text": "产品名写作 Vocal More", "updated_at": 100, "manual": true},
+                {"id": "lt-auto-1", "kind": "domain", "text": "Rust 桌面语音输入法", "updated_at": 200, "manual": false}
+            ],
+            "pending_signals": [
+                {"id": "p-1", "timestamp": 1000, "kind": "dictation", "app_bundle_id": "", "app_name": "", "window_title": "", "raw_text": "未归属文本", "final_text": "未归属文本", "cursor_snippet": ""}
+            ],
+            "last_long_term_at": 500,
+            "total_digest_cost_cny": 0.042,
+            "total_digest_runs": 7
+        });
+        fs::write(&path, serde_json::to_vec_pretty(&v1_doc).unwrap()).unwrap();
+
+        let migrated = SemanticMemoryState::load(&path, 10_000);
+        assert_eq!(migrated.schema_version, SEMANTIC_MEMORY_SCHEMA_VERSION);
+        assert!(!migrated.read_only_future_schema);
+        assert!(migrated.apps.is_empty());
+        assert_eq!(migrated.last_dream_at, Some(500));
+        assert_eq!(migrated.total_digest_runs, 7);
+        assert!((migrated.total_digest_cost_cny - 0.042).abs() < 1e-9);
+        assert_eq!(migrated.long_term.len(), 2);
+        assert_eq!(migrated.long_term[0].id, "lt-manual-1");
+        assert!(migrated.long_term[0].manual);
+        assert!(migrated.long_term[0].source_apps.is_empty());
+        assert_eq!(migrated.long_term[1].id, "lt-auto-1");
+        assert_eq!(migrated.long_term[1].kind, LongTermKind::Domain);
+        assert!(!migrated.long_term[1].manual);
+
+        // Save and reload idempotently.
+        migrated.save(&path).unwrap();
+        let reloaded = SemanticMemoryState::load(&path, 10_000);
+        assert_eq!(reloaded.schema_version, 2);
+        assert_eq!(reloaded.long_term, migrated.long_term);
+
+        // Unknown future schema (> 2) returns safe read-only fallback and refuses to clobber disk.
+        let future_path = dir.path().join("future.json");
+        let future_payload = r#"{"schema_version":99,"future_field":"preserve me"}"#;
+        fs::write(&future_path, future_payload).unwrap();
+        let future_loaded = SemanticMemoryState::load(&future_path, 10_000);
+        assert!(future_loaded.read_only_future_schema);
+        assert!(future_loaded.last_error.is_some());
+        assert!(future_loaded.save(&future_path).is_err());
+        assert_eq!(fs::read_to_string(&future_path).unwrap(), future_payload);
+    }
+
+    #[test]
+    fn load_falls_back_on_missing_or_corrupt_and_prunes_stale_focus_and_cold_ledgers() {
         let dir = TempDir::new().unwrap();
         let missing = dir.path().join("missing.json");
         let fresh = SemanticMemoryState::load(&missing, 100_000);
         assert_eq!(fresh.schema_version, SEMANTIC_MEMORY_SCHEMA_VERSION);
-        assert!(fresh.short_term.is_empty());
+        assert!(fresh.apps.is_empty());
 
         let corrupt = dir.path().join("corrupt.json");
         fs::write(&corrupt, "{not valid json").unwrap();
         let recovered = SemanticMemoryState::load(&corrupt, 100_000);
-        assert!(recovered.short_term.is_empty());
+        assert!(recovered.apps.is_empty());
 
         let path = dir.path().join("memory.json");
+        let now = 10_000_000;
         let mut state = SemanticMemoryState::default();
-        state.short_term.push(ShortTermItem {
-            id: "old".into(),
-            kind: ShortTermKind::Topic,
-            text: "过期主题".into(),
+
+        // Active app with one expired focus and one fresh focus.
+        let mut active = AppLedger::new("com.apple.notes".into(), "Notes".into(), now - 60);
+        active.focus.push(AppMemoryItem {
+            id: "old-focus".into(),
+            kind: AppMemoryKind::Focus,
+            text: "过期焦点".into(),
             confidence: Confidence::High,
-            updated_at: 1_000,
+            updated_at: now - FOCUS_STALE_SECS - 10,
             mentions: 1,
         });
-        state.short_term.push(ShortTermItem {
-            id: "fresh".into(),
-            kind: ShortTermKind::Term,
-            text: "GPUI Kit".into(),
+        active.focus.push(AppMemoryItem {
+            id: "fresh-focus".into(),
+            kind: AppMemoryKind::Focus,
+            text: "活跃焦点".into(),
             confidence: Confidence::High,
-            updated_at: 100_000 - 60,
+            updated_at: now - 60,
             mentions: 2,
         });
+        state.apps.insert("com.apple.notes".into(), active);
+
+        // Cold empty ledger (> 60d idle) should be pruned.
+        let cold_empty = AppLedger::new(
+            "com.cold.empty".into(),
+            "ColdEmpty".into(),
+            now - COLD_LEDGER_PRUNE_SECS - 10,
+        );
+        state.apps.insert("com.cold.empty".into(), cold_empty);
+
+        // Cold ledger WITH durable memory should be preserved.
+        let mut cold_durable = AppLedger::new(
+            "com.cold.durable".into(),
+            "ColdDurable".into(),
+            now - COLD_LEDGER_PRUNE_SECS - 10,
+        );
+        cold_durable.durable.push(AppMemoryItem {
+            id: "d-1".into(),
+            kind: AppMemoryKind::Term,
+            text: "GPUI Kit".into(),
+            confidence: Confidence::High,
+            updated_at: now - COLD_LEDGER_PRUNE_SECS - 10,
+            mentions: 3,
+        });
+        state.apps.insert("com.cold.durable".into(), cold_durable);
+
         state.save(&path).unwrap();
-
-        let loaded = SemanticMemoryState::load(&path, 100_000);
-        assert_eq!(loaded.short_term.len(), 1);
-        assert_eq!(loaded.short_term[0].id, "fresh");
+        let loaded = SemanticMemoryState::load(&path, now);
+        assert!(!loaded.apps.contains_key("com.cold.empty"));
+        assert!(loaded.apps.contains_key("com.cold.durable"));
+        let notes = loaded.apps.get("com.apple.notes").unwrap();
+        assert_eq!(notes.focus.len(), 1);
+        assert_eq!(notes.focus[0].id, "fresh-focus");
     }
 
     #[test]
-    fn record_dictation_filters_short_caps_fields_and_bounds_queue() {
+    fn record_dictation_and_correction_update_recent_turns_and_bound_per_app_queues() {
         let mut state = SemanticMemoryState::default();
+        let bundle = "Com.Apple.dt.Xcode";
 
-        assert!(!state.record_dictation(make_signal("s0", SignalKind::Dictation, "", ""), 1_000));
+        // Rejects empty/invalid bundle or too-short dictation.
         assert!(!state.record_dictation(
-            make_signal("s1", SignalKind::Dictation, "嗯。", "嗯。"),
+            make_signal(
+                "s0",
+                "",
+                SignalKind::Dictation,
+                "测试语音内容",
+                "测试语音内容"
+            ),
             1_000
         ));
-        assert!(state.record_dictation(
-            make_signal("s2", SignalKind::Dictation, "好的呀", "好的呀"),
+        assert!(!state.record_dictation(
+            make_signal("s1", bundle, SignalKind::Dictation, "嗯。", "嗯。"),
             1_000
         ));
 
-        let long_raw = "测".repeat(500);
-        let long_final = "试".repeat(500);
-        let long_title = "标".repeat(200);
-        let long_cursor = "光".repeat(300);
-        let mut big = make_signal("big", SignalKind::Dictation, &long_raw, &long_final);
-        big.window_title = long_title;
-        big.cursor_snippet = long_cursor;
-        assert!(state.record_dictation(big, 1_001));
-        let last = state.pending_signals.last().unwrap();
-        assert_eq!(last.raw_text.chars().count(), 400);
-        assert_eq!(last.final_text.chars().count(), 400);
-        assert_eq!(last.window_title.chars().count(), 120);
-        assert_eq!(last.cursor_snippet.chars().count(), 200);
+        let mut d1 = make_signal("s2", bundle, SignalKind::Dictation, "欧米语音", "欧米语音");
+        d1.recording_id = "rec-1".into();
+        assert!(state.record_dictation(d1, 1_000));
+        assert_eq!(
+            state.recent_turns_for("com.apple.dt.xcode"),
+            vec!["欧米语音"]
+        );
 
-        // Corrections remain admitted even if text is short (< 3 chars), provided raw != final.
-        assert!(state.record_correction(
-            make_signal("c1", SignalKind::Correction, "欧米", "Omni"),
-            1_002
-        ));
-        assert!(!state.record_correction(
-            make_signal("c_same", SignalKind::Correction, "Omni", "Omni"),
-            1_003
-        ));
+        // Correction with matching recording_id replaces recent_turns text in-place!
+        let mut corr = make_signal(
+            "c1",
+            bundle,
+            SignalKind::Correction,
+            "欧米语音",
+            "Omni 语音",
+        );
+        corr.recording_id = "rec-1".into();
+        assert!(state.record_correction(corr, 1_002));
+        assert_eq!(
+            state.recent_turns_for("COM.APPLE.DT.XCODE"),
+            vec!["Omni 语音"]
+        );
 
-        // Exceed queue bound: corrections are preserved while oldest dictations evict first.
-        for i in 0..40 {
-            state.record_dictation(
+        // Exceed per-app pending queue bound: correction is preserved while oldest dictations evict.
+        for i in 0..25 {
+            assert!(state.record_dictation(
                 make_signal(
                     &format!("d{i}"),
+                    bundle,
                     SignalKind::Dictation,
                     "测试语音内容",
-                    "测试语音内容",
+                    "测试语音内容"
                 ),
-                1_100 + i,
-            );
+                1_100 + i
+            ));
         }
-        assert_eq!(state.pending_signals.len(), MAX_PENDING_SIGNALS);
-        assert!(state.pending_signals.iter().any(|s| s.id == "c1"));
+        let ledger = state.apps.get("com.apple.dt.xcode").unwrap();
+        assert_eq!(ledger.pending_signals.len(), MAX_PENDING_SIGNALS_PER_APP);
+        assert!(ledger.pending_signals.iter().any(|s| s.id == "c1"));
+        assert_eq!(ledger.recent_turns.len(), MAX_RECENT_UTTERANCES_PER_APP);
     }
 
     #[test]
-    fn purge_excluded_drops_matching_bundles_case_insensitively() {
+    fn evidence_gate_blocks_unanchored_single_candidate_and_promotes_anchored_or_corroborated() {
         let mut state = SemanticMemoryState::default();
-        let mut s1 = make_signal("s1", SignalKind::Dictation, "测试内容一", "测试内容一");
-        s1.app_bundle_id = "com.1password.1password".into();
-        let mut s2 = make_signal("s2", SignalKind::Dictation, "测试内容二", "测试内容二");
-        s2.app_bundle_id = "com.apple.Notes".into();
-        state.record_dictation(s1, 10);
-        state.record_dictation(s2, 11);
+        let bundle = "com.example.chat";
 
-        assert!(state.purge_excluded(&["COM.1PASSWORD.1PASSWORD".into()]));
-        assert_eq!(state.pending_signals.len(), 1);
-        assert_eq!(state.pending_signals[0].id, "s2");
-        assert!(!state.purge_excluded(&["com.unknown.app".into()]));
+        // Unanchored dictation (no window title, no cursor snippet, no correction, no dictionary match).
+        let unanchored = PendingSignal {
+            id: "u1".into(),
+            recording_id: "r1".into(),
+            timestamp: 100,
+            kind: SignalKind::Dictation,
+            app_bundle_id: bundle.into(),
+            app_name: "Chat".into(),
+            window_title: String::new(),
+            raw_text: "随便聊聊新名词".into(),
+            final_text: "随便聊聊新名词".into(),
+            cursor_snippet: String::new(),
+        };
+        assert!(state.record_dictation(unanchored, 100));
+
+        let snaps = state.prepare_micro_compaction(vec![], 200, true);
+        assert_eq!(snaps.len(), 1);
+        assert!(!snaps[0].meta.has_strong_anchor);
+
+        // Even if the LLM claims confidence="high", unanchored single mention is downgraded to Medium!
+        let output = AppCompactionOutput {
+            focus: vec![FocusDigestItem {
+                text: "猜测焦点".into(),
+                confidence: Confidence::High,
+            }],
+            durable: vec![DurableDigestItem {
+                kind: AppMemoryKind::Term,
+                text: "猜测术语".into(),
+                confidence: Confidence::High,
+            }],
+        };
+        assert!(state.apply_app_compaction(&snaps[0].meta, output.clone(), 0.01, 210));
+
+        let ledger = state.apps.get(bundle).unwrap();
+        assert_eq!(ledger.focus[0].confidence, Confidence::Medium);
+        assert_eq!(ledger.durable[0].confidence, Confidence::Medium);
+        // Medium items must NOT inject into prompts.
+        assert_eq!(state.render_prompt_block(Some(bundle), 220), "");
+
+        // Second corroborating unanchored batch (mentions >= 2) promotes to High!
+        let unanchored2 = PendingSignal {
+            id: "u2".into(),
+            recording_id: "r2".into(),
+            timestamp: 300,
+            kind: SignalKind::Dictation,
+            app_bundle_id: bundle.into(),
+            app_name: "Chat".into(),
+            window_title: String::new(),
+            raw_text: "再次提到猜测术语".into(),
+            final_text: "再次提到猜测术语".into(),
+            cursor_snippet: String::new(),
+        };
+        assert!(state.record_dictation(unanchored2, 300));
+        let snaps2 = state.prepare_micro_compaction(vec![], 310, true);
+        assert!(!snaps2[0].meta.has_strong_anchor);
+        assert!(state.apply_app_compaction(&snaps2[0].meta, output, 0.01, 320));
+
+        let ledger2 = state.apps.get(bundle).unwrap();
+        assert_eq!(ledger2.focus[0].confidence, Confidence::High);
+        assert_eq!(ledger2.focus[0].mentions, 2);
+        assert_eq!(ledger2.durable[0].confidence, Confidence::High);
+        assert_eq!(ledger2.durable[0].mentions, 2);
+        let prompt = state.render_prompt_block(Some(bundle), 330);
+        assert!(prompt.contains("猜测焦点"));
+        assert!(prompt.contains("猜测术语"));
+
+        // Anchored batch (window_title present) gets High immediately on first mention.
+        let anchored = make_signal(
+            "a1",
+            "com.example.ide",
+            SignalKind::Dictation,
+            "开发架构",
+            "开发架构",
+        );
+        assert!(state.record_dictation(anchored, 400));
+        let snaps3 = state.prepare_micro_compaction(vec![], 410, true);
+        assert!(snaps3[0].meta.has_strong_anchor);
+        assert!(state.apply_app_compaction(
+            &snaps3[0].meta,
+            AppCompactionOutput {
+                focus: vec![FocusDigestItem {
+                    text: "语义记忆台账".into(),
+                    confidence: Confidence::High,
+                }],
+                durable: vec![],
+            },
+            0.01,
+            420
+        ));
+        assert_eq!(
+            state.apps.get("com.example.ide").unwrap().focus[0].confidence,
+            Confidence::High
+        );
     }
 
     #[test]
-    fn scheduling_and_long_term_consolidation_thresholds() {
+    fn purge_excluded_and_clear_app_retract_sole_source_auto_promotions_but_keep_manual() {
         let mut state = SemanticMemoryState::default();
-        for i in 0..3 {
-            state.record_dictation(
-                make_signal(
-                    &format!("d{i}"),
-                    SignalKind::Dictation,
-                    "这是一条语音",
-                    "这是一条语音",
-                ),
-                100 + i,
-            );
-        }
-        assert!(!state.should_schedule_digest());
+        let manual = state.add_manual_note("永久手工备注", 100).unwrap();
         state.record_dictation(
             make_signal(
-                "d3",
+                "s1",
+                "com.secret.app",
                 SignalKind::Dictation,
-                "第四条语音记录",
-                "第四条语音记录",
+                "秘密内容",
+                "秘密内容",
             ),
-            104,
+            100,
         );
-        assert!(state.should_schedule_digest());
-
-        let mut corr_state = SemanticMemoryState::default();
-        corr_state.record_correction(
-            make_signal("c1", SignalKind::Correction, "欧米", "Omni"),
-            200,
+        state.record_dictation(
+            make_signal(
+                "s2",
+                "com.public.app",
+                SignalKind::Dictation,
+                "公开内容",
+                "公开内容",
+            ),
+            101,
         );
-        assert!(corr_state.should_schedule_digest());
+        // Simulate promoted global items: one sole-source from secret, one shared, one v1/manual.
+        state.long_term.push(LongTermItem {
+            id: "auto-secret-only".into(),
+            kind: LongTermKind::Term,
+            text: "秘密专词".into(),
+            updated_at: 200,
+            manual: false,
+            source_apps: vec!["com.secret.app".into()],
+        });
+        state.long_term.push(LongTermItem {
+            id: "auto-shared".into(),
+            kind: LongTermKind::Domain,
+            text: "跨应用共享领域".into(),
+            updated_at: 200,
+            manual: false,
+            source_apps: vec!["com.secret.app".into(), "com.public.app".into()],
+        });
 
-        let mut lt = SemanticMemoryState {
-            turns_since_long_term: LONG_TERM_CONSOLIDATION_THRESHOLD - 1,
-            ..Default::default()
-        };
-        assert!(!lt.needs_long_term_consolidation(100_000));
-        lt.turns_since_long_term = LONG_TERM_CONSOLIDATION_THRESHOLD;
-        assert!(lt.needs_long_term_consolidation(100_000));
-        lt.last_long_term_at = Some(100_000 - LONG_TERM_MIN_INTERVAL_SECS + 1);
-        assert!(!lt.needs_long_term_consolidation(100_000));
-        lt.last_long_term_at = Some(100_000 - LONG_TERM_MIN_INTERVAL_SECS);
-        assert!(lt.needs_long_term_consolidation(100_000));
+        assert!(state.purge_excluded(&["COM.SECRET.APP".into()]));
+        assert!(!state.apps.contains_key("com.secret.app"));
+        assert!(state.apps.contains_key("com.public.app"));
+        assert!(
+            state
+                .long_term
+                .iter()
+                .any(|i| i.id == manual.id && i.manual)
+        );
+        assert!(!state.long_term.iter().any(|i| i.id == "auto-secret-only"));
+        let shared = state
+            .long_term
+            .iter()
+            .find(|i| i.id == "auto-shared")
+            .unwrap();
+        assert_eq!(shared.source_apps, vec!["com.public.app"]);
+
+        // Clearing com.public.app now retracts auto-shared too, while manual survives.
+        state.clear("app", Some("COM.PUBLIC.APP")).unwrap();
+        assert!(!state.apps.contains_key("com.public.app"));
+        assert!(!state.long_term.iter().any(|i| i.id == "auto-shared"));
+        assert!(state.long_term.iter().any(|i| i.id == manual.id));
     }
 
     #[test]
-    fn prepare_digest_guards_empty_and_clones_snapshot() {
+    fn concurrent_revision_and_incarnation_checks_prevent_stale_patch_resurrection() {
         let mut state = SemanticMemoryState::default();
-        assert!(state.prepare_digest(vec![], 1_000, false).is_none());
-        assert!(state.prepare_digest(vec![], 1_000, true).is_none());
+        let bundle = "com.apple.notes";
+        state.record_dictation(
+            make_signal("s1", bundle, SignalKind::Dictation, "第一条", "第一条"),
+            100,
+        );
+        let snaps = state.prepare_micro_compaction(vec![], 110, true);
+        assert_eq!(snaps.len(), 1);
+        assert!(state.apply_app_compaction(
+            &snaps[0].meta,
+            AppCompactionOutput {
+                focus: vec![FocusDigestItem {
+                    text: "原有焦点".into(),
+                    confidence: Confidence::High,
+                }],
+                durable: vec![],
+            },
+            0.01,
+            120
+        ));
+        let focus_id = state.apps.get(bundle).unwrap().focus[0].id.clone();
 
-        state.short_term.push(ShortTermItem {
-            id: "st1".into(),
-            kind: ShortTermKind::Topic,
-            text: "语义记忆架构".into(),
+        // Start a second compaction, then delete the focus item while in flight.
+        state.record_dictation(
+            make_signal("s2", bundle, SignalKind::Dictation, "第二条", "第二条"),
+            130,
+        );
+        let snaps2 = state.prepare_micro_compaction(vec![], 140, true);
+        assert!(state.delete_item("focus", &focus_id, Some(bundle)));
+
+        // Stale patch trying to re-introduce "原有焦点" must be rejected!
+        let applied = state.apply_app_compaction(
+            &snaps2[0].meta,
+            AppCompactionOutput {
+                focus: vec![FocusDigestItem {
+                    text: "原有焦点".into(),
+                    confidence: Confidence::High,
+                }],
+                durable: vec![],
+            },
+            0.01,
+            150,
+        );
+        assert!(!applied);
+        assert!(state.apps.get(bundle).unwrap().focus.is_empty());
+
+        // Deep dream stale profile_revision check.
+        let note = state.add_manual_note("临时手工备注", 200).unwrap();
+        let dream = state.prepare_deep_dream(vec![], 210, true).unwrap();
+        assert!(state.delete_item("long_term", &note.id, None));
+        let dream_applied = state.apply_deep_dream(
+            &dream.meta,
+            DeepDreamOutput {
+                global_profile: vec![GlobalProfileDigestItem {
+                    kind: LongTermKind::Domain,
+                    text: "过时画像".into(),
+                    source_apps: vec![bundle.into()],
+                }],
+                retire_focus: vec![],
+            },
+            &[],
+            0.02,
+            220,
+        );
+        assert!(!dream_applied);
+        assert!(state.long_term.is_empty());
+    }
+
+    #[test]
+    fn parsers_and_prompt_budgets_enforce_caps_and_filter_invented_bundles() {
+        let raw_comp = r#"```json
+{
+  "focus": [
+    {"text": "  焦点 A  ", "confidence": "high"},
+    {"text": "焦点 a", "confidence": "medium"},
+    {"text": "焦点 B", "confidence": "medium"}
+  ],
+  "durable": [
+    {"kind": "correction_hint", "text": "Omni（易误听为欧米）", "confidence": "high"},
+    {"kind": "entity", "text": "GPUI Kit", "confidence": "high"},
+    {"kind": "focus", "text": "不应作为focus进入durable", "confidence": "high"}
+  ]
+}
+```"#;
+        let parsed = parse_app_compaction_response(raw_comp).unwrap();
+        assert_eq!(parsed.focus.len(), 2);
+        assert_eq!(parsed.focus[0].confidence, Confidence::High);
+        assert_eq!(parsed.durable.len(), 3);
+        assert_eq!(parsed.durable[0].kind, AppMemoryKind::CorrectionHint);
+        assert_eq!(parsed.durable[1].kind, AppMemoryKind::Entity);
+        assert!(parse_app_compaction_response("{}").is_err());
+
+        let raw_dream = r#"{"global_profile":[
+            {"kind":"identity","text":"Rust 工程师","source_apps":["com.apple.notes","com.invented.fake"]},
+            {"kind":"user_note","text":"伪造手工备注","source_apps":["com.apple.notes"]}
+        ],"retire_focus":[{"app_bundle_id":"com.apple.notes","id":"f1"}]}"#;
+        let dream_out = parse_deep_dream_response(raw_dream).unwrap();
+        assert_eq!(dream_out.global_profile.len(), 2);
+        assert_eq!(dream_out.global_profile[0].kind, LongTermKind::Identity);
+        assert_eq!(dream_out.global_profile[1].kind, LongTermKind::Domain);
+        assert_eq!(dream_out.retire_focus.len(), 1);
+
+        let mut state = SemanticMemoryState::default();
+        let mut ledger = AppLedger::new("com.apple.notes".into(), "Notes".into(), 1_000);
+        ledger.focus.push(AppMemoryItem {
+            id: "f1".into(),
+            kind: AppMemoryKind::Focus,
+            text: "将被淘汰的焦点".into(),
             confidence: Confidence::High,
             updated_at: 900,
             mentions: 2,
         });
-        // Still none when not forcing long term and pending is empty.
-        assert!(state.prepare_digest(vec![], 1_000, false).is_none());
-        // Allowed when forcing long term with fresh short-term items.
-        let forced = state
-            .prepare_digest(vec!["GPUI".into(), "gpui".into()], 1_000, true)
-            .unwrap();
-        assert!(forced.run_long_term);
-        assert_eq!(forced.dictionary_terms, vec!["GPUI"]);
-        assert_eq!(forced.short_term.len(), 1);
-    }
-
-    #[test]
-    fn apply_short_term_digest_preserves_in_flight_signals_and_updates_mentions() {
-        let mut state = SemanticMemoryState::default();
-        state.record_dictation(
-            make_signal(
-                "s1",
-                SignalKind::Dictation,
-                "准备发布新版本",
-                "准备发布新版本",
-            ),
-            100,
-        );
-        state.record_dictation(
-            make_signal("s2", SignalKind::Dictation, "检查语义记忆", "检查语义记忆"),
-            101,
-        );
-        state.short_term.push(ShortTermItem {
-            id: "keep-id".into(),
-            kind: ShortTermKind::Term,
-            text: "GPUI Kit".into(),
-            confidence: Confidence::High,
-            updated_at: 50,
-            mentions: 2,
-        });
-        state.last_error = Some("previous network timeout".into());
-
-        let snapshot = state.prepare_digest(vec![], 200, false).unwrap();
-
-        // Simulate a new signal arriving while the digest LLM call is in flight.
-        state.record_dictation(
-            make_signal("s3", SignalKind::Dictation, "新到达的语音", "新到达的语音"),
-            205,
-        );
-
-        let output = ShortTermDigestOutput {
-            items: vec![
-                ShortTermDigestItem {
-                    kind: ShortTermKind::Term,
-                    text: "gpui kit".into(),
-                    confidence: Confidence::High,
-                },
-                ShortTermDigestItem {
-                    kind: ShortTermKind::CorrectionHint,
-                    text: "Omni（易误听为欧米）".into(),
-                    confidence: Confidence::High,
-                },
-            ],
-        };
-
-        state.apply_short_term_digest(&snapshot.signal_ids, output, 0.012, 210);
-
-        assert_eq!(state.pending_signals.len(), 1);
-        assert_eq!(state.pending_signals[0].id, "s3");
-        assert_eq!(state.turns_since_long_term, 2);
-        assert_eq!(state.last_short_term_at, Some(210));
-        assert_eq!(state.total_digest_runs, 1);
-        assert!((state.total_digest_cost_cny - 0.012).abs() < 1e-9);
-        assert!(state.last_error.is_none());
-        assert_eq!(state.short_term.len(), 2);
-        assert_eq!(state.short_term[0].id, "keep-id");
-        assert_eq!(state.short_term[0].mentions, 3);
-    }
-
-    #[test]
-    fn apply_long_term_digest_strictly_preserves_manual_notes() {
-        let mut state = SemanticMemoryState::default();
-        let note1 = state
-            .add_manual_note("产品名统一写作 Vocal More", 100)
-            .unwrap();
-        let note2 = state
-            .add_manual_note("常用技术栈为 Rust + GPUI", 101)
-            .unwrap();
-        // Case-insensitive dedup updates existing manual note instead of duplicating.
-        let note1_dup = state
-            .add_manual_note("产品名统一写作 vocal more", 105)
-            .unwrap();
-        assert_eq!(note1.id, note1_dup.id);
-        assert_eq!(state.long_term.len(), 2);
-
-        state.turns_since_long_term = 20;
-        let output = LongTermDigestOutput {
-            items: vec![
-                LongTermDigestItem {
-                    kind: LongTermKind::Term,
-                    text: "产品名统一写作 VOCAL MORE".into(), // duplicates manual note
-                },
-                LongTermDigestItem {
-                    kind: LongTermKind::Domain,
-                    text: "macOS 桌面语音输入法开发".into(),
-                },
-                LongTermDigestItem {
-                    kind: LongTermKind::StylePreference,
-                    text: "专有名词保留英文，正文简洁书面语".into(),
-                },
-            ],
-        };
-
-        state.apply_long_term_digest(output, 0.025, 500);
-
-        assert_eq!(state.turns_since_long_term, 0);
-        assert_eq!(state.last_long_term_at, Some(500));
-        assert_eq!(state.long_term.len(), 4);
-        assert!(state.long_term.iter().any(|i| i.id == note1.id && i.manual));
-        assert!(state.long_term.iter().any(|i| i.id == note2.id && i.manual));
-        assert_eq!(state.long_term.iter().filter(|i| !i.manual).count(), 2);
-    }
-
-    #[test]
-    fn manual_note_validation_delete_and_clear_scopes() {
-        let mut state = SemanticMemoryState::default();
-        assert!(state.add_manual_note("   ", 10).is_err());
-        assert!(state.add_manual_note(&"长".repeat(121), 10).is_err());
-        let note = state.add_manual_note("偏好简洁要点表达", 10).unwrap();
-
-        state.short_term.push(ShortTermItem {
-            id: "st1".into(),
-            kind: ShortTermKind::Topic,
-            text: "调试测试".into(),
-            confidence: Confidence::High,
-            updated_at: 10,
-            mentions: 1,
-        });
-        assert!(state.delete_item("short_term", "st1"));
-        assert!(!state.delete_item("short_term", "st1"));
-        assert!(state.delete_item("long_term", &note.id));
-        assert!(!state.delete_item("invalid_layer", &note.id));
-
-        state.record_dictation(
-            make_signal("s1", SignalKind::Dictation, "测试一下", "测试一下"),
-            20,
-        );
-        state.short_term.push(ShortTermItem {
-            id: "st2".into(),
-            kind: ShortTermKind::Topic,
-            text: "临时话题".into(),
-            confidence: Confidence::High,
-            updated_at: 20,
-            mentions: 1,
-        });
-        state.add_manual_note("保留测试", 20).unwrap();
-        state.turns_since_long_term = 8;
-        state.last_error = Some("err".into());
-
-        state.clear("short_term");
-        assert!(state.short_term.is_empty());
-        assert!(state.pending_signals.is_empty());
-        assert_eq!(state.long_term.len(), 1);
-
-        state.clear("long_term");
-        assert!(state.long_term.is_empty());
-        assert_eq!(state.turns_since_long_term, 0);
-
-        state.record_dictation(
-            make_signal("s2", SignalKind::Dictation, "再来一条", "再来一条"),
-            30,
-        );
-        state.add_manual_note("再加一条", 30).unwrap();
-        state.clear("all");
-        assert!(state.short_term.is_empty());
-        assert!(state.long_term.is_empty());
-        assert!(state.pending_signals.is_empty());
-        assert!(state.last_error.is_none());
-    }
-
-    #[test]
-    fn parsers_handle_code_fences_defaults_caps_and_dedup() {
-        let overlong = "超长条目测试".repeat(20);
-        let raw_short = format!(
-            r#"```json
-{{
-  "items": [
-    {{"kind": "correction_hint", "text": "  Omni（易误听为欧米）  ", "confidence": "high"}},
-    {{"kind": "topic", "text": "omni（易误听为欧米）", "confidence": "medium"}},
-    {{"kind": "unknown_kind", "text": "默认降级为中置信主题", "confidence": "sure"}},
-    {{"kind": "term", "text": "", "confidence": "high"}},
-    {{"kind": "term", "text": "{overlong}", "confidence": "high"}}
-  ]
-}}
-```"#
-        );
-        let parsed = parse_short_term_response(&raw_short).unwrap();
-        assert_eq!(parsed.items.len(), 3);
-        assert_eq!(parsed.items[0].kind, ShortTermKind::CorrectionHint);
-        assert_eq!(parsed.items[0].confidence, Confidence::High);
-        assert_eq!(parsed.items[1].kind, ShortTermKind::Topic);
-        assert_eq!(parsed.items[1].confidence, Confidence::Medium);
-        assert_eq!(parsed.items[2].text.chars().count(), MAX_DIGEST_ITEM_CHARS);
-
-        let raw_long = r#"说明文字 {"items": [
-            {"kind": "domain", "text": "Rust 桌面开发"},
-            {"kind": "user_note", "text": "试图伪造用户备注"},
-            {"kind": "style_preference", "text": "中英混排保留空格"},
-            {"kind": "domain", "text": "rust 桌面开发"}
-        ]} 尾注"#;
-        let parsed_long = parse_long_term_response(raw_long).unwrap();
-        assert_eq!(parsed_long.items.len(), 3);
-        assert_eq!(parsed_long.items[0].kind, LongTermKind::Domain);
-        assert_eq!(parsed_long.items[1].kind, LongTermKind::Domain);
-        assert_eq!(parsed_long.items[2].kind, LongTermKind::StylePreference);
-
-        assert!(parse_short_term_response("not json").is_err());
-        assert!(parse_long_term_response("{}").is_err());
-    }
-
-    #[test]
-    fn capacity_bounds_prioritize_high_confidence_and_manual_notes() {
-        let mut state = SemanticMemoryState::default();
-        let mut st_items = Vec::new();
-        for i in 0..8 {
-            st_items.push(ShortTermDigestItem {
-                kind: ShortTermKind::Topic,
-                text: format!("中置信主题{i}"),
-                confidence: Confidence::Medium,
-            });
-        }
-        for i in 0..10 {
-            st_items.push(ShortTermDigestItem {
-                kind: ShortTermKind::Term,
-                text: format!("高置信术语{i}"),
-                confidence: Confidence::High,
-            });
-        }
-        state.apply_short_term_digest(
-            &["sig1".into()],
-            ShortTermDigestOutput { items: st_items },
-            0.01,
-            1_000,
-        );
-        assert_eq!(state.short_term.len(), MAX_SHORT_TERM_ITEMS);
+        state.apps.insert("com.apple.notes".into(), ledger);
+        let dream_snap = state.prepare_deep_dream(vec![], 1_000, true).unwrap();
+        assert!(state.apply_deep_dream(&dream_snap.meta, dream_out, &[], 0.02, 1_010));
         assert_eq!(
-            state
-                .short_term
-                .iter()
-                .filter(|i| i.confidence == Confidence::High)
-                .count(),
-            10
+            state.long_term[0].source_apps,
+            vec!["com.apple.notes".to_string()]
         );
+        assert!(state.apps.get("com.apple.notes").unwrap().focus.is_empty());
 
-        let manual = state.add_manual_note("永久保留的手工备注", 1_000).unwrap();
-        let auto_items = (0..25)
-            .map(|i| LongTermDigestItem {
-                kind: LongTermKind::Domain,
-                text: format!("自动长期画像{i}"),
-            })
-            .collect();
-        state.apply_long_term_digest(LongTermDigestOutput { items: auto_items }, 0.02, 2_000);
-        assert_eq!(state.long_term.len(), MAX_LONG_TERM_ITEMS);
-        assert!(
-            state
-                .long_term
-                .iter()
-                .any(|i| i.id == manual.id && i.manual)
-        );
-
-        // Adding another manual note evicts an auto item rather than failing.
-        let manual2 = state.add_manual_note("第二条手工备注", 2_100).unwrap();
-        assert_eq!(state.long_term.len(), MAX_LONG_TERM_ITEMS);
-        assert!(
-            state
-                .long_term
-                .iter()
-                .any(|i| i.id == manual.id && i.manual)
-        );
-        assert!(
-            state
-                .long_term
-                .iter()
-                .any(|i| i.id == manual2.id && i.manual)
-        );
-    }
-
-    #[test]
-    fn prompt_builders_match_dashscope_multimodal_format() {
-        let mut state = SemanticMemoryState::default();
-        state.record_correction(
-            make_signal("c1", SignalKind::Correction, "欧米", "Omni"),
-            100,
-        );
-        let snapshot = state
-            .prepare_digest(vec!["Vocal More".into()], 200, true)
-            .unwrap();
-
-        let st_msgs = build_short_term_messages(&snapshot);
-        assert_eq!(st_msgs.len(), 2);
-        assert_eq!(st_msgs[0]["role"], "system");
-        assert!(
-            st_msgs[0]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("correction_hint")
-        );
-        assert_eq!(st_msgs[1]["role"], "user");
-        assert!(
-            st_msgs[1]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("Vocal More")
-        );
-
-        let lt_msgs = build_long_term_messages(&snapshot);
-        assert_eq!(lt_msgs.len(), 2);
-        assert_eq!(lt_msgs[0]["role"], "system");
-        assert!(
-            lt_msgs[0]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("style_preference")
-        );
-        assert_eq!(lt_msgs[1]["role"], "user");
-    }
-
-    #[test]
-    fn render_prompt_block_excludes_medium_and_expired_and_enforces_char_caps() {
-        let mut state = SemanticMemoryState::default();
-        let now = 200_000;
-
-        // Medium-only short-term yields empty prompt block.
-        state.short_term.push(ShortTermItem {
-            id: "med".into(),
-            kind: ShortTermKind::Topic,
-            text: "未印证的猜测话题".into(),
-            confidence: Confidence::Medium,
-            updated_at: now - 10,
-            mentions: 1,
-        });
-        // Expired high-confidence short-term also yields empty prompt block.
-        state.short_term.push(ShortTermItem {
-            id: "exp".into(),
-            kind: ShortTermKind::Term,
-            text: "过期高置信词".into(),
-            confidence: Confidence::High,
-            updated_at: now - SHORT_TERM_TTL_SECS - 5,
-            mentions: 3,
-        });
-        assert_eq!(state.render_prompt_block(now), "");
-
-        // Add valid high-confidence short-term and long-term items exceeding prompt budgets.
+        // Check prompt budgets.
+        let now = 2_000;
         for i in 0..10 {
-            state.short_term.push(ShortTermItem {
-                id: format!("hi-{i}"),
-                kind: ShortTermKind::Term,
-                text: format!("高置信术语样本编号{i:02}用于验证提示词长度上限截断逻辑"),
-                confidence: Confidence::High,
-                updated_at: now - i as u64,
-                mentions: 2,
-            });
             state.long_term.push(LongTermItem {
                 id: format!("lt-{i}"),
                 kind: LongTermKind::Domain,
-                text: format!("长期领域画像条目编号{i:02}用于验证长期提示词长度上限"),
+                text: format!("全局画像条目编号{i:02}用于测试字数预算截断"),
                 updated_at: now - i as u64,
                 manual: i == 0,
+                source_apps: vec![],
             });
+            state
+                .apps
+                .get_mut("com.apple.notes")
+                .unwrap()
+                .durable
+                .push(AppMemoryItem {
+                    id: format!("d-{i}"),
+                    kind: AppMemoryKind::Term,
+                    text: format!("应用耐久术语编号{i:02}用于测试应用预算截断"),
+                    confidence: Confidence::High,
+                    updated_at: now - i as u64,
+                    mentions: 2,
+                });
         }
-
-        let block = state.render_prompt_block(now);
-        assert!(block.starts_with(PROMPT_HEADER));
-        assert!(!block.contains("未印证的猜测话题"));
-        assert!(!block.contains("过期高置信词"));
-
+        state
+            .apps
+            .get_mut("com.apple.notes")
+            .unwrap()
+            .focus
+            .push(AppMemoryItem {
+                id: "f-live".into(),
+                kind: AppMemoryKind::Focus,
+                text: "当前活跃主题测试".into(),
+                confidence: Confidence::High,
+                updated_at: now,
+                mentions: 2,
+            });
+        let block = state.render_prompt_block(Some("com.apple.notes"), now);
         let lines: Vec<&str> = block.lines().collect();
-        assert_eq!(lines.len(), 3);
-        assert!(lines[1].starts_with("- 长期画像："));
+        assert_eq!(lines.len(), 4);
+        assert!(lines[1].starts_with("- 全局画像："));
         assert!(lines[1].chars().count() <= MAX_LONG_TERM_PROMPT_CHARS);
-        assert!(lines[2].starts_with("- 近期上下文："));
-        assert!(lines[2].chars().count() <= MAX_SHORT_TERM_PROMPT_CHARS);
+        assert!(lines[2].starts_with("- 当前应用（Notes）焦点："));
+        assert!(lines[3].starts_with("- 当前应用（Notes）记忆："));
+        assert!(lines[2].chars().count() + lines[3].chars().count() <= MAX_APP_LEDGER_PROMPT_CHARS);
     }
 
     #[test]
-    fn public_view_exposes_sanitized_fields_and_filters_expired() {
+    fn daily_budget_caps_automatic_runs_and_rolls_over_next_utc_day() {
         let mut state = SemanticMemoryState::default();
-        let now = 100_000;
-        state.short_term.push(ShortTermItem {
-            id: "expired".into(),
-            kind: ShortTermKind::Topic,
-            text: "旧话题".into(),
+        let day1 = 86_400 * 100 + 10;
+        state.daily_budget = DailyBudget {
+            utc_day: utc_day(day1),
+            micro_runs: MAX_DAILY_MICRO_RUNS,
+            dream_runs: MAX_DAILY_DREAM_RUNS,
+        };
+        state.record_correction(
+            make_signal(
+                "c1",
+                "com.apple.notes",
+                SignalKind::Correction,
+                "欧米",
+                "Omni",
+            ),
+            day1,
+        );
+        assert!(!state.should_schedule_digest(day1));
+        assert!(
+            state
+                .prepare_micro_compaction(vec![], day1, false)
+                .is_empty()
+        );
+
+        // Next UTC day rolls over automatically.
+        let day2 = day1 + 86_400;
+        assert!(state.should_schedule_digest(day2));
+        let snaps = state.prepare_micro_compaction(vec![], day2, false);
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(state.daily_budget.micro_runs, 1);
+    }
+
+    #[test]
+    fn deep_dream_rejects_if_participating_app_item_deleted_or_app_cleared() {
+        let mut state = SemanticMemoryState::default();
+        let mut ledger = AppLedger::new("com.apple.notes".into(), "Notes".into(), 1_000);
+        ledger.durable.push(AppMemoryItem {
+            id: "d-1".into(),
+            kind: AppMemoryKind::Term,
+            text: "秘密术语".into(),
             confidence: Confidence::High,
-            updated_at: now - SHORT_TERM_TTL_SECS - 1,
-            mentions: 1,
-        });
-        state.short_term.push(ShortTermItem {
-            id: "live".into(),
-            kind: ShortTermKind::Term,
-            text: "DashScope".into(),
-            confidence: Confidence::High,
-            updated_at: now - 30,
+            updated_at: 1_000,
             mentions: 2,
         });
-        state.record_dictation(
-            make_signal("p1", SignalKind::Dictation, "待消化信号", "待消化信号"),
-            now,
-        );
+        state.apps.insert("com.apple.notes".into(), ledger);
 
-        let view = state.public_view(true, "", false, now);
-        assert_eq!(view["enabled"], true);
-        assert_eq!(view["model"], DEFAULT_SEMANTIC_MEMORY_MODEL);
-        assert_eq!(view["digesting"], false);
-        assert_eq!(view["pending_count"], 1);
-        assert_eq!(view["short_term"].as_array().unwrap().len(), 1);
-        assert_eq!(view["short_term"][0]["id"], "live");
+        // 1. Deleting an item from a participating app while dream is in flight rejects promotion
+        //    but still accounts billed cost and digest run count.
+        let dream1 = state.prepare_deep_dream(vec![], 1_010, true).unwrap();
+        assert!(state.delete_item("durable", "d-1", Some("com.apple.notes")));
+        let applied1 = state.apply_deep_dream(
+            &dream1.meta,
+            DeepDreamOutput {
+                global_profile: vec![GlobalProfileDigestItem {
+                    kind: LongTermKind::Term,
+                    text: "秘密术语".into(),
+                    source_apps: vec!["com.apple.notes".into()],
+                }],
+                retire_focus: vec![],
+            },
+            &[],
+            0.03,
+            1_020,
+        );
+        assert!(!applied1);
+        assert!(state.long_term.is_empty());
+        assert!((state.total_digest_cost_cny - 0.03).abs() < 1e-9);
+        assert_eq!(state.total_digest_runs, 1);
+
+        // 2. Clearing a participating app while dream is in flight also rejects promotion.
+        state
+            .apps
+            .get_mut("com.apple.notes")
+            .unwrap()
+            .durable
+            .push(AppMemoryItem {
+                id: "d-2".into(),
+                kind: AppMemoryKind::Term,
+                text: "另一术语".into(),
+                confidence: Confidence::High,
+                updated_at: 1_030,
+                mentions: 2,
+            });
+        let dream2 = state.prepare_deep_dream(vec![], 1_040, true).unwrap();
+        state.clear("app", Some("com.apple.notes")).unwrap();
+        let applied2 = state.apply_deep_dream(
+            &dream2.meta,
+            DeepDreamOutput {
+                global_profile: vec![GlobalProfileDigestItem {
+                    kind: LongTermKind::Term,
+                    text: "另一术语".into(),
+                    source_apps: vec!["com.apple.notes".into()],
+                }],
+                retire_focus: vec![],
+            },
+            &[],
+            0.04,
+            1_050,
+        );
+        assert!(!applied2);
+        assert!(state.long_term.is_empty());
+        assert!((state.total_digest_cost_cny - 0.07).abs() < 1e-9);
+        assert_eq!(state.total_digest_runs, 2);
     }
 
     #[test]
-    fn arrivals_during_full_in_flight_digest_are_preserved_without_eviction() {
+    fn app_compaction_rejects_stale_profile_revision_and_restore_skips_excluded() {
         let mut state = SemanticMemoryState::default();
-        for i in 0..MAX_PENDING_SIGNALS {
-            state.record_correction(
-                make_signal(&format!("c{i}"), SignalKind::Correction, "欧米", "Omni"),
-                100 + i as u64,
-            );
-        }
-        assert_eq!(state.pending_signals.len(), MAX_PENDING_SIGNALS);
-
-        let snapshot = state.prepare_digest(vec![], 500, false).unwrap();
-        assert_eq!(snapshot.signals.len(), MAX_PENDING_SIGNALS);
-        assert!(state.pending_signals.is_empty());
-        assert_eq!(state.in_flight_signals.len(), MAX_PENDING_SIGNALS);
-        assert_eq!(
-            state.public_view(true, "", true, 500)["pending_count"],
-            MAX_PENDING_SIGNALS
-        );
-
-        // New dictation and correction arrivals while the 30-correction digest is in flight
-        // must NEVER be evicted by the in-flight batch.
-        assert!(state.record_dictation(
+        state.long_term.push(LongTermItem {
+            id: "lt-secret".into(),
+            kind: LongTermKind::Term,
+            text: "机密全局词".into(),
+            updated_at: 100,
+            manual: false,
+            source_apps: vec!["com.secret.app".into()],
+        });
+        state.record_dictation(
             make_signal(
-                "new_d1",
+                "s1",
+                "com.public.app",
                 SignalKind::Dictation,
-                "新到达的听写内容",
-                "新到达的听写内容"
+                "公开内容",
+                "公开内容",
             ),
-            510
-        ));
-        assert!(state.record_correction(
-            make_signal("new_c1", SignalKind::Correction, "欧米", "Omni"),
-            511
-        ));
-        assert_eq!(state.pending_signals.len(), 2);
-        assert_eq!(
-            state.public_view(true, "", true, 512)["pending_count"],
-            MAX_PENDING_SIGNALS + 2
+            100,
         );
-
-        // On success, in-flight signals are dropped and newer arrivals stay intact.
-        state.apply_short_term_digest(
-            &snapshot.signal_ids,
-            ShortTermDigestOutput { items: vec![] },
-            0.01,
-            520,
-        );
-        assert!(state.in_flight_signals.is_empty());
-        let remaining_ids: Vec<&str> = state
-            .pending_signals
-            .iter()
-            .map(|s| s.id.as_str())
-            .collect();
-        assert_eq!(remaining_ids, vec!["new_d1", "new_c1"]);
-
-        // On failure/cancellation, restored in-flight signals never evict newer arrivals
-        // and filter out newly excluded bundles.
-        let mut fail_state = SemanticMemoryState::default();
-        for i in 0..MAX_PENDING_SIGNALS {
-            let mut sig = make_signal(
-                &format!("old{i}"),
+        state.record_dictation(
+            make_signal(
+                "s2",
+                "com.secret.app",
                 SignalKind::Dictation,
-                "旧语音内容",
-                "旧语音内容",
+                "机密内容",
+                "机密内容",
+            ),
+            101,
+        );
+        let snaps = state.prepare_micro_compaction(vec![], 200, true);
+        assert_eq!(snaps.len(), 2);
+
+        // Excluding com.secret.app retracts the global promotion and bumps profile_revision.
+        assert!(state.purge_excluded(&["com.secret.app".into()]));
+        assert!(state.long_term.is_empty());
+
+        // Stale compaction for com.public.app (snapshotted with old profile_revision) must be rejected.
+        let public_snap = snaps
+            .iter()
+            .find(|s| s.meta.app_bundle_id == "com.public.app")
+            .unwrap();
+        assert!(!state.apply_app_compaction(
+            &public_snap.meta,
+            AppCompactionOutput {
+                focus: vec![FocusDigestItem {
+                    text: "机密全局词".into(),
+                    confidence: Confidence::High,
+                }],
+                durable: vec![],
+            },
+            0.01,
+            210,
+        ));
+        assert!(state.apps.get("com.public.app").unwrap().focus.is_empty());
+
+        // Restoring in-flight signals restores com.public.app and skips excluded com.secret.app.
+        for snap in &snaps {
+            state.restore_in_flight_for_app(
+                &snap.meta.app_bundle_id,
+                &snap.meta.incarnation,
+                &["com.secret.app".into()],
             );
-            if i == 0 {
-                sig.app_bundle_id = "com.1password.1password".into();
-            }
-            fail_state.record_dictation(sig, 100 + i as u64);
         }
-        let _snap = fail_state.prepare_digest(vec![], 500, false).unwrap();
-        for i in 0..5 {
-            fail_state.record_dictation(
-                make_signal(
-                    &format!("fresh{i}"),
-                    SignalKind::Dictation,
-                    "新语音内容",
-                    "新语音内容",
-                ),
-                600 + i as u64,
-            );
-        }
-        fail_state.restore_in_flight_signals(&["COM.1PASSWORD.1PASSWORD".into()]);
-        assert_eq!(fail_state.pending_signals.len(), MAX_PENDING_SIGNALS);
-        assert!(!fail_state.pending_signals.iter().any(|s| s.id == "old0"));
-        for i in 0..5 {
-            assert!(
-                fail_state
-                    .pending_signals
-                    .iter()
-                    .any(|s| s.id == format!("fresh{i}")),
-                "newer arrival fresh{i} must never be evicted"
-            );
-        }
+        assert!(!state.apps.contains_key("com.secret.app"));
+        assert_eq!(
+            state
+                .apps
+                .get("com.public.app")
+                .unwrap()
+                .pending_signals
+                .len(),
+            1
+        );
     }
 
     #[test]
-    fn long_term_consolidation_triggers_on_batch_reaching_threshold() {
-        let mut state = SemanticMemoryState {
-            turns_since_long_term: LONG_TERM_CONSOLIDATION_THRESHOLD - 4,
-            ..Default::default()
-        };
-        for i in 0..3 {
-            state.record_dictation(
-                make_signal(
-                    &format!("d{i}"),
-                    SignalKind::Dictation,
-                    "还差一条达标",
-                    "还差一条达标",
-                ),
-                100 + i,
-            );
+    fn deep_dream_retains_source_apps_outside_top8_and_rejects_unattributed_new_items() {
+        let mut state = SemanticMemoryState::default();
+        // Legacy v1 migrated auto item (source_apps empty).
+        state.long_term.push(LongTermItem {
+            id: "legacy-v1-auto".into(),
+            kind: LongTermKind::Identity,
+            text: "旧版迁移画像".into(),
+            updated_at: 100,
+            manual: false,
+            source_apps: vec![],
+        });
+        let mut origin = AppLedger::new("com.app.origin".into(), "Origin".into(), 1_000);
+        origin.durable.push(AppMemoryItem {
+            id: "orig-d1".into(),
+            kind: AppMemoryKind::Term,
+            text: "OriginProject".into(),
+            confidence: Confidence::High,
+            updated_at: 1_000,
+            mentions: 2,
+        });
+        state.apps.insert("com.app.origin".into(), origin);
+
+        // Dream 1 promotes OriginProject from com.app.origin and rejects unattributed new item.
+        let dream1 = state.prepare_deep_dream(vec![], 1_010, true).unwrap();
+        assert!(state.apply_deep_dream(
+            &dream1.meta,
+            DeepDreamOutput {
+                global_profile: vec![
+                    GlobalProfileDigestItem {
+                        kind: LongTermKind::Identity,
+                        text: "旧版迁移画像".into(),
+                        source_apps: vec![],
+                    },
+                    GlobalProfileDigestItem {
+                        kind: LongTermKind::Term,
+                        text: "OriginProject".into(),
+                        source_apps: vec!["com.app.origin".into()],
+                    },
+                    GlobalProfileDigestItem {
+                        kind: LongTermKind::Domain,
+                        text: "无来源编造条目".into(),
+                        source_apps: vec![],
+                    },
+                    GlobalProfileDigestItem {
+                        kind: LongTermKind::Domain,
+                        text: "假来源编造条目".into(),
+                        source_apps: vec!["com.invented.only".into()],
+                    },
+                ],
+                retire_focus: vec![],
+            },
+            &[],
+            0.01,
+            1_020,
+        ));
+        assert_eq!(state.long_term.len(), 2);
+        assert!(state.long_term.iter().any(|i| i.id == "legacy-v1-auto"));
+        let origin_item = state
+            .long_term
+            .iter()
+            .find(|i| i.text == "OriginProject")
+            .unwrap();
+        assert_eq!(origin_item.source_apps, vec!["com.app.origin"]);
+
+        // Add 9 newer apps so com.app.origin falls outside the top-8 MAX_DREAM_APPS window.
+        for i in 0..9 {
+            let bundle = format!("com.app.newer{i}");
+            let mut ledger = AppLedger::new(bundle.clone(), format!("Newer{i}"), 2_000 + i as u64);
+            ledger.durable.push(AppMemoryItem {
+                id: format!("nd-{i}"),
+                kind: AppMemoryKind::Term,
+                text: format!("NewerTerm{i}"),
+                confidence: Confidence::High,
+                updated_at: 2_000 + i as u64,
+                mentions: 2,
+            });
+            state.apps.insert(bundle, ledger);
         }
-        assert!(!state.needs_long_term_consolidation(100_000));
 
-        // 4th signal reaches 15 total turns (11 + 4 = 15): prepare_digest must trigger long-term now!
-        state.record_dictation(
-            make_signal("d3", SignalKind::Dictation, "第十五条信号", "第十五条信号"),
-            104,
+        // Dream 2 runs without com.app.origin in participating_apps.
+        let dream2 = state.prepare_deep_dream(vec![], 3_000, true).unwrap();
+        assert_eq!(dream2.apps.len(), MAX_DREAM_APPS);
+        assert!(
+            !dream2
+                .apps
+                .iter()
+                .any(|a| a.app_bundle_id == "com.app.origin")
         );
-        assert!(state.needs_long_term_consolidation(100_000));
-        let snapshot = state.prepare_digest(vec![], 100_000, false).unwrap();
-        assert!(snapshot.run_long_term);
+        assert!(state.apply_deep_dream(
+            &dream2.meta,
+            DeepDreamOutput {
+                global_profile: vec![
+                    GlobalProfileDigestItem {
+                        kind: LongTermKind::Identity,
+                        text: "旧版迁移画像".into(),
+                        source_apps: vec![],
+                    },
+                    GlobalProfileDigestItem {
+                        kind: LongTermKind::Term,
+                        text: "OriginProject".into(),
+                        source_apps: vec![],
+                    },
+                    GlobalProfileDigestItem {
+                        kind: LongTermKind::Term,
+                        text: "BrandNewNoSource".into(),
+                        source_apps: vec![],
+                    },
+                ],
+                retire_focus: vec![],
+            },
+            &[],
+            0.01,
+            3_010,
+        ));
+        let retained = state
+            .long_term
+            .iter()
+            .find(|i| i.text == "OriginProject")
+            .unwrap();
+        assert_eq!(
+            retained.source_apps,
+            vec!["com.app.origin"],
+            "source_apps must NOT be erased when app falls outside top-8 dream window"
+        );
+        assert!(!state.long_term.iter().any(|i| i.text == "BrandNewNoSource"));
 
-        // Respect LONG_TERM_MIN_INTERVAL_SECS even when threshold is reached.
-        let mut recent = SemanticMemoryState {
-            turns_since_long_term: LONG_TERM_CONSOLIDATION_THRESHOLD - 1,
-            last_long_term_at: Some(100_000 - LONG_TERM_MIN_INTERVAL_SECS + 10),
-            ..Default::default()
+        // Excluding com.app.origin STILL retracts OriginProject while preserving legacy v1 auto item.
+        assert!(state.purge_excluded(&["com.app.origin".into()]));
+        assert!(!state.long_term.iter().any(|i| i.text == "OriginProject"));
+        assert!(state.long_term.iter().any(|i| i.id == "legacy-v1-auto"));
+    }
+
+    #[test]
+    fn medium_focus_excluded_from_dream_and_unmentioned_guess_cannot_promote() {
+        let mut state = SemanticMemoryState::default();
+        let bundle = "com.example.chat";
+
+        let s1 = PendingSignal {
+            id: "u1".into(),
+            recording_id: "r1".into(),
+            timestamp: 100,
+            kind: SignalKind::Dictation,
+            app_bundle_id: bundle.into(),
+            app_name: "Chat".into(),
+            window_title: String::new(),
+            raw_text: "随便聊聊天气不错".into(),
+            final_text: "随便聊聊天气不错".into(),
+            cursor_snippet: String::new(),
         };
-        recent.record_dictation(
-            make_signal(
-                "d_recent",
-                SignalKind::Dictation,
-                "冷却期内的信号",
-                "冷却期内的信号",
-            ),
-            100_000,
+        assert!(state.record_dictation(s1, 100));
+        let snaps1 = state.prepare_micro_compaction(vec![], 110, true);
+        assert!(state.apply_app_compaction(
+            &snaps1[0].meta,
+            AppCompactionOutput {
+                focus: vec![FocusDigestItem {
+                    text: "莫须有幻觉主题".into(),
+                    confidence: Confidence::High,
+                }],
+                durable: vec![DurableDigestItem {
+                    kind: AppMemoryKind::Term,
+                    text: "幻觉专有名词".into(),
+                    confidence: Confidence::High,
+                }],
+            },
+            0.01,
+            120,
+        ));
+        assert_eq!(state.apps[bundle].focus[0].confidence, Confidence::Medium);
+        assert_eq!(state.apps[bundle].durable[0].confidence, Confidence::Medium);
+
+        // Medium-only app MUST NOT be included in deep dreaming!
+        assert!(state.prepare_deep_dream(vec![], 130, true).is_none());
+        let _ = state.add_manual_note("仅作对比的手工备注", 131).unwrap();
+        let dream = state.prepare_deep_dream(vec![], 132, true).unwrap();
+        assert!(
+            dream.apps.is_empty(),
+            "medium focus must never enter deep dream input: {:?}",
+            dream.apps
         );
-        let snap_recent = recent.prepare_digest(vec![], 100_000, false).unwrap();
-        assert!(!snap_recent.run_long_term);
+
+        // Unrelated second unanchored batch echoing the old Medium guess must NOT increment mentions!
+        let s2 = PendingSignal {
+            id: "u2".into(),
+            recording_id: "r2".into(),
+            timestamp: 200,
+            kind: SignalKind::Dictation,
+            app_bundle_id: bundle.into(),
+            app_name: "Chat".into(),
+            window_title: String::new(),
+            raw_text: "今天中午去楼下吃牛肉拉面".into(),
+            final_text: "今天中午去楼下吃牛肉拉面".into(),
+            cursor_snippet: String::new(),
+        };
+        assert!(state.record_dictation(s2, 200));
+        let snaps2 = state.prepare_micro_compaction(vec![], 210, true);
+        assert!(state.apply_app_compaction(
+            &snaps2[0].meta,
+            AppCompactionOutput {
+                focus: vec![FocusDigestItem {
+                    text: "莫须有幻觉主题".into(),
+                    confidence: Confidence::High,
+                }],
+                durable: vec![DurableDigestItem {
+                    kind: AppMemoryKind::Term,
+                    text: "幻觉专有名词".into(),
+                    confidence: Confidence::High,
+                }],
+            },
+            0.01,
+            220,
+        ));
+        assert_eq!(state.apps[bundle].focus[0].mentions, 1);
+        assert_eq!(state.apps[bundle].focus[0].confidence, Confidence::Medium);
+        assert_eq!(state.apps[bundle].durable[0].mentions, 1);
+        assert_eq!(state.apps[bundle].durable[0].confidence, Confidence::Medium);
+    }
+
+    #[test]
+    fn restore_in_flight_preserves_corrections_and_save_refuses_evicting_protected_ledgers() {
+        let mut ledger = AppLedger::new("com.apple.notes".into(), "Notes".into(), 1_000);
+        ledger.in_flight_signals.push(make_signal(
+            "corr-1",
+            "com.apple.notes",
+            SignalKind::Correction,
+            "欧米",
+            "Omni",
+        ));
+        for i in 0..MAX_PENDING_SIGNALS_PER_APP {
+            ledger.push_pending_signal(make_signal(
+                &format!("new-d-{i}"),
+                "com.apple.notes",
+                SignalKind::Dictation,
+                "普通语音内容",
+                "普通语音内容",
+            ));
+        }
+        assert_eq!(ledger.pending_signals.len(), MAX_PENDING_SIGNALS_PER_APP);
+
+        ledger.restore_in_flight();
+        assert_eq!(ledger.pending_signals.len(), MAX_PENDING_SIGNALS_PER_APP);
+        assert!(
+            ledger.pending_signals.iter().any(|s| s.id == "corr-1"),
+            "in-flight correction must survive restoration even when pending queue is full of dictations"
+        );
+
+        // Save refuses to silently evict protected ledgers when document exceeds MAX_DOCUMENT_BYTES.
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("oversized.json");
+        let mut state = SemanticMemoryState::default();
+        let big_text = "x".repeat(300_000);
+        for i in 0..10 {
+            let bundle = format!("com.protected.app{i}");
+            let mut protected =
+                AppLedger::new(bundle.clone(), format!("App{i}"), 10_000 + i as u64);
+            protected.durable.push(AppMemoryItem {
+                id: format!("d-{i}"),
+                kind: AppMemoryKind::Term,
+                text: big_text.clone(),
+                confidence: Confidence::High,
+                updated_at: 10_000 + i as u64,
+                mentions: 2,
+            });
+            state.apps.insert(bundle, protected);
+        }
+        assert!(state.save(&path).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn oversized_disk_file_loads_read_only_until_explicit_clear_all() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("future-big.json");
+        let mut payload = String::from(r#"{"schema_version":99,"blob":""#);
+        payload.push_str(&"z".repeat(crate::persistence::MAX_DOCUMENT_BYTES as usize + 128));
+        payload.push_str(r#""}"#);
+        fs::write(&path, &payload).unwrap();
+
+        let mut loaded = SemanticMemoryState::load(&path, 10_000);
+        assert!(loaded.read_only_future_schema);
+        assert!(loaded.last_error.is_some());
+        assert!(loaded.save(&path).is_err());
+        assert_eq!(fs::metadata(&path).unwrap().len(), payload.len() as u64);
+
+        // Non-"all" clear does not lift the read-only guard.
+        loaded.clear("long_term", None).unwrap();
+        assert!(loaded.read_only_future_schema);
+        assert!(loaded.save(&path).is_err());
+
+        // Explicit clear("all") lifts the read-only guard and permits saving.
+        loaded.clear("all", None).unwrap();
+        assert!(!loaded.read_only_future_schema);
+        loaded.save(&path).unwrap();
+        let reloaded = SemanticMemoryState::load(&path, 10_001);
+        assert!(!reloaded.read_only_future_schema);
+        assert_eq!(reloaded.schema_version, SEMANTIC_MEMORY_SCHEMA_VERSION);
     }
 }

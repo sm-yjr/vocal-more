@@ -1767,6 +1767,11 @@ impl Settings {
             self.committed_config = snapshot["config"].clone();
             prefs
         };
+        let mut merged_memory = self.snapshot["semantic_memory"].clone();
+        replace_semantic_memory(&mut merged_memory, &snapshot["semantic_memory"]);
+        if merged_memory.is_object() {
+            snapshot["semantic_memory"] = merged_memory;
+        }
         if self.snapshot == snapshot {
             return false;
         }
@@ -2017,7 +2022,8 @@ impl Settings {
                     params["method"].as_str().unwrap_or_default(),
                     &params["result"],
                 ) {
-                    changed |= replace_value(&mut self.snapshot["semantic_memory"], memory);
+                    changed |=
+                        replace_semantic_memory(&mut self.snapshot["semantic_memory"], memory);
                 }
                 if !changed {
                     return;
@@ -2130,7 +2136,7 @@ impl Settings {
                 }
             }
             "semantic_memory_changed" => {
-                if !replace_value(&mut self.snapshot["semantic_memory"], params) {
+                if !replace_semantic_memory(&mut self.snapshot["semantic_memory"], params) {
                     return;
                 }
                 if !matches!(self.tab, Tab::Recognition | Tab::Engine) {
@@ -2618,6 +2624,24 @@ fn merge_config_patch(target: &mut Value, patch: &Value) {
     }
 }
 
+fn semantic_memory_view_rev(value: &Value) -> Option<u64> {
+    value.get("view_rev").and_then(Value::as_u64)
+}
+
+fn replace_semantic_memory(slot: &mut Value, incoming: &Value) -> bool {
+    if !incoming.is_object() {
+        return false;
+    }
+    if let (Some(current_rev), Some(incoming_rev)) = (
+        semantic_memory_view_rev(slot),
+        semantic_memory_view_rev(incoming),
+    ) && incoming_rev < current_rev
+    {
+        return false;
+    }
+    replace_value(slot, incoming)
+}
+
 fn semantic_memory_rpc_result<'a>(method: &str, result: &'a Value) -> Option<&'a Value> {
     match method {
         "get_semantic_memory" | "refresh_semantic_memory" if result.is_object() => Some(result),
@@ -2632,12 +2656,19 @@ fn semantic_memory_rpc_result<'a>(method: &str, result: &'a Value) -> Option<&'a
 
 #[cfg(test)]
 mod semantic_memory_rpc_tests {
-    use super::semantic_memory_rpc_result;
-    use serde_json::json;
+    use super::{replace_semantic_memory, semantic_memory_rpc_result};
+    use serde_json::{Value, json};
 
     #[test]
     fn semantic_memory_rpc_result_extracts_direct_and_wrapped_views() {
-        let view = json!({"enabled": true, "digesting": true, "short_term": [], "long_term": []});
+        let view = json!({
+            "schema_version": 2,
+            "view_rev": 1,
+            "enabled": true,
+            "digesting": true,
+            "long_term": [],
+            "apps": []
+        });
         assert_eq!(
             semantic_memory_rpc_result("get_semantic_memory", &view),
             Some(&view)
@@ -2667,6 +2698,38 @@ mod semantic_memory_rpc_tests {
             );
         }
         assert_eq!(semantic_memory_rpc_result("other_method", &view), None);
+    }
+
+    #[test]
+    fn replace_semantic_memory_enforces_monotonic_view_rev() {
+        let mut slot = Value::Null;
+        assert!(!replace_semantic_memory(&mut slot, &json!(null)));
+        assert!(!replace_semantic_memory(&mut slot, &json!([])));
+
+        let rev2 = json!({"schema_version": 2, "view_rev": 2, "apps": [], "long_term": []});
+        assert!(replace_semantic_memory(&mut slot, &rev2));
+        assert_eq!(slot, rev2);
+        assert!(!replace_semantic_memory(&mut slot, &rev2));
+
+        let stale_rev0 = json!({"schema_version": 2, "view_rev": 0, "apps": [{"app_bundle_id": "stale0"}], "long_term": []});
+        assert!(!replace_semantic_memory(&mut slot, &stale_rev0));
+        assert_eq!(slot, rev2);
+
+        let stale_rev1 = json!({"schema_version": 2, "view_rev": 1, "apps": [{"app_bundle_id": "stale"}], "long_term": []});
+        assert!(!replace_semantic_memory(&mut slot, &stale_rev1));
+        assert_eq!(slot, rev2);
+
+        let same_rev_changed = json!({"schema_version": 2, "view_rev": 2, "digesting": true, "apps": [], "long_term": []});
+        assert!(replace_semantic_memory(&mut slot, &same_rev_changed));
+        assert_eq!(slot, same_rev_changed);
+
+        let rev3 = json!({"schema_version": 2, "view_rev": 3, "digesting": false, "apps": [], "long_term": []});
+        assert!(replace_semantic_memory(&mut slot, &rev3));
+        assert_eq!(slot, rev3);
+
+        let unversioned = json!({"schema_version": 2, "apps": [], "long_term": []});
+        assert!(replace_semantic_memory(&mut slot, &unversioned));
+        assert_eq!(slot, unversioned);
     }
 }
 
@@ -3401,26 +3464,59 @@ mod tests {
             )
         })?;
         let payload = json!({
+            "schema_version": 2,
+            "view_rev": 2,
             "enabled": true,
             "model": "qwen4-max",
             "digesting": false,
-            "short_term": [
-                {"id": "s1", "kind": "topic", "text": "GPUI 设置页开发", "confidence": "high", "updated_at": 1700000000, "mentions": 2}
-            ],
-            "long_term": [
-                {"id": "l1", "kind": "user_note", "text": "偏好简洁中文表达", "updated_at": 1700000000, "manual": true}
-            ],
             "pending_count": 1,
-            "last_short_term_at": 1700000000,
-            "last_long_term_at": 1700000000,
+            "last_compacted_at": 1700000000,
+            "last_dream_at": 1700000000,
             "last_error": null,
             "total_digest_cost_cny": 0.0012,
-            "total_digest_runs": 2
+            "total_digest_runs": 2,
+            "long_term": [
+                {"id": "l1", "kind": "user_note", "text": "偏好简洁中文表达", "updated_at": 1700000000, "manual": true, "source_apps": []}
+            ],
+            "apps": [
+                {
+                    "app_bundle_id": "com.microsoft.VSCode",
+                    "app_name": "Visual Studio Code",
+                    "last_used_at": 1700000000,
+                    "last_compacted_at": 1700000000,
+                    "pending_count": 1,
+                    "recent_count": 2,
+                    "focus": [
+                        {"id": "f1", "kind": "focus", "text": "GPUI 设置页开发", "confidence": "high", "updated_at": 1700000000, "mentions": 2}
+                    ],
+                    "durable": [
+                        {"id": "d1", "kind": "term", "text": "Vocal More", "confidence": "high", "updated_at": 1700000000, "mentions": 3}
+                    ]
+                }
+            ]
+        });
+        let stale_payload = json!({
+            "schema_version": 2,
+            "view_rev": 1,
+            "enabled": true,
+            "model": "qwen4-max",
+            "digesting": false,
+            "pending_count": 9,
+            "long_term": [],
+            "apps": []
         });
         app.update_window(window, |_, window, cx| {
             settings.update(cx, |settings, cx| {
                 settings.on_event("semantic_memory_changed", &payload, window, cx);
                 assert_eq!(settings.snapshot["semantic_memory"], payload);
+                // Out-of-order lower view_rev must be ignored across both event and snapshot sync.
+                settings.on_event("semantic_memory_changed", &stale_payload, window, cx);
+                assert_eq!(settings.snapshot["semantic_memory"], payload);
+                let mut stale_snapshot = settings.snapshot.clone();
+                stale_snapshot["semantic_memory"] = stale_payload.clone();
+                settings.on_event("snapshot", &stale_snapshot, window, cx);
+                assert_eq!(settings.snapshot["semantic_memory"], payload);
+
                 let note = settings
                     .memory_note_input
                     .clone()
@@ -3433,10 +3529,20 @@ mod tests {
                 assert_eq!(note.read(cx).value().as_ref(), "常用 Rust 与 GPUI");
                 settings.action(
                     "deleteSemanticMemoryItem",
-                    json!({"layer": "short_term", "id": "s1"}),
+                    json!({"layer": "focus", "id": "f1", "app_bundle_id": "com.microsoft.VSCode"}),
                     cx,
                 );
-                settings.action("clearSemanticMemory", json!({"scope": "short_term"}), cx);
+                settings.action(
+                    "deleteSemanticMemoryItem",
+                    json!({"layer": "durable", "id": "d1", "app_bundle_id": "com.microsoft.VSCode"}),
+                    cx,
+                );
+                settings.action(
+                    "clearSemanticMemory",
+                    json!({"scope": "app", "app_bundle_id": "com.microsoft.VSCode"}),
+                    cx,
+                );
+                settings.action("clearSemanticMemory", json!({"scope": "apps"}), cx);
                 settings.action("refreshSemanticMemory", json!({}), cx);
             });
         })?;
@@ -3458,19 +3564,26 @@ mod tests {
                 ),
                 (
                     "delete_semantic_memory_item".to_owned(),
-                    json!({"layer": "short_term", "id": "s1"}),
+                    json!({"layer": "focus", "id": "f1", "app_bundle_id": "com.microsoft.VSCode"}),
+                ),
+                (
+                    "delete_semantic_memory_item".to_owned(),
+                    json!({"layer": "durable", "id": "d1", "app_bundle_id": "com.microsoft.VSCode"}),
                 ),
                 (
                     "clear_semantic_memory".to_owned(),
-                    json!({"scope": "short_term"}),
+                    json!({"scope": "app", "app_bundle_id": "com.microsoft.VSCode"}),
                 ),
+                ("clear_semantic_memory".to_owned(), json!({"scope": "apps"}),),
                 ("refresh_semantic_memory".to_owned(), json!({})),
             ]
         );
         let add_id = requests[0].id;
-        let delete_id = requests[1].id;
-        let clear_id = requests[2].id;
-        let refresh_id = requests[3].id;
+        let delete_focus_id = requests[1].id;
+        let delete_durable_id = requests[2].id;
+        let clear_app_id = requests[3].id;
+        let clear_apps_id = requests[4].id;
+        let refresh_id = requests[5].id;
         app.update_window(window, |_, window, cx| {
             settings.update(cx, |settings, cx| {
                 let note = settings
@@ -3501,10 +3614,12 @@ mod tests {
                     .expect("retry add_semantic_memory_note request");
                 assert_eq!(note.read(cx).value().as_ref(), "常用 Rust 与 GPUI");
                 let after_add = json!({
+                    "schema_version": 2,
+                    "view_rev": 3,
                     "enabled": true,
                     "digesting": false,
-                    "short_term": [],
-                    "long_term": [{"id": "l2", "kind": "user_note", "text": "常用 Rust 与 GPUI", "manual": true}]
+                    "apps": [],
+                    "long_term": [{"id": "l2", "kind": "user_note", "text": "常用 Rust 与 GPUI", "manual": true, "source_apps": []}]
                 });
                 settings.on_event(
                     "rpc_response",
@@ -3547,12 +3662,32 @@ mod tests {
                 );
                 assert_eq!(note.read(cx).value().as_ref(), "用户正在输入的新内容");
 
-                // 4. delete / clear / refresh RPC responses all keep snapshot["semantic_memory"] current.
-                let after_delete = json!({"enabled": true, "digesting": false, "short_term": [], "long_term": []});
+                // 4. Stale RPC responses cannot roll back a newer view_rev.
                 settings.on_event(
                     "rpc_response",
                     &json!({
-                        "request_id": delete_id,
+                        "request_id": delete_focus_id,
+                        "method": "delete_semantic_memory_item",
+                        "result": {"ok": true, "deleted": true, "semantic_memory": stale_payload}
+                    }),
+                    window,
+                    cx,
+                );
+                assert_eq!(settings.snapshot["semantic_memory"], after_add);
+
+                // 5. Monotonic delete / clear / refresh RPC responses keep snapshot["semantic_memory"] current.
+                let after_delete = json!({
+                    "schema_version": 2,
+                    "view_rev": 4,
+                    "enabled": true,
+                    "digesting": false,
+                    "apps": [],
+                    "long_term": []
+                });
+                settings.on_event(
+                    "rpc_response",
+                    &json!({
+                        "request_id": delete_durable_id,
                         "method": "delete_semantic_memory_item",
                         "result": {"ok": true, "deleted": true, "semantic_memory": after_delete}
                     }),
@@ -3561,20 +3696,57 @@ mod tests {
                 );
                 assert_eq!(settings.snapshot["semantic_memory"], after_delete);
 
-                let after_clear = json!({"enabled": true, "digesting": false, "short_term": [], "long_term": [], "pending_count": 0});
+                let after_clear_app = json!({
+                    "schema_version": 2,
+                    "view_rev": 5,
+                    "enabled": true,
+                    "digesting": false,
+                    "apps": [],
+                    "long_term": [],
+                    "pending_count": 0
+                });
                 settings.on_event(
                     "rpc_response",
                     &json!({
-                        "request_id": clear_id,
+                        "request_id": clear_app_id,
                         "method": "clear_semantic_memory",
-                        "result": {"ok": true, "scope": "short_term", "semantic_memory": after_clear}
+                        "result": {"ok": true, "scope": "app", "semantic_memory": after_clear_app}
                     }),
                     window,
                     cx,
                 );
-                assert_eq!(settings.snapshot["semantic_memory"], after_clear);
+                assert_eq!(settings.snapshot["semantic_memory"], after_clear_app);
 
-                let after_refresh = json!({"enabled": true, "digesting": true, "short_term": [], "long_term": [], "pending_count": 0});
+                let after_clear_apps = json!({
+                    "schema_version": 2,
+                    "view_rev": 6,
+                    "enabled": true,
+                    "digesting": false,
+                    "apps": [],
+                    "long_term": [],
+                    "pending_count": 0
+                });
+                settings.on_event(
+                    "rpc_response",
+                    &json!({
+                        "request_id": clear_apps_id,
+                        "method": "clear_semantic_memory",
+                        "result": {"ok": true, "scope": "apps", "semantic_memory": after_clear_apps}
+                    }),
+                    window,
+                    cx,
+                );
+                assert_eq!(settings.snapshot["semantic_memory"], after_clear_apps);
+
+                let after_refresh = json!({
+                    "schema_version": 2,
+                    "view_rev": 7,
+                    "enabled": true,
+                    "digesting": true,
+                    "apps": [],
+                    "long_term": [],
+                    "pending_count": 0
+                });
                 settings.on_event(
                     "rpc_response",
                     &json!({

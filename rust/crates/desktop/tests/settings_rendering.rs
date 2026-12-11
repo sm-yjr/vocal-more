@@ -2576,7 +2576,10 @@ mod macos {
         this.scroll_to(("long-memory-item", 0usize))?;
         ensure!(this.find(("long-memory-item", 0usize))?.visible());
 
-        // Also verify rendering with populated short-term + long-term + cost + metadata payload.
+        // Clear persisted test note via real backend RPC so disk state stays clean, then render
+        // a rich Schema v2 payload (per-app focus/durable + recent-only ledger + global profile).
+        let cleared = this.call("clear_semantic_memory", json!({"scope": "all"}))?;
+        let base_rev = cleared["semantic_memory"]["view_rev"].as_u64().unwrap_or(0);
         let now_ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -2584,55 +2587,107 @@ mod macos {
         this.sink.emit(
             "semantic_memory_changed",
             json!({
+                "schema_version": 2,
+                "view_rev": base_rev + 1,
                 "enabled": true,
                 "model": "qwen4-max",
                 "digesting": false,
-                "short_term": [
-                    {
-                        "id": "st-1",
-                        "kind": "topic",
-                        "text": "正在重构智能上下文与语义记忆",
-                        "confidence": "high",
-                        "updated_at": now_ts,
-                        "mentions": 3
-                    },
-                    {
-                        "id": "st-2",
-                        "kind": "correction_hint",
-                        "text": "百炼（不是白练）",
-                        "confidence": "medium",
-                        "updated_at": now_ts,
-                        "mentions": 1
-                    }
-                ],
+                "pending_count": 2,
+                "last_compacted_at": now_ts,
+                "last_dream_at": now_ts,
+                "last_error": null,
+                "total_digest_cost_cny": 0.0036,
+                "total_digest_runs": 3,
                 "long_term": [
                     {
                         "id": "lt-1",
-                        "kind": "domain",
-                        "text": "Rust 与 GPUI 桌面应用开发",
+                        "kind": "identity",
+                        "text": "全栈 Rust 桌面应用开发者",
                         "updated_at": now_ts,
-                        "manual": false
+                        "manual": false,
+                        "source_apps": ["com.microsoft.VSCode"]
                     },
                     {
                         "id": "lt-2",
+                        "kind": "domain",
+                        "text": "Rust 与 GPUI 桌面应用开发",
+                        "updated_at": now_ts,
+                        "manual": false,
+                        "source_apps": ["com.microsoft.VSCode"]
+                    },
+                    {
+                        "id": "lt-3",
                         "kind": "user_note",
                         "text": "偏好简洁技术中文表达",
                         "updated_at": now_ts,
-                        "manual": true
+                        "manual": true,
+                        "source_apps": []
                     }
                 ],
-                "pending_count": 2,
-                "last_short_term_at": now_ts,
-                "last_long_term_at": now_ts,
-                "last_error": null,
-                "total_digest_cost_cny": 0.0012,
-                "total_digest_runs": 3
+                "apps": [
+                    {
+                        "app_bundle_id": "com.microsoft.VSCode",
+                        "app_name": "Visual Studio Code",
+                        "last_used_at": now_ts,
+                        "last_compacted_at": now_ts,
+                        "pending_count": 1,
+                        "recent_count": 3,
+                        "focus": [
+                            {
+                                "id": "f-1",
+                                "kind": "focus",
+                                "text": "正在重构按应用隔离的语义记忆台账与设置面板",
+                                "confidence": "high",
+                                "updated_at": now_ts,
+                                "mentions": 3
+                            }
+                        ],
+                        "durable": [
+                            {
+                                "id": "d-1",
+                                "kind": "term",
+                                "text": "Vocal More 桌面端 GPUI Kit",
+                                "confidence": "high",
+                                "updated_at": now_ts,
+                                "mentions": 4
+                            },
+                            {
+                                "id": "d-2",
+                                "kind": "correction_hint",
+                                "text": "百炼（不是白练）",
+                                "confidence": "medium",
+                                "updated_at": now_ts,
+                                "mentions": 1
+                            }
+                        ]
+                    },
+                    {
+                        "app_bundle_id": "com.tinyspeck.slackmacgap",
+                        "app_name": "Slack",
+                        "last_used_at": now_ts,
+                        "last_compacted_at": null,
+                        "pending_count": 1,
+                        "recent_count": 2,
+                        "focus": [],
+                        "durable": []
+                    }
+                ]
             }),
         );
         this.pump()?;
-        this.scroll_to(("short-memory-item", 0usize))?;
-        ensure!(this.find(("short-memory-item", 0usize))?.visible());
-        ensure!(this.find(("short-memory-item", 1usize))?.visible());
+        for item_id in [
+            gpui_kit::ElementId::from(("app-ledger-card", 0usize)),
+            gpui_kit::ElementId::from(("app-focus-item", 0usize)),
+            gpui_kit::ElementId::from(("app-durable-item", 0usize)),
+            gpui_kit::ElementId::from(("app-durable-item", 1usize)),
+            gpui_kit::ElementId::from(("app-ledger-card", 1usize)),
+            gpui_kit::ElementId::from(("long-memory-item", 0usize)),
+            gpui_kit::ElementId::from(("long-memory-item", 1usize)),
+            gpui_kit::ElementId::from(("long-memory-item", 2usize)),
+        ] {
+            this.scroll_to(item_id.clone())?;
+            ensure!(this.find(item_id)?.visible());
+        }
         this.scroll_to("semantic-memory-meta")?;
         ensure!(this.find("semantic-memory-meta")?.visible());
         ensure!(this.find("refresh-semantic-memory")?.visible());
@@ -2642,13 +2697,11 @@ mod macos {
 
         // Check zero horizontal overflow at minimum 640x480 width too.
         this.resize(640., 480.)?;
-        this.scroll_to("semantic-memory-panel")?;
+        this.scroll_to(("app-ledger-card", 0usize))?;
         this.shot("minimum-smart-context-memory-panel-zh-light")?;
         this.resize(890., 687.)?;
 
-        // Clear persisted test note cleanly via real backend RPC and verify footer privacy link.
-        this.call("clear_semantic_memory", json!({"scope": "all"}))?;
-        this.pump()?;
+        // Verify footer privacy link navigates to Dictionary -> Privacy.
         this.scroll_to("smart-context-privacy-link")?;
         this.click("smart-context-privacy-link")?;
         this.pump()?;

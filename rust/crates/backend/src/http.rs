@@ -430,7 +430,11 @@ impl Provider {
     fn omni_payload(&self, model: &str, audio: Value) -> Value {
         let prompt = if self.config.get("enable_polish") == true {
             self.prompt(PromptKind::Inline)
-        } else if !self.scene.is_empty() || !self.semantic_memory_block.is_empty() {
+        } else if !self.scene.is_empty()
+            || !self.semantic_memory_block.is_empty()
+            || self.cursor_context.is_some()
+            || !self.recent_turns.is_empty()
+        {
             self.prompt(PromptKind::Native)
         } else {
             "请将以下音频准确转录为文字，直接输出转录结果。".into()
