@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -198,6 +199,8 @@ class ASRConfig:
     realtime_url: str = ""
     use_dictionary_corpus: bool = True
     extra_corpus_terms: list[str] = field(default_factory=list)
+    # Keep Rust-managed scenes intact when the reference client saves a config.
+    scenes: dict[str, Any] | None = None
 
 
 @dataclass
@@ -252,6 +255,14 @@ class NetworkConfig:
     """Application-level outbound network settings."""
 
     proxy_url: str = ""
+
+
+@dataclass
+class SmartContextConfig:
+    prediction_enabled: bool = True
+    dynamic_hotwords_enabled: bool = True
+    boundary_adjustment_enabled: bool = True
+    context_detail: Literal["minimal", "balanced", "extended"] = "balanced"
 
 
 @dataclass
@@ -455,6 +466,7 @@ class AppConfig:
         default_factory=DictionaryLearningConfig
     )
     network: NetworkConfig = field(default_factory=NetworkConfig)
+    smart_context: SmartContextConfig = field(default_factory=SmartContextConfig)
     semantic_memory: SemanticMemoryConfig = field(
         default_factory=SemanticMemoryConfig
     )
@@ -506,6 +518,7 @@ class AppConfig:
             "dictionary_learning",
             "network",
             "semantic_memory",
+            "smart_context",
         ):
             section_data = data.get(section)
             if not isinstance(section_data, dict):
@@ -612,6 +625,7 @@ class AppConfig:
             "dictionary_learning",
             "network",
             "semantic_memory",
+            "smart_context",
         ):
             section_data = form_state.get(section)
             if not isinstance(section_data, dict):
@@ -688,6 +702,18 @@ class AppConfig:
             if field_name != "proxy_url":
                 raise ValueError(f"Unknown config key: network.{field_name}")
             self.network.proxy_url = _parse_proxy_url(value)
+        elif section == "smart_context":
+            if field_name == "context_detail":
+                self.smart_context.context_detail = (
+                    value if value in ("minimal", "balanced", "extended") else "balanced"
+                )
+            elif field_name in (
+                "prediction_enabled", "dynamic_hotwords_enabled", "boundary_adjustment_enabled"
+            ):
+                current = getattr(self.smart_context, field_name)
+                setattr(self.smart_context, field_name, parse_bool(value, current))
+            else:
+                raise ValueError(f"Unknown config key: smart_context.{field_name}")
         elif section == "semantic_memory":
             self._apply_semantic_memory_update(field_name, value)
         else:
@@ -797,6 +823,8 @@ class AppConfig:
                 value,
                 self.asr.use_dictionary_corpus,
             )
+        elif field_name == "scenes" and isinstance(value, dict):
+            self.asr.scenes = deepcopy(value)
         elif field_name == "extra_corpus_terms":
             self.asr.extra_corpus_terms = _parse_extra_corpus_terms(value)
         else:
@@ -949,6 +977,7 @@ class AppConfig:
                 "realtime_url": self.asr.realtime_url,
                 "use_dictionary_corpus": self.asr.use_dictionary_corpus,
                 "extra_corpus_terms": self.asr.extra_corpus_terms,
+                **({"scenes": deepcopy(self.asr.scenes)} if self.asr.scenes is not None else {}),
             },
             "llm": {
                 "model": self.llm.model,
@@ -996,6 +1025,12 @@ class AppConfig:
             },
             "network": {
                 "proxy_url": self.network.proxy_url,
+            },
+            "smart_context": {
+                "prediction_enabled": self.smart_context.prediction_enabled,
+                "dynamic_hotwords_enabled": self.smart_context.dynamic_hotwords_enabled,
+                "boundary_adjustment_enabled": self.smart_context.boundary_adjustment_enabled,
+                "context_detail": self.smart_context.context_detail,
             },
             "semantic_memory": {
                 "enabled": self.semantic_memory.enabled,
@@ -1045,6 +1080,7 @@ __all__ = [
     "POLISH_PROMPT_OVERRIDE_CATEGORIES",
     "PolishOutputLanguage",
     "SemanticMemoryConfig",
+    "SmartContextConfig",
     "UIConfig",
     "VALID_DEFAULT_MODES",
     "VALID_HOTKEYS",

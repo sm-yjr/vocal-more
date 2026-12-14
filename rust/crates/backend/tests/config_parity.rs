@@ -376,3 +376,39 @@ fn semantic_memory_model_accepts_valid_llm_models_and_falls_back() -> anyhow::Re
     assert_eq!(config.get("semantic_memory.enabled"), &json!(false));
     Ok(())
 }
+
+#[test]
+fn smart_context_migration_preserves_existing_preferences() -> anyhow::Result<()> {
+    let id = "01a1fcb7-cb8b-7162-8c30-ec8f0f0d0fab";
+    let previous = json!({
+        "cursor_context_enabled":false,"screen_context_enabled":false,
+        "semantic_memory":{"enabled":false,"model":"qwen3.8-max"},
+        "dictionary_learning":{"excluded_bundle_ids":["com.example.Private"]},
+        "asr":{"scenes":{"active_id":id,"entries":[{"id":id,"name":"编程","description":"Rust"}]}}
+    });
+    let mut config = Config::from_persisted(&previous);
+    assert_eq!(
+        config.get("smart_context"),
+        &json!({
+            "prediction_enabled":true,"dynamic_hotwords_enabled":true,
+            "boundary_adjustment_enabled":true,"context_detail":"balanced"
+        })
+    );
+    config.apply_form(
+        &json!({"smart_context":{"prediction_enabled":"off","context_detail":"extended"}}),
+    )?;
+    let reloaded = Config::from_persisted(&config.0);
+    assert_eq!(reloaded.0, config.0);
+    assert_eq!(reloaded.get("smart_context.context_detail"), "extended");
+    assert_eq!(reloaded.get("smart_context.prediction_enabled"), false);
+    for key in [
+        "cursor_context_enabled",
+        "screen_context_enabled",
+        "semantic_memory",
+        "dictionary_learning.excluded_bundle_ids",
+        "asr.scenes",
+    ] {
+        assert_eq!(reloaded.get(key), Config(previous.clone()).get(key));
+    }
+    Ok(())
+}

@@ -5256,5 +5256,116 @@
         "prompt": "测试"
       }
     }
+  },
+  {
+    "key": "smart_context.prediction_enabled",
+    "input": false,
+    "changes": {
+      "smart_context.prediction_enabled": false
+    }
+  },
+  {
+    "key": "smart_context.prediction_enabled",
+    "input": "off",
+    "changes": {
+      "smart_context.prediction_enabled": false
+    }
+  },
+  {
+    "key": "smart_context.prediction_enabled",
+    "input": 1,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.prediction_enabled",
+    "input": "invalid",
+    "changes": {}
+  },
+  {
+    "key": "smart_context.dynamic_hotwords_enabled",
+    "input": false,
+    "changes": {
+      "smart_context.dynamic_hotwords_enabled": false
+    }
+  },
+  {
+    "key": "smart_context.dynamic_hotwords_enabled",
+    "input": "off",
+    "changes": {
+      "smart_context.dynamic_hotwords_enabled": false
+    }
+  },
+  {
+    "key": "smart_context.dynamic_hotwords_enabled",
+    "input": 1,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.dynamic_hotwords_enabled",
+    "input": "invalid",
+    "changes": {}
+  },
+  {
+    "key": "smart_context.boundary_adjustment_enabled",
+    "input": false,
+    "changes": {
+      "smart_context.boundary_adjustment_enabled": false
+    }
+  },
+  {
+    "key": "smart_context.boundary_adjustment_enabled",
+    "input": "off",
+    "changes": {
+      "smart_context.boundary_adjustment_enabled": false
+    }
+  },
+  {
+    "key": "smart_context.boundary_adjustment_enabled",
+    "input": 1,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.boundary_adjustment_enabled",
+    "input": "invalid",
+    "changes": {}
+  },
+  {
+    "key": "smart_context.context_detail",
+    "input": "minimal",
+    "changes": {
+      "smart_context.context_detail": "minimal"
+    }
+  },
+  {
+    "key": "smart_context.context_detail",
+    "input": "extended",
+    "changes": {
+      "smart_context.context_detail": "extended"
+    }
+  },
+  {
+    "key": "smart_context.context_detail",
+    "input": "balanced",
+    "changes": {}
+  },
+  {
+    "key": "smart_context.context_detail",
+    "input": "Minimal",
+    "changes": {}
+  },
+  {
+    "key": "smart_context.context_detail",
+    "input": null,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.context_detail",
+    "input": 42,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.cursor_enabled",
+    "input": true,
+    "error": true
   }
 ]

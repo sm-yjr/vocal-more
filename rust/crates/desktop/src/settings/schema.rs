@@ -8,15 +8,17 @@ pub enum Tab {
     Engine,
     Audio,
     Recognition,
+    SmartContext,
     Dictionary,
     History,
     General,
 }
 impl Tab {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Engine,
         Self::Audio,
         Self::Recognition,
+        Self::SmartContext,
         Self::Dictionary,
         Self::History,
         Self::General,
@@ -26,6 +28,7 @@ impl Tab {
             Self::Engine => "engine",
             Self::Audio => "audio",
             Self::Recognition => "recognition",
+            Self::SmartContext => "smart-context",
             Self::Dictionary => "dictionary",
             Self::History => "history",
             Self::General => "general",
@@ -37,6 +40,7 @@ impl Tab {
             Self::Engine => ("概览", "Home"),
             Self::Audio => ("音频与快捷键", "Input"),
             Self::Recognition => ("识别与润色", "Recognition"),
+            Self::SmartContext => ("智能上下文", "Smart Context"),
             Self::Dictionary => ("词典", "Dictionary"),
             Self::History => ("历史", "History"),
             Self::General => ("通用与外观", "General"),
@@ -49,6 +53,7 @@ impl Tab {
             "" | "home" | "engine" => Self::Engine,
             "audio" | "input" | "shortcuts" => Self::Audio,
             "recognition" | "ai" | "polish" => Self::Recognition,
+            "smart-context" | "smart_context" | "context" => Self::SmartContext,
             "dictionary" => Self::Dictionary,
             "history" => Self::History,
             "general" | "appearance" => Self::General,
@@ -461,7 +466,7 @@ pub const FIELDS: &[Field] = &[
     ),
     field!(
         "cursor_context_enabled",
-        Recognition,
+        SmartContext,
         "读光标上下文",
         "Read cursor context",
         false,
@@ -471,7 +476,7 @@ pub const FIELDS: &[Field] = &[
     ),
     field!(
         "screen_context_enabled",
-        Recognition,
+        SmartContext,
         "看当前窗口",
         "Active window context",
         false,
@@ -481,7 +486,7 @@ pub const FIELDS: &[Field] = &[
     ),
     field!(
         "semantic_memory.enabled",
-        Recognition,
+        SmartContext,
         "个人语义记忆",
         "Personal semantic memory",
         false,
@@ -491,13 +496,65 @@ pub const FIELDS: &[Field] = &[
     ),
     field!(
         "semantic_memory.model",
-        Recognition,
+        SmartContext,
         "记忆整理模型",
         "Memory model",
         true,
         Kind::Model,
         "后台整理记忆使用的模型，默认 Qwen 4 Max，也可改用 Flash 模型降低费用。",
         "Model used to organize memory in the background. Defaults to Qwen 4 Max, or switch to Flash to lower cost."
+    ),
+    field!(
+        "smart_context.prediction_enabled",
+        SmartContext,
+        "智能输入预测",
+        "Speech input prediction",
+        false,
+        Kind::Toggle,
+        "结合当前应用、光标位置和选区，本地预测领域、语言、格式和候选术语，不增加额外请求。",
+        "Predict domain, language, format, and candidate terms locally from the active app and cursor without extra network requests."
+    ),
+    field!(
+        "smart_context.dynamic_hotwords_enabled",
+        SmartContext,
+        "动态热词增强",
+        "Dynamic hotword boost",
+        false,
+        Kind::Toggle,
+        "提取光标附近的代码标识符与中英文专有名词，并与词典融合加权。",
+        "Extract nearby code identifiers and bilingual proper nouns and rank them alongside your dictionary."
+    ),
+    field!(
+        "smart_context.boundary_adjustment_enabled",
+        SmartContext,
+        "智能光标衔接",
+        "Smart cursor alignment",
+        false,
+        Kind::Toggle,
+        "句中插入或列表续写时自动清理重复空格、标点和列表符号，位置不确定时保持原文。",
+        "Clean duplicate spaces, punctuation, and list markers during mid-sentence or list insertion; leaves text unchanged when uncertain."
+    ),
+    field!(
+        "smart_context.context_detail",
+        SmartContext,
+        "上下文详细程度",
+        "Context detail",
+        false,
+        Kind::Choice(&[
+            (
+                "minimal",
+                "精简（仅领域与术语）",
+                "Minimal (domain & terms only)"
+            ),
+            ("balanced", "平衡（推荐）", "Balanced (recommended)"),
+            (
+                "extended",
+                "丰富（更长前后文）",
+                "Extended (more surrounding text)"
+            )
+        ]),
+        "控制发送给模型的上下文范围；精简模式仅传领域与术语，不传光标正文和近期听写。",
+        "Control how much context is sent to models. Minimal sends only domain and terms without cursor text or recent turns."
     ),
     field!(
         "asr.realtime_url",
@@ -736,14 +793,25 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
         &["asr.model", "asr.language"],
     ),
     (
-        Tab::Recognition,
-        "上下文",
-        "Context",
+        Tab::SmartContext,
+        "上下文来源",
+        "Context sources",
         &[
             "screen_context_enabled",
             "cursor_context_enabled",
             "semantic_memory.enabled",
             "semantic_memory.model",
+        ],
+    ),
+    (
+        Tab::SmartContext,
+        "语音输入预测",
+        "Speech input prediction",
+        &[
+            "smart_context.prediction_enabled",
+            "smart_context.dynamic_hotwords_enabled",
+            "smart_context.boundary_adjustment_enabled",
+            "smart_context.context_detail",
         ],
     ),
     (
@@ -851,6 +919,8 @@ pub const ACTIONS: &[&str] = &[
     "addSemanticMemoryNote",
     "clearSemanticMemory",
     "refreshSemanticMemory",
+    "getSmartContextDiagnostics",
+    "clearSmartContextDiagnostics",
 ];
 
 pub fn get<'a>(config: &'a Value, key: &str) -> &'a Value {
@@ -1514,6 +1584,9 @@ mod tests {
         assert_eq!(Tab::from_id("recognition"), Tab::Recognition);
         assert_eq!(Tab::from_id("polish"), Tab::Recognition);
         assert_eq!(Tab::from_id("ai"), Tab::Recognition);
+        assert_eq!(Tab::from_id("smart-context"), Tab::SmartContext);
+        assert_eq!(Tab::from_id("smart_context"), Tab::SmartContext);
+        assert_eq!(Tab::from_id("context"), Tab::SmartContext);
         assert_eq!(Tab::from_id("shortcuts"), Tab::Audio);
         assert_eq!(Tab::from_id("appearance"), Tab::General);
         assert_eq!(Tab::from_id("general"), Tab::General);
@@ -1923,14 +1996,14 @@ mod tests {
     }
     #[test]
     fn smart_context_and_semantic_memory_schema_contract() {
-        let smart_section = SECTIONS
+        let sources_section = SECTIONS
             .iter()
             .find(|(tab, zh, en, _)| {
-                *tab == Tab::Recognition && *zh == "上下文" && *en == "Context"
+                *tab == Tab::SmartContext && *zh == "上下文来源" && *en == "Context sources"
             })
-            .expect("Context section must exist on Recognition tab");
+            .expect("Context sources section must exist on SmartContext tab");
         assert_eq!(
-            smart_section.3,
+            sources_section.3,
             &[
                 "screen_context_enabled",
                 "cursor_context_enabled",
@@ -1938,11 +2011,28 @@ mod tests {
                 "semantic_memory.model",
             ]
         );
+        let prediction_section = SECTIONS
+            .iter()
+            .find(|(tab, zh, en, _)| {
+                *tab == Tab::SmartContext
+                    && *zh == "语音输入预测"
+                    && *en == "Speech input prediction"
+            })
+            .expect("Speech input prediction section must exist on SmartContext tab");
+        assert_eq!(
+            prediction_section.3,
+            &[
+                "smart_context.prediction_enabled",
+                "smart_context.dynamic_hotwords_enabled",
+                "smart_context.boundary_adjustment_enabled",
+                "smart_context.context_detail",
+            ]
+        );
         let enabled = FIELDS
             .iter()
             .find(|field| field.key == "semantic_memory.enabled")
             .expect("semantic_memory.enabled field");
-        assert_eq!(enabled.tab, Tab::Recognition);
+        assert_eq!(enabled.tab, Tab::SmartContext);
         assert!(!enabled.advanced);
         assert!(matches!(enabled.kind, Kind::Toggle));
 
@@ -1950,11 +2040,18 @@ mod tests {
             .iter()
             .find(|field| field.key == "semantic_memory.model")
             .expect("semantic_memory.model field");
-        assert_eq!(model.tab, Tab::Recognition);
+        assert_eq!(model.tab, Tab::SmartContext);
         assert!(model.advanced);
         assert!(matches!(model.kind, Kind::Model));
         assert!(model.hint_zh.contains("Qwen 4 Max"));
         assert!(model.hint_en.contains("Qwen 4 Max"));
+
+        let detail = FIELDS
+            .iter()
+            .find(|field| field.key == "smart_context.context_detail")
+            .expect("smart_context.context_detail field");
+        assert_eq!(detail.tab, Tab::SmartContext);
+        assert!(matches!(detail.kind, Kind::Choice(_)));
 
         let excluded = FIELDS
             .iter()

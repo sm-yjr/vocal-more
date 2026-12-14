@@ -3,7 +3,7 @@ use crate::{
     billing, guard,
     http::{Completion, TextCallback},
     provider::{Provider, append_segment_text},
-    text,
+    smart_context, text,
 };
 use anyhow::{Result, ensure};
 use serde::Serialize;
@@ -22,6 +22,7 @@ pub struct Outcome {
     pub raw_text: String,
     pub final_text: String,
     pub paste_text: Option<String>,
+    pub boundary_adjusted: bool,
     pub audio_discontinuity: bool,
     pub billing: Value,
     pub warnings: Vec<String>,
@@ -117,6 +118,18 @@ pub(crate) async fn finish_until(
     let bypass_raw = status.raw_transcript.trim().to_owned();
     let realtime_completed =
         realtime && status.phase == Phase::Completed && !status.transcript.trim().is_empty();
+    let prepared = provider.resolve_prepared_context();
+    let (cursor_before, cursor_after, cursor_selected) = prepared
+        .snapshot
+        .as_ref()
+        .map(|s| {
+            (
+                s.cursor.before_cursor.as_str(),
+                s.cursor.after_cursor.as_str(),
+                s.cursor.selected_text.as_str(),
+            )
+        })
+        .unwrap_or(("", "", ""));
     let completion = if realtime_completed {
         let mut primary = status.transcript;
         let mut inline_polished = provider.model_info()["handles_inline_polish"] == true
@@ -124,11 +137,21 @@ pub(crate) async fn finish_until(
         if !bypass_raw.is_empty()
             && primary.trim() != bypass_raw
             && let Some(reason) =
-                guard::detect_answer_drift(&primary, &bypass_raw, &provider.config)
+                guard::detect_answer_drift(&primary, &bypass_raw, &provider.config).or_else(|| {
+                    guard::detect_context_echo(
+                        &primary,
+                        &bypass_raw,
+                        cursor_before,
+                        cursor_after,
+                        cursor_selected,
+                    )
+                })
         {
             warnings.push(reason.warning().into());
             primary = bypass_raw.clone();
             inline_polished = false;
+        } else if let Some(cleaned) = guard::strip_leaked_context_framing(&primary) {
+            primary = cleaned;
         }
         Completion {
             text: primary,
@@ -187,7 +210,17 @@ pub(crate) async fn finish_until(
         match polished {
             Ok(polished) => {
                 if let Some(reason) =
-                    guard::detect_answer_drift(&polished.text, &raw, &provider.config)
+                    guard::detect_answer_drift(&polished.text, &raw, &provider.config).or_else(
+                        || {
+                            guard::detect_context_echo(
+                                &polished.text,
+                                &raw,
+                                cursor_before,
+                                cursor_after,
+                                cursor_selected,
+                            )
+                        },
+                    )
                 {
                     warnings.push(reason.warning().into());
                 } else {
@@ -214,10 +247,18 @@ pub(crate) async fn finish_until(
     if status.audio_discontinuity {
         warnings.push("Microphone route changed during recording; pasted recognized text.".into());
     }
+    let mut boundary_adjusted = false;
     let paste_text = if provider.config.get("auto_paste") != true {
         None
     } else if streamed.is_empty() {
-        Some(final_text.clone())
+        let delivery =
+            smart_context::adapt_delivery(&final_text, &prepared.prediction.boundary_plan);
+        if delivery.adjusted && !delivery.text.trim().is_empty() {
+            boundary_adjusted = true;
+            Some(delivery.text)
+        } else {
+            Some(final_text.clone())
+        }
     } else {
         match prefix_tail(&raw, streamed) {
             Some(tail) => {
@@ -234,6 +275,7 @@ pub(crate) async fn finish_until(
         raw_text: raw,
         final_text,
         paste_text,
+        boundary_adjusted,
         audio_discontinuity: status.audio_discontinuity,
         billing: billing::merge(&bills),
         warnings,

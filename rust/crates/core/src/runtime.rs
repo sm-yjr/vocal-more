@@ -304,6 +304,10 @@ impl NetworkUpdateSender {
         self.image.send_replace(Some(image));
     }
 
+    pub fn clear_image(&self) {
+        self.image.send_replace(None);
+    }
+
     pub fn context(&self, context: Arc<serde_json::Value>) {
         self.context.send_replace(Some(context));
     }
@@ -938,7 +942,11 @@ impl Host {
 
     pub fn update_context(&mut self, generation: u64, context: serde_json::Value) -> Result<()> {
         let active = self.active_for(generation)?;
-        if active.finishing {
+        let revoking = context["excluded"] == true || context["disable_screen"] == true;
+        if revoking {
+            active.updates.clear_image();
+        }
+        if active.finishing && !revoking {
             return Ok(());
         }
         active.updates.context(Arc::new(context));

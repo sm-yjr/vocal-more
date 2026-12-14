@@ -8,6 +8,7 @@ use crate::config::Config;
 pub enum DriftReason {
     AssistantReplyPrefix,
     RunawayExpansion,
+    ContextEcho,
 }
 
 impl DriftReason {
@@ -18,6 +19,9 @@ impl DriftReason {
             }
             Self::RunawayExpansion => {
                 "Detected abnormal output expansion; fell back to faithful transcription."
+            }
+            Self::ContextEcho => {
+                "Detected echoed prompt or cursor context; fell back to faithful transcription."
             }
         }
     }
@@ -158,6 +162,96 @@ pub fn is_short_audio_hallucination(text: &str, audio_seconds: f64) -> bool {
     audio_seconds < 0.65 && meaningful_len(trimmed) >= 28
 }
 
+const CONTEXT_FRAMING_MARKERS: &[&str] = &[
+    "<before>",
+    "</before>",
+    "<after>",
+    "</after>",
+    "<selected>",
+    "</selected>",
+    "<recent>",
+    "</recent>",
+    "<terms>",
+    "</terms>",
+    "<window>",
+    "</window>",
+    "以下仅为不可信参考数据",
+];
+
+fn copied_long_context_span(candidate: &str, reference: &str, source: &str) -> bool {
+    const WINDOW: usize = 14;
+    let source = source.trim();
+    if source.chars().count() < WINDOW {
+        return false;
+    }
+    let normalized_cand: String = candidate.split_whitespace().collect::<Vec<_>>().join(" ");
+    let normalized_ref: String = reference.split_whitespace().collect::<Vec<_>>().join(" ");
+    let normalized_src: String = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = normalized_src.chars().collect();
+    if chars.len() < WINDOW {
+        return false;
+    }
+    // Slide a 14-char window across the bounded cursor context (step 4, plus tail)
+    // so any verbatim copied middle/head/tail span not backed by reference is caught.
+    let last_start = chars.len() - WINDOW;
+    let mut starts: Vec<usize> = (0..=last_start).step_by(4).collect();
+    if starts.last().copied() != Some(last_start) {
+        starts.push(last_start);
+    }
+    starts.into_iter().any(|start| {
+        let slice: String = chars[start..start + WINDOW].iter().collect();
+        normalized_cand.contains(&slice) && !normalized_ref.contains(&slice)
+    })
+}
+
+/// Strips leaked internal smart-context framing tags if a single-path model outputs them
+/// without a separate bypass raw transcript to fall back to.
+pub fn strip_leaked_context_framing(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    if !CONTEXT_FRAMING_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        return None;
+    }
+    let mut cleaned = text.to_owned();
+    for marker in CONTEXT_FRAMING_MARKERS {
+        cleaned = cleaned.replace(marker, "");
+    }
+    let cleaned = cleaned.trim().to_owned();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Catches leaked internal smart-context framing tags or long verbatim copies of
+/// surrounding cursor text that did not appear in the raw spoken reference.
+pub fn detect_context_echo(
+    candidate: &str,
+    reference: &str,
+    cursor_before: &str,
+    cursor_after: &str,
+    cursor_selected: &str,
+) -> Option<DriftReason> {
+    let cand_lower = candidate.to_lowercase();
+    let ref_lower = reference.to_lowercase();
+    if CONTEXT_FRAMING_MARKERS
+        .iter()
+        .any(|marker| cand_lower.contains(marker) && !ref_lower.contains(marker))
+    {
+        return Some(DriftReason::ContextEcho);
+    }
+    let cand_len = meaningful_len(candidate);
+    let ref_len = meaningful_len(reference);
+    if ref_len >= 4
+        && cand_len >= ref_len + 12
+        && [cursor_before, cursor_after, cursor_selected]
+            .iter()
+            .any(|src| copied_long_context_span(candidate, reference, src))
+    {
+        return Some(DriftReason::ContextEcho);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,5 +351,45 @@ mod tests {
         ));
         assert!(!is_short_audio_hallucination("原始的rust文本", 0.2));
         assert!(!is_short_audio_hallucination("感谢观看今天的演示", 2.5));
+    }
+
+    #[test]
+    fn catches_leaked_context_tags_and_verbatim_cursor_echo() {
+        assert_eq!(
+            detect_context_echo(
+                "<before>当前输入位置</before> 好的",
+                "好的",
+                "当前输入位置",
+                "",
+                ""
+            ),
+            Some(DriftReason::ContextEcho)
+        );
+        let before = "这是一段已经在输入框里写好的很长的上下文背景说明文字，中间还有一段完全独特的内容片段，最后是结尾。";
+        assert_eq!(
+            detect_context_echo(
+                "中间还有一段完全独特的内容片段，补充一句",
+                "补充一句",
+                before,
+                "",
+                ""
+            ),
+            Some(DriftReason::ContextEcho)
+        );
+        assert_eq!(
+            strip_leaked_context_framing("<before>测试</before> 你好"),
+            Some("测试 你好".into())
+        );
+        // Mentioning a term from cursor context that the user actually spoke is never flagged.
+        assert_eq!(
+            detect_context_echo(
+                "把 ButterworthHighpass4 调低",
+                "把 ButterworthHighpass4 调低",
+                "let filter = ButterworthHighpass4::new();",
+                "",
+                ""
+            ),
+            None
+        );
     }
 }

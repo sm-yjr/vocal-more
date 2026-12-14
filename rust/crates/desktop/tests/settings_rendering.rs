@@ -652,6 +652,7 @@ mod macos {
                             Tab::Dictionary => "dictionary-term",
                             Tab::Audio => "calibrate-whisper",
                             Tab::Recognition => "asr.model",
+                            Tab::SmartContext => "cursor_context_enabled",
                             Tab::General => "check-updates",
                         };
                         assert!(
@@ -1147,6 +1148,9 @@ mod macos {
                     this.scroll_to("toggle-semantic-memory-panel")?;
                     this.click("toggle-semantic-memory-panel")?;
                 }
+            }
+            "smart_context.boundary_adjustment_enabled" => {
+                this.ensure_toggle("cursor_context_enabled", true)?;
             }
             key if key.starts_with("llm.") => this.ensure_toggle("enable_polish", true)?,
             _ => {}
@@ -2291,7 +2295,7 @@ mod macos {
     fn scenes(this: &mut Harness) -> Result<()> {
         this.resize(640., 480.)?;
         this.set("ui.language", json!("zh"))?;
-        this.click("recognition")?;
+        this.click("smart-context")?;
         this.top()?;
         this.scroll_to("scene-add")?;
         this.click("scene-add")?;
@@ -2532,14 +2536,17 @@ mod macos {
         this.resize(890., 687.)?;
         this.set("ui.language", json!("zh"))?;
         this.set("ui.color_scheme", json!("light"))?;
-        this.click("recognition")?;
+        this.click("smart-context")?;
         this.top()?;
 
-        // Verify Smart Context toggles render cleanly on Recognition page.
+        // Verify Smart Context & prediction controls render cleanly on the dedicated Smart Context page.
         for key in [
             "screen_context_enabled",
             "cursor_context_enabled",
             "semantic_memory.enabled",
+            "smart_context.prediction_enabled",
+            "smart_context.dynamic_hotwords_enabled",
+            "smart_context.boundary_adjustment_enabled",
         ] {
             this.scroll_to(key)?;
             ensure!(
@@ -2547,8 +2554,13 @@ mod macos {
                 "{key} must render as a native switch"
             );
         }
+        this.scroll_to("smart_context.context_detail")?;
+        ensure!(
+            this.find("smart_context.context_detail")?.role() == Some(gpui_kit::Role::ComboBox),
+            "smart_context.context_detail must render as a native select"
+        );
 
-        // Non-vision model shows the gentle model-paused banner instead of claiming auto-routing.
+        // Non-vision model shows the gentle model-paused banner on Smart Context page.
         this.ensure_toggle("screen_context_enabled", true)?;
         let snapshot = this.call("snapshot", json!({}))?;
         let non_vision_idx = snapshot["asr_models"]
@@ -2557,11 +2569,86 @@ mod macos {
             .iter()
             .position(|m| m["id"].is_string() && m["supports_screen_context"] != true)
             .context("catalog missing non-vision ASR model")?;
+        this.click("recognition")?;
         this.select_index("asr.model", non_vision_idx)?;
+        this.click("smart-context")?;
         this.scroll_to("screen-context-model-paused")?;
         ensure!(
             this.find("screen-context-model-paused")?.visible(),
             "non-vision model with screen_context_enabled must show model-paused banner"
+        );
+
+        // Verify sanitized diagnostics card updates live, clears cleanly via real backend RPC,
+        // and rejects stale lower-rev events after clearing.
+        let diag_base_rev = this
+            .call("get_smart_context_diagnostics", json!({}))?
+            .get("view_rev")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        this.sink.emit(
+            "smart_context_updated",
+            json!({
+                "view_rev": diag_base_rev + 1,
+                "generation": 1,
+                "access": "allowed",
+                "app_name": "Cursor",
+                "domain": "code",
+                "position": "insert_middle",
+                "intent": "technical_dictation",
+                "language": "bilingual_zh_en",
+                "format": "code_or_identifier",
+                "confidence": "high",
+                "predicted_terms": ["SpeechAnalyzer", "GPUI Kit"],
+                "hotword_count": 12,
+                "super_hotword_count": 4,
+                "recent_turn_count": 2,
+                "redacted_count": 1,
+                "ax_elapsed_ms": 11,
+                "inference_elapsed_us": 140,
+                "injection": "included_in_start",
+                "boundary_adjusted": true
+            }),
+        );
+        this.pump()?;
+        this.scroll_to("smart-context-diagnostics-card")?;
+        ensure!(this.find("smart-context-diagnostics-card")?.visible());
+        this.scroll_to("clear-smart-context-diagnostics")?;
+        ensure!(this.find("clear-smart-context-diagnostics")?.visible());
+        this.click("clear-smart-context-diagnostics")?;
+        this.settle()?;
+        ensure!(
+            this.window(|window, _| window.try_find("clear-smart-context-diagnostics").is_none())?,
+            "clear button must disappear once diagnostics are cleared"
+        );
+        // Stale event with lower view_rev must not resurrect cleared diagnostics.
+        this.sink.emit(
+            "smart_context_updated",
+            json!({
+                "view_rev": diag_base_rev,
+                "generation": 1,
+                "access": "allowed",
+                "app_name": "StaleApp",
+                "domain": "code",
+                "position": "append",
+                "intent": "general",
+                "language": "chinese",
+                "format": "natural_prose",
+                "confidence": "low",
+                "predicted_terms": [],
+                "hotword_count": 0,
+                "super_hotword_count": 0,
+                "recent_turn_count": 0,
+                "redacted_count": 0,
+                "ax_elapsed_ms": 0,
+                "inference_elapsed_us": 0,
+                "injection": "skipped",
+                "boundary_adjusted": false
+            }),
+        );
+        this.pump()?;
+        ensure!(
+            this.window(|window, _| window.try_find("clear-smart-context-diagnostics").is_none())?,
+            "stale smart_context_updated event must not resurrect cleared diagnostics"
         );
 
         // Expand memory management panel and exercise real backend note add + single-item delete.

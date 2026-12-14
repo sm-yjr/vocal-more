@@ -1520,3 +1520,45 @@ def test_semantic_memory_model_accepts_valid_llm_models_and_falls_back():
 
     config.apply_update("semantic_memory.enabled", "false")
     assert config.semantic_memory.enabled is False
+
+
+def test_smart_context_migration_and_form_roundtrip():
+    from vocal_more.domain.config_models import AppConfig
+
+    previous = {
+        "asr": {"scenes": {"entries": [], "active_id": None}},
+        "cursor_context_enabled": False,
+        "screen_context_enabled": False,
+        "semantic_memory": {"enabled": False, "model": "qwen3.8-max"},
+        "dictionary_learning": {"excluded_bundle_ids": ["com.example.Private"]},
+    }
+    config = AppConfig._from_dict(previous)
+    assert config.to_dict()["smart_context"] == {
+        "prediction_enabled": True,
+        "dynamic_hotwords_enabled": True,
+        "boundary_adjustment_enabled": True,
+        "context_detail": "balanced",
+    }
+    config.apply_form_state({"smart_context": {
+        "prediction_enabled": "no",
+        "dynamic_hotwords_enabled": 0,
+        "boundary_adjustment_enabled": False,
+        "context_detail": "extended",
+    }})
+    reloaded = AppConfig._from_dict(config.to_dict())
+    assert reloaded.to_dict()["asr"]["scenes"] == previous["asr"]["scenes"]
+    assert not reloaded.screen_context_enabled
+    assert not reloaded.cursor_context_enabled
+    assert reloaded.to_dict()["semantic_memory"] == previous["semantic_memory"]
+    assert reloaded.dictionary_learning.excluded_bundle_ids == ["com.example.Private"]
+    assert not reloaded.smart_context.prediction_enabled
+    assert not reloaded.smart_context.dynamic_hotwords_enabled
+    assert not reloaded.smart_context.boundary_adjustment_enabled
+    assert reloaded.smart_context.context_detail == "extended"
+    for invalid in ("Minimal", None, False, [], "anything"):
+        reloaded.apply_update("smart_context.context_detail", "minimal")
+        assert reloaded.smart_context.context_detail == "minimal"
+        reloaded.apply_update("smart_context.context_detail", invalid)
+        assert reloaded.smart_context.context_detail == "balanced"
+    with pytest.raises(ValueError):
+        reloaded.apply_update("smart_context.cursor_enabled", True)

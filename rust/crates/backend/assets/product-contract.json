@@ -65,6 +65,12 @@
     "network": {
       "proxy_url": ""
     },
+    "smart_context": {
+      "prediction_enabled": true,
+      "dynamic_hotwords_enabled": true,
+      "boundary_adjustment_enabled": true,
+      "context_detail": "balanced"
+    },
     "semantic_memory": {
       "enabled": true,
       "model": "qwen4-max"

@@ -19,6 +19,10 @@ use crate::{
         self, AppCompactionMeta, AppCompactionOutput, DeepDreamMeta, DeepDreamOutput,
         PendingSignal, SemanticMemoryState, SignalKind,
     },
+    smart_context::{
+        self, ContextAccess, ContextDiagnostics, ContextInput, InjectionStatus, PreparedContext,
+        SmartContextEngine,
+    },
     workflow::{self, Outcome},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -414,6 +418,8 @@ struct State {
     semantic_memory_persist_error: Arc<Mutex<Option<String>>>,
     last_semantic_memory_enabled: bool,
     last_semantic_memory_model: String,
+    smart_context_diagnostics: Option<ContextDiagnostics>,
+    smart_context_view_rev: u64,
     started_at: Instant,
     standby_lifecycle: StandbyLifecycle,
 }
@@ -786,6 +792,8 @@ impl Application {
             semantic_memory_persist_error: Arc::new(Mutex::new(None)),
             last_semantic_memory_enabled,
             last_semantic_memory_model,
+            smart_context_diagnostics: None,
+            smart_context_view_rev: 0,
             started_at: Instant::now(),
             standby_lifecycle: StandbyLifecycle::Initial,
         };
@@ -805,6 +813,7 @@ impl Application {
         let mut history_failures = state.history.subscribe_failures();
         let (closed_tx, closed) = watch::channel(None);
         tokio::spawn(async move {
+            tokio::task::spawn_blocking(SmartContextEngine::warm_up);
             state.queue_device_enumeration(None);
             loop {
                 tokio::select! {
@@ -1012,16 +1021,18 @@ impl State {
                 )
         });
         if active_newly_excluded {
-            let core_generation = {
+            let (core_generation, revoked_prepared, revoked_provider, generation) = {
                 let active = self.active.as_mut().unwrap();
                 active.context_origin = ContextOrigin::Excluded;
                 active.screen_context = false;
                 let provider = Arc::make_mut(&mut active.provider);
-                provider.disable_screen_context();
-                provider.set_recent_turns(Vec::new());
-                provider.set_cursor_context(None);
-                provider.set_semantic_memory_block(Arc::from(""));
-                active.core_generation
+                provider.revoke_smart_context();
+                (
+                    active.core_generation,
+                    provider.resolve_prepared_context(),
+                    active.provider.clone(),
+                    active.generation,
+                )
             };
             let _ = self.active_host().update_context(
                 core_generation,
@@ -1033,45 +1044,153 @@ impl State {
                     "semantic_memory_block": ""
                 }),
             );
-        } else if purged_excluded || sm_enabled != self.last_semantic_memory_enabled {
-            let active_refresh = self.active.as_ref().and_then(|active| {
+            self.publish_smart_context_diagnostics(
+                &revoked_prepared,
+                &revoked_provider,
+                generation,
+                InjectionStatus::Skipped,
+                false,
+            );
+        } else {
+            let diag_excluded = self
+                .smart_context_diagnostics
+                .as_ref()
+                .is_some_and(|d| d.matches_excluded(&excluded));
+            if diag_excluded
+                || (purged_excluded
+                    && self.active.is_none()
+                    && self.smart_context_diagnostics.is_some())
+            {
+                self.clear_smart_context_diagnostics();
+            }
+            let live_policy = smart_context::ContextPolicy::from_config(&self.config.config);
+            let active_context_patch = self.active.as_ref().and_then(|active| {
                 if active.microphone_test
                     || matches!(active.context_origin, ContextOrigin::Excluded)
                 {
                     return None;
                 }
+                let prev_policy =
+                    smart_context::ContextPolicy::from_config(&active.provider.config);
                 let bundle_id = match &active.context_origin {
                     ContextOrigin::Allowed { bundle_id, .. } => Some(bundle_id.as_str()),
                     ContextOrigin::Unverified | ContextOrigin::Excluded => None,
                 };
-                let refreshed = if sm_enabled {
+                let refreshed_memory = if sm_enabled {
                     self.semantic_memory
                         .render_prompt_block(bundle_id, unix_now())
                 } else {
                     String::new()
                 };
-                (active.provider.semantic_memory_block.as_ref() != refreshed.as_str())
-                    .then_some(refreshed)
+                let memory_changed =
+                    active.provider.semantic_memory_block.as_ref() != refreshed_memory.as_str();
+                let policy_changed = prev_policy != live_policy;
+                (memory_changed || policy_changed).then_some((
+                    refreshed_memory,
+                    bundle_id.map(str::to_owned),
+                    policy_changed,
+                ))
             });
-            if let Some(memory_block) = active_refresh {
-                let (core_generation, cursor, recent_turns) = {
+            if let Some((memory_block, bundle_id, policy_changed)) = active_context_patch {
+                let context_config_patch = self.smart_context_config_patch();
+                let (
+                    core_generation,
+                    sanitized_snap,
+                    cursor,
+                    recent_turns,
+                    disable_screen,
+                    prepared_arc,
+                    provider_arc,
+                    generation,
+                ) = {
                     let active = self.active.as_mut().unwrap();
+                    let disable_screen = active.screen_context && !live_policy.screen_enabled;
+                    if disable_screen {
+                        active.screen_context = false;
+                    }
                     let provider = Arc::make_mut(&mut active.provider);
+                    if policy_changed {
+                        let _ =
+                            Arc::make_mut(&mut provider.config).apply_form(&context_config_patch);
+                    }
+                    if disable_screen {
+                        provider.disable_screen_context();
+                    }
+                    let existing_snap = if live_policy.cursor_enabled {
+                        provider
+                            .prepared_context
+                            .as_deref()
+                            .and_then(|p| p.snapshot.as_ref())
+                            .map(smart_context::sanitized_snapshot_json)
+                            .or_else(|| {
+                                provider
+                                    .cursor_context
+                                    .as_deref()
+                                    .and_then(|c| serde_json::to_value(c).ok())
+                            })
+                    } else {
+                        None
+                    };
+                    let recent = if sm_enabled {
+                        if let Some(bundle) = bundle_id.as_deref() {
+                            self.semantic_memory.recent_turns_for(bundle)
+                        } else {
+                            provider.recent_turns.as_ref().clone()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    provider.set_recent_turns(recent.clone());
                     provider.set_semantic_memory_block(Arc::from(memory_block.as_str()));
+                    let prepared = SmartContextEngine::prepare(
+                        &provider.config,
+                        ContextInput {
+                            snapshot: existing_snap.as_ref(),
+                            scene: &provider.scene,
+                            manual_context: &provider.context,
+                            semantic_memory: &provider.semantic_memory_block,
+                            recent_turns: &provider.recent_turns,
+                            entries: &provider.entries,
+                        },
+                    );
+                    let sanitized = prepared
+                        .snapshot
+                        .as_ref()
+                        .map(smart_context::sanitized_snapshot_json)
+                        .unwrap_or(Value::Null);
+                    let cursor = prepared.snapshot.as_ref().map(|s| s.cursor.clone());
+                    let prepared_arc = Arc::new(prepared);
+                    provider.set_prepared_context(Arc::clone(&prepared_arc));
                     (
                         active.core_generation,
-                        provider.cursor_context.as_deref().cloned(),
-                        provider.recent_turns.as_ref().clone(),
+                        sanitized,
+                        cursor,
+                        recent,
+                        disable_screen,
+                        prepared_arc,
+                        active.provider.clone(),
+                        active.generation,
                     )
                 };
                 let _ = self.active_host().update_context(
                     core_generation,
                     json!({
                         "resolved": true,
+                        "disable_screen": disable_screen,
+                        "context_config": context_config_patch,
+                        "snapshot": sanitized_snap,
                         "cursor": cursor,
                         "recent_turns": recent_turns,
                         "semantic_memory_block": memory_block
                     }),
+                );
+                let injection = Self::compute_injection_status(&provider_arc, &prepared_arc, false);
+                self.publish_smart_context_diagnostics(
+                    &prepared_arc,
+                    &provider_arc,
+                    generation,
+                    injection,
+                    false,
                 );
             }
         }
@@ -1360,6 +1479,7 @@ impl State {
             "audio_input_status":self.input_status(),"environment_checks":self.environment(),"backend_data_dir":self.options.data_dir,
             "pending_pastes":pending_pastes,"last_result":self.last_result,
             "semantic_memory":self.semantic_memory_public_view(),
+            "smart_context":self.smart_context_public_view(),
             "devices_revision":self.device_applied}),
         )
     }
@@ -1473,13 +1593,17 @@ impl State {
             provider.scene = Arc::from(scene.description.as_str());
         }
         let mut context_origin = ContextOrigin::Unverified;
+        let mut initial_snapshot: Option<&Value> = None;
+        let mut awaiting_cursor_context = false;
         if !microphone_test {
             let now_secs = unix_now();
             if let Some(snapshot) = params.get("cursor_context").filter(|v| !v.is_null()) {
                 let excluded = self.excluded_bundle_ids();
                 if context::snapshot_is_excluded(snapshot, &excluded) {
                     context_origin = ContextOrigin::Excluded;
+                    provider.revoke_smart_context();
                 } else {
+                    initial_snapshot = Some(snapshot);
                     if let Some((bundle_id, app_name)) = extract_snapshot_app(snapshot) {
                         if self.semantic_memory_config_enabled() {
                             let block = self
@@ -1503,16 +1627,12 @@ impl State {
                             provider.set_semantic_memory_block(Arc::from(block));
                         }
                     }
-                    if provider.config.get("cursor_context_enabled") == true
-                        && let Some(ctx) = context::parse_cursor_context(snapshot, &excluded)
-                    {
-                        provider.set_cursor_context(Some(ctx));
-                    }
                 }
             } else if params["await_cursor_context"] == true
                 && (provider.config.get("cursor_context_enabled") == true
                     || self.semantic_memory_config_enabled())
             {
+                awaiting_cursor_context = true;
                 provider.set_await_cursor_context(true);
             } else if self.semantic_memory_config_enabled() {
                 let block = self.semantic_memory.render_prompt_block(None, now_secs);
@@ -1540,6 +1660,25 @@ impl State {
         } else {
             None
         };
+        if !microphone_test && !matches!(context_origin, ContextOrigin::Excluded) {
+            let prepared = SmartContextEngine::prepare(
+                &provider.config,
+                ContextInput {
+                    snapshot: initial_snapshot,
+                    scene: &provider.scene,
+                    manual_context: &provider.context,
+                    semantic_memory: &provider.semantic_memory_block,
+                    recent_turns: &provider.recent_turns,
+                    entries: &provider.entries,
+                },
+            );
+            if prepared.access == ContextAccess::Revoked {
+                context_origin = ContextOrigin::Excluded;
+                provider.revoke_smart_context();
+            } else {
+                provider.set_prepared_context(Arc::new(prepared));
+            }
+        }
         if let Some(intent) = params["intent"]
             .as_str()
             .filter(|s| ["dictation", "prompt"].contains(s))
@@ -1604,6 +1743,14 @@ impl State {
             last_coach_at: None,
             screen_context,
         });
+        if !microphone_test && !awaiting_cursor_context {
+            let provider = self.active.as_ref().unwrap().provider.clone();
+            let prepared = provider.resolve_prepared_context();
+            let injection = Self::compute_injection_status(&provider, &prepared, true);
+            self.publish_smart_context_diagnostics(
+                &prepared, &provider, generation, injection, false,
+            );
+        }
         self.change_state("starting");
         let active = self.active.as_mut().unwrap();
         if active.provider.config.get("enable_polish") == true
@@ -1790,7 +1937,14 @@ impl State {
         });
     }
 
-    fn paste(&mut self, text: String, raw: String, recording: Option<String>, provider: &Provider) {
+    fn paste(
+        &mut self,
+        text: String,
+        raw: String,
+        recording: Option<String>,
+        provider: &Provider,
+        boundary_adjusted: bool,
+    ) {
         if text.is_empty()
             || self.paste_blocked
             || self.archive_failed_generation == Some(self.generation)
@@ -1811,7 +1965,9 @@ impl State {
         let data = json!({"token":id,"generation":self.generation,"paste_seq":seq,"text":text,"raw_text":raw,"recording_id":recording,
             "mode":self.mode,"streaming":false,"native_fast_paste":provider.config.get("native_fast_paste"),
             "restore_clipboard":provider.config.get("restore_clipboard"),
-            "observe_correction":provider.config.get("dictionary_learning.enabled")==true});
+            "observe_correction":provider.config.get("dictionary_learning.enabled")==true,
+            "boundary_adjusted":boundary_adjusted,
+            "delivery_kind": if boundary_adjusted { "complete_adjusted" } else { "complete" }});
         self.pending_pastes.insert(id, data.clone());
         self.emit("paste_requested", data);
     }
@@ -2565,6 +2721,7 @@ impl State {
             "update_session_context" => {
                 let excluded = self.excluded_bundle_ids();
                 let sm_enabled = self.semantic_memory_config_enabled();
+                let context_config_patch = self.smart_context_config_patch();
                 let Some(active) = &mut self.active else {
                     return Ok(json!({"accepted":false}));
                 };
@@ -2573,16 +2730,16 @@ impl State {
                 {
                     return Ok(json!({"accepted":false}));
                 }
+                let generation = active.generation;
                 let snapshot = &params["snapshot"];
                 let core_generation = active.core_generation;
                 if context::snapshot_is_excluded(snapshot, &excluded) {
                     active.context_origin = ContextOrigin::Excluded;
                     active.screen_context = false;
                     let provider = Arc::make_mut(&mut active.provider);
-                    provider.disable_screen_context();
-                    provider.set_recent_turns(Vec::new());
-                    provider.set_cursor_context(None);
-                    provider.set_semantic_memory_block(Arc::from(""));
+                    provider.revoke_smart_context();
+                    let prepared = provider.resolve_prepared_context();
+                    let provider_arc = active.provider.clone();
                     let _ = self.active_host().update_context(
                         core_generation,
                         json!({
@@ -2593,18 +2750,19 @@ impl State {
                             "semantic_memory_block": ""
                         }),
                     );
+                    self.publish_smart_context_diagnostics(
+                        &prepared,
+                        &provider_arc,
+                        generation,
+                        InjectionStatus::Skipped,
+                        false,
+                    );
                     return Ok(json!({"accepted": false}));
                 }
                 if matches!(active.context_origin, ContextOrigin::Excluded) {
                     return Ok(json!({"accepted": false}));
                 }
-                let cursor_enabled = active.provider.config.get("cursor_context_enabled") == true;
                 if let Some((bundle_id, app_name)) = extract_snapshot_app(snapshot) {
-                    let cursor = if cursor_enabled {
-                        context::parse_cursor_context(snapshot, &excluded)
-                    } else {
-                        None
-                    };
                     let (memory_block, recent_turns) = if sm_enabled {
                         let now_secs = unix_now();
                         (
@@ -2620,19 +2778,52 @@ impl State {
                         app_name,
                     };
                     let provider = Arc::make_mut(&mut active.provider);
-                    provider.set_cursor_context(cursor.clone());
+                    let _ = Arc::make_mut(&mut provider.config).apply_form(&context_config_patch);
                     provider.set_recent_turns(recent_turns.clone());
                     provider.set_semantic_memory_block(Arc::from(memory_block.as_str()));
-                    let accepted =
-                        cursor.is_some() || !memory_block.is_empty() || !recent_turns.is_empty();
+                    let prepared = SmartContextEngine::prepare(
+                        &provider.config,
+                        ContextInput {
+                            snapshot: (!snapshot.is_null()).then_some(snapshot),
+                            scene: &provider.scene,
+                            manual_context: &provider.context,
+                            semantic_memory: &provider.semantic_memory_block,
+                            recent_turns: &provider.recent_turns,
+                            entries: &provider.entries,
+                        },
+                    );
+                    let sanitized_snap = prepared
+                        .snapshot
+                        .as_ref()
+                        .map(smart_context::sanitized_snapshot_json)
+                        .unwrap_or(Value::Null);
+                    let cursor = prepared.snapshot.as_ref().map(|s| s.cursor.clone());
+                    let accepted = prepared.access == ContextAccess::Allowed
+                        && (cursor.is_some()
+                            || !memory_block.is_empty()
+                            || !recent_turns.is_empty());
+                    let prepared_arc = Arc::new(prepared);
+                    provider.set_prepared_context(Arc::clone(&prepared_arc));
+                    let provider_arc = active.provider.clone();
                     let _ = self.active_host().update_context(
                         core_generation,
                         json!({
                             "resolved": true,
+                            "context_config": context_config_patch,
+                            "snapshot": sanitized_snap,
                             "cursor": cursor,
                             "recent_turns": recent_turns,
                             "semantic_memory_block": memory_block
                         }),
+                    );
+                    let injection =
+                        Self::compute_injection_status(&provider_arc, &prepared_arc, false);
+                    self.publish_smart_context_diagnostics(
+                        &prepared_arc,
+                        &provider_arc,
+                        generation,
+                        injection,
+                        false,
                     );
                     return Ok(json!({"accepted": accepted}));
                 }
@@ -2642,17 +2833,41 @@ impl State {
                     String::new()
                 };
                 let provider = Arc::make_mut(&mut active.provider);
-                provider.set_cursor_context(None);
+                let _ = Arc::make_mut(&mut provider.config).apply_form(&context_config_patch);
                 provider.set_recent_turns(Vec::new());
                 provider.set_semantic_memory_block(Arc::from(fallback_memory.as_str()));
+                let prepared = SmartContextEngine::prepare(
+                    &provider.config,
+                    ContextInput {
+                        snapshot: None,
+                        scene: &provider.scene,
+                        manual_context: &provider.context,
+                        semantic_memory: &provider.semantic_memory_block,
+                        recent_turns: &provider.recent_turns,
+                        entries: &provider.entries,
+                    },
+                );
+                let prepared_arc = Arc::new(prepared);
+                provider.set_prepared_context(Arc::clone(&prepared_arc));
+                let provider_arc = active.provider.clone();
                 let _ = self.active_host().update_context(
                     core_generation,
                     json!({
                         "resolved": true,
+                        "context_config": context_config_patch,
+                        "snapshot": null,
                         "cursor": null,
                         "recent_turns": [],
                         "semantic_memory_block": fallback_memory
                     }),
+                );
+                let injection = Self::compute_injection_status(&provider_arc, &prepared_arc, false);
+                self.publish_smart_context_diagnostics(
+                    &prepared_arc,
+                    &provider_arc,
+                    generation,
+                    injection,
+                    false,
                 );
                 Ok(json!({"accepted": false}))
             }
@@ -2741,6 +2956,11 @@ impl State {
             }
             "get_dictionary" => Ok(json!(self.dictionary.entries.as_ref())),
             "get_semantic_memory" => Ok(self.semantic_memory_public_view()),
+            "get_smart_context_diagnostics" => Ok(self.smart_context_public_view()),
+            "clear_smart_context_diagnostics" => {
+                let view = self.clear_smart_context_diagnostics();
+                Ok(json!({"ok":true,"smart_context":view}))
+            }
             "add_semantic_memory_note" => {
                 let text = params["text"].as_str().unwrap_or("");
                 let previous = self.semantic_memory.clone();
@@ -3169,6 +3389,102 @@ impl State {
         let view = self.semantic_memory_public_view();
         self.emit("semantic_memory_changed", view.clone());
         view
+    }
+    fn smart_context_config_patch(&self) -> Value {
+        json!({
+            "cursor_context_enabled": self.config.config.get("cursor_context_enabled"),
+            "screen_context_enabled": self.config.config.get("screen_context_enabled"),
+            "semantic_memory": {
+                "enabled": self.config.config.get("semantic_memory.enabled"),
+            },
+            "smart_context": self.config.config.get("smart_context"),
+            "dictionary_learning": {
+                "excluded_bundle_ids": self.config.config.get("dictionary_learning.excluded_bundle_ids"),
+            },
+        })
+    }
+    fn smart_context_public_view(&self) -> Value {
+        if let Some(diag) = &self.smart_context_diagnostics {
+            diag.to_public_json()
+        } else {
+            json!({
+                "view_rev": self.smart_context_view_rev,
+                "empty": true
+            })
+        }
+    }
+    fn compute_injection_status(
+        provider: &Provider,
+        prepared: &PreparedContext,
+        at_start: bool,
+    ) -> InjectionStatus {
+        if prepared.access != ContextAccess::Allowed {
+            return InjectionStatus::Skipped;
+        }
+        let info = provider.model_info();
+        if at_start {
+            if info["transport"] == "realtime_ws"
+                && (info["protocol"] == "realtime_conversation" || provider.wants_response())
+            {
+                InjectionStatus::InlinePromptSent
+            } else {
+                InjectionStatus::IncludedInStart
+            }
+        } else if info["protocol"] == "audio_recognition" {
+            if info["supports_continue_context"] == true {
+                InjectionStatus::ContextUpdateSent
+            } else if provider.needs_second_stage_polish() {
+                InjectionStatus::PolishOnly
+            } else {
+                InjectionStatus::LocalOnly
+            }
+        } else if info["protocol"] == "realtime_conversation" || provider.wants_response() {
+            InjectionStatus::InlinePromptSent
+        } else if provider.needs_second_stage_polish() {
+            InjectionStatus::PolishOnly
+        } else {
+            InjectionStatus::LocalOnly
+        }
+    }
+    fn publish_smart_context_diagnostics(
+        &mut self,
+        prepared: &PreparedContext,
+        provider: &Provider,
+        generation: u64,
+        injection: InjectionStatus,
+        boundary_adjusted: bool,
+    ) {
+        self.smart_context_view_rev = self.smart_context_view_rev.wrapping_add(1);
+        let mut diag = prepared.diagnostics(self.smart_context_view_rev, generation, injection);
+        if prepared.access != ContextAccess::Revoked
+            && provider.model_info()["supports_instant_hotwords"] == true
+        {
+            let use_dict = provider.config.get("asr.use_dictionary_corpus") == true;
+            let dict_count = if use_dict { provider.entries.len() } else { 0 };
+            let dynamic_count = if prepared.policy.dynamic_hotwords_enabled {
+                prepared.ranked_terms.len()
+            } else {
+                0
+            };
+            let total = (dict_count + dynamic_count).min(2000);
+            let super_count = if provider.model_info()["supports_super_hotwords"] == true {
+                total.min(50)
+            } else {
+                0
+            };
+            diag = diag.with_counts(total, super_count);
+        }
+        diag.boundary_adjusted = boundary_adjusted;
+        let payload = diag.to_public_json();
+        self.smart_context_diagnostics = Some(diag);
+        self.emit("smart_context_updated", payload);
+    }
+    fn clear_smart_context_diagnostics(&mut self) -> Value {
+        self.smart_context_view_rev = self.smart_context_view_rev.wrapping_add(1);
+        self.smart_context_diagnostics = None;
+        let payload = self.smart_context_public_view();
+        self.emit("smart_context_cleared", payload.clone());
+        payload
     }
     fn save_semantic_memory_sync(&self) -> Result<()> {
         let _write_guard = self.semantic_memory_write_lock.lock().unwrap();
@@ -3629,7 +3945,20 @@ impl State {
                     result.raw_text.clone(),
                     Some(id.clone()),
                     &provider,
+                    result.boundary_adjusted,
                 );
+            }
+            if result.boundary_adjusted
+                && let Some(diag) = self
+                    .smart_context_diagnostics
+                    .as_mut()
+                    .filter(|d| d.generation == generation)
+            {
+                self.smart_context_view_rev = self.smart_context_view_rev.wrapping_add(1);
+                diag.view_rev = self.smart_context_view_rev;
+                diag.boundary_adjusted = true;
+                let payload = diag.to_public_json();
+                self.emit("smart_context_updated", payload);
             }
             if self.semantic_memory_config_enabled() && !is_excluded_origin {
                 let cursor = provider.cursor_context.as_deref();
@@ -4802,6 +5131,8 @@ fn ui_method(action: &str) -> Result<&'static str> {
         "addSemanticMemoryNote" => "add_semantic_memory_note",
         "clearSemanticMemory" => "clear_semantic_memory",
         "refreshSemanticMemory" => "refresh_semantic_memory",
+        "getSmartContextDiagnostics" => "get_smart_context_diagnostics",
+        "clearSmartContextDiagnostics" => "clear_smart_context_diagnostics",
         "refreshDevices" => "refresh_devices",
         "refreshEnvironment" => "refresh_environment",
         "checkDashScopeModels" => "check_dashscope_models",
@@ -4890,6 +5221,7 @@ mod tests {
                         raw_text: "dictated raw".into(),
                         final_text: "Finished dictation.".into(),
                         paste_text: Some("Finished dictation.".into()),
+                        boundary_adjusted: false,
                         audio_discontinuity: false,
                         billing: Value::Null,
                         warnings: Vec::new(),

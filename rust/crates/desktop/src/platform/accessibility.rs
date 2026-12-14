@@ -678,6 +678,7 @@ fn frontmost_app_identity() -> Option<(String, String)> {
 }
 
 fn cursor_context_snapshot(deadline: Instant, excluded: &[String], privacy_only: bool) -> Value {
+    let started = Instant::now();
     if remaining_timeout(deadline, Instant::now()).is_none() {
         return Value::Null;
     }
@@ -741,9 +742,13 @@ fn cursor_context_snapshot(deadline: Instant, excluded: &[String], privacy_only:
                 "app_name": app_name,
             });
         }
-        let access = focused_el.as_ref().map_or(FieldAccess::NonText, |el| {
-            Field::classify(el.as_ptr(), deadline).access_on(el.as_ptr(), deadline)
-        });
+        let classified = focused_el
+            .as_ref()
+            .map(|el| Field::classify(el.as_ptr(), deadline));
+        let access = match (&focused_el, &classified) {
+            (Some(el), Some(field)) => field.access_on(el.as_ptr(), deadline),
+            _ => FieldAccess::NonText,
+        };
         if access.is_blocked() {
             return json!({
                 "is_secure": true,
@@ -752,29 +757,77 @@ fn cursor_context_snapshot(deadline: Instant, excluded: &[String], privacy_only:
             });
         }
 
-        let text = focused_el
+        let (field_role, field_subrole, field_kind, single_line) =
+            classify_field_metadata(classified.as_ref(), access);
+        let capture = focused_el
             .as_ref()
             .map(|element| match access {
-                FieldAccess::Text => cursor_text(element.as_ptr(), deadline),
-                FieldAccess::NonText => non_text_cursor_context(element.as_ptr(), deadline),
+                FieldAccess::Text => cursor_capture(element.as_ptr(), deadline),
+                FieldAccess::NonText => non_text_cursor_capture(element.as_ptr(), deadline),
                 FieldAccess::Secure => unreachable!("blocked access already returned"),
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| CursorCapture::non_text(CursorText::default()));
         let window_title = focused_app
             .as_ref()
             .and_then(|app_el| attribute(app_el.as_ptr(), "AXFocusedWindow", deadline))
             .and_then(|win| text_attribute(win.as_ptr(), "AXTitle", deadline))
             .unwrap_or_default();
+        let capture_elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         json!({
             "is_secure": false,
             "app_bundle_id": bundle,
             "app_name": app_name,
             "window_title": window_title,
-            "before_cursor": text.before,
-            "after_cursor": text.after,
-            "selected_text": text.selected,
+            "before_cursor": capture.text.before,
+            "after_cursor": capture.text.after,
+            "selected_text": capture.text.selected,
+            "field_role": field_role,
+            "field_subrole": field_subrole,
+            "field_kind": field_kind,
+            "has_selection": capture.has_selection,
+            "selection_length": capture.selection_length,
+            "at_document_start": capture.at_document_start,
+            "at_document_end": capture.at_document_end,
+            "single_line": single_line,
+            "range_quality": capture.range_quality,
+            "capture_elapsed_ms": capture_elapsed_ms,
         })
     })
+}
+
+fn classify_field_metadata(
+    field: Option<&Field>,
+    access: FieldAccess,
+) -> (String, String, &'static str, bool) {
+    let Some(field) = field else {
+        return (String::new(), String::new(), "non_text", false);
+    };
+    let role = field.role.as_str();
+    let subrole = field.subrole.as_deref().unwrap_or("");
+    let id_lower = field.identifier.to_ascii_lowercase();
+    let field_kind = if role == "AXSearchField"
+        || subrole.eq_ignore_ascii_case("AXSearchField")
+        || id_lower.contains("search")
+    {
+        "search"
+    } else if role == "AXTextArea" {
+        "editor"
+    } else if role == "AXTextField" || role == "AXComboBox" {
+        "input"
+    } else if role == "AXWebArea" {
+        if access == FieldAccess::Text {
+            "web_editor"
+        } else {
+            "web_readonly"
+        }
+    } else if access == FieldAccess::Text {
+        "input"
+    } else {
+        "non_text"
+    };
+    let single_line =
+        matches!(role, "AXTextField" | "AXSearchField" | "AXComboBox") || field_kind == "search";
+    (role.to_owned(), subrole.to_owned(), field_kind, single_line)
 }
 
 const CONTEXT_WINDOW: usize = 300;
@@ -785,6 +838,30 @@ struct CursorText {
     before: String,
     after: String,
     selected: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CursorCapture {
+    text: CursorText,
+    has_selection: bool,
+    selection_length: usize,
+    at_document_start: bool,
+    at_document_end: bool,
+    range_quality: &'static str,
+}
+
+impl CursorCapture {
+    fn non_text(text: CursorText) -> Self {
+        let selection_length = text.selected.chars().count();
+        Self {
+            has_selection: selection_length > 0,
+            selection_length,
+            at_document_start: false,
+            at_document_end: false,
+            range_quality: "non_text",
+            text,
+        }
+    }
 }
 
 fn decode_selected_prefix(units: &[u16]) -> Option<String> {
@@ -850,13 +927,13 @@ fn cursor_metadata(
     Some((range_slot(range).ok()?, length_slot(length).ok()?))
 }
 
-fn read_cursor_context_text(
+fn read_cursor_context_capture(
     access: FieldAccess,
     read_metadata: impl FnOnce() -> Option<(Option<ffi::Range>, Option<isize>)>,
     read_window: impl FnOnce(ffi::Range, isize) -> Result<Option<CursorText>, ()>,
     read_full_value: impl FnOnce(Option<isize>) -> Option<String>,
     read_selected: impl FnOnce() -> Option<String>,
-) -> Option<CursorText> {
+) -> Option<CursorCapture> {
     if access.is_blocked() {
         return None;
     }
@@ -864,9 +941,13 @@ fn read_cursor_context_text(
     let range = metadata.and_then(|(range, _)| range);
     let length = metadata.and_then(|(_, length)| length);
     let mut text = None;
+    let mut exact = false;
     if let Some((range, length)) = range.zip(length) {
         match read_window(range, length) {
-            Ok(Some(window)) => text = Some(window),
+            Ok(Some(window)) => {
+                text = Some(window);
+                exact = access == FieldAccess::Text;
+            }
             Ok(None) => {}
             Err(()) => text = Some(CursorText::default()),
         }
@@ -874,33 +955,85 @@ fn read_cursor_context_text(
     let text = match text {
         Some(text) => text,
         None if access == FieldAccess::Text && metadata.is_some() => read_full_value(length)
-            .map(|value| cursor_text_from_value(&value, range))
+            .map(|value| {
+                exact = range.is_some();
+                cursor_text_from_value(&value, range)
+            })
             .unwrap_or_default(),
         None => CursorText::default(),
     };
-    Some(fill_selected_text(text, range, read_selected))
+    let text = fill_selected_text(text, range, read_selected);
+    let selection_length = if let Some(r) = range {
+        usize::try_from(r.length).unwrap_or(0)
+    } else {
+        text.selected.chars().count()
+    };
+    let has_selection = selection_length > 0 || !text.selected.is_empty();
+    let (at_document_start, at_document_end) = match (range, length) {
+        (Some(r), Some(len)) if exact => (
+            r.location == 0 && r.length == 0,
+            r.location.saturating_add(r.length) >= len,
+        ),
+        _ => (
+            exact && text.before.is_empty() && !has_selection,
+            exact && text.after.is_empty(),
+        ),
+    };
+    let range_quality = if access != FieldAccess::Text {
+        "non_text"
+    } else if exact {
+        "exact"
+    } else {
+        "inferred"
+    };
+    Some(CursorCapture {
+        text,
+        has_selection,
+        selection_length,
+        at_document_start,
+        at_document_end,
+        range_quality,
+    })
 }
 
-fn cursor_text(element: ffi::Ref, deadline: Instant) -> CursorText {
-    read_cursor_context_text(
+#[cfg(test)]
+fn read_cursor_context_text(
+    access: FieldAccess,
+    read_metadata: impl FnOnce() -> Option<(Option<ffi::Range>, Option<isize>)>,
+    read_window: impl FnOnce(ffi::Range, isize) -> Result<Option<CursorText>, ()>,
+    read_full_value: impl FnOnce(Option<isize>) -> Option<String>,
+    read_selected: impl FnOnce() -> Option<String>,
+) -> Option<CursorText> {
+    read_cursor_context_capture(
+        access,
+        read_metadata,
+        read_window,
+        read_full_value,
+        read_selected,
+    )
+    .map(|capture| capture.text)
+}
+
+fn cursor_capture(element: ffi::Ref, deadline: Instant) -> CursorCapture {
+    read_cursor_context_capture(
         FieldAccess::Text,
         || cursor_metadata(element, deadline),
         |range, length| cursor_window(element, range, length, deadline),
         |length| full_value(element, length, 32_000, deadline),
         || selected_text_attribute(element, deadline),
     )
-    .unwrap_or_default()
+    .unwrap_or_else(|| CursorCapture::non_text(CursorText::default()))
 }
 
-fn non_text_cursor_context(element: ffi::Ref, deadline: Instant) -> CursorText {
-    read_cursor_context_text(
+fn non_text_cursor_capture(element: ffi::Ref, deadline: Instant) -> CursorCapture {
+    read_cursor_context_capture(
         FieldAccess::NonText,
         || cursor_metadata(element, deadline),
         |range, length| cursor_window(element, range, length, deadline),
         |_| unreachable!("non-text cursor context never reads AXValue"),
         || selected_text_attribute(element, deadline),
     )
-    .unwrap_or_default()
+    .unwrap_or_else(|| CursorCapture::non_text(CursorText::default()))
 }
 
 fn cursor_text_from_value(value: &str, range: Option<ffi::Range>) -> CursorText {

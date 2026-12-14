@@ -208,6 +208,7 @@ impl Config {
             "dictionary_learning",
             "network",
             "semantic_memory",
+            "smart_context",
         ] {
             let Some(fields) = value[section].as_object() else {
                 continue;
@@ -282,8 +283,14 @@ impl Config {
             | "ui.advanced_settings"
             | "ui.reduce_motion"
             | "dictionary_learning.enabled"
+            | "smart_context.prediction_enabled"
+            | "smart_context.dynamic_hotwords_enabled"
+            | "smart_context.boundary_adjustment_enabled"
             | "semantic_memory.enabled" => {
                 json!(boolean(value, current.as_bool().unwrap_or(false)))
+            }
+            "smart_context.context_detail" => {
+                choice(value, &["minimal", "balanced", "extended"], "balanced")
             }
             "default_mode" => choice(value, &["walkie_talkie", "realtime_long"], "realtime_long"),
             // The retired "nightly" (alpha) choice is dropped, so old alpha

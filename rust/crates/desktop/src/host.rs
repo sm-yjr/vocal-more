@@ -1441,6 +1441,15 @@ impl DesktopHost {
             }
             "dictionary_changed" => self.snapshot["dictionary"] = params.clone(),
             "semantic_memory_changed" => self.snapshot["semantic_memory"] = params.clone(),
+            "smart_context_updated" | "smart_context_cleared" => {
+                let incoming_rev = params.get("view_rev").and_then(Value::as_u64);
+                let current_rev = self.snapshot["smart_context"]
+                    .get("view_rev")
+                    .and_then(Value::as_u64);
+                if incoming_rev.is_none_or(|rev| current_rev.is_none_or(|cur| rev >= cur)) {
+                    self.snapshot["smart_context"] = params.clone();
+                }
+            }
             "dictionary_learning_changed" => {
                 if !accept_learning_revision(&mut self.learning_snapshot_revision, &params) {
                     return;
@@ -1730,6 +1739,17 @@ impl DesktopHost {
         {
             params["semantic_memory"] = self.snapshot["semantic_memory"].clone();
         }
+        if let (Some(current_rev), Some(incoming_rev)) = (
+            self.snapshot["smart_context"]
+                .get("view_rev")
+                .and_then(Value::as_u64),
+            params["smart_context"]
+                .get("view_rev")
+                .and_then(Value::as_u64),
+        ) && incoming_rev < current_rev
+        {
+            params["smart_context"] = self.snapshot["smart_context"].clone();
+        }
         if devices_revision(params) < devices_revision(&self.snapshot) {
             for key in DEVICE_FIELDS {
                 params[key] = self.snapshot[key].clone();
@@ -1833,8 +1853,11 @@ impl DesktopHost {
                 }
                 let mut data = result.clone();
                 // Older backends emitted interim chunks and put only a tail
-                // in the final token. Always use the matching full result.
-                if self.matches_last_result(result) {
+                // in the final token. Always use the matching full result unless
+                // the backend explicitly delivered a cursor-adjusted complete paste.
+                if self.matches_last_result(result)
+                    && result["delivery_kind"] != "complete_adjusted"
+                {
                     data["text"] = self.snapshot["last_result"]["text"].clone();
                 } else if result["paste_seq"].is_null()
                     && self.snapshot["config"]["streaming_paste"] == true
@@ -2792,6 +2815,8 @@ fn settings_handles(method: &str) -> bool {
             | "dictionary_changed"
             | "dictionary_learning_changed"
             | "semantic_memory_changed"
+            | "smart_context_updated"
+            | "smart_context_cleared"
             | "recordings_changed"
             | "recording_deleted"
             | "recording_compaction_started"

@@ -3,9 +3,10 @@
 use crate::{
     catalog::asr_model,
     config::Config,
-    context::{self, CursorContext},
+    context::CursorContext,
     dictionary::{self, CompiledDictionary, Entry},
     http::HttpClientPool,
+    smart_context::{self, ContextAccess, ContextInput, PreparedContext, SmartContextEngine},
     text::{self, PromptKind},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -99,6 +100,7 @@ pub struct Provider {
     pub(crate) scene: Arc<str>,
     pub(crate) semantic_memory_block: Arc<str>,
     pub(crate) cursor_context: Option<Arc<CursorContext>>,
+    pub(crate) prepared_context: Option<Arc<PreparedContext>>,
     pub(crate) recent_turns: Arc<Vec<String>>,
     pub(crate) await_cursor_context: bool,
     pub endpoints: Arc<Endpoints>,
@@ -149,6 +151,7 @@ impl Provider {
             scene: Arc::from(""),
             semantic_memory_block: Arc::from(""),
             cursor_context: None,
+            prepared_context: None,
             recent_turns: Arc::default(),
             await_cursor_context: false,
             endpoints: Arc::new(endpoints),
@@ -239,54 +242,131 @@ impl Provider {
     }
     pub fn set_cursor_context(&mut self, cursor: Option<CursorContext>) {
         self.cursor_context = cursor.map(Arc::new);
+        self.prepared_context = None;
+    }
+    pub fn set_prepared_context(&mut self, prepared: Arc<PreparedContext>) {
+        self.cursor_context = prepared
+            .snapshot
+            .as_ref()
+            .map(|snapshot| Arc::new(snapshot.cursor.clone()));
+        self.prepared_context = Some(prepared);
+    }
+    pub fn revoke_smart_context(&mut self) {
+        self.screen_context = false;
+        self.cursor_context = None;
+        self.recent_turns = Arc::default();
+        self.semantic_memory_block = Arc::from("");
+        self.prepared_context = Some(Arc::new(SmartContextEngine::revoked(&self.config)));
+    }
+    pub(crate) fn append_rollover_turn(&mut self, tail: String) {
+        Arc::make_mut(&mut self.recent_turns).push(tail);
+        if let Some(existing) = self.prepared_context.as_deref() {
+            if existing.access == ContextAccess::Revoked {
+                return;
+            }
+            let preserved = existing
+                .snapshot
+                .as_ref()
+                .map(smart_context::sanitized_snapshot_json);
+            let next = SmartContextEngine::prepare(
+                &self.config,
+                ContextInput {
+                    snapshot: preserved.as_ref(),
+                    scene: &self.scene,
+                    manual_context: &self.context,
+                    semantic_memory: &self.semantic_memory_block,
+                    recent_turns: &self.recent_turns,
+                    entries: &self.entries,
+                },
+            );
+            self.set_prepared_context(Arc::new(next));
+        }
+    }
+    pub fn resolve_prepared_context(&self) -> Arc<PreparedContext> {
+        if let Some(prepared) = &self.prepared_context {
+            return Arc::clone(prepared);
+        }
+        let legacy_snapshot = self
+            .cursor_context
+            .as_deref()
+            .and_then(|cursor| serde_json::to_value(cursor).ok());
+        Arc::new(SmartContextEngine::prepare(
+            &self.config,
+            ContextInput {
+                snapshot: legacy_snapshot.as_ref(),
+                scene: &self.scene,
+                manual_context: &self.context,
+                semantic_memory: &self.semantic_memory_block,
+                recent_turns: &self.recent_turns,
+                entries: &self.entries,
+            },
+        ))
     }
     pub fn set_recent_turns(&mut self, turns: Vec<String>) {
         self.recent_turns = Arc::new(turns);
+        self.prepared_context = None;
     }
     pub fn set_await_cursor_context(&mut self, value: bool) {
         self.await_cursor_context = value;
     }
     pub fn set_semantic_memory_block(&mut self, block: Arc<str>) {
         self.semantic_memory_block = block;
+        self.prepared_context = None;
     }
     fn apply_context_update(&mut self, value: &Value) -> bool {
         self.await_cursor_context = false;
         if let Some(obj) = value.as_object()
-            && (obj.contains_key("cursor")
+            && (obj.contains_key("snapshot")
+                || obj.contains_key("cursor")
                 || obj.contains_key("recent_turns")
                 || obj.contains_key("semantic_memory_block")
+                || obj.contains_key("context_config")
+                || obj.get("disable_screen") == Some(&Value::Bool(true))
                 || obj.get("excluded") == Some(&Value::Bool(true)))
         {
             let mut changed = false;
             let excluded = obj.get("excluded") == Some(&Value::Bool(true));
             if excluded {
-                if self.screen_context {
+                let was_revoked = self
+                    .prepared_context
+                    .as_ref()
+                    .is_some_and(|p| p.access == ContextAccess::Revoked);
+                if self.screen_context
+                    || !self.semantic_memory_block.is_empty()
+                    || self.cursor_context.is_some()
+                    || !self.recent_turns.is_empty()
+                    || !was_revoked
+                {
+                    changed = true;
+                }
+                self.revoke_smart_context();
+                return changed;
+            }
+            if obj.get("disable_screen") == Some(&Value::Bool(true)) && self.screen_context {
+                self.screen_context = false;
+                changed = true;
+            }
+            if let Some(patch) = obj.get("context_config").filter(|v| v.is_object()) {
+                let before_policy = smart_context::ContextPolicy::from_config(&self.config);
+                let _ = Arc::make_mut(&mut self.config).apply_form(patch);
+                let after_policy = smart_context::ContextPolicy::from_config(&self.config);
+                if before_policy != after_policy {
+                    changed = true;
+                }
+                if !after_policy.screen_enabled && self.screen_context {
                     self.screen_context = false;
                     changed = true;
                 }
-                if !self.semantic_memory_block.is_empty() {
-                    self.semantic_memory_block = Arc::from("");
+                if !after_policy.cursor_enabled && self.cursor_context.take().is_some() {
                     changed = true;
                 }
-                if self.cursor_context.take().is_some() {
-                    changed = true;
-                }
-                if !self.recent_turns.is_empty() {
-                    self.recent_turns = Arc::default();
-                    changed = true;
-                }
-                return changed;
-            }
-            if let Some(cursor_val) = obj.get("cursor") {
-                if cursor_val.is_null() {
-                    if self.cursor_context.take().is_some() {
+                if !after_policy.semantic_memory_enabled {
+                    if !self.semantic_memory_block.is_empty() {
+                        self.semantic_memory_block = Arc::from("");
                         changed = true;
                     }
-                } else if let Ok(ctx) = serde_json::from_value::<CursorContext>(cursor_val.clone())
-                {
-                    let next = Some(Arc::new(ctx));
-                    if self.cursor_context != next {
-                        self.cursor_context = next;
+                    if !self.recent_turns.is_empty() {
+                        self.recent_turns = Arc::default();
                         changed = true;
                     }
                 }
@@ -308,12 +388,60 @@ impl Provider {
                 self.semantic_memory_block = Arc::from(block);
                 changed = true;
             }
+            if let Some(snapshot_val) = obj.get("snapshot") {
+                let next = SmartContextEngine::prepare(
+                    &self.config,
+                    ContextInput {
+                        snapshot: (!snapshot_val.is_null()).then_some(snapshot_val),
+                        scene: &self.scene,
+                        manual_context: &self.context,
+                        semantic_memory: &self.semantic_memory_block,
+                        recent_turns: &self.recent_turns,
+                        entries: &self.entries,
+                    },
+                );
+                if next.access == ContextAccess::Revoked {
+                    self.revoke_smart_context();
+                    return true;
+                }
+                let metadata_changed = self.prepared_context.as_deref().is_none_or(|prev| {
+                    prev.access != next.access
+                        || prev.policy != next.policy
+                        || prev.prediction != next.prediction
+                        || prev.ranked_terms != next.ranked_terms
+                        || prev.snapshot.as_ref().map(|s| &s.cursor)
+                            != next.snapshot.as_ref().map(|s| &s.cursor)
+                });
+                if metadata_changed {
+                    changed = true;
+                }
+                self.set_prepared_context(Arc::new(next));
+                return changed;
+            }
+            if let Some(cursor_val) = obj.get("cursor") {
+                if cursor_val.is_null() {
+                    if self.cursor_context.take().is_some() {
+                        changed = true;
+                    }
+                } else if let Ok(ctx) = serde_json::from_value::<CursorContext>(cursor_val.clone())
+                {
+                    let next = Some(Arc::new(ctx));
+                    if self.cursor_context != next {
+                        self.cursor_context = next;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                self.prepared_context = None;
+            }
             return changed;
         }
         if let Ok(ctx) = serde_json::from_value::<CursorContext>(value.clone()) {
             let next = Some(Arc::new(ctx));
             if self.cursor_context != next {
                 self.cursor_context = next;
+                self.prepared_context = None;
                 return true;
             }
             return false;
@@ -395,81 +523,12 @@ impl Provider {
         )
     }
     pub fn build_vocabulary(&self, allow_super: bool) -> serde_json::Map<String, Value> {
-        let mut vocabulary = serde_json::Map::new();
-        let mut super_count = 0_usize;
-        let max_super = if allow_super { 50 } else { 0 };
-        let use_dict = self.config.get("asr.use_dictionary_corpus") == true;
-
-        // 1. Dictionary canonical terms (top 35 get super hotword weight 50 on 3.1 ASR)
-        if use_dict {
-            for entry in self.entries.iter() {
-                let term = entry.term.trim();
-                if vocabulary.len() >= 2000 {
-                    break;
-                }
-                if !context::is_valid_hotword(term) || vocabulary.contains_key(term) {
-                    continue;
-                }
-                let weight = if super_count < max_super.min(35) {
-                    super_count += 1;
-                    50
-                } else {
-                    4
-                };
-                vocabulary.insert(term.into(), json!(weight));
-            }
-        }
-
-        // 2. Dynamic symbols/identifiers extracted from pre-dictation AX cursor context
-        if let Some(cursor) = &self.cursor_context {
-            for term in context::extract_dynamic_hotwords(cursor, 60) {
-                if vocabulary.len() >= 2000 {
-                    break;
-                }
-                if vocabulary.contains_key(&term) || !context::is_valid_hotword(&term) {
-                    continue;
-                }
-                let weight = if super_count < max_super {
-                    super_count += 1;
-                    50
-                } else {
-                    4
-                };
-                vocabulary.insert(term, json!(weight));
-            }
-        }
-
-        // 3. Extra user-supplied corpus terms
-        if use_dict {
-            for raw in self
-                .config
-                .get("asr.extra_corpus_terms")
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
-                if vocabulary.len() >= 2000 {
-                    break;
-                }
-                let term = crate::config::py_string(raw);
-                let term = term.trim();
-                if !context::is_valid_hotword(term) || vocabulary.contains_key(term) {
-                    continue;
-                }
-                vocabulary.insert(term.into(), json!(4));
-            }
-        }
-
-        vocabulary
+        let prepared = self.resolve_prepared_context();
+        smart_context::build_vocabulary(&prepared, &self.config, &self.entries, allow_super)
     }
     pub fn recognition_context_turns(&self) -> Vec<Value> {
-        context::build_recognition_context_turns(
-            &self.scene,
-            &self.context,
-            &self.semantic_memory_block,
-            self.cursor_context.as_deref(),
-            &self.recent_turns,
-        )
+        let prepared = self.resolve_prepared_context();
+        smart_context::build_recognition_turns(&prepared)
     }
     pub fn recognition_continue_context(&self, task: &str) -> Option<Value> {
         if self.model_info()["supports_continue_context"] != true {
@@ -520,13 +579,28 @@ impl Provider {
     }
 
     pub(crate) fn prompt(&self, kind: PromptKind) -> String {
-        let appendix = context::build_prompt_context_appendix(
-            self.cursor_context.as_deref(),
-            &self.recent_turns,
-        );
+        self.prompt_with_transcript(kind, None)
+    }
+
+    pub(crate) fn prompt_with_transcript(
+        &self,
+        kind: PromptKind,
+        transcript: Option<&str>,
+    ) -> String {
+        let prepared = self.resolve_prepared_context();
+        if prepared.access == ContextAccess::Revoked {
+            return text::build_prompt_with_scene(
+                &self.config,
+                kind,
+                self.compiled_dict.prompt(),
+                "",
+                "",
+            );
+        }
+        let appendix = smart_context::build_prompt_appendix(&prepared, transcript);
         let full_context = [
-            self.context.as_ref(),
-            self.semantic_memory_block.as_ref(),
+            prepared.manual_context.as_str(),
+            prepared.semantic_memory.as_str(),
             appendix.as_str(),
         ]
         .into_iter()
@@ -538,7 +612,7 @@ impl Provider {
             kind,
             self.compiled_dict.prompt(),
             &full_context,
-            &self.scene,
+            &prepared.scene,
         )
     }
 
@@ -836,7 +910,7 @@ impl Provider {
                                 trailing_silence_bytes = 0;
                                 let mut provider = self.clone();
                                 if let Some((_, tail)) = &latest_segment_tail {
-                                    Arc::make_mut(&mut provider.recent_turns).push(tail.clone());
+                                    provider.append_rollover_turn(tail.clone());
                                 }
                                 segment = SegmentFeed::spawn(
                                     &mut segments, provider, &reporter, &cancel, ranges.len(), warm.take(),
@@ -1413,8 +1487,16 @@ impl Provider {
                             audio_sent = true;
                         }
                         if self.screen_context && !recognition && audio_sent {
-                            if let Some(image) = updates.take_image().or(pending_image.take()) {
+                            if let Some(ctx) = updates.take_context() {
+                                self.apply_context_update(&ctx);
+                            }
+                            if self.screen_context
+                                && let Some(image) = updates.take_image().or(pending_image.take())
+                            {
                                 sink.send(protocol::image_message(&image.base64())?).await?;
+                            } else if !self.screen_context {
+                                pending_image = None;
+                                let _ = updates.take_image();
                             }
                         } else {
                             pending_image = None;
@@ -1754,7 +1836,8 @@ mod tests {
 
     #[test]
     fn recognition_context_turns_keeps_per_app_memory_when_scene_is_400_chars() {
-        use super::{Arc, Config, CursorContext, Endpoints, Provider, context};
+        use super::{Arc, Config, CursorContext, Endpoints, Provider};
+        use crate::context;
         let mut provider = Provider::new(
             Config::default(),
             vec![],

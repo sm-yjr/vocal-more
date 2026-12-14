@@ -485,7 +485,7 @@ impl Provider {
 
     pub fn polish_request(&self, text: &str, _stream: bool) -> Value {
         let llm = &self.config.0["llm"];
-        let system = self.prompt(PromptKind::System);
+        let system = self.prompt_with_transcript(PromptKind::System, Some(text));
         json!({"model":llm["model"],"input":{"messages":[{"role":"system","content":[{"text":system}]},{"role":"user","content":[{"text":text}]}]},
             "parameters":{"enable_thinking":llm["enable_thinking"],"temperature":llm["temperature"],"max_tokens":llm["max_tokens"],"incremental_output":true}})
     }

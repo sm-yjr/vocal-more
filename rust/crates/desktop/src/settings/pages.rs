@@ -5,9 +5,8 @@ use super::{
     components::{
         Tone, advanced_section_divider, badge, banner, brand_mark, bytes, card, disclosure_header,
         disclosure_subheading, format_db_from_linear, keycap, literal_markdown, localized_mode,
-        localized_status, money, number, readable_timestamp, readable_unix_timestamp, readout,
-        recessed_disclosure_card, row_divider, section_heading, status_dot, summary_strip,
-        titled_card,
+        localized_status, money, number, readable_timestamp, readout, recessed_disclosure_card,
+        row_divider, section_heading, status_dot, summary_strip, titled_card,
     },
     schema::{self, Kind, Tab, get},
     shortcut,
@@ -347,7 +346,7 @@ impl Render for MicMeterView {
 }
 
 impl Settings {
-    fn field_row(
+    pub(super) fn field_row(
         &self,
         key: &'static str,
         bottom_border: bool,
@@ -584,6 +583,14 @@ impl Settings {
             return self.text(
                 "需先开启“自动粘贴”才会生效。",
                 "Requires Automatically paste results to be enabled.",
+            );
+        }
+        if key == "smart_context.boundary_adjustment_enabled"
+            && get(self.config(), "cursor_context_enabled") == false
+        {
+            return self.text(
+                "需先开启“读光标上下文”才会生效。",
+                "Requires Read cursor context to be enabled.",
             );
         }
         if key.starts_with("audio.") && self.disabled(key) && self.audio_busy() {
@@ -1076,13 +1083,7 @@ impl Settings {
                     .xsmall()
                     .ghost()
                     .justify_start()
-                    .label(if let Some(scene) = &active_scene {
-                        SharedString::from(format!("{}: {scene}", self.text("听写场景", "Scene")))
-                    } else {
-                        SharedString::from(
-                            self.text("模型、场景与风格", "Model, scenes, and style"),
-                        )
-                    })
+                    .label(self.text("模型与润色风格", "Model and polish style"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.switch_tab(Tab::Recognition, window, cx)
                     })),
@@ -1090,6 +1091,26 @@ impl Settings {
 
         let screen_on = get(self.config(), "screen_context_enabled") == true;
         let cursor_on = get(self.config(), "cursor_context_enabled") == true;
+        let prediction_on = get(self.config(), "smart_context.prediction_enabled") != false;
+        let memory_on = get(self.config(), "semantic_memory.enabled") == true;
+        let mut active_sources = Vec::new();
+        if cursor_on {
+            active_sources.push(self.text("光标", "Cursor"));
+        }
+        if screen_on {
+            active_sources.push(self.text("窗口", "Window"));
+        }
+        if memory_on {
+            active_sources.push(self.text("记忆", "Memory"));
+        }
+        if prediction_on && (cursor_on || memory_on || active_scene.is_some()) {
+            active_sources.push(self.text("预测", "Prediction"));
+        }
+        let context_summary = if active_sources.is_empty() {
+            self.text("仅使用语音", "Voice only").to_owned()
+        } else {
+            active_sources.join(" · ")
+        };
         let screen_card = card(cx)
             .flex_1()
             .gap_2p5()
@@ -1102,7 +1123,7 @@ impl Settings {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(cx.theme().muted_foreground)
-                            .child(self.text("看当前窗口", "Window context")),
+                            .child(self.text("智能上下文", "Smart context")),
                     )
                     .child(
                         Switch::new("home-screen-context")
@@ -1122,31 +1143,23 @@ impl Settings {
                 div()
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
-                    .child(if screen_on {
-                        self.text("窗口画面与光标", "Window and cursor")
-                    } else if cursor_on {
-                        self.text("光标上下文", "Cursor context")
-                    } else {
-                        self.text("仅使用语音", "Voice only")
-                    }),
+                    .child(context_summary),
             )
             .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(if screen_on {
-                        self.text(
-                            "仅支持视觉的模型生效，自动跳过排除应用。",
-                            "Active on vision models. Skips excluded apps.",
-                        )
-                    } else if cursor_on {
-                        self.text(
-                            "读取光标附近术语，跳过密码框。",
-                            "Reads nearby terms and skips password fields.",
-                        )
+                Button::new("home-goto-smart-context")
+                    .xsmall()
+                    .ghost()
+                    .justify_start()
+                    .label(if let Some(scene) = &active_scene {
+                        SharedString::from(format!("{}: {scene}", self.text("听写场景", "Scene")))
                     } else {
-                        self.text("不读取窗口画面。", "Window capture is off.")
-                    }),
+                        SharedString::from(
+                            self.text("上下文、预测与记忆", "Context, prediction & memory"),
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.switch_tab(Tab::SmartContext, window, cx)
+                    })),
             );
 
         let quick_grid = if self.narrow {
@@ -2435,7 +2448,42 @@ impl Settings {
             })
             .child(self.field_row("asr.language", false, cx));
 
-        let smart_context_card = self.smart_context_card(selected_model, cx);
+        let smart_context_link = card(cx).child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .justify_between()
+                .items_center()
+                .gap_3()
+                .flex_wrap()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(self.text("智能上下文与输入预测", "Smart context & prediction")),
+                        )
+                        .child(note(
+                            self.text(
+                                "窗口画面、光标上下文、语音输入预测、听写场景与个人语义记忆已集中至独立页面管理。",
+                                "Active window vision, cursor context, speech input prediction, scenes, and semantic memory now live on their own dedicated page.",
+                            ),
+                            cx,
+                        )),
+                )
+                .child(
+                    Button::new("recognition-goto-smart-context")
+                        .small()
+                        .label(self.text("前往智能上下文", "Open Smart Context"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.switch_tab(Tab::SmartContext, window, cx)
+                        })),
+                ),
+        );
 
         let endpoint_summary = if get(self.config(), "asr.realtime_url")
             .as_str()
@@ -2548,763 +2596,9 @@ impl Settings {
                 recognition_card,
                 cx,
             ))
-            .child(titled(
-                self.text("上下文", "Context"),
-                smart_context_card,
-                cx,
-            ))
-            .child(self.dictation_scenes(cx))
+            .child(smart_context_link)
             .child(self.advanced_divider(cx))
             .child(advanced_recognition)
-    }
-
-    fn smart_context_card(&self, selected_model: Option<&Value>, cx: &mut Context<Self>) -> Div {
-        let english = self.english();
-        let screen_enabled = get(self.config(), "screen_context_enabled") == true;
-        let cursor_enabled = get(self.config(), "cursor_context_enabled") == true;
-
-        let mut smart_card =
-            card(cx)
-                .gap_2()
-                .child(self.field_row("screen_context_enabled", false, cx));
-
-        if screen_enabled && !self.readiness("screen_recording") {
-            smart_card = smart_card.child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .flex_wrap()
-                    .px_3()
-                    .py_2()
-                    .rounded(cx.theme().radius)
-                    .bg(cx.theme().yellow_light)
-                    .border_1()
-                    .border_color(cx.theme().yellow.opacity(0.45))
-                    .child(div().text_xs().whitespace_normal().child(self.text(
-                        "需要屏幕录制权限，仅读取当前窗口、不保存截图。",
-                        "Needs Screen Recording permission. Reads the active window only and saves no screenshots.",
-                    )))
-                    .child(
-                        Button::new("ai-fix-screen-recording")
-                            .xsmall()
-                            .label(self.text("授权屏幕录制", "Grant Screen Recording"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.action("openScreenRecordingSettings", json!({}), cx);
-                            })),
-                    ),
-            );
-        }
-
-        if screen_enabled && selected_model.is_some_and(|m| m["supports_screen_context"] != true) {
-            smart_card = smart_card.child(
-                h_flex()
-                    .id("screen-context-model-paused")
-                    .test_support()
-                    .w_full()
-                    .min_w_0()
-                    .items_start()
-                    .gap_2()
-                    .px_3()
-                    .py_2p5()
-                    .rounded(cx.theme().radius)
-                    .bg(cx.theme().secondary.opacity(0.55))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .pt_0p5()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(Icon::new(IconName::Info).small()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .whitespace_normal()
-                            .text_color(cx.theme().foreground)
-                            .child(self.text(
-                                "当前模型不支持读屏幕，切回 Qwen3.8 Omni Flash Realtime 可恢复。",
-                                "This model does not support screen vision. Switch to Qwen3.8 Omni Flash Realtime to resume.",
-                            )),
-                    ),
-            );
-        }
-
-        smart_card = smart_card.child(row_divider(cx)).child(self.field_row(
-            "cursor_context_enabled",
-            false,
-            cx,
-        ));
-
-        if cursor_enabled && !self.accessibility_ready() {
-            smart_card = smart_card.child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .flex_wrap()
-                    .px_3()
-                    .py_2()
-                    .rounded(cx.theme().radius)
-                    .bg(cx.theme().yellow_light)
-                    .border_1()
-                    .border_color(cx.theme().yellow.opacity(0.45))
-                    .child(div().text_xs().whitespace_normal().child(self.text(
-                        "需要辅助功能权限才能读取光标附近文本。",
-                        "Needs Accessibility permission to read text near the cursor.",
-                    )))
-                    .child(
-                        Button::new("ai-fix-ax")
-                            .xsmall()
-                            .label(self.text("授权辅助功能", "Grant Accessibility"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.action("openAccessibilitySettings", json!({}), cx);
-                            })),
-                    ),
-            );
-        }
-
-        let memory = &self.snapshot["semantic_memory"];
-        let apps = memory["apps"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let long_term = memory["long_term"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let memory_summary = if !apps.is_empty() || !long_term.is_empty() {
-            if english {
-                format!(
-                    "{} app(s) · {} general preference(s)",
-                    apps.len(),
-                    long_term.len()
-                )
-            } else {
-                format!(
-                    "已记录 {} 个应用 · {} 条通用偏好",
-                    apps.len(),
-                    long_term.len()
-                )
-            }
-        } else {
-            self.text("尚在积累中", "Still learning").to_owned()
-        };
-
-        smart_card = smart_card
-            .child(row_divider(cx))
-            .child(self.field_row("semantic_memory.enabled", false, cx))
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .flex_wrap()
-                    .pb_1()
-                    .child(
-                        div()
-                            .id("semantic-memory-summary")
-                            .test_support()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(memory_summary),
-                    )
-                    .child(
-                        Button::new("toggle-semantic-memory-panel")
-                            .xsmall()
-                            .label(if self.memory_panel_open {
-                                self.text("收起记忆", "Hide memory")
-                            } else {
-                                self.text("查看记忆", "View memory")
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.memory_panel_open = !this.memory_panel_open;
-                                cx.notify();
-                            })),
-                    ),
-            );
-
-        if self.memory_panel_open {
-            smart_card = smart_card.child(self.semantic_memory_panel(memory, apps, long_term, cx));
-        }
-
-        smart_card.child(row_divider(cx)).child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .flex_wrap()
-                .pt_0p5()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .whitespace_normal()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(self.text(
-                            "名单中的应用会跳过窗口截屏、光标读取、语义记忆和自动词典学习。",
-                            "Excluded apps skip window screenshots, cursor context, semantic memory, and dictionary learning.",
-                        )),
-                )
-                .child(
-                    Button::new("smart-context-privacy-link")
-                        .xsmall()
-                        .ghost()
-                        .label(self.text("管理排除应用", "Manage excluded apps"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_privacy_excluded_apps(window, cx);
-                        })),
-                ),
-        )
-    }
-
-    fn semantic_memory_panel(
-        &self,
-        memory: &Value,
-        apps: &[Value],
-        long_term: &[Value],
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let english = self.english();
-        let digesting = memory["digesting"] == true;
-        let pending_count = memory["pending_count"].as_u64().unwrap_or(0);
-        let total_cost = memory["total_digest_cost_cny"].as_f64().unwrap_or(0.0);
-        let last_updated = memory["last_compacted_at"]
-            .as_f64()
-            .unwrap_or(0.0)
-            .max(memory["last_dream_at"].as_f64().unwrap_or(0.0));
-        let last_error = memory["last_error"]
-            .as_str()
-            .map(str::trim)
-            .filter(|msg| !msg.is_empty());
-
-        let mut apps_section = v_flex().w_full().min_w_0().gap_2().child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .flex_wrap()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(cx.theme().foreground)
-                        .child(self.text("应用记忆", "Per-app memory")),
-                )
-                .child(
-                    Button::new("clear-app-ledgers")
-                        .xsmall()
-                        .ghost()
-                        .disabled(apps.is_empty())
-                        .label(self.text("清空应用记忆", "Clear app memory"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.action("clearSemanticMemory", json!({"scope": "apps"}), cx);
-                        })),
-                ),
-        );
-
-        if apps.is_empty() {
-            apps_section = apps_section.child(note(
-                self.text(
-                    "听写几轮后，会在后台按应用整理常用术语和当前上下文。",
-                    "After a few dictations, per-app terms and context are organized here in the background.",
-                ),
-                cx,
-            ));
-        } else {
-            let mut app_list = v_flex().w_full().min_w_0().gap_2();
-            let mut focus_item_counter = 0usize;
-            let mut durable_item_counter = 0usize;
-
-            for (app_idx, app) in apps.iter().enumerate() {
-                let bundle_id = app["app_bundle_id"].as_str().unwrap_or_default().to_owned();
-                let app_name = app["app_name"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or(if bundle_id.is_empty() {
-                        self.text("未命名应用", "Unknown app")
-                    } else {
-                        bundle_id.as_str()
-                    })
-                    .to_owned();
-                let focus = app["focus"]
-                    .as_array()
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
-                let durable = app["durable"]
-                    .as_array()
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
-                let recent_count = app["recent_count"].as_u64().unwrap_or(0);
-                let total_items = focus.len() + durable.len();
-                let count_meta = if total_items > 0 {
-                    if english {
-                        format!("{total_items} item(s)")
-                    } else {
-                        format!("{total_items} 条记忆")
-                    }
-                } else if recent_count > 0 {
-                    if english {
-                        format!("{recent_count} cached")
-                    } else {
-                        format!("缓存 {recent_count} 句")
-                    }
-                } else {
-                    self.text("整理中", "Organizing").to_owned()
-                };
-
-                let clear_bundle_id = bundle_id.clone();
-                let mut app_card = v_flex()
-                    .id(("app-ledger-card", app_idx))
-                    .test_support()
-                    .w_full()
-                    .min_w_0()
-                    .gap_1p5()
-                    .p_2p5()
-                    .rounded(cx.theme().radius)
-                    .bg(cx.theme().group_box.opacity(0.85))
-                    .border_1()
-                    .border_color(cx.theme().border.opacity(0.65))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .items_center()
-                                    .gap_2()
-                                    .flex_wrap()
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .whitespace_normal()
-                                            .text_color(cx.theme().foreground)
-                                            .child(app_name),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(11.))
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(count_meta),
-                                    ),
-                            )
-                            .child(
-                                Button::new(("clear-app-ledger", app_idx))
-                                    .xsmall()
-                                    .ghost()
-                                    .label(self.text("清空", "Clear"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.action(
-                                            "clearSemanticMemory",
-                                            json!({
-                                                "scope": "app",
-                                                "app_bundle_id": clear_bundle_id
-                                            }),
-                                            cx,
-                                        );
-                                    })),
-                            ),
-                    );
-
-                if focus.is_empty() && durable.is_empty() {
-                    let pending_text = if recent_count > 0 {
-                        if english {
-                            format!(
-                                "{recent_count} recent turn(s) cached, organizing in background"
-                            )
-                        } else {
-                            format!("已缓存最近 {recent_count} 句上下文，后台整理中")
-                        }
-                    } else {
-                        self.text(
-                            "已记录待整理上下文，后台整理中",
-                            "Pending context recorded, organizing in background",
-                        )
-                        .to_owned()
-                    };
-                    app_card = app_card.child(note(pending_text, cx).w_full().min_w_0());
-                } else {
-                    for item in focus {
-                        let item_idx = focus_item_counter;
-                        focus_item_counter += 1;
-                        let id = item["id"].as_str().unwrap_or_default().to_owned();
-                        let text = item["text"].as_str().unwrap_or_default().to_owned();
-                        let observing = item["confidence"] == "medium";
-                        let item_bundle_id = bundle_id.clone();
-                        app_card = app_card.child(
-                            h_flex()
-                                .id(("app-focus-item", item_idx))
-                                .test_support()
-                                .w_full()
-                                .min_w_0()
-                                .items_center()
-                                .gap_2()
-                                .pt_1p5()
-                                .border_t_1()
-                                .border_color(cx.theme().border.opacity(0.45))
-                                .child(
-                                    badge(self.text("焦点", "Focus"), Tone::Primary, cx)
-                                        .flex_shrink_0(),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .whitespace_normal()
-                                        .child(text),
-                                )
-                                .when(observing, |row| {
-                                    row.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(11.))
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(self.text("观察中", "Observing")),
-                                    )
-                                })
-                                .child(
-                                    Button::new(("delete-app-focus", item_idx))
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(IconName::X)
-                                        .accessibility_label(
-                                            self.text("删除焦点记忆", "Delete focus item"),
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.action(
-                                                "deleteSemanticMemoryItem",
-                                                json!({
-                                                    "layer": "focus",
-                                                    "id": id,
-                                                    "app_bundle_id": item_bundle_id
-                                                }),
-                                                cx,
-                                            );
-                                        })),
-                                ),
-                        );
-                    }
-
-                    for item in durable {
-                        let item_idx = durable_item_counter;
-                        durable_item_counter += 1;
-                        let id = item["id"].as_str().unwrap_or_default().to_owned();
-                        let text = item["text"].as_str().unwrap_or_default().to_owned();
-                        let observing = item["confidence"] == "medium";
-                        let item_bundle_id = bundle_id.clone();
-                        let (kind_label, kind_tone) = match item["kind"].as_str() {
-                            Some("term") => (self.text("术语", "Term"), Tone::Neutral),
-                            Some("entity") => (self.text("对象", "Entity"), Tone::Neutral),
-                            Some("correction_hint") => {
-                                (self.text("纠偏", "Correction"), Tone::Warning)
-                            }
-                            Some("style_preference") => (self.text("风格", "Style"), Tone::Success),
-                            _ => (self.text("记忆", "Memory"), Tone::Neutral),
-                        };
-                        app_card = app_card.child(
-                            h_flex()
-                                .id(("app-durable-item", item_idx))
-                                .test_support()
-                                .w_full()
-                                .min_w_0()
-                                .items_center()
-                                .gap_2()
-                                .pt_1p5()
-                                .border_t_1()
-                                .border_color(cx.theme().border.opacity(0.45))
-                                .child(badge(kind_label, kind_tone, cx).flex_shrink_0())
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .whitespace_normal()
-                                        .child(text),
-                                )
-                                .when(observing, |row| {
-                                    row.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(11.))
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(self.text("观察中", "Observing")),
-                                    )
-                                })
-                                .child(
-                                    Button::new(("delete-app-durable", item_idx))
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(IconName::X)
-                                        .accessibility_label(
-                                            self.text("删除应用记忆", "Delete app memory item"),
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.action(
-                                                "deleteSemanticMemoryItem",
-                                                json!({
-                                                    "layer": "durable",
-                                                    "id": id,
-                                                    "app_bundle_id": item_bundle_id
-                                                }),
-                                                cx,
-                                            );
-                                        })),
-                                ),
-                        );
-                    }
-                }
-
-                app_list = app_list.child(app_card);
-            }
-
-            apps_section = apps_section.child(app_list);
-        }
-
-        let mut long_section = v_flex().w_full().min_w_0().gap_2().child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .flex_wrap()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(cx.theme().foreground)
-                        .child(self.text("通用偏好", "General preferences")),
-                )
-                .child(
-                    Button::new("clear-all-memory")
-                        .xsmall()
-                        .ghost()
-                        .disabled(apps.is_empty() && long_term.is_empty())
-                        .label(self.text("清空全部", "Clear all"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.action("clearSemanticMemory", json!({"scope": "all"}), cx);
-                        })),
-                ),
-        );
-
-        if long_term.is_empty() {
-            long_section = long_section.child(note(
-                self.text(
-                    "跨应用的常用领域和表达习惯会整理到这里，也可以手动添加。",
-                    "Cross-app domains and style habits appear here, or you can add notes manually.",
-                ),
-                cx,
-            ));
-        } else {
-            let mut list = v_flex()
-                .w_full()
-                .min_w_0()
-                .px_2p5()
-                .py_1()
-                .rounded(cx.theme().radius)
-                .bg(cx.theme().group_box.opacity(0.85))
-                .border_1()
-                .border_color(cx.theme().border.opacity(0.65));
-            for (idx, item) in long_term.iter().enumerate() {
-                let id = item["id"].as_str().unwrap_or_default().to_owned();
-                let text = item["text"].as_str().unwrap_or_default().to_owned();
-                let manual = item["manual"] == true;
-                let (tag_label, tag_tone) = if manual {
-                    (self.text("手动", "Manual"), Tone::Primary)
-                } else {
-                    match item["kind"].as_str() {
-                        Some("identity") => (self.text("身份", "Identity"), Tone::Neutral),
-                        Some("domain") => (self.text("领域", "Domain"), Tone::Neutral),
-                        Some("term") => (self.text("术语", "Term"), Tone::Neutral),
-                        Some("style_preference") => (self.text("风格", "Style"), Tone::Success),
-                        Some("user_note") => (self.text("笔记", "Note"), Tone::Primary),
-                        _ => (self.text("偏好", "Preference"), Tone::Neutral),
-                    }
-                };
-                list = list.child(
-                    h_flex()
-                        .id(("long-memory-item", idx))
-                        .test_support()
-                        .w_full()
-                        .min_w_0()
-                        .items_center()
-                        .gap_2()
-                        .py_1p5()
-                        .when(idx > 0, |row| {
-                            row.border_t_1()
-                                .border_color(cx.theme().border.opacity(0.45))
-                        })
-                        .child(badge(tag_label, tag_tone, cx).flex_shrink_0())
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .whitespace_normal()
-                                .child(text),
-                        )
-                        .child(
-                            Button::new(("delete-long-memory", idx))
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::X)
-                                .accessibility_label(
-                                    self.text("删除通用偏好", "Delete general preference"),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.action(
-                                        "deleteSemanticMemoryItem",
-                                        json!({"layer": "long_term", "id": id}),
-                                        cx,
-                                    );
-                                })),
-                        ),
-                );
-            }
-            long_section = long_section.child(list);
-        }
-
-        if let Some(note_input) = &self.memory_note_input {
-            let empty = note_input.read(cx).value().trim().is_empty();
-            long_section = long_section.child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_2()
-                    .items_center()
-                    .when(self.narrow, |row| row.flex_col().items_stretch())
-                    .child(
-                        Input::new(note_input)
-                            .id("semantic-memory-note-input")
-                            .aria_label(self.text("添加长期偏好", "Add long-term preference"))
-                            .accessibility_id("semantic-memory-note-input")
-                            .flex_1()
-                            .min_w_0(),
-                    )
-                    .child(
-                        Button::new("add-semantic-memory-note")
-                            .small()
-                            .disabled(empty)
-                            .label(self.text("添加偏好", "Add preference"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_memory_note(window, cx);
-                            })),
-                    ),
-            );
-        }
-
-        let mut meta_parts = Vec::new();
-        if last_updated > 0.0 {
-            let when = readable_unix_timestamp(last_updated, std::time::SystemTime::now(), english);
-            meta_parts.push(if english {
-                format!("Updated {when}")
-            } else {
-                format!("最近整理：{when}")
-            });
-        } else {
-            meta_parts.push(self.text("尚未整理", "Not organized yet").to_owned());
-        }
-        if pending_count > 0 {
-            meta_parts.push(if english {
-                format!("{pending_count} pending")
-            } else {
-                format!("待整理 {pending_count} 条")
-            });
-        }
-        if total_cost > 0.0 {
-            let cost_str = money(total_cost);
-            meta_parts.push(if english {
-                format!("Cost {cost_str}")
-            } else {
-                format!("累计整理 {cost_str}")
-            });
-        }
-
-        let controls_section = v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_2()
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        div()
-                            .id("semantic-memory-meta")
-                            .test_support()
-                            .text_xs()
-                            .whitespace_normal()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(meta_parts.join(" · ")),
-                    )
-                    .child(
-                        Button::new("refresh-semantic-memory")
-                            .xsmall()
-                            .disabled(digesting)
-                            .label(if digesting {
-                                self.text("整理中…", "Refreshing…")
-                            } else {
-                                self.text("立即整理一次", "Refresh now")
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.action("refreshSemanticMemory", json!({}), cx);
-                            })),
-                    ),
-            )
-            .when_some(last_error, |col, err| {
-                col.child(
-                    div()
-                        .id("semantic-memory-error")
-                        .test_support()
-                        .text_xs()
-                        .whitespace_normal()
-                        .text_color(cx.theme().red)
-                        .child(err.to_owned()),
-                )
-            })
-            .child(self.field_row("semantic_memory.model", false, cx));
-
-        v_flex()
-            .id("semantic-memory-panel")
-            .test_support()
-            .w_full()
-            .min_w_0()
-            .gap_3()
-            .p_3()
-            .rounded(px(10.))
-            .bg(cx.theme().popover.opacity(0.65))
-            .border_1()
-            .border_color(cx.theme().border.opacity(0.75))
-            .child(apps_section)
-            .child(row_divider(cx))
-            .child(long_section)
-            .child(row_divider(cx))
-            .child(controls_section)
     }
 
     fn polish_page(&self, cx: &mut Context<Self>) -> Div {
@@ -4227,7 +3521,7 @@ impl Settings {
     // -------------------------------------------------------------------------
     // Onboarding: 3-Step Focused Wizard (首次引导)
     // -------------------------------------------------------------------------
-    fn readiness(&self, key: &str) -> bool {
+    pub(super) fn readiness(&self, key: &str) -> bool {
         self.array("environment_checks")
             .iter()
             .any(|check| check["key"] == key && check["status"] == "ok")
@@ -4789,7 +4083,10 @@ impl Settings {
                 "低声场景预设 低语校准 诊断 丢块 dsp 信号处理 高通 增益 触发键 Fn 快捷键 心形 降噪门 指向 雷蛇 whisper presets calibration diagnostics trigger hotkeys cardioid noise gate seiren"
             }
             Tab::Recognition => {
-                "智能上下文 语义记忆 看当前窗口 光标上下文 记忆模型 自定义听写场景 端点 规格 自定义提示词 微调 细节 语气 风格 润色 smart context semantic memory window cursor model studio dictation scenes endpoint specs token custom prompts fine-tune tone persona polish"
+                "识别 模型 端点 规格 自定义提示词 微调 细节 语气 风格 润色 model studio endpoint specs token custom prompts fine-tune tone persona polish"
+            }
+            Tab::SmartContext => {
+                "智能上下文 语义记忆 看当前窗口 光标上下文 记忆模型 自定义听写场景 输入预测 动态热词 光标衔接 诊断 smart context semantic memory window cursor dictation scenes prediction hotwords boundary alignment diagnostics"
             }
             Tab::Dictionary => {
                 "自定义词条 隐私 学习审查 bundle id yaml 词典文件 custom terms privacy learning review file"
@@ -4848,6 +4145,7 @@ impl Settings {
                 Tab::General => (IconName::Settings, 0xaeb6bf, 0x7e8993, 0xffffff),
                 Tab::Audio => (IconName::AudioLines, 0x38adf9, 0x0969dc, 0xffffff),
                 Tab::Recognition => (IconName::Languages, 0x6c6be0, 0x5250c8, 0xffffff),
+                Tab::SmartContext => (IconName::Sparkles, 0x9b6df6, 0x6b46c1, 0xffffff),
                 Tab::Dictionary => (IconName::BookOpen, 0xff9b67, 0xee593d, 0xffffff),
                 Tab::History => (IconName::Clock, 0x56d7bb, 0x179b9f, 0xffffff),
                 Tab::Engine => unreachable!(),
@@ -4946,7 +4244,7 @@ impl Settings {
         let mut found = false;
         for group in [
             &[Tab::Engine][..],
-            &[Tab::Audio, Tab::Recognition],
+            &[Tab::Audio, Tab::Recognition, Tab::SmartContext],
             &[Tab::Dictionary, Tab::History, Tab::General],
         ] {
             let mut items = v_flex().gap_0p5();
@@ -5131,6 +4429,7 @@ impl Render for Settings {
                     .child(self.recognition_page(cx))
                     .child(row_divider(cx))
                     .child(self.polish_page(cx)),
+                Tab::SmartContext => self.smart_context_page(cx),
                 Tab::Dictionary => self.dictionary_page(cx),
                 Tab::History => self.history_page(cx),
                 Tab::General => v_flex()

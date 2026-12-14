@@ -8,6 +8,7 @@ mod pages;
 mod scenes;
 pub mod schema;
 mod shortcut;
+mod smart_context;
 #[cfg(feature = "ui-test")]
 pub mod testing;
 
@@ -345,7 +346,7 @@ impl Settings {
         if tab == Tab::Recognition && self.prompts.is_empty() {
             self.ensure_prompt_controls(window, cx);
         }
-        if tab == Tab::Recognition && self.memory_note_input.is_none() {
+        if tab == Tab::SmartContext && self.memory_note_input.is_none() {
             let placeholder = self.text(
                 "例如：常写 Rust 与 GPUI，偏好简洁表达…",
                 "e.g. Writes Rust and GPUI, prefers concise phrasing…",
@@ -673,6 +674,9 @@ impl Settings {
         }
         match key {
             "restore_clipboard" => get(self.config(), "auto_paste") == false,
+            "smart_context.boundary_adjustment_enabled" => {
+                get(self.config(), "cursor_context_enabled") == false
+            }
             "audio.gain" | "audio.soft_limiter" | "audio.noise_gate" => {
                 get(self.config(), "audio.gain_mode") == "automatic"
                     && self.snapshot["audio_input_status"]["gain_control"] == "apple_agc"
@@ -1197,8 +1201,7 @@ impl Settings {
             } else {
                 None
             };
-            let scroll_target =
-                disclosure.map(|_| SharedString::from(format!("setting-row-{}", field.key)));
+            let scroll_target = Some(SharedString::from(format!("setting-row-{}", field.key)));
             return SearchTarget {
                 tab,
                 dict_sub_tab,
@@ -1252,6 +1255,19 @@ impl Settings {
                 if matches_any("微调 细节 语气 风格 结构化 fine-tune tone persona") =>
             {
                 (None, Some("polish-style"), None)
+            }
+            Tab::SmartContext if matches_any("诊断 diagnostics") => (
+                None,
+                None,
+                Some(SharedString::from("smart-context-diagnostics-card")),
+            ),
+            Tab::SmartContext if matches_any("听写场景 场景 scene scenes") => {
+                (None, None, Some(SharedString::from("smart-context-scenes")))
+            }
+            Tab::SmartContext
+                if matches_any("记忆 语义 整理 长期偏好 memory semantic digest model") =>
+            {
+                (None, Some("semantic-memory"), None)
             }
             Tab::Dictionary if matches_any("bundle id yaml 词典文件 本地文件 file") => (
                 Some(dictionary::DictionaryTab::Privacy),
@@ -1772,6 +1788,11 @@ impl Settings {
         if merged_memory.is_object() {
             snapshot["semantic_memory"] = merged_memory;
         }
+        let mut merged_smart_context = self.snapshot["smart_context"].clone();
+        replace_smart_context(&mut merged_smart_context, &snapshot["smart_context"]);
+        if merged_smart_context.is_object() {
+            snapshot["smart_context"] = merged_smart_context;
+        }
         if self.snapshot == snapshot {
             return false;
         }
@@ -2025,6 +2046,12 @@ impl Settings {
                     changed |=
                         replace_semantic_memory(&mut self.snapshot["semantic_memory"], memory);
                 }
+                if let Some(diag) = smart_context_rpc_result(
+                    params["method"].as_str().unwrap_or_default(),
+                    &params["result"],
+                ) {
+                    changed |= replace_smart_context(&mut self.snapshot["smart_context"], diag);
+                }
                 if !changed {
                     return;
                 }
@@ -2139,7 +2166,15 @@ impl Settings {
                 if !replace_semantic_memory(&mut self.snapshot["semantic_memory"], params) {
                     return;
                 }
-                if !matches!(self.tab, Tab::Recognition | Tab::Engine) {
+                if !matches!(self.tab, Tab::SmartContext | Tab::Engine) {
+                    return;
+                }
+            }
+            "smart_context_updated" | "smart_context_cleared" => {
+                if !replace_smart_context(&mut self.snapshot["smart_context"], params) {
+                    return;
+                }
+                if !matches!(self.tab, Tab::SmartContext | Tab::Engine) {
                     return;
                 }
             }
@@ -2650,6 +2685,20 @@ fn semantic_memory_rpc_result<'a>(method: &str, result: &'a Value) -> Option<&'a
                 .get("semantic_memory")
                 .filter(|value| value.is_object())
         }
+        _ => None,
+    }
+}
+
+fn replace_smart_context(slot: &mut Value, incoming: &Value) -> bool {
+    replace_semantic_memory(slot, incoming)
+}
+
+fn smart_context_rpc_result<'a>(method: &str, result: &'a Value) -> Option<&'a Value> {
+    match method {
+        "get_smart_context_diagnostics" if result.is_object() => Some(result),
+        "clear_smart_context_diagnostics" => result
+            .get("smart_context")
+            .filter(|value| value.is_object()),
         _ => None,
     }
 }
@@ -3453,7 +3502,7 @@ mod tests {
             super::open(
                 json!({
                     "config": config,
-                    "initial_tab": "recognition",
+                    "initial_tab": "smart-context",
                     "llm_models": [
                         {"id": "qwen4-max", "display_name": "Qwen 4 Max"},
                         {"id": "qwen3.8-flash", "display_name": "Qwen 3.8 Flash"}

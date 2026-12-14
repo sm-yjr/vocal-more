@@ -5026,3 +5026,113 @@ async fn deferred_manual_refresh_while_busy_and_recording_runs_after_both_finish
     app.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn smart_context_prediction_boundary_delivery_and_diagnostics_clear_end_to_end() -> Result<()>
+{
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let app = fixture.app(temp.path()).await?;
+    let mut events = app.subscribe();
+
+    // Disable semantic memory to also verify excluded-app diagnostic clearing works independently
+    // of semantic memory ledgers (P1-4).
+    app.call(
+        "set_config",
+        json!({"key": "semantic_memory.enabled", "value": false}),
+    )
+    .await?;
+
+    // Fixture realtime response normalizes to "生成的 rust 文本". Placing exact cursor after
+    // "生成的 rust " in a Markdown document (prose overrides Cursor's Code app prior) triggers
+    // conservative echo boundary adjustment on paste_text while keeping final_result.text standalone.
+    let started = app
+        .call(
+            "start",
+            json!({
+                "source": {"kind": "stream"},
+                "cursor_context": {
+                    "app_bundle_id": "com.todesktop.230313mzl4w4u92",
+                    "app_name": "Cursor",
+                    "window_title": "README.md — vocal-more",
+                    "before_cursor": "ghp_SecretTokenValue1234567890 生成的 rust ",
+                    "after_cursor": "",
+                    "selected_text": "",
+                    "field_role": "AXTextArea",
+                    "field_kind": "editor",
+                    "range_quality": "exact",
+                    "capture_elapsed_ms": 9
+                }
+            }),
+        )
+        .await?;
+    let diag = event(&mut events, "smart_context_updated").await?;
+    assert_eq!(diag["access"], "allowed");
+    assert_eq!(diag["domain"], "document");
+    assert_eq!(diag["ax_elapsed_ms"], 9);
+    assert!(diag["redacted_count"].as_u64().unwrap_or(0) >= 1);
+    assert!(
+        !diag.to_string().contains("SecretTokenValue"),
+        "diagnostics must never leak raw secrets: {diag}"
+    );
+    assert!(
+        !diag.to_string().contains("生成的 rust"),
+        "diagnostics must never expose raw cursor text: {diag}"
+    );
+
+    finish_stream(&app, &started["generation"]).await?;
+    let final_res = event(&mut events, "final_result").await?;
+    let paste = event(&mut events, "paste_requested").await?;
+    assert_eq!(final_res["text"], "生成的 rust 文本");
+    assert_eq!(paste["delivery_kind"], "complete_adjusted");
+    assert_eq!(paste["boundary_adjusted"], true);
+    assert_eq!(paste["text"], "文本");
+
+    // Excluding Cursor while semantic_memory is disabled must still immediately clear diagnostics.
+    app.call(
+        "set_config",
+        json!({
+            "key": "dictionary_learning.excluded_bundle_ids",
+            "value": ["com.todesktop.230313mzl4w4u92"]
+        }),
+    )
+    .await?;
+    let cleared_on_exclude = event(&mut events, "smart_context_cleared").await?;
+    assert_eq!(cleared_on_exclude["empty"], true);
+
+    // Next dictation in a non-excluded app populates diagnostics, and explicit clear works cleanly.
+    let s2 = app
+        .call(
+            "start",
+            json!({
+                "source": {"kind": "stream"},
+                "cursor_context": {
+                    "app_bundle_id": "com.apple.Notes",
+                    "app_name": "Notes",
+                    "window_title": "规划",
+                    "before_cursor": "待办事项",
+                    "range_quality": "exact",
+                    "capture_elapsed_ms": 4
+                }
+            }),
+        )
+        .await?;
+    let diag2 = event(&mut events, "smart_context_updated").await?;
+    let before_clear_rev = diag2["view_rev"].as_u64().unwrap();
+    finish_stream(&app, &s2["generation"]).await?;
+    let _ = event(&mut events, "final_result").await?;
+    idle(&app).await?;
+
+    let cleared = app
+        .call("clear_smart_context_diagnostics", json!({}))
+        .await?;
+    assert_eq!(cleared["ok"], true);
+    assert_eq!(cleared["smart_context"]["empty"], true);
+    assert!(cleared["smart_context"]["view_rev"].as_u64().unwrap() > before_clear_rev);
+
+    let cleared_ev = event(&mut events, "smart_context_cleared").await?;
+    assert_eq!(cleared_ev["empty"], true);
+
+    app.close().await?;
+    Ok(())
+}

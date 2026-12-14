@@ -70,7 +70,7 @@ pub struct Menu {
     /// True when API key or any macOS environment check needs user action.
     has_issue: bool,
 }
-pub(super) fn menu_structure_fields(snapshot: &Value) -> [&Value; 15] {
+pub(super) fn menu_structure_fields(snapshot: &Value) -> [&Value; 16] {
     let config = &snapshot["config"];
     [
         &config["ui"]["language"],
@@ -84,6 +84,7 @@ pub(super) fn menu_structure_fields(snapshot: &Value) -> [&Value; 15] {
         &config["llm"]["level"],
         &config["cursor_context_enabled"],
         &config["screen_context_enabled"],
+        &config["smart_context"]["prediction_enabled"],
         &snapshot["devices"],
         &snapshot["asr_models"],
         &snapshot["version"],
@@ -401,7 +402,7 @@ impl Menu {
             &scenes,
             self.t("管理场景…", "Manage Scenes…"),
             Some("platform_show_settings"),
-            json!({"tab":"recognition"}),
+            json!({"tab":"smart-context"}),
             false,
         );
         let devices = self.sub(&menu, self.t("麦克风", "Microphone"));
@@ -479,21 +480,40 @@ impl Menu {
                 );
             }
         }
+        let smart_ctx = self.sub(&menu, self.t("智能上下文", "Smart Context"));
         let cursor = config["cursor_context_enabled"].as_bool().unwrap_or(true);
         self.add(
-            &menu,
-            self.t("光标上下文", "Cursor Context"),
+            &smart_ctx,
+            self.t("读光标上下文", "Read Cursor Context"),
             Some("set_config"),
             json!({"key":"cursor_context_enabled","value":!cursor}),
             cursor,
         );
+        let prediction = config["smart_context"]["prediction_enabled"]
+            .as_bool()
+            .unwrap_or(true);
+        self.add(
+            &smart_ctx,
+            self.t("语音输入预测", "Speech Input Prediction"),
+            Some("set_config"),
+            json!({"key":"smart_context.prediction_enabled","value":!prediction}),
+            prediction,
+        );
         let screen = config["screen_context_enabled"].as_bool().unwrap_or(false);
         self.add(
-            &menu,
-            self.t("屏幕上下文", "Screen Context"),
+            &smart_ctx,
+            self.t("看当前窗口", "Active Window Context"),
             Some("set_config"),
             json!({"key":"screen_context_enabled","value":!screen}),
             screen,
+        );
+        Self::separator(&smart_ctx);
+        self.add(
+            &smart_ctx,
+            self.t("智能上下文设置…", "Smart Context Settings…"),
+            Some("platform_show_settings"),
+            json!({"tab":"smart-context"}),
+            false,
         );
 
         Self::separator(&menu);

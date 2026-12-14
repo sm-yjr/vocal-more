@@ -177,7 +177,17 @@ impl Settings {
                 content = content.child(self.scene_form(editor, busy, cx));
             }
         }
-        titled(self.text("听写场景", "Dictation scenes"), content, cx)
+        let anchor = self.scroll_anchor("smart-context-scenes", cx);
+        div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .when_some(anchor, |el, anchor| el.child(anchor))
+            .child(titled(
+                self.text("听写场景", "Dictation scenes"),
+                content,
+                cx,
+            ))
     }
 
     fn scene_form(&self, editor: &Editor, busy: bool, cx: &mut Context<Self>) -> Div {
