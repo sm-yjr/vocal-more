@@ -550,6 +550,17 @@ pub fn build_vocabulary(
     entries: &[Entry],
     allow_super: bool,
 ) -> Map<String, Value> {
+    build_vocabulary_with_overrides(p, config, entries, allow_super, None, &[])
+}
+
+pub fn build_vocabulary_with_overrides(
+    p: &PreparedContext,
+    config: &Config,
+    entries: &[Entry],
+    allow_super: bool,
+    vocabulary_entries_order: Option<&[usize]>,
+    semantic_memory_hotwords: &[String],
+) -> Map<String, Value> {
     let mut result = Map::new();
     if p.access == ContextAccess::Revoked {
         return result;
@@ -586,7 +597,14 @@ pub fn build_vocabulary(
         }
     }
     if dict {
-        for entry in entries {
+        let ordered_indices: Vec<usize> = match vocabulary_entries_order {
+            Some(order) if order.len() == entries.len() => order.to_vec(),
+            _ => (0..entries.len()).collect(),
+        };
+        for idx in ordered_indices {
+            let Some(entry) = entries.get(idx) else {
+                continue;
+            };
             if add(&entry.term, 50) {
                 return result;
             }
@@ -597,6 +615,11 @@ pub fn build_vocabulary(
             if add(&t.term, 50) {
                 return result;
             }
+        }
+    }
+    for term in semantic_memory_hotwords {
+        if add(term, 50) {
+            return result;
         }
     }
     if dict {

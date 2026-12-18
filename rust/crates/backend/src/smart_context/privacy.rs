@@ -73,6 +73,8 @@ pub(super) fn redact_cursor(c: &CursorContext) -> CursorContext {
         app_name: redact(&c.app_name).0,
         app_bundle_id: c.app_bundle_id.clone(),
         window_title: redact(&c.window_title).0,
+        document_path: redact(&c.document_path).0,
+        page_url: redact(&c.page_url).0,
         before_cursor,
         selected_text,
         after_cursor,

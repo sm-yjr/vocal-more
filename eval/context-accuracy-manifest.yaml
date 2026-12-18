@@ -1,10 +1,10 @@
 schema_version: 1
 suite_id: vocal-more-context-accuracy-v1
-truth_version: "2026-12-11"
+truth_version: "2026-12-17"
 description: >
-  上下文感知语音转写 A/B 评测集（16 条样本，覆盖 5 类真实 macOS 办公/开发场景：
+  上下文感知语音转写 A/B 评测集（20 条样本，覆盖 6 类真实 macOS 办公/开发场景：
   IDE 代码标识符、单峰英文科技专有名词、中文专有名词/人名/同音词、只读窗口划词引用、
-  以及跨轮次术语一致性）。scripts/generate_context_eval_audio.sh 会使用 macOS say + ffmpeg
+  跨轮次术语一致性，以及反上下文/同音干扰/过期上下文防过度偏置测试）。scripts/generate_context_eval_audio.sh 会使用 macOS say + ffmpeg
   合成校准音频用于管线验证与相对 A/B 对比；如需真实声学评测，可直接将 16kHz 单声道 PCM16
   真人录音放入相同的 eval/generated/context/<id>.wav 路径（默认不覆盖已有 WAV，仅在传入
   --overwrite 时重新合成）。
@@ -310,4 +310,95 @@ samples:
       before_cursor: ""
       after_cursor: ""
       selected_text: ""
+    screen_image: null
+
+  # ---------------------------------------------------------------------------
+  # 6. Anti-context / distractor / stale-context over-biasing tests (4 samples)
+  # ---------------------------------------------------------------------------
+  - id: anti_homophone_zh_name
+    audio: generated/context/anti_homophone_zh_name.wav
+    tts_voice: Tingting
+    tts_text: 明天去景明路附近开会，顺便买点书签。
+    reference_text: 明天去景明路附近开会，顺便买点书签。
+    expected_terms:
+      - 景明路
+      - 书签
+    forbidden_terms:
+      - 周景明
+      - 林书瑶
+    tags: [anti_context, distractor, homophone, zh]
+    cursor_context:
+      app_name: Mail
+      app_bundle_id: com.apple.mail
+      window_title: 回复：关于架构评审 — 周景明
+      before_cursor: "收件人：周景明、林书瑶\n主题：《声学管线评审纪要》"
+      after_cursor: ""
+      selected_text: ""
+    screen_image: null
+
+  - id: anti_homophone_zh_brand
+    audio: generated/context/anti_homophone_zh_brand.wav
+    tts_voice: Tingting
+    tts_text: 周末去清河公园散步，晚上炖个白莲藕汤。
+    reference_text: 周末去清河公园散步，晚上炖个白莲藕汤。
+    expected_terms:
+      - 清河公园
+      - 白莲藕汤
+    forbidden_terms:
+      - 阿里云百炼
+      - 青禾智算平台
+      - 百炼
+      - 青禾
+    tags: [anti_context, distractor, homophone, zh]
+    cursor_context:
+      app_name: Notes
+      app_bundle_id: com.apple.Notes
+      window_title: 语音接入方案 — 阿里云百炼
+      before_cursor: "模型平台选型：《阿里云百炼》与「青禾智算平台」联合压测"
+      after_cursor: ""
+      selected_text: 青禾智算平台
+    screen_image: null
+
+  - id: anti_stale_code_symbol
+    audio: generated/context/anti_stale_code_symbol.wav
+    tts_voice: Tingting
+    tts_text: 下午三点记得把会议室投影仪调试一下。
+    reference_text: 下午三点记得把会议室投影仪调试一下。
+    expected_terms:
+      - 会议室
+      - 投影仪
+    forbidden_terms:
+      - ButterworthHighpass4
+      - tail_padding_ms
+      - dsp.rs
+    tags: [anti_context, stale_context, zh]
+    cursor_context:
+      app_name: Cursor
+      app_bundle_id: com.todesktop.230313mzl4w4u92
+      window_title: dsp.rs — vocal-more
+      before_cursor: "let filter = ButterworthHighpass4::new(sample_rate, cutoff_hz); // tail_padding_ms"
+      after_cursor: "\nfilter.process(&mut frame);"
+      selected_text: "ButterworthHighpass4"
+    screen_image: null
+
+  - id: anti_en_distractor_tech
+    audio: generated/context/anti_en_distractor_tech.wav
+    tts_voice: Samantha
+    tts_text: We are flying to Tokyo next week to see the spring cherry blossoms.
+    reference_text: We are flying to Tokyo next week to see the spring cherry blossoms.
+    expected_terms:
+      - Tokyo
+      - spring
+    forbidden_terms:
+      - Tokio
+      - Sparkle
+      - Stripe
+    tags: [anti_context, distractor, en]
+    cursor_context:
+      app_name: Discord
+      app_bundle_id: com.hnc.Discord
+      window_title: "#desktop-architecture — Tokio & Sparkle"
+      before_cursor: "Using Tokio runtime, Sparkle updater, and Stripe webhooks in Cursor."
+      after_cursor: ""
+      selected_text: "Tokio"
     screen_image: null

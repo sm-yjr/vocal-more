@@ -544,6 +544,7 @@ pub fn evidence(payload: &Value) -> Result<Value> {
         ("edited_text", 8000),
         ("app_bundle_id", 512),
         ("app_name", 512),
+        ("window_title", 256),
         ("mode_name", 128),
         ("observation_id", 128),
         ("candidate_before_text", 8000),
@@ -1480,7 +1481,48 @@ pub fn related_dictionary_terms(evidence: &Value, entries: &[Entry], limit: usiz
         .collect()
 }
 
+pub fn related_dictionary_terms_with_embeddings(
+    evidence: &Value,
+    entries: &[Entry],
+    embeddings: Option<&crate::embedding::EmbeddingIndex>,
+    limit: usize,
+) -> Vec<String> {
+    if entries.is_empty() || limit == 0 {
+        return vec![];
+    }
+    let before = if string(evidence, "candidate_before_text").is_empty() {
+        string(evidence, "baseline_text")
+    } else {
+        string(evidence, "candidate_before_text")
+    };
+    let after = if string(evidence, "candidate_after_text").is_empty() {
+        string(evidence, "edited_text")
+    } else {
+        string(evidence, "candidate_after_text")
+    };
+    let query = format!("{before} {after}");
+    if let Some(idx) = embeddings
+        && let Some(order) =
+            crate::dictionary::rank_entry_indices_by_embedding(entries, &query, idx)
+    {
+        return order
+            .into_iter()
+            .take(limit)
+            .map(|i| entries[i].term.clone())
+            .collect();
+    }
+    related_dictionary_terms(evidence, entries, limit)
+}
+
 pub fn classification_payload(evidence: &Value, entries: &[Entry]) -> Value {
+    classification_payload_with_embeddings(evidence, entries, None)
+}
+
+pub fn classification_payload_with_embeddings(
+    evidence: &Value,
+    entries: &[Entry],
+    embeddings: Option<&crate::embedding::EmbeddingIndex>,
+) -> Value {
     let before = if string(evidence, "candidate_before_text").is_empty() {
         string(evidence, "baseline_text")
     } else {
@@ -1504,7 +1546,7 @@ pub fn classification_payload(evidence: &Value, entries: &[Entry]) -> Value {
     } else {
         (before.to_owned(), after.to_owned())
     };
-    let related = related_dictionary_terms(evidence, entries, 8);
+    let related = related_dictionary_terms_with_embeddings(evidence, entries, embeddings, 8);
     json!({
         "changed_before": changed_before,
         "changed_after": changed_after,

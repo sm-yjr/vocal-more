@@ -15,7 +15,7 @@ pub use diagnostics::{ContextDiagnostics, InjectionStatus};
 pub use pack::{build_prompt_appendix, build_recognition_turns};
 pub use predict::refine_for_transcript;
 pub use snapshot::{parse_snapshot, sanitized_snapshot_json};
-pub use terms::build_vocabulary;
+pub use terms::{build_vocabulary, build_vocabulary_with_overrides};
 pub use types::*;
 
 use crate::{config::Config, context::MAX_CONTEXT_TURNS};

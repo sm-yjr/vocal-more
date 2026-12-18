@@ -32,10 +32,10 @@ def test_real_context_manifest_schema_and_coverage() -> None:
 
     assert manifest.schema_version == 1
     assert manifest.suite_id == "vocal-more-context-accuracy-v1"
-    assert len(manifest.samples) == 16
+    assert len(manifest.samples) == 20
 
     ids = [sample.id for sample in manifest.samples]
-    assert len(set(ids)) == 16
+    assert len(set(ids)) == 20
 
     ide_samples = [s for s in manifest.samples if "ide" in s.tags]
     single_hump_samples = [s for s in manifest.samples if "single_hump_en" in s.tags]
@@ -44,23 +44,30 @@ def test_real_context_manifest_schema_and_coverage() -> None:
     ]
     selected_samples = [s for s in manifest.samples if "selected_text" in s.tags]
     cross_turn_samples = [s for s in manifest.samples if "cross_turn" in s.tags]
+    anti_context_samples = [s for s in manifest.samples if "anti_context" in s.tags]
 
     assert len(ide_samples) == 4
     assert len(single_hump_samples) == 3
     assert len(zh_proper_samples) == 4
     assert len(selected_samples) == 3
     assert len(cross_turn_samples) == 2
+    assert len(anti_context_samples) == 4
 
     for sample in manifest.samples:
         assert sample.audio.startswith("generated/context/")
         assert sample.audio.endswith(".wav")
         assert sample.tts_voice in {"Tingting", "Samantha"}
-        assert sample.expected_terms
+        assert sample.expected_terms or sample.forbidden_terms
         assert sample.cursor_context.app_name
         assert sample.cursor_context.app_bundle_id
         assert sample.cursor_context.has_content()
         for term in sample.expected_terms:
             assert term in sample.reference_text
+        for term in sample.forbidden_terms:
+            assert term.casefold() not in sample.reference_text.casefold()
+
+    for sample in anti_context_samples:
+        assert sample.forbidden_terms
 
     # Selected-text samples must actually populate selected_text
     for sample in selected_samples:
@@ -136,8 +143,42 @@ def test_cer_and_term_hit_scoring() -> None:
     )
     assert score_exact["raw_cer"] == 0.0
     assert score_exact["normalized_cer"] == 0.0
+    assert score_exact["unbiased_cer"] == 0.0
     assert score_exact["term_hit_exact_rate"] == 1.0
     assert score_exact["term_hit_ci_rate"] == 1.0
+    assert score_exact["false_alarm_rate"] is None
+
+    # Anti-context false alarm + unbiased background CER detection
+    score_overbias = ev.score_sample(
+        reference="We are flying to Tokyo next week.",
+        hypothesis="We are flying to Tokio next week.",
+        expected_terms=["Tokyo"],
+        forbidden_terms=["Tokio", "Sparkle"],
+    )
+    assert score_overbias["term_hit_exact_rate"] == 0.0
+    assert score_overbias["false_alarm_hits"] == 1
+    assert score_overbias["false_alarm_total"] == 2
+    assert score_overbias["false_alarm_rate"] == pytest.approx(0.5)
+    assert score_overbias["triggered_forbidden_terms"] == ["Tokio"]
+
+    # Over-correction on unbiased background words (like zh_feishu_bitable) raises unbiased_cer
+    score_overcorrect = ev.score_sample(
+        reference="压测结果整理完以后直接同步到飞书多维表格里。",
+        hypothesis="压测结果整理完后，直接同步到飞书多维表格。",
+        expected_terms=["飞书多维表格"],
+    )
+    assert score_overcorrect["term_hit_exact_rate"] == 1.0
+    assert score_overcorrect["unbiased_cer"] > 0.1
+
+    # Misrecognizing a biased term must NOT leak into unbiased background CER
+    score_biased_only_miss = ev.score_sample(
+        reference="把 ButterworthHighpass4 的截止频率调低一点，再检查 tail_padding_ms 参数。",
+        hypothesis="把 Butterworth Highpass 的截止频率调低一点，再检查 tail padding ms 参数。",
+        expected_terms=["ButterworthHighpass4", "tail_padding_ms"],
+    )
+    assert score_biased_only_miss["term_hit_exact_hits"] == 0
+    assert score_biased_only_miss["normalized_cer"] > 0.0
+    assert score_biased_only_miss["unbiased_cer"] == 0.0
 
 
 def test_percentile_and_markdown_rendering() -> None:

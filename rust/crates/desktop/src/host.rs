@@ -1053,33 +1053,11 @@ impl DesktopHost {
         } else {
             self.driver.send(request);
         }
-        // Phase 3: Complete synchronous paste-target capture (before touching
-        // any UI window), then present the reversible starting capsule and kick
-        // off background context workers on this same main-thread turn.
-        if let Some(prep) = &deferred_start
-            && prep.need_paste_target
-            && self.commands.can_start_in_epoch(prep.epoch)
-        {
-            let target = platform::capture_target();
-            if self.commands.can_start_in_epoch(prep.epoch) {
-                self.session_paste_target = Some(SessionPasteTarget {
-                    request: prep.request_id,
-                    epoch: prep.epoch,
-                    previous_generation: prep.previous_generation,
-                    generation: None,
-                    target,
-                    expires: None,
-                });
-            }
-        }
-        if let Some(start) = provisional_start
-            && self.commands.can_start_in_epoch(start.epoch)
-        {
-            self.show_reversible_starting_capsule(start);
-            // Keep the occluded accessory app responsive through startup and delivery.
-            self.update_activity(cx);
-        }
-        if let Some(prep) = deferred_start {
+        // Phase 3: Kick off non-blocking background context/screen workers
+        // immediately after backend dispatch so AX/screen capture runs in
+        // parallel with synchronous paste-target capture and capsule show
+        // instead of waiting behind them inside the 60ms startup window.
+        if let Some(prep) = &deferred_start {
             if let Some(mode) = prep.cursor_context_mode
                 && self.commands.can_start_in_epoch(prep.epoch)
             {
@@ -1107,6 +1085,32 @@ impl DesktopHost {
             if prep.need_screen_capture && self.commands.can_start_in_epoch(prep.epoch) {
                 self.capture_screen(true);
             }
+        }
+        // Complete synchronous paste-target capture (before touching any UI
+        // window), then present the reversible starting capsule on this same
+        // main-thread turn.
+        if let Some(prep) = &deferred_start
+            && prep.need_paste_target
+            && self.commands.can_start_in_epoch(prep.epoch)
+        {
+            let target = platform::capture_target();
+            if self.commands.can_start_in_epoch(prep.epoch) {
+                self.session_paste_target = Some(SessionPasteTarget {
+                    request: prep.request_id,
+                    epoch: prep.epoch,
+                    previous_generation: prep.previous_generation,
+                    generation: None,
+                    target,
+                    expires: None,
+                });
+            }
+        }
+        if let Some(start) = provisional_start
+            && self.commands.can_start_in_epoch(start.epoch)
+        {
+            self.show_reversible_starting_capsule(start);
+            // Keep the occluded accessory app responsive through startup and delivery.
+            self.update_activity(cx);
         }
     }
     fn prompt_enabled(&self) -> bool {

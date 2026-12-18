@@ -89,6 +89,7 @@ class EvalSample:
     expected_terms: tuple[str, ...]
     tags: tuple[str, ...]
     cursor_context: CursorContextSnapshot
+    forbidden_terms: tuple[str, ...] = ()
     screen_image: str | None = None
     turn_group: str | None = None
     turn_index: int | None = None
@@ -198,11 +199,41 @@ def load_context_manifest(path: str | Path) -> EvalManifest:
         tts_text = str(entry.get("tts_text") or reference_text).strip()
 
         raw_terms = entry.get("expected_terms")
-        if not isinstance(raw_terms, list) or not raw_terms:
-            raise ManifestError(f"Sample {sample_id} must define non-empty 'expected_terms'")
-        expected_terms = tuple(str(term).strip() for term in raw_terms if str(term).strip())
-        if len(expected_terms) != len(raw_terms):
-            raise ManifestError(f"Sample {sample_id} contains an empty term in 'expected_terms'")
+        if raw_terms is None:
+            expected_terms: tuple[str, ...] = ()
+        elif isinstance(raw_terms, list):
+            expected_terms = tuple(str(term).strip() for term in raw_terms if str(term).strip())
+            if len(expected_terms) != len(raw_terms):
+                raise ManifestError(
+                    f"Sample {sample_id} contains an empty term in 'expected_terms'"
+                )
+        else:
+            raise ManifestError(f"Sample {sample_id} 'expected_terms' must be a list")
+
+        raw_forbidden = entry.get("forbidden_terms")
+        if raw_forbidden is None:
+            forbidden_terms: tuple[str, ...] = ()
+        elif isinstance(raw_forbidden, list):
+            forbidden_terms = tuple(
+                str(term).strip() for term in raw_forbidden if str(term).strip()
+            )
+            if len(forbidden_terms) != len(raw_forbidden):
+                raise ManifestError(
+                    f"Sample {sample_id} contains an empty term in 'forbidden_terms'"
+                )
+            ref_folded = reference_text.casefold()
+            for term in forbidden_terms:
+                if term.casefold() in ref_folded:
+                    raise ManifestError(
+                        f"Sample {sample_id} forbidden_term {term!r} appears in reference_text"
+                    )
+        else:
+            raise ManifestError(f"Sample {sample_id} 'forbidden_terms' must be a list")
+
+        if not expected_terms and not forbidden_terms:
+            raise ManifestError(
+                f"Sample {sample_id} must define non-empty 'expected_terms' or 'forbidden_terms'"
+            )
 
         raw_tags = entry.get("tags")
         if not isinstance(raw_tags, list) or not raw_tags:
@@ -251,6 +282,7 @@ def load_context_manifest(path: str | Path) -> EvalManifest:
                 tts_text=tts_text,
                 reference_text=reference_text,
                 expected_terms=expected_terms,
+                forbidden_terms=forbidden_terms,
                 tags=tags,
                 cursor_context=CursorContextSnapshot(**ctx_values),
                 screen_image=screen_image,
@@ -321,10 +353,86 @@ def compute_cer(reference: str, hypothesis: str, *, normalized: bool = True) -> 
     return safe_ratio(edit_distance(ref, hyp), len(ref))
 
 
+def _unbiased_edit_stats(
+    norm_ref: str,
+    norm_hyp: str,
+    expected_terms: Sequence[str],
+    forbidden_terms: Sequence[str],
+) -> tuple[int, int]:
+    """Compute (unbiased_edits, unbiased_ref_chars) via minimum-edit alignment.
+
+    On anti-context samples (non-empty forbidden_terms), no spoken word comes from
+    context biasing, so the entire utterance is scored as unbiased background.
+    On biased samples, character spans matching expected_terms are masked out so
+    errors inside a biased term do not leak into unbiased background CER.
+    """
+    n = len(norm_ref)
+    m = len(norm_hyp)
+    biased_mask = [False] * n
+    if not forbidden_terms:
+        for term in sorted((normalize_for_cer(t) for t in expected_terms if t), key=len, reverse=True):
+            if not term:
+                continue
+            start = 0
+            while True:
+                idx = norm_ref.find(term, start)
+                if idx == -1:
+                    break
+                for pos in range(idx, idx + len(term)):
+                    biased_mask[pos] = True
+                start = idx + len(term)
+
+    unbiased_ref_chars = sum(1 for flag in biased_mask if not flag)
+    if n == 0:
+        return m, 0
+    if m == 0:
+        return unbiased_ref_chars, unbiased_ref_chars
+
+    dp = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(1, n + 1):
+        dp[i][0] = i
+    for j in range(1, m + 1):
+        dp[0][j] = j
+    for i in range(1, n + 1):
+        rc = norm_ref[i - 1]
+        row = dp[i]
+        prev = dp[i - 1]
+        for j in range(1, m + 1):
+            sub_cost = prev[j - 1] + (0 if rc == norm_hyp[j - 1] else 1)
+            del_cost = prev[j] + 1
+            ins_cost = row[j - 1] + 1
+            row[j] = min(sub_cost, del_cost, ins_cost)
+
+    unbiased_edits = 0
+    i, j = n, m
+    while i > 0 or j > 0:
+        if i > 0 and j > 0:
+            cost = 0 if norm_ref[i - 1] == norm_hyp[j - 1] else 1
+            if dp[i][j] == dp[i - 1][j - 1] + cost:
+                if cost == 1 and not biased_mask[i - 1]:
+                    unbiased_edits += 1
+                i -= 1
+                j -= 1
+                continue
+        if i > 0 and dp[i][j] == dp[i - 1][j] + 1:
+            if not biased_mask[i - 1]:
+                unbiased_edits += 1
+            i -= 1
+            continue
+        # Insertion before norm_ref[i]
+        inside_biased = 0 < i < n and biased_mask[i - 1] and biased_mask[i]
+        if not inside_biased:
+            unbiased_edits += 1
+        j -= 1
+
+    return unbiased_edits, unbiased_ref_chars
+
+
 def score_sample(
     reference: str,
     hypothesis: str,
     expected_terms: Sequence[str],
+    forbidden_terms: Sequence[str] = (),
 ) -> dict[str, Any]:
     raw_ref = reference.strip()
     raw_hyp = hypothesis.strip()
@@ -333,6 +441,13 @@ def score_sample(
     norm_ref = normalize_for_cer(reference)
     norm_hyp = normalize_for_cer(hypothesis)
     norm_edits = edit_distance(norm_ref, norm_hyp)
+
+    unbiased_edits, unbiased_ref_chars = _unbiased_edit_stats(
+        norm_ref,
+        norm_hyp,
+        expected_terms,
+        forbidden_terms,
+    )
 
     hyp_folded = hypothesis.casefold()
     matched_exact: list[str] = []
@@ -350,7 +465,12 @@ def score_sample(
         else:
             missed_ci.append(term)
 
+    triggered_forbidden: list[str] = [
+        term for term in forbidden_terms if term.casefold() in hyp_folded
+    ]
+
     term_total = len(expected_terms)
+    false_alarm_total = len(forbidden_terms)
     return {
         "raw_edits": raw_edits,
         "raw_ref_chars": len(raw_ref),
@@ -358,15 +478,26 @@ def score_sample(
         "norm_edits": norm_edits,
         "norm_ref_chars": len(norm_ref),
         "normalized_cer": safe_ratio(norm_edits, len(norm_ref)),
+        "unbiased_edits": unbiased_edits,
+        "unbiased_ref_chars": unbiased_ref_chars,
+        "unbiased_cer": safe_ratio(unbiased_edits, unbiased_ref_chars),
         "term_hit_exact_hits": len(matched_exact),
         "term_hit_ci_hits": len(matched_ci),
         "term_total": term_total,
-        "term_hit_exact_rate": safe_ratio(len(matched_exact), term_total),
-        "term_hit_ci_rate": safe_ratio(len(matched_ci), term_total),
+        "term_hit_exact_rate": safe_ratio(len(matched_exact), term_total) if term_total else None,
+        "term_hit_ci_rate": safe_ratio(len(matched_ci), term_total) if term_total else None,
         "matched_terms_exact": matched_exact,
         "missed_terms_exact": missed_exact,
         "matched_terms_ci": matched_ci,
         "missed_terms_ci": missed_ci,
+        "false_alarm_hits": len(triggered_forbidden),
+        "false_alarm_total": false_alarm_total,
+        "false_alarm_rate": (
+            safe_ratio(len(triggered_forbidden), false_alarm_total)
+            if false_alarm_total
+            else None
+        ),
+        "triggered_forbidden_terms": triggered_forbidden,
     }
 
 
@@ -873,7 +1004,12 @@ def evaluate_sample(
         stop_to_final_ms = max(0.0, (final_received_at - finish_sent_at) * 1000.0)
         hypothesis = str(final_payload.get("text") or "")
         raw_text = str(final_payload.get("raw_text") or "")
-        metrics = score_sample(sample.reference_text, hypothesis, sample.expected_terms)
+        metrics = score_sample(
+            sample.reference_text,
+            hypothesis,
+            sample.expected_terms,
+            sample.forbidden_terms,
+        )
         return {
             "sample_id": sample.id,
             "profile": profile.name,
@@ -883,6 +1019,7 @@ def evaluate_sample(
             "hypothesis": hypothesis,
             "raw_text": raw_text,
             "expected_terms": list(sample.expected_terms),
+            "forbidden_terms": list(sample.forbidden_terms),
             "tags": list(sample.tags),
             "stop_to_final_ms": round(stop_to_final_ms, 2),
             "context_accepted": context_accepted,
@@ -922,10 +1059,20 @@ def aggregate_profile(
     raw_ref_chars = sum(int(row["metrics"]["raw_ref_chars"]) for row in success)
     norm_edits = sum(int(row["metrics"]["norm_edits"]) for row in success)
     norm_ref_chars = sum(int(row["metrics"]["norm_ref_chars"]) for row in success)
+    unbiased_edits = sum(
+        int(row["metrics"].get("unbiased_edits", row["metrics"]["norm_edits"]))
+        for row in success
+    )
+    unbiased_ref_chars = sum(
+        int(row["metrics"].get("unbiased_ref_chars", row["metrics"]["norm_ref_chars"]))
+        for row in success
+    )
 
     exact_hits = sum(int(row["metrics"]["term_hit_exact_hits"]) for row in success)
     ci_hits = sum(int(row["metrics"]["term_hit_ci_hits"]) for row in success)
     term_total = sum(int(row["metrics"]["term_total"]) for row in success)
+    false_alarm_hits = sum(int(row["metrics"].get("false_alarm_hits", 0)) for row in success)
+    false_alarm_total = sum(int(row["metrics"].get("false_alarm_total", 0)) for row in success)
 
     latencies = [
         float(row["stop_to_final_ms"])
@@ -941,11 +1088,17 @@ def aggregate_profile(
         "skipped_count": len(skipped),
         "normalized_cer": safe_ratio(norm_edits, norm_ref_chars) if success else None,
         "raw_cer": safe_ratio(raw_edits, raw_ref_chars) if success else None,
+        "unbiased_cer": safe_ratio(unbiased_edits, unbiased_ref_chars) if success else None,
         "term_hit_exact_hits": exact_hits,
         "term_hit_ci_hits": ci_hits,
         "term_total": term_total,
         "term_hit_exact_rate": safe_ratio(exact_hits, term_total) if term_total else None,
         "term_hit_ci_rate": safe_ratio(ci_hits, term_total) if term_total else None,
+        "false_alarm_hits": false_alarm_hits,
+        "false_alarm_total": false_alarm_total,
+        "false_alarm_rate": (
+            safe_ratio(false_alarm_hits, false_alarm_total) if false_alarm_total else None
+        ),
         "stop_to_final_ms_p50": percentile(latencies, 50.0),
         "stop_to_final_ms_p95": percentile(latencies, 95.0),
         "stop_to_final_ms_mean": (sum(latencies) / len(latencies)) if latencies else None,
@@ -978,8 +1131,10 @@ def compute_deltas(
                 "matched_samples": 0,
                 "normalized_cer_delta": None,
                 "raw_cer_delta": None,
+                "unbiased_cer_delta": None,
                 "term_hit_exact_rate_delta": None,
                 "term_hit_ci_rate_delta": None,
+                "false_alarm_rate_delta": None,
                 "stop_to_final_ms_p50_delta": None,
                 "stop_to_final_ms_p95_delta": None,
             }
@@ -999,8 +1154,10 @@ def compute_deltas(
             "matched_samples": len(matched_ids),
             "normalized_cer_delta": diff("normalized_cer"),
             "raw_cer_delta": diff("raw_cer"),
+            "unbiased_cer_delta": diff("unbiased_cer"),
             "term_hit_exact_rate_delta": diff("term_hit_exact_rate"),
             "term_hit_ci_rate_delta": diff("term_hit_ci_rate"),
+            "false_alarm_rate_delta": diff("false_alarm_rate"),
             "stop_to_final_ms_p50_delta": diff("stop_to_final_ms_p50"),
             "stop_to_final_ms_p95_delta": diff("stop_to_final_ms_p95"),
         }
@@ -1111,10 +1268,10 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
     lines.append("## Profile Summary")
     lines.append("")
     lines.append(
-        "| Profile | Ok / Fail / Skip | Norm CER | Raw CER | Term Hit (Exact) | Term Hit (CI) | Stop→Final p50 | Stop→Final p95 |"
+        "| Profile | Ok / Fail / Skip | Norm CER | U-CER | Raw CER | Term Hit (Exact) | Term Hit (CI) | Over-Bias FA | Stop→Final p50 | Stop→Final p95 |"
     )
     lines.append(
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
     )
 
     summaries = report.get("summaries", {})
@@ -1134,9 +1291,17 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
             if summary["term_total"]
             else "n/a"
         )
+        fa_total = summary.get("false_alarm_total", 0)
+        fa_str = (
+            f"{summary.get('false_alarm_hits', 0)}/{fa_total} "
+            f"({_fmt_pct(summary.get('false_alarm_rate'))})"
+            if fa_total
+            else "n/a"
+        )
         lines.append(
             f"| `{name}` | {counts} | {_fmt_pct(summary['normalized_cer'])} | "
-            f"{_fmt_pct(summary['raw_cer'])} | {exact_str} | {ci_str} | "
+            f"{_fmt_pct(summary.get('unbiased_cer'))} | "
+            f"{_fmt_pct(summary['raw_cer'])} | {exact_str} | {ci_str} | {fa_str} | "
             f"{_fmt_ms(summary['stop_to_final_ms_p50'])} | {_fmt_ms(summary['stop_to_final_ms_p95'])} |"
         )
         if summary["skipped_count"] > 0:
@@ -1155,18 +1320,20 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         lines.append("## Delta vs `off` (matched successful samples)")
         lines.append("")
         lines.append(
-            "| Profile | Matched | Δ Norm CER | Δ Raw CER | Δ Term Exact | Δ Term CI | Δ p50 | Δ p95 |"
+            "| Profile | Matched | Δ Norm CER | Δ U-CER | Δ Raw CER | Δ Term Exact | Δ Term CI | Δ Over-Bias FA | Δ p50 | Δ p95 |"
         )
         lines.append(
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
         )
         for name, delta in deltas.items():
             lines.append(
                 f"| `{name}` | {delta['matched_samples']} | "
                 f"{_fmt_pct(delta['normalized_cer_delta'], signed=True)} | "
+                f"{_fmt_pct(delta.get('unbiased_cer_delta'), signed=True)} | "
                 f"{_fmt_pct(delta['raw_cer_delta'], signed=True)} | "
                 f"{_fmt_pct(delta['term_hit_exact_rate_delta'], signed=True)} | "
                 f"{_fmt_pct(delta['term_hit_ci_rate_delta'], signed=True)} | "
+                f"{_fmt_pct(delta.get('false_alarm_rate_delta'), signed=True)} | "
                 f"{_fmt_ms(delta['stop_to_final_ms_p50_delta'], signed=True)} | "
                 f"{_fmt_ms(delta['stop_to_final_ms_p95_delta'], signed=True)} |"
             )
@@ -1208,6 +1375,9 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
                     if m["missed_terms_exact"]:
                         missed = ", ".join(m["missed_terms_exact"])
                         cell += f" (miss: {missed})"
+                    if m.get("triggered_forbidden_terms"):
+                        fa = ", ".join(m["triggered_forbidden_terms"])
+                        cell += f" (FA: {fa})"
                     cells.append(cell)
             lines.append("| " + " | ".join(cells) + " |")
 

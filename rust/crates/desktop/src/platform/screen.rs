@@ -88,6 +88,8 @@ fn capture_frame(
                 "Screen Recording permission required (System Settings -> Privacy & Security -> Screen Recording)"
             );
         }
+        let target_pid = target.as_ref().map(|w| w.pid);
+        let target_bounds = target.as_ref().map(|w| w.bounds);
         let Some((image, source)) = capture_focused(
             target,
             || frontmost_window(excluded_bundle_ids),
@@ -108,18 +110,16 @@ fn capture_frame(
         {
             return Ok(None);
         }
-        let jpeg = fit_jpeg(|scale, quality| {
-            let jpeg = encode_jpeg(
-                image.as_ptr(),
-                space.as_ptr(),
-                width,
-                height,
-                scale,
-                quality,
-            )?;
-            let size = jpeg_len(&jpeg);
-            Ok((jpeg, size))
-        })?;
+        let jpeg = encode_with_focused_roi_fallback(
+            image.as_ptr(),
+            space.as_ptr(),
+            source_width,
+            source_height,
+            width,
+            height,
+            target_pid,
+            target_bounds,
+        )?;
         let length = jpeg_len(&jpeg);
         anyhow::ensure!(length >= 3, "屏幕帧 JPEG 编码失败");
         let bytes = std::slice::from_raw_parts(ffi::CFDataGetBytePtr(jpeg.as_ptr()), length);
@@ -142,6 +142,104 @@ fn capture_frame(
 
 fn jpeg_len(data: &ffi::Owned) -> usize {
     unsafe { ffi::CFDataGetLength(data.as_ptr()) as usize }
+}
+
+fn compute_focused_roi_rect(
+    img_w: usize,
+    img_h: usize,
+    window_bounds: ffi::Rect,
+    focused_bounds: ffi::Rect,
+) -> Option<ffi::Rect> {
+    if img_w < 1200 && img_h < 800 {
+        return None;
+    }
+    if window_bounds.size.width <= 1.0 || window_bounds.size.height <= 1.0 {
+        return None;
+    }
+    let scale_x = img_w as f64 / window_bounds.size.width;
+    let scale_y = img_h as f64 / window_bounds.size.height;
+    let rel_x = (focused_bounds.origin.x - window_bounds.origin.x) * scale_x;
+    let rel_y = (focused_bounds.origin.y - window_bounds.origin.y) * scale_y;
+    let rel_w = focused_bounds.size.width * scale_x;
+    let rel_h = focused_bounds.size.height * scale_y;
+
+    let img_wf = img_w as f64;
+    let img_hf = img_h as f64;
+    if rel_x + rel_w <= 0.0 || rel_y + rel_h <= 0.0 || rel_x >= img_wf || rel_y >= img_hf {
+        return None;
+    }
+
+    let center_x = (rel_x + rel_w * 0.5).clamp(0.0, img_wf);
+    let center_y = (rel_y + rel_h * 0.5).clamp(0.0, img_hf);
+    let min_w = 1200.0_f64.min(img_wf);
+    let min_h = 800.0_f64.min(img_hf);
+    let target_w = (rel_w + 480.0).clamp(min_w, img_wf);
+    let target_h = (rel_h + 360.0).clamp(min_h, img_hf);
+
+    // Skip cropping when the focused ROI already spans >=85% of the window area.
+    if target_w * target_h >= img_wf * img_hf * 0.85 {
+        return None;
+    }
+
+    let x = (center_x - target_w * 0.5).clamp(0.0, (img_wf - target_w).max(0.0));
+    let y = (center_y - target_h * 0.5).clamp(0.0, (img_hf - target_h).max(0.0));
+    Some(ffi::Rect {
+        origin: ffi::Point {
+            x: x.floor(),
+            y: y.floor(),
+        },
+        size: ffi::Size {
+            width: target_w.floor().max(1.0),
+            height: target_h.floor().max(1.0),
+        },
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_with_focused_roi_fallback(
+    image: ffi::Ref,
+    space: ffi::Ref,
+    source_width: usize,
+    source_height: usize,
+    width: usize,
+    height: usize,
+    target_pid: Option<i32>,
+    target_bounds: Option<ffi::Rect>,
+) -> Result<ffi::Owned> {
+    const DEFAULT_QUALITY: f64 = 0.80;
+    let first = encode_jpeg(image, space, width, height, 1.0, DEFAULT_QUALITY)?;
+    if jpeg_len(&first) <= MAX_JPEG_BYTES {
+        return Ok(first);
+    }
+    drop(first);
+
+    // Full-window capture exceeded 190 KiB: prefer a 1:1 legible crop around
+    // the focused editor/chat pane before downscaling the entire window.
+    if let (Some(pid), Some(win_bounds)) = (target_pid, target_bounds)
+        && let Some(focused_bounds) = super::accessibility::focused_element_bounds(pid)
+        && let Some(roi) =
+            compute_focused_roi_rect(source_width, source_height, win_bounds, focused_bounds)
+        && let Some(cropped) =
+            unsafe { ffi::Owned::from_create(ffi::CGImageCreateWithImageInRect(image, roi)) }
+    {
+        let crop_w = unsafe { ffi::CGImageGetWidth(cropped.as_ptr()) };
+        let crop_h = unsafe { ffi::CGImageGetHeight(cropped.as_ptr()) };
+        if let Some((cw, ch)) = scaled_dimensions(crop_w, crop_h) {
+            for q in [DEFAULT_QUALITY, 0.68] {
+                if let Ok(encoded) = encode_jpeg(cropped.as_ptr(), space, cw, ch, 1.0, q)
+                    && jpeg_len(&encoded) <= MAX_JPEG_BYTES
+                {
+                    return Ok(encoded);
+                }
+            }
+        }
+    }
+
+    fit_jpeg(|scale, quality| {
+        let jpeg = encode_jpeg(image, space, width, height, scale, quality)?;
+        let size = jpeg_len(&jpeg);
+        Ok((jpeg, size))
+    })
 }
 
 fn fit_jpeg<T>(mut encode: impl FnMut(f64, f64) -> Result<(T, usize)>) -> Result<T> {
@@ -381,6 +479,7 @@ fn capture_window(id: u32) -> Option<ffi::Owned> {
 #[derive(Clone, Copy)]
 struct FocusedWindow {
     id: u32,
+    pid: i32,
     bounds: ffi::Rect,
 }
 
@@ -481,7 +580,11 @@ fn frontmost_window(excluded_bundle_ids: &[String]) -> Option<FocusedWindow> {
         if let Some(id) = id
             && valid_window_bounds(rect)
         {
-            normal_windows.push(FocusedWindow { id, bounds: rect });
+            normal_windows.push(FocusedWindow {
+                id,
+                pid: front_pid,
+                bounds: rect,
+            });
         }
     }
     focused_window(front_id, &normal_windows, || {
@@ -776,7 +879,11 @@ mod tests {
     #[test]
     fn small_popup_is_captured_by_id() {
         let bounds = rect(2000.0, 100.0, 120.0, 80.0);
-        let target = FocusedWindow { id: 42, bounds };
+        let target = FocusedWindow {
+            id: 42,
+            pid: 99,
+            bounds,
+        };
         assert!(valid_window_bounds(bounds));
         assert_eq!(
             window_capture_dimensions(120.0, 80.0, 2.0),
@@ -793,6 +900,7 @@ mod tests {
     fn failed_isolated_capture_returns_no_frame() {
         let target = FocusedWindow {
             id: 42,
+            pid: 99,
             bounds: rect(0.0, 0.0, 120.0, 80.0),
         };
         assert_eq!(
@@ -815,6 +923,7 @@ mod tests {
                 capture_focused(
                     external_foreground_pid(pid, 7).map(|_| FocusedWindow {
                         id: 42,
+                        pid: 99,
                         bounds: rect(0.0, 0.0, 120.0, 80.0),
                     }),
                     || panic!("no initial target needs no focus recheck"),
@@ -829,6 +938,7 @@ mod tests {
     fn focus_change_discards_captured_frame() {
         let target = FocusedWindow {
             id: 42,
+            pid: 99,
             bounds: rect(0.0, 0.0, 120.0, 80.0),
         };
         for focused in [None, Some(FocusedWindow { id: 43, ..target })] {
@@ -840,6 +950,7 @@ mod tests {
     fn post_capture_revalidation_discards_frame_when_secure_or_excluded_gains_focus_mid_capture() {
         let target = FocusedWindow {
             id: 42,
+            pid: 99,
             bounds: rect(0.0, 0.0, 120.0, 80.0),
         };
         let excluded = vec!["com.1password.1password".to_owned()];
@@ -876,6 +987,7 @@ mod tests {
     fn floating_panel_allows_capturing_normal_window_behind_it() {
         let normal = FocusedWindow {
             id: 42,
+            pid: 99,
             bounds: rect(0.0, 0.0, 120.0, 80.0),
         };
         let front_id = unambiguous_front_window([(Some(43), Some(3)), (Some(42), Some(0))], &[]);
@@ -902,5 +1014,49 @@ mod tests {
             *cell = 160;
         }
         assert!(!frames_visually_similar(&base, &scrolled));
+    }
+
+    #[test]
+    fn focused_roi_crops_large_window_around_active_pane_and_skips_compact_windows() {
+        let win = rect(100.0, 50.0, 1600.0, 1000.0);
+        let editor = rect(500.0, 200.0, 400.0, 300.0);
+        let roi =
+            compute_focused_roi_rect(3200, 2000, win, editor).expect("large window should crop");
+        assert!(roi.origin.x >= 0.0 && roi.origin.y >= 0.0);
+        assert!(roi.origin.x + roi.size.width <= 3200.0);
+        assert!(roi.origin.y + roi.size.height <= 2000.0);
+        assert!(roi.size.width >= 1200.0 && roi.size.height >= 800.0);
+        assert!(roi.size.width * roi.size.height < 3200.0 * 2000.0 * 0.85);
+
+        // Compact window (< 1200x800) skips cropping cleanly.
+        assert_eq!(
+            compute_focused_roi_rect(
+                1000,
+                700,
+                rect(0.0, 0.0, 500.0, 350.0),
+                rect(50.0, 50.0, 200.0, 100.0)
+            ),
+            None
+        );
+
+        // Wide-short (1600x700) and tall-narrow (900x1200) windows must never panic on clamp.
+        let wide_short = compute_focused_roi_rect(
+            1600,
+            700,
+            rect(0.0, 0.0, 800.0, 350.0),
+            rect(100.0, 50.0, 200.0, 100.0),
+        );
+        if let Some(r) = wide_short {
+            assert!(r.size.width <= 1600.0 && r.size.height <= 700.0);
+        }
+        let tall_narrow = compute_focused_roi_rect(
+            900,
+            1200,
+            rect(0.0, 0.0, 450.0, 600.0),
+            rect(50.0, 100.0, 200.0, 150.0),
+        );
+        if let Some(r) = tall_narrow {
+            assert!(r.size.width <= 900.0 && r.size.height <= 1200.0);
+        }
     }
 }

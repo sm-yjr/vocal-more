@@ -73,6 +73,8 @@ unsafe extern "C" {
     pub fn CFHash(value: Ref) -> usize;
     pub fn CFEqual(a: Ref, b: Ref) -> bool;
     pub fn CFStringGetTypeID() -> usize;
+    pub fn CFURLGetTypeID() -> usize;
+    pub fn CFURLGetString(url: Ref) -> Ref;
     pub fn CFNumberGetTypeID() -> usize;
     pub fn CFNullGetTypeID() -> usize;
     pub fn CFStringGetCharacters(value: Ref, range: Range, buffer: *mut u16);
@@ -148,6 +150,7 @@ unsafe extern "C" {
         out: *mut Ref,
     ) -> i32;
     pub fn AXUIElementIsAttributeSettable(element: Ref, name: Ref, settable: *mut u8) -> i32;
+    pub fn AXUIElementSetAttributeValue(element: Ref, attribute: Ref, value: Ref) -> i32;
     pub fn AXUIElementGetPid(element: Ref, pid: *mut i32) -> i32;
     pub fn AXUIElementSetMessagingTimeout(element: Ref, seconds: f32) -> i32;
     pub fn AXValueGetTypeID() -> usize;
@@ -201,6 +204,7 @@ unsafe extern "C" {
     pub fn CGRequestScreenCaptureAccess() -> bool;
     pub fn CGImageGetWidth(image: Ref) -> usize;
     pub fn CGImageGetHeight(image: Ref) -> usize;
+    pub fn CGImageCreateWithImageInRect(image: Ref, rect: Rect) -> Ref;
     pub fn CGColorSpaceCreateDeviceRGB() -> Ref;
     pub fn CGBitmapContextCreate(
         data: MutRef,

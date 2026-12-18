@@ -605,6 +605,52 @@ impl Provider {
         Ok(completion)
     }
 
+    pub(crate) async fn call_embeddings(
+        &self,
+        texts: &[String],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let client = self.http_client()?;
+        let key = self
+            .api_key()?
+            .context("DashScope API key is required for embeddings")?;
+        let url = format!("{}/compatible-mode/v1/embeddings", self.http_base_url());
+        let mut all = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(crate::embedding::MAX_DASHSCOPE_EMBED_BATCH) {
+            let payload = json!({
+                "model": crate::embedding::EMBEDDING_MODEL,
+                "input": chunk,
+                "dimensions": crate::embedding::EMBEDDING_DIMS,
+                "encoding_format": "float",
+            });
+            let response = tokio::select! {
+                _ = cancel.cancelled() => bail!("embedding request cancelled"),
+                res = client
+                    .post(&url)
+                    .bearer_auth(key)
+                    .timeout(Duration::from_secs(15))
+                    .json(&payload)
+                    .send() => res.context("failed to request DashScope embeddings")?,
+            };
+            let status = response.status();
+            let body: Value = tokio::select! {
+                _ = cancel.cancelled() => bail!("embedding response cancelled"),
+                res = response.json() => res.context("failed to decode embeddings JSON")?,
+            };
+            ensure!(
+                status.is_success(),
+                "DashScope embeddings returned HTTP {}",
+                status.as_u16()
+            );
+            let vectors = crate::embedding::parse_embeddings_response(&body, chunk.len())?;
+            all.extend(vectors);
+        }
+        Ok(all)
+    }
+
     pub async fn request_json(
         &self,
         path: &str,

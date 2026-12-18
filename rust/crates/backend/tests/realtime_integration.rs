@@ -912,6 +912,7 @@ fn qwen_audio_3_1_message_builds_super_hotwords_vad_tuning_and_dual_track_routin
         before_cursor: "检查 `ButterworthHighpass4` 滤波效果".into(),
         after_cursor: String::new(),
         selected_text: "SpeechAnalyzer".into(),
+        ..Default::default()
     }));
     provider.set_recent_turns(vec!["上一句提到 Qwen3.8 Omni".into()]);
 

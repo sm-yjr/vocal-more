@@ -253,7 +253,22 @@ pub(super) fn focused_window_bounds(pid: i32) -> Option<ffi::Rect> {
     let deadline = Instant::now() + Duration::from_millis(60);
     let app = unsafe { ffi::Owned::from_create(ffi::AXUIElementCreateApplication(pid)) }?;
     let window = attribute(app.as_ptr(), "AXFocusedWindow", deadline)?;
-    let [position, size] = batch(window.as_ptr(), ["AXPosition", "AXSize"], deadline).ok()?;
+    element_bounds(window.as_ptr(), deadline)
+}
+
+pub(super) fn focused_element_bounds(pid: i32) -> Option<ffi::Rect> {
+    if !unsafe { ffi::AXIsProcessTrusted() } {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_millis(30);
+    let app = unsafe { ffi::Owned::from_create(ffi::AXUIElementCreateApplication(pid)) }?;
+    let element = attribute(app.as_ptr(), "AXFocusedUIElement", deadline)?;
+    let rect = element_bounds(element.as_ptr(), deadline)?;
+    (rect.size.width >= 20.0 && rect.size.height >= 12.0).then_some(rect)
+}
+
+fn element_bounds(element: ffi::Ref, deadline: Instant) -> Option<ffi::Rect> {
+    let [position, size] = batch(element, ["AXPosition", "AXSize"], deadline).ok()?;
     fn ax_value<T: Default>(raw: Attribute, kind: u32) -> Option<T> {
         let raw = raw.ok()?;
         let mut value = T::default();
@@ -267,6 +282,93 @@ pub(super) fn focused_window_bounds(pid: i32) -> Option<ffi::Rect> {
         origin: ax_value(position, 1)?, // kAXValueCGPointType
         size: ax_value(size, 2)?,       // kAXValueCGSizeType
     })
+}
+
+fn url_or_text_attribute(element: ffi::Ref, name: &str, deadline: Instant) -> Option<String> {
+    let value = attribute(element, name, deadline)?;
+    let ptr = value.as_ptr();
+    unsafe {
+        if ffi::CFGetTypeID(ptr) == ffi::CFStringGetTypeID() {
+            ffi::cf_string(ptr)
+        } else if ffi::CFGetTypeID(ptr) == ffi::CFURLGetTypeID() {
+            let cf_str = ffi::CFURLGetString(ptr);
+            (!cf_str.is_null())
+                .then(|| ffi::cf_string(cf_str))
+                .flatten()
+        } else {
+            None
+        }
+    }
+}
+
+fn is_chromium_or_electron_bundle(bundle: &str) -> bool {
+    let lower = bundle.trim().to_ascii_lowercase();
+    lower.starts_with("com.todesktop.")
+        || lower.starts_with("com.microsoft.vscode")
+        || lower.starts_with("com.google.chrome")
+        || lower.starts_with("com.electron.")
+        || matches!(
+            lower.as_str(),
+            "company.thebrowser.browser"
+                | "com.tinyspeck.slackmacgap"
+                | "com.hnc.discord"
+                | "notion.id"
+                | "com.brave.browser"
+                | "com.microsoft.edgemac"
+        )
+}
+
+fn ensure_chromium_manual_accessibility(pid: i32, bundle: &str, app_el: ffi::Ref) {
+    if pid <= 0 || !is_chromium_or_electron_bundle(bundle) {
+        return;
+    }
+    static NUDGED_PIDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<i32>>> =
+        std::sync::OnceLock::new();
+    let set = NUDGED_PIDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let Ok(mut guard) = set.lock() else {
+        return;
+    };
+    if guard.contains(&pid) {
+        return;
+    }
+    if guard.len() >= 64 {
+        guard.clear();
+    }
+    guard.insert(pid);
+    drop(guard);
+
+    let attr = ns("AXManualAccessibility");
+    unsafe {
+        let _ = ffi::AXUIElementSetAttributeValue(
+            app_el,
+            objc2::rc::Retained::as_ptr(&attr).cast(),
+            ffi::kCFBooleanTrue,
+        );
+    }
+}
+
+fn page_url_from_ancestors(element: ffi::Ref, deadline: Instant) -> String {
+    if let Some(url) = url_or_text_attribute(element, "AXURL", deadline)
+        && !url.trim().is_empty()
+    {
+        return url;
+    }
+    let mut current = attribute(element, "AXParent", deadline);
+    for _ in 0..4 {
+        let Some(node) = current else {
+            break;
+        };
+        if remaining_timeout(deadline, Instant::now()).is_none() {
+            break;
+        }
+        if let Some(url) = url_or_text_attribute(node.as_ptr(), "AXURL", deadline)
+            && !url.trim().is_empty()
+        {
+            return url;
+        }
+        current = attribute(node.as_ptr(), "AXParent", deadline);
+    }
+    String::new()
 }
 
 fn text_attribute(element: ffi::Ref, name: &str, deadline: Instant) -> Option<String> {
@@ -684,11 +786,12 @@ fn cursor_context_snapshot(deadline: Instant, excluded: &[String], privacy_only:
     }
     if !unsafe { ffi::AXIsProcessTrusted() } {
         return frontmost_app_identity()
-            .filter(|(bundle, _)| is_excluded_bundle(bundle, excluded))
+            .filter(|(bundle, _)| !bundle.trim().is_empty())
             .map(|(bundle, app_name)| {
+                let is_excluded = is_excluded_bundle(&bundle, excluded);
                 json!({
                     "is_secure": false,
-                    "excluded": true,
+                    "excluded": is_excluded,
                     "app_bundle_id": bundle,
                     "app_name": app_name,
                 })
@@ -767,17 +870,37 @@ fn cursor_context_snapshot(deadline: Instant, excluded: &[String], privacy_only:
                 FieldAccess::Secure => unreachable!("blocked access already returned"),
             })
             .unwrap_or_else(|| CursorCapture::non_text(CursorText::default()));
-        let window_title = focused_app
+        let fallback_app = if focused_app.is_none() {
+            unsafe { ffi::Owned::from_create(ffi::AXUIElementCreateApplication(pid)) }
+        } else {
+            None
+        };
+        let app_ref = focused_app.as_ref().or(fallback_app.as_ref());
+        if let Some(app_el) = app_ref {
+            ensure_chromium_manual_accessibility(pid, &bundle, app_el.as_ptr());
+        }
+        let focused_win =
+            app_ref.and_then(|app_el| attribute(app_el.as_ptr(), "AXFocusedWindow", deadline));
+        let window_title = focused_win
             .as_ref()
-            .and_then(|app_el| attribute(app_el.as_ptr(), "AXFocusedWindow", deadline))
             .and_then(|win| text_attribute(win.as_ptr(), "AXTitle", deadline))
             .unwrap_or_default();
         let capture_elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        let document_path = focused_win
+            .as_ref()
+            .and_then(|win| url_or_text_attribute(win.as_ptr(), "AXDocument", deadline))
+            .unwrap_or_default();
+        let page_url = focused_el
+            .as_ref()
+            .map(|el| page_url_from_ancestors(el.as_ptr(), deadline))
+            .unwrap_or_default();
         json!({
             "is_secure": false,
             "app_bundle_id": bundle,
             "app_name": app_name,
             "window_title": window_title,
+            "document_path": document_path,
+            "page_url": page_url,
             "before_cursor": capture.text.before,
             "after_cursor": capture.text.after,
             "selected_text": capture.text.selected,
@@ -896,8 +1019,29 @@ fn selected_text_from_cf_string(ptr: ffi::Ref) -> Option<String> {
 }
 
 fn selected_text_attribute(element: ffi::Ref, deadline: Instant) -> Option<String> {
-    let value = attribute(element, "AXSelectedText", deadline)?;
-    selected_text_from_cf_string(value.as_ptr())
+    if let Some(value) = attribute(element, "AXSelectedText", deadline)
+        && let Some(text) = selected_text_from_cf_string(value.as_ptr())
+    {
+        return Some(text);
+    }
+    // WebKit / Safari / Chromium / Notion / Lark fallback via AXSelectedTextMarkerRange.
+    let marker_range = attribute(element, "AXSelectedTextMarkerRange", deadline)?;
+    set_timeout(element, deadline).ok()?;
+    let name = ns("AXStringForTextMarkerRange");
+    let mut out = ptr::null();
+    let error = unsafe {
+        ffi::AXUIElementCopyParameterizedAttributeValue(
+            element,
+            objc2::rc::Retained::as_ptr(&name).cast(),
+            marker_range.as_ptr(),
+            &mut out,
+        )
+    };
+    let value = unsafe { ffi::Owned::from_create(out) };
+    if error != 0 || Instant::now() >= deadline {
+        return None;
+    }
+    value.and_then(|v| selected_text_from_cf_string(v.as_ptr()))
 }
 
 fn fill_selected_text(
@@ -1168,13 +1312,17 @@ fn string_for_range(
     }
     match error {
         0 => {
-            let value = value.ok_or(())?;
+            let Some(value) = value else {
+                return Ok(None);
+            };
             let value = value.as_ptr();
             unsafe {
                 if ffi::CFGetTypeID(value) != ffi::CFStringGetTypeID()
                     || ffi::CFStringGetLength(value) != range.length
                 {
-                    return Err(());
+                    // Length mismatch (e.g. virtualized buffer, CRLF normalization, or IME preedit)
+                    // should allow falling back to bounded AXValue rather than aborting empty.
+                    return Ok(None);
                 }
                 let mut units = vec![0; range.length as usize];
                 ffi::CFStringGetCharacters(

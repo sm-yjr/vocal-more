@@ -227,6 +227,66 @@ pub fn normalize_text(text: &str, entries: &[Entry]) -> String {
         .into_owned()
 }
 
+pub const DICTIONARY_PROMPT_TOP_K: usize = 40;
+
+pub fn entry_embed_text(entry: &Entry) -> String {
+    if entry.aliases.is_empty() {
+        entry.term.clone()
+    } else {
+        format!("{}（{}）", entry.term, entry.aliases.join("、"))
+    }
+}
+
+/// Rank dictionary entry indices by cached Embedding cosine similarity to `query`.
+/// Returns `None` when no cached embedding scores are available for this query.
+pub fn rank_entry_indices_by_embedding(
+    entries: &[Entry],
+    query: &str,
+    embeddings: &crate::embedding::EmbeddingIndex,
+) -> Option<Vec<usize>> {
+    if entries.is_empty() || query.trim().is_empty() {
+        return None;
+    }
+    let texts: Vec<String> = entries.iter().map(entry_embed_text).collect();
+    let scores = embeddings.score_candidates_cached(query, &texts);
+    if !scores.iter().any(Option::is_some) {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|&a, &b| {
+        let sa = scores[a].unwrap_or(-1.0);
+        let sb = scores[b].unwrap_or(-1.0);
+        sb.total_cmp(&sa).then_with(|| a.cmp(&b))
+    });
+    Some(order)
+}
+
+/// Format a context-scoped top-K dictionary prompt when the user's dictionary
+/// exceeds `limit` entries, preventing prompt bloat and attention dilution.
+/// Returns `None` when `entries.len() <= limit` so callers reuse the cached full prompt.
+pub fn format_prompt_for_context(
+    entries: &[Entry],
+    query: Option<&str>,
+    embeddings: Option<&crate::embedding::EmbeddingIndex>,
+    limit: usize,
+) -> Option<String> {
+    if entries.len() <= limit || limit == 0 {
+        return None;
+    }
+    let selected: Vec<Entry> = match (query, embeddings) {
+        (Some(q), Some(idx)) => match rank_entry_indices_by_embedding(entries, q, idx) {
+            Some(order) => order
+                .into_iter()
+                .take(limit)
+                .map(|i| entries[i].clone())
+                .collect(),
+            None => entries.iter().take(limit).cloned().collect(),
+        },
+        _ => entries.iter().take(limit).cloned().collect(),
+    };
+    Some(format_prompt(&selected))
+}
+
 pub fn format_prompt(entries: &[Entry]) -> String {
     if entries.is_empty() {
         return String::new();
@@ -974,6 +1034,55 @@ mod tests {
         let mut dict = Dictionary::open(&dir.path().join("dictionary.yaml"))?;
         dict.add("Rust", &json!(["拉斯特"]))?;
         let compiled = dict.compiled.clone();
+        assert_eq!(dict.entries.len(), 1);
+        assert!(!compiled.prompt().is_empty());
+
+        // Embedding top-K selection returns None for small dictionaries and selects
+        // the semantically closest entries when exceeding `limit`.
+        let entries = vec![
+            Entry {
+                term: "BeefNoodle".into(),
+                aliases: vec![],
+            },
+            Entry {
+                term: "ButterworthHighpass4".into(),
+                aliases: vec!["巴特沃斯".into()],
+            },
+            Entry {
+                term: "TokyoStation".into(),
+                aliases: vec![],
+            },
+        ];
+        assert!(format_prompt_for_context(&entries, None, None, 40).is_none());
+        let mut emb = crate::embedding::EmbeddingIndex::default();
+        emb.insert(
+            crate::embedding::DASHSCOPE_SPACE,
+            "audio dsp filter",
+            &[1.0, 0.0],
+            10,
+        );
+        emb.insert(
+            crate::embedding::DASHSCOPE_SPACE,
+            &entry_embed_text(&entries[0]),
+            &[0.0, 1.0],
+            10,
+        );
+        emb.insert(
+            crate::embedding::DASHSCOPE_SPACE,
+            &entry_embed_text(&entries[1]),
+            &[0.99, 0.14],
+            10,
+        );
+        emb.insert(
+            crate::embedding::DASHSCOPE_SPACE,
+            &entry_embed_text(&entries[2]),
+            &[0.1, 0.99],
+            10,
+        );
+        let top1 = format_prompt_for_context(&entries, Some("audio dsp filter"), Some(&emb), 1)
+            .expect("should trim dictionary above limit");
+        assert!(top1.contains("ButterworthHighpass4"));
+        assert!(!top1.contains("BeefNoodle"));
         dict.add("Rust", &json!(["拉斯特"]))?;
         dict.reload()?;
         assert!(Arc::ptr_eq(&compiled, &dict.compiled));

@@ -71,6 +71,8 @@ pub fn parse_snapshot(s: &Value, excluded: &[String]) -> Option<CursorSnapshot> 
             .trim()
             .into(),
         window_title: clean(field("window_title"), MAX_WINDOW_TITLE_CHARS),
+        document_path: crate::context::sanitize_document_path(field("document_path")),
+        page_url: crate::context::sanitize_page_url(field("page_url")),
         before_cursor: tail(&before, MAX_BEFORE_CURSOR_CHARS).into(),
         selected_text: head(&selected, MAX_SELECTED_CHARS).into(),
         after_cursor: head(&after, MAX_AFTER_CURSOR_CHARS).into(),
@@ -137,6 +139,8 @@ pub fn sanitized_snapshot_json(snapshot: &CursorSnapshot) -> Value {
         "app_bundle_id": c.app_bundle_id,
         "app_name": c.app_name,
         "window_title": c.window_title,
+        "document_path": c.document_path,
+        "page_url": c.page_url,
         "before_cursor": c.before_cursor,
         "after_cursor": c.after_cursor,
         "selected_text": c.selected_text,

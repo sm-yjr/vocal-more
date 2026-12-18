@@ -99,6 +99,9 @@ pub struct Provider {
     pub(crate) http_pool: Arc<HttpClientPool>,
     pub(crate) scene: Arc<str>,
     pub(crate) semantic_memory_block: Arc<str>,
+    pub(crate) semantic_memory_hotwords: Arc<[String]>,
+    pub(crate) prompt_dictionary_override: Option<Arc<str>>,
+    pub(crate) vocabulary_entries_order: Option<Arc<[usize]>>,
     pub(crate) cursor_context: Option<Arc<CursorContext>>,
     pub(crate) prepared_context: Option<Arc<PreparedContext>>,
     pub(crate) recent_turns: Arc<Vec<String>>,
@@ -150,6 +153,9 @@ impl Provider {
             context: Arc::from(context.trim()),
             scene: Arc::from(""),
             semantic_memory_block: Arc::from(""),
+            semantic_memory_hotwords: Arc::default(),
+            prompt_dictionary_override: None,
+            vocabulary_entries_order: None,
             cursor_context: None,
             prepared_context: None,
             recent_turns: Arc::default(),
@@ -256,6 +262,9 @@ impl Provider {
         self.cursor_context = None;
         self.recent_turns = Arc::default();
         self.semantic_memory_block = Arc::from("");
+        self.semantic_memory_hotwords = Arc::default();
+        self.prompt_dictionary_override = None;
+        self.vocabulary_entries_order = None;
         self.prepared_context = Some(Arc::new(SmartContextEngine::revoked(&self.config)));
     }
     pub(crate) fn append_rollover_turn(&mut self, tail: String) {
@@ -313,6 +322,15 @@ impl Provider {
         self.semantic_memory_block = block;
         self.prepared_context = None;
     }
+    pub fn set_semantic_memory_hotwords(&mut self, hotwords: Vec<String>) {
+        self.semantic_memory_hotwords = Arc::from(hotwords);
+    }
+    pub fn set_prompt_dictionary_override(&mut self, prompt: Option<Arc<str>>) {
+        self.prompt_dictionary_override = prompt;
+    }
+    pub fn set_vocabulary_entries_order(&mut self, order: Option<Vec<usize>>) {
+        self.vocabulary_entries_order = order.map(Arc::from);
+    }
     fn apply_context_update(&mut self, value: &Value) -> bool {
         self.await_cursor_context = false;
         if let Some(obj) = value.as_object()
@@ -333,6 +351,9 @@ impl Provider {
                     .is_some_and(|p| p.access == ContextAccess::Revoked);
                 if self.screen_context
                     || !self.semantic_memory_block.is_empty()
+                    || !self.semantic_memory_hotwords.is_empty()
+                    || self.prompt_dictionary_override.is_some()
+                    || self.vocabulary_entries_order.is_some()
                     || self.cursor_context.is_some()
                     || !self.recent_turns.is_empty()
                     || !was_revoked
@@ -365,6 +386,10 @@ impl Provider {
                         self.semantic_memory_block = Arc::from("");
                         changed = true;
                     }
+                    if !self.semantic_memory_hotwords.is_empty() {
+                        self.semantic_memory_hotwords = Arc::default();
+                        changed = true;
+                    }
                     if !self.recent_turns.is_empty() {
                         self.recent_turns = Arc::default();
                         changed = true;
@@ -387,6 +412,43 @@ impl Provider {
             {
                 self.semantic_memory_block = Arc::from(block);
                 changed = true;
+            }
+            if let Some(hotwords) = obj
+                .get("semantic_memory_hotwords")
+                .and_then(Value::as_array)
+            {
+                let next: Vec<String> = hotwords
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                if self.semantic_memory_hotwords.as_ref() != next.as_slice() {
+                    self.semantic_memory_hotwords = Arc::from(next);
+                    changed = true;
+                }
+            }
+            if let Some(dict_val) = obj.get("prompt_dictionary") {
+                let next = dict_val
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(Arc::<str>::from);
+                if self.prompt_dictionary_override != next {
+                    self.prompt_dictionary_override = next;
+                    changed = true;
+                }
+            }
+            if let Some(order_val) = obj.get("vocabulary_entries_order") {
+                let next: Option<Arc<[usize]>> = order_val.as_array().map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_u64)
+                        .map(|n| n as usize)
+                        .collect::<Vec<_>>()
+                        .into()
+                });
+                if self.vocabulary_entries_order != next {
+                    self.vocabulary_entries_order = next;
+                    changed = true;
+                }
             }
             if let Some(snapshot_val) = obj.get("snapshot") {
                 let next = SmartContextEngine::prepare(
@@ -524,7 +586,14 @@ impl Provider {
     }
     pub fn build_vocabulary(&self, allow_super: bool) -> serde_json::Map<String, Value> {
         let prepared = self.resolve_prepared_context();
-        smart_context::build_vocabulary(&prepared, &self.config, &self.entries, allow_super)
+        smart_context::build_vocabulary_with_overrides(
+            &prepared,
+            &self.config,
+            &self.entries,
+            allow_super,
+            self.vocabulary_entries_order.as_deref(),
+            &self.semantic_memory_hotwords,
+        )
     }
     pub fn recognition_context_turns(&self) -> Vec<Value> {
         let prepared = self.resolve_prepared_context();
@@ -607,10 +676,14 @@ impl Provider {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
+        let dictionary_prompt = self
+            .prompt_dictionary_override
+            .as_deref()
+            .unwrap_or_else(|| self.compiled_dict.prompt());
         text::build_prompt_with_scene(
             &self.config,
             kind,
-            self.compiled_dict.prompt(),
+            dictionary_prompt,
             &full_context,
             &prepared.scene,
         )

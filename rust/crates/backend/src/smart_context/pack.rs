@@ -34,8 +34,14 @@ fn cursor_block(c: Option<&CursorContext>, anchors: &str) -> String {
         lines.push(format!("优先术语：{}", head(anchors, 96)));
     }
     if let Some(c) = c {
+        let location = if !c.document_path.is_empty() {
+            c.document_path.as_str()
+        } else {
+            c.page_url.as_str()
+        };
         for (label, value) in [
             ("窗口", head(&c.window_title, 56)),
+            ("位置", head(location, 48)),
             ("选中", head(&c.selected_text, 60)),
             ("光标前", tail(&c.before_cursor, 100)),
             ("光标后", head(&c.after_cursor, 56)),
@@ -171,6 +177,18 @@ pub fn build_prompt_appendix(p: &PreparedContext, transcript: Option<&str>) -> S
                 "window",
                 &c.window_title,
                 if extended { 120 } else { 48 },
+                false,
+            );
+            let location = if !c.document_path.is_empty() {
+                c.document_path.as_str()
+            } else {
+                c.page_url.as_str()
+            };
+            append_data(
+                &mut body,
+                "location",
+                location,
+                if extended { 100 } else { 48 },
                 false,
             );
             append_data(

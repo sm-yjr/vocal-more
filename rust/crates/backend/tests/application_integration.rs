@@ -156,32 +156,44 @@ impl Fixture {
                             "this is not valid json".into()
                         }
                         else if is_micro {
+                            let parsed_input: Option<Value> = user_text
+                                .find('{')
+                                .and_then(|idx| serde_json::from_str(&user_text[idx..]).ok());
+                            let signal_ids: Vec<String> = parsed_input
+                                .as_ref()
+                                .and_then(|v| v["signals"].as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|s| s["id"].as_str().map(str::to_owned))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
                             if user_text.contains("com.app.beta") {
                                 json!({
                                     "focus": [
-                                        {"text": "Beta 应用专属焦点", "confidence": "high"}
+                                        {"text": "Beta 应用专属焦点", "confidence": "high", "anchor": "window_title", "evidence_signal_ids": signal_ids}
                                     ],
                                     "durable": [
-                                        {"kind": "term", "text": "BetaOnlyTerm", "confidence": "high"}
+                                        {"kind": "term", "text": "BetaOnlyTerm", "confidence": "high", "anchor": "window_title", "evidence_signal_ids": signal_ids}
                                     ]
                                 }).to_string()
                             } else if user_text.contains("com.app.unanchored") {
                                 json!({
                                     "focus": [
-                                        {"text": "Rust 文本生成调试", "confidence": "high"}
+                                        {"text": "Rust 文本生成调试", "confidence": "high", "anchor": "dictation_only", "evidence_signal_ids": signal_ids}
                                     ],
                                     "durable": [
-                                        {"kind": "term", "text": "Rust 文本", "confidence": "high"}
+                                        {"kind": "term", "text": "Rust 文本", "confidence": "high", "anchor": "dictation_only", "evidence_signal_ids": signal_ids}
                                     ]
                                 }).to_string()
                             } else {
                                 json!({
                                     "focus": [
-                                        {"text": "Vocal More 语义记忆开发", "confidence": "high"},
-                                        {"text": "未印证的中置信猜测话题", "confidence": "medium"}
+                                        {"text": "Vocal More 语义记忆开发", "confidence": "high", "anchor": "window_title", "evidence_signal_ids": signal_ids},
+                                        {"text": "未印证的中置信猜测话题", "confidence": "medium", "anchor": "dictation_only", "evidence_signal_ids": signal_ids}
                                     ],
                                     "durable": [
-                                        {"kind": "correction_hint", "text": "Omni（易误听为欧米）", "confidence": "high"}
+                                        {"kind": "correction_hint", "text": "Omni（易误听为欧米）", "confidence": "high", "anchor": "window_title", "evidence_signal_ids": signal_ids}
                                     ]
                                 }).to_string()
                             }
@@ -3486,7 +3498,7 @@ async fn semantic_memory_refresh_digests_with_qwen4_max_and_injects_high_confide
                 "cursor_context": {
                     "app_name": "Cursor",
                     "app_bundle_id": "com.todesktop.230313mzl4w4u92",
-                    "window_title": "semantic_memory.rs — vocal-more",
+                    "window_title": "Vocal More 语义记忆开发 — Omni",
                     "before_cursor": "pub struct SemanticMemoryState"
                 }
             }),
@@ -4416,8 +4428,19 @@ async fn per_app_ledger_isolation_and_blank_window_continuity_across_restart() -
     let app = fixture.app(temp.path()).await?;
     let mut events = app.subscribe();
 
-    // Dictate in App Alpha and App Beta (with window titles as anchors).
-    for (bundle, name) in [("com.app.alpha", "AlphaApp"), ("com.app.beta", "BetaApp")] {
+    // Dictate in App Alpha and App Beta (with grounded window titles as anchors).
+    for (bundle, name, title) in [
+        (
+            "com.app.alpha",
+            "AlphaApp",
+            "Vocal More 语义记忆开发 — Omni",
+        ),
+        (
+            "com.app.beta",
+            "BetaApp",
+            "Beta 应用专属焦点 — BetaOnlyTerm",
+        ),
+    ] {
         let s = app
             .call(
                 "start",
@@ -4426,7 +4449,7 @@ async fn per_app_ledger_isolation_and_blank_window_continuity_across_restart() -
                     "cursor_context": {
                         "app_bundle_id": bundle,
                         "app_name": name,
-                        "window_title": "Workspace"
+                        "window_title": title
                     }
                 }),
             )
@@ -4827,7 +4850,7 @@ async fn excluding_app_a_while_recording_in_app_b_retracts_global_promotion_live
                 "cursor_context": {
                     "app_bundle_id": "com.app.secret_a",
                     "app_name": "SecretA",
-                    "window_title": "SecretDoc"
+                    "window_title": "Vocal More 语义记忆开发 — Omni (SecretDoc)"
                 }
             }),
         )

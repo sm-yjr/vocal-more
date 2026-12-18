@@ -260,6 +260,10 @@ enum Internal {
         cancelled: bool,
     },
     SemanticMemoryPersistFailed(String),
+    EmbeddingsComputed {
+        epoch: u64,
+        entries: Vec<(String, String, Vec<f32>)>,
+    },
     ObservationPoll(String, u64),
     Devices(u64, Result<Value>, Option<Reply>),
     ObservationProjected {
@@ -416,6 +420,13 @@ struct State {
     semantic_memory_persist: Arc<Mutex<(Option<SemanticMemoryState>, bool)>>,
     semantic_memory_write_lock: Arc<Mutex<()>>,
     semantic_memory_persist_error: Arc<Mutex<Option<String>>>,
+    embedding_cache_path: PathBuf,
+    embeddings: crate::embedding::EmbeddingIndex,
+    embedding_epoch: Arc<std::sync::atomic::AtomicU64>,
+    embedding_write_lock: Arc<Mutex<()>>,
+    embedding_sync_inflight: bool,
+    embedding_cancel: Option<CancellationToken>,
+    last_excluded_bundle_ids: HashSet<String>,
     last_semantic_memory_enabled: bool,
     last_semantic_memory_model: String,
     smart_context_diagnostics: Option<ContextDiagnostics>,
@@ -473,16 +484,7 @@ fn cursor_snippet(cursor: Option<&context::CursorContext>) -> String {
     let Some(cursor) = cursor else {
         return String::new();
     };
-    [
-        cursor.selected_text.as_str(),
-        cursor.before_cursor.as_str(),
-        cursor.after_cursor.as_str(),
-    ]
-    .into_iter()
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-    .collect::<Vec<_>>()
-    .join(" ")
+    context::format_cursor_snippet(cursor, 200)
 }
 fn required<'a>(params: &'a Value, key: &str) -> Result<&'a str> {
     params[key]
@@ -671,6 +673,8 @@ impl Application {
         }
         let dictionary_path = options.data_dir.join("dictionary.yaml");
         let semantic_memory_path = options.data_dir.join("semantic-memory.json");
+        let embedding_cache_path = crate::embedding::cache_path(&options.data_dir);
+        let embeddings = crate::embedding::EmbeddingIndex::load(&embedding_cache_path);
         let semantic_now = unix_now();
         let startup_excluded: Vec<String> = config
             .config
@@ -790,6 +794,17 @@ impl Application {
             semantic_memory_persist: Arc::new(Mutex::new((None, false))),
             semantic_memory_write_lock: Arc::new(Mutex::new(())),
             semantic_memory_persist_error: Arc::new(Mutex::new(None)),
+            embedding_cache_path,
+            embeddings,
+            embedding_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            embedding_write_lock: Arc::new(Mutex::new(())),
+            embedding_sync_inflight: false,
+            embedding_cancel: None,
+            last_excluded_bundle_ids: startup_excluded
+                .iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect(),
             last_semantic_memory_enabled,
             last_semantic_memory_model,
             smart_context_diagnostics: None,
@@ -799,6 +814,10 @@ impl Application {
         };
         if startup_purged {
             state.persist_semantic_memory();
+            state.invalidate_embeddings();
+        }
+        if !state.options.endpoints.fixture {
+            state.schedule_embedding_sync(Vec::new());
         }
         state.schedule_compaction();
         state.schedule_learning(Duration::ZERO);
@@ -1002,8 +1021,20 @@ impl State {
         self.emit("audio_input_status", self.input_status());
         self.prepare_audio(false);
         let excluded = self.excluded_bundle_ids();
+        let excluded_set: HashSet<String> = excluded
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let added_exclusion = excluded_set
+            .iter()
+            .any(|b| !self.last_excluded_bundle_ids.contains(b));
+        self.last_excluded_bundle_ids = excluded_set;
         let mut memory_view_changed = false;
         let purged_excluded = self.semantic_memory.purge_excluded(&excluded);
+        if purged_excluded || added_exclusion {
+            self.invalidate_embeddings();
+        }
         if purged_excluded {
             if let Some(cancel) = &self.semantic_memory_cancel {
                 cancel.cancel();
@@ -1604,13 +1635,35 @@ impl State {
                     provider.revoke_smart_context();
                 } else {
                     initial_snapshot = Some(snapshot);
+                    let parsed_cursor = if provider.config.get("cursor_context_enabled") == true {
+                        context::parse_cursor_context(snapshot, &excluded)
+                    } else {
+                        None
+                    };
+                    let query = parsed_cursor
+                        .as_ref()
+                        .map(context::CursorContext::semantic_query)
+                        .filter(|q| !q.is_empty());
                     if let Some((bundle_id, app_name)) = extract_snapshot_app(snapshot) {
                         if self.semantic_memory_config_enabled() {
-                            let block = self
-                                .semantic_memory
-                                .render_prompt_block(Some(&bundle_id), now_secs);
+                            let block = self.semantic_memory.render_prompt_block_ranked(
+                                Some(&bundle_id),
+                                query.as_deref(),
+                                Some(&self.embeddings),
+                                now_secs,
+                            );
                             if !block.is_empty() {
                                 provider.set_semantic_memory_block(Arc::from(block));
+                            }
+                            let mem_hotwords = self.semantic_memory.hotword_candidates(
+                                Some(&bundle_id),
+                                query.as_deref(),
+                                Some(&self.embeddings),
+                                now_secs,
+                                25,
+                            );
+                            if !mem_hotwords.is_empty() {
+                                provider.set_semantic_memory_hotwords(mem_hotwords);
                             }
                             let recent = self.semantic_memory.recent_turns_for(&bundle_id);
                             if !recent.is_empty() {
@@ -1622,10 +1675,50 @@ impl State {
                             app_name,
                         };
                     } else if self.semantic_memory_config_enabled() {
-                        let block = self.semantic_memory.render_prompt_block(None, now_secs);
+                        let block = self.semantic_memory.render_prompt_block_ranked(
+                            None,
+                            query.as_deref(),
+                            Some(&self.embeddings),
+                            now_secs,
+                        );
                         if !block.is_empty() {
                             provider.set_semantic_memory_block(Arc::from(block));
                         }
+                        let mem_hotwords = self.semantic_memory.hotword_candidates(
+                            None,
+                            query.as_deref(),
+                            Some(&self.embeddings),
+                            now_secs,
+                            25,
+                        );
+                        if !mem_hotwords.is_empty() {
+                            provider.set_semantic_memory_hotwords(mem_hotwords);
+                        }
+                    }
+                    if let Some(prompt_dict) = crate::dictionary::format_prompt_for_context(
+                        &self.dictionary.entries,
+                        query.as_deref(),
+                        Some(&self.embeddings),
+                        crate::dictionary::DICTIONARY_PROMPT_TOP_K,
+                    ) {
+                        provider.set_prompt_dictionary_override(Some(Arc::from(prompt_dict)));
+                    }
+                    if self.dictionary.entries.len() > 35
+                        && let Some(q) = query.as_deref()
+                    {
+                        provider.set_vocabulary_entries_order(
+                            crate::dictionary::rank_entry_indices_by_embedding(
+                                &self.dictionary.entries,
+                                q,
+                                &self.embeddings,
+                            ),
+                        );
+                    }
+                    if let Some(ctx) = parsed_cursor {
+                        provider.set_cursor_context(Some(ctx));
+                    }
+                    if let Some(q) = query {
+                        self.schedule_embedding_sync(vec![q]);
                     }
                 }
             } else if params["await_cursor_context"] == true
@@ -2720,6 +2813,7 @@ impl State {
             }
             "update_session_context" => {
                 let excluded = self.excluded_bundle_ids();
+                let cursor_enabled = self.config.config.get("cursor_context_enabled") == true;
                 let sm_enabled = self.semantic_memory_config_enabled();
                 let context_config_patch = self.smart_context_config_patch();
                 let Some(active) = &mut self.active else {
@@ -2763,15 +2857,52 @@ impl State {
                     return Ok(json!({"accepted": false}));
                 }
                 if let Some((bundle_id, app_name)) = extract_snapshot_app(snapshot) {
-                    let (memory_block, recent_turns) = if sm_enabled {
+                    let parsed_cursor = if cursor_enabled {
+                        context::parse_cursor_context(snapshot, &excluded)
+                    } else {
+                        None
+                    };
+                    let query = parsed_cursor
+                        .as_ref()
+                        .map(context::CursorContext::semantic_query)
+                        .filter(|q| !q.is_empty());
+                    let (memory_block, memory_hotwords, recent_turns) = if sm_enabled {
                         let now_secs = unix_now();
                         (
-                            self.semantic_memory
-                                .render_prompt_block(Some(&bundle_id), now_secs),
+                            self.semantic_memory.render_prompt_block_ranked(
+                                Some(&bundle_id),
+                                query.as_deref(),
+                                Some(&self.embeddings),
+                                now_secs,
+                            ),
+                            self.semantic_memory.hotword_candidates(
+                                Some(&bundle_id),
+                                query.as_deref(),
+                                Some(&self.embeddings),
+                                now_secs,
+                                25,
+                            ),
                             self.semantic_memory.recent_turns_for(&bundle_id),
                         )
                     } else {
-                        (String::new(), Vec::new())
+                        (String::new(), Vec::new(), Vec::new())
+                    };
+                    let prompt_dict = crate::dictionary::format_prompt_for_context(
+                        &self.dictionary.entries,
+                        query.as_deref(),
+                        Some(&self.embeddings),
+                        crate::dictionary::DICTIONARY_PROMPT_TOP_K,
+                    );
+                    let vocab_order = if self.dictionary.entries.len() > 35 {
+                        query.as_deref().and_then(|q| {
+                            crate::dictionary::rank_entry_indices_by_embedding(
+                                &self.dictionary.entries,
+                                q,
+                                &self.embeddings,
+                            )
+                        })
+                    } else {
+                        None
                     };
                     active.context_origin = ContextOrigin::Allowed {
                         bundle_id,
@@ -2781,6 +2912,11 @@ impl State {
                     let _ = Arc::make_mut(&mut provider.config).apply_form(&context_config_patch);
                     provider.set_recent_turns(recent_turns.clone());
                     provider.set_semantic_memory_block(Arc::from(memory_block.as_str()));
+                    provider.set_semantic_memory_hotwords(memory_hotwords.clone());
+                    provider.set_prompt_dictionary_override(
+                        prompt_dict.as_deref().map(Arc::<str>::from),
+                    );
+                    provider.set_vocabulary_entries_order(vocab_order.clone());
                     let prepared = SmartContextEngine::prepare(
                         &provider.config,
                         ContextInput {
@@ -2813,7 +2949,10 @@ impl State {
                             "snapshot": sanitized_snap,
                             "cursor": cursor,
                             "recent_turns": recent_turns,
-                            "semantic_memory_block": memory_block
+                            "semantic_memory_block": memory_block,
+                            "semantic_memory_hotwords": memory_hotwords,
+                            "prompt_dictionary": prompt_dict,
+                            "vocabulary_entries_order": vocab_order
                         }),
                     );
                     let injection =
@@ -2825,6 +2964,9 @@ impl State {
                         injection,
                         false,
                     );
+                    if let Some(q) = query {
+                        self.schedule_embedding_sync(vec![q]);
+                    }
                     return Ok(json!({"accepted": accepted}));
                 }
                 let fallback_memory = if sm_enabled {
@@ -3014,6 +3156,7 @@ impl State {
                 {
                     cancel.cancel();
                 }
+                self.invalidate_embeddings();
                 let view = self.emit_semantic_memory_changed();
                 Ok(json!({"ok":true,"scope":scope,"semantic_memory":view}))
             }
@@ -3608,6 +3751,125 @@ impl State {
                 .await;
         });
     }
+    fn invalidate_embeddings(&mut self) {
+        self.embedding_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.embedding_sync_inflight = false;
+        if let Some(cancel) = self.embedding_cancel.take() {
+            cancel.cancel();
+        }
+        self.embeddings.clear();
+        let _guard = self.embedding_write_lock.lock().unwrap();
+        let _ = std::fs::remove_file(&self.embedding_cache_path);
+    }
+
+    fn schedule_embedding_sync(&mut self, extra_queries: Vec<String>) {
+        if self.embedding_sync_inflight || self.shutdown.is_cancelled() {
+            return;
+        }
+        let sm_enabled = self.semantic_memory_config_enabled();
+        let cursor_enabled = self.config.config.get("cursor_context_enabled") == true;
+        let learning_enabled = self.config.config.get("dictionary_learning.enabled") == true;
+        if !sm_enabled && !cursor_enabled && !learning_enabled {
+            return;
+        }
+        let now_secs = unix_now();
+        let mut candidates = extra_queries;
+        if sm_enabled {
+            candidates.extend(self.semantic_memory.embeddable_texts(now_secs));
+        }
+        let use_dict_corpus = self.config.config.get("asr.use_dictionary_corpus") == true;
+        if learning_enabled || (use_dict_corpus && self.dictionary.entries.len() > 35) {
+            candidates.extend(
+                self.dictionary
+                    .entries
+                    .iter()
+                    .map(crate::dictionary::entry_embed_text),
+            );
+        }
+        if candidates.is_empty() {
+            return;
+        }
+
+        if self.key_present() {
+            let missing =
+                self.embeddings
+                    .missing_texts(crate::embedding::DASHSCOPE_SPACE, &candidates, 30);
+            if missing.is_empty() {
+                return;
+            }
+            let provider = self.provider("");
+            let internal = self.internal.clone();
+            let cancel = self.shutdown.child_token();
+            let epoch = self
+                .embedding_epoch
+                .load(std::sync::atomic::Ordering::SeqCst);
+            self.embedding_sync_inflight = true;
+            self.embedding_cancel = Some(cancel.clone());
+            self.tasks.spawn(async move {
+                let entries = match provider.call_embeddings(&missing, &cancel).await {
+                    Ok(vectors) => missing
+                        .into_iter()
+                        .zip(vectors)
+                        .map(|(text, vec)| {
+                            (crate::embedding::DASHSCOPE_SPACE.to_owned(), text, vec)
+                        })
+                        .collect(),
+                    Err(_) => Vec::new(),
+                };
+                let _ = internal
+                    .send(Internal::EmbeddingsComputed { epoch, entries })
+                    .await;
+            });
+            return;
+        }
+
+        // Offline local fallback via macOS NLEmbedding (never inside test fixtures).
+        if self.options.endpoints.fixture {
+            return;
+        }
+        let mut missing =
+            self.embeddings
+                .missing_texts(crate::embedding::APPLE_ZH_SPACE, &candidates, 20);
+        missing.retain(|text| {
+            self.embeddings
+                .get(crate::embedding::APPLE_EN_SPACE, text)
+                .is_none()
+        });
+        if missing.is_empty() {
+            return;
+        }
+        let internal = self.internal.clone();
+        let cancel = self.shutdown.child_token();
+        let blocking_jobs = self.blocking_jobs.clone();
+        let epoch = self
+            .embedding_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        self.embedding_sync_inflight = true;
+        self.embedding_cancel = Some(cancel.clone());
+        self.tasks.spawn(async move {
+            let computed = blocking_jobs
+                .spawn_blocking(move || {
+                    if cancel.is_cancelled() {
+                        Vec::new()
+                    } else {
+                        crate::embedding::EmbeddingIndex::compute_local_batch(&missing)
+                            .into_iter()
+                            .map(|(text, space, vec)| (space.to_owned(), text, vec))
+                            .collect()
+                    }
+                })
+                .await
+                .unwrap_or_default();
+            let _ = internal
+                .send(Internal::EmbeddingsComputed {
+                    epoch,
+                    entries: computed,
+                })
+                .await;
+        });
+    }
+
     fn drain_deferred_semantic_memory_digest(&mut self) -> bool {
         if self.active.is_some() || self.semantic_memory_busy || self.shutdown.is_cancelled() {
             return false;
@@ -3826,6 +4088,7 @@ impl State {
         self.learning_busy = true;
         let internal = self.internal.clone();
         let provider = self.provider("");
+        let embeddings_snapshot = self.embeddings.clone();
         let native = self.options.native.clone();
         let cancel = self.shutdown.child_token();
         let blocking_jobs = self.blocking_jobs.clone();
@@ -3837,7 +4100,13 @@ impl State {
             } else if excluded && job.apply_origin != "review" {
                 Ok(Decision::ignore("learning_disabled_or_excluded"))
             } else {
-                learning_store::classify(&provider, &job.evidence, &cancel).await
+                learning_store::classify(
+                    &provider,
+                    &job.evidence,
+                    Some(&embeddings_snapshot),
+                    &cancel,
+                )
+                .await
             };
             let result = match decision {
                 Ok(decision)
@@ -4262,6 +4531,40 @@ impl State {
                 self.semantic_memory.last_error = Some(message);
                 self.emit_semantic_memory_changed();
             }
+            Internal::EmbeddingsComputed { epoch, entries } => {
+                if epoch
+                    != self
+                        .embedding_epoch
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Ok(());
+                }
+                self.embedding_sync_inflight = false;
+                self.embedding_cancel = None;
+                if self.shutdown.is_cancelled() || entries.is_empty() {
+                    return Ok(());
+                }
+                let now = unix_now();
+                let mut inserted = false;
+                for (space, text, vec) in entries {
+                    if self.embeddings.insert(&space, &text, &vec, now) {
+                        inserted = true;
+                    }
+                }
+                if inserted {
+                    let mut snapshot = self.embeddings.clone();
+                    let path = self.embedding_cache_path.clone();
+                    let epoch_ref = self.embedding_epoch.clone();
+                    let write_lock = self.embedding_write_lock.clone();
+                    self.blocking_jobs.spawn_blocking(move || {
+                        let _guard = write_lock.lock().unwrap();
+                        if epoch_ref.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+                            return;
+                        }
+                        let _ = snapshot.save_if_dirty(&path);
+                    });
+                }
+            }
             Internal::SemanticMemoryMicroFinished {
                 force_dream,
                 billed_cost_cny,
@@ -4366,6 +4669,7 @@ impl State {
                 self.semantic_memory_busy = false;
                 self.persist_semantic_memory();
                 self.emit_semantic_memory_changed();
+                self.schedule_embedding_sync(Vec::new());
                 if !self.drain_deferred_semantic_memory_digest()
                     && self.semantic_memory.last_error.is_none()
                     && self.semantic_memory_config_enabled()
@@ -4412,6 +4716,7 @@ impl State {
                 }
                 self.persist_semantic_memory();
                 self.emit_semantic_memory_changed();
+                self.schedule_embedding_sync(Vec::new());
                 if !self.drain_deferred_semantic_memory_digest()
                     && self.semantic_memory.last_error.is_none()
                     && self.semantic_memory_config_enabled()
@@ -4852,6 +5157,9 @@ impl State {
         }
         self.abort_semantic_memory_timer();
         if let Some(cancel) = self.semantic_memory_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(cancel) = self.embedding_cancel.take() {
             cancel.cancel();
         }
         self.claimed_paste = None;

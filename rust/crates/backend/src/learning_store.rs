@@ -1226,9 +1226,11 @@ pub(crate) fn retryable(error: &anyhow::Error) -> bool {
 pub(crate) async fn classify(
     provider: &crate::provider::Provider,
     evidence: &Value,
+    embeddings: Option<&crate::embedding::EmbeddingIndex>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Decision> {
-    let user_payload = learning::classification_payload(evidence, &provider.entries);
+    let user_payload =
+        learning::classification_payload_with_embeddings(evidence, &provider.entries, embeddings);
     let request = json!({
         "model": LEARNING_MODEL,
         "messages": [
