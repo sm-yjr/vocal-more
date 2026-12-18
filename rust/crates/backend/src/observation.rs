@@ -73,6 +73,38 @@ fn bounds(before: &str, after: &str) -> (usize, usize, usize) {
 const MAX_AX_SCALARS: usize = 8_000;
 const MAX_PROJECTION_OPS: usize = 250_000;
 
+enum UniqueOccurrence {
+    None,
+    One(usize),
+    Multiple,
+}
+
+fn find_unique_overlapping_occurrence(haystack: &str, needle: &str) -> UniqueOccurrence {
+    if needle.is_empty() {
+        return UniqueOccurrence::None;
+    }
+    let mut found: Option<usize> = None;
+    let mut scalar_offset = 0usize;
+    let mut byte_offset = 0usize;
+    while let Some(rel_byte) = haystack[byte_offset..].find(needle) {
+        let match_byte = byte_offset + rel_byte;
+        scalar_offset += haystack[byte_offset..match_byte].chars().count();
+        if found.is_some() {
+            return UniqueOccurrence::Multiple;
+        }
+        found = Some(scalar_offset);
+        let Some(first_ch) = haystack[match_byte..].chars().next() else {
+            break;
+        };
+        byte_offset = match_byte + first_ch.len_utf8();
+        scalar_offset += 1;
+    }
+    match found {
+        Some(pos) => UniqueOccurrence::One(pos),
+        None => UniqueOccurrence::None,
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProjectionOutcome {
     Projected(String),
@@ -332,7 +364,10 @@ pub(crate) type ProjectionHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 pub struct Observation {
     pub id: String,
+    post_paste: bool,
     original: Value,
+    observed_target_id: String,
+    observed_bundle_id: String,
     raw: String,
     pasted: String,
     recording: Value,
@@ -391,7 +426,10 @@ impl Observation {
         }
         Some(Self {
             id,
+            post_paste: false,
             original,
+            observed_target_id: String::new(),
+            observed_bundle_id: String::new(),
             raw: string(paste, "raw_text").chars().take(8000).collect(),
             pasted,
             recording: paste["recording_id"].clone(),
@@ -415,16 +453,67 @@ impl Observation {
             before_projection: None,
         })
     }
+    pub fn prepare_post_paste(id: String, paste: &Value, now: f64) -> Option<Self> {
+        let pasted_raw = string(paste, "text");
+        if pasted_raw.len() > MAX_AX_SCALARS * 4 {
+            return None;
+        }
+        let pasted = normalized(pasted_raw);
+        if pasted.is_empty() || length(&pasted) > MAX_AX_SCALARS {
+            return None;
+        }
+        Some(Self {
+            id,
+            post_paste: true,
+            original: Value::Null,
+            observed_target_id: String::new(),
+            observed_bundle_id: String::new(),
+            raw: string(paste, "raw_text").chars().take(8000).collect(),
+            pasted,
+            recording: paste["recording_id"].clone(),
+            mode: string(paste, "mode").into(),
+            original_text: String::new(),
+            selection: None,
+            baseline: None,
+            baseline_set_at: None,
+            original_replaced: String::new(),
+            span: None,
+            latest: String::new(),
+            last_change: None,
+            last_poll_readable: true,
+            last_observed_raw: None,
+            unchanged_polls: 0,
+            diff: OnceLock::new(),
+            ime: OnceLock::new(),
+            post_deadline: now + 1.0,
+            deadline: now + BASE_WINDOW_SECS + 1.0,
+            #[cfg(feature = "perf-test")]
+            before_projection: None,
+        })
+    }
     #[cfg(feature = "perf-test")]
     pub(crate) fn with_projection_hook(mut self, hook: Option<ProjectionHook>) -> Self {
         self.before_projection = hook;
         self
     }
+    pub fn has_baseline(&self) -> bool {
+        self.baseline.is_some()
+    }
     pub fn target_id(&self) -> &str {
-        string(&self.original, "target_id")
+        let id = string(&self.original, "target_id");
+        if id.is_empty() {
+            &self.observed_target_id
+        } else {
+            id
+        }
     }
     pub fn app_bundle_id(&self) -> &str {
-        string(&self.original, "app_bundle_id")
+        let bundle = string(&self.original, "app_bundle_id");
+        if bundle.is_empty() {
+            &self.observed_bundle_id
+        } else {
+            bundle
+        }
     }
     pub fn expired(&self, now: f64) -> bool {
         now >= self.deadline_at()
@@ -604,13 +693,93 @@ impl Observation {
     pub fn deadline(&self, now: f64) -> Progress {
         self.completed(now, false)
     }
+    pub fn flush(&self, now: f64) -> Progress {
+        self.completed(now, true)
+    }
+    fn poll_post_paste_initial(
+        &mut self,
+        focused: &Value,
+        now: f64,
+        finishing: bool,
+        focused_matches_target: bool,
+    ) -> Progress {
+        if !focused_matches_target || focused.is_null() || focused["is_secure"] == true {
+            return Progress::Finished(None);
+        }
+        let target_id = string(focused, "target_id");
+        if !target_id.is_empty() {
+            self.observed_target_id = target_id.to_owned();
+        }
+        let bundle_id = string(focused, "app_bundle_id");
+        if !bundle_id.is_empty() {
+            self.observed_bundle_id = bundle_id.to_owned();
+        }
+        let Some(raw) = bounded_raw(focused) else {
+            return Progress::Finished(None);
+        };
+        let mut boundaries = Vec::new();
+        let value = normalize_with_boundaries(raw, |offset| boundaries.push(offset));
+        if length(&value) > MAX_AX_SCALARS {
+            return Progress::Finished(None);
+        }
+        let pasted_len = length(&self.pasted);
+        let span = match focused["selection_start"].as_u64() {
+            Some(raw_start) => {
+                if focused["selection_length"].as_u64().unwrap_or(0) == 0
+                    && let Some(caret) = usize::try_from(raw_start)
+                        .ok()
+                        .and_then(|offset| boundaries.get(offset).copied())
+                    && caret >= pasted_len
+                    && slice(&value, caret - pasted_len, caret) == self.pasted
+                {
+                    Some((caret - pasted_len, caret))
+                } else {
+                    None
+                }
+            }
+            None => match find_unique_overlapping_occurrence(&value, &self.pasted) {
+                UniqueOccurrence::One(start) => {
+                    start.checked_add(pasted_len).map(|end| (start, end))
+                }
+                UniqueOccurrence::Multiple => return Progress::Finished(None),
+                UniqueOccurrence::None => None,
+            },
+        };
+        if let Some((start, end)) = span {
+            self.original = focused.clone();
+            self.baseline = Some(value);
+            self.baseline_set_at = Some(now);
+            self.span = Some((start, end));
+            self.original_replaced.clear();
+            self.latest = self.pasted.clone();
+            self.last_observed_raw = Some(raw.to_owned());
+            self.last_poll_readable = true;
+            self.unchanged_polls = 0;
+            self.deadline = now + BASE_WINDOW_SECS;
+            return if finishing {
+                self.completed(now, true)
+            } else {
+                Progress::Pending
+            };
+        }
+        self.unchanged_polls = 0;
+        if finishing || now >= self.post_deadline {
+            Progress::Finished(None)
+        } else {
+            Progress::Pending
+        }
+    }
     pub fn poll(
         &mut self,
         focused: &Value,
         retained: &Value,
         now: f64,
         finishing: bool,
+        focused_matches_target: bool,
     ) -> Progress {
+        if self.post_paste && self.original.is_null() {
+            return self.poll_post_paste_initial(focused, now, finishing, focused_matches_target);
+        }
         let focused_same = same(&self.original, focused);
         let retained_same = same(&self.original, retained);
         let verified_focus_loss = !focused_same && (!focused.is_null() || retained_same);

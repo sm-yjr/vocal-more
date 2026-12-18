@@ -27,8 +27,31 @@ use schema::{Field, Kind, Tab, get, put};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
+
+const SANDBOX_CORRELATION_WINDOW: Duration = Duration::from_secs(5);
+
+struct PendingSandboxDictation {
+    text: String,
+    baseline_occurrences: usize,
+    received_at: Instant,
+}
+
+fn matches_sandbox_dictation(
+    pending: &PendingSandboxDictation,
+    new_text: &str,
+    now: Instant,
+) -> bool {
+    if now.saturating_duration_since(pending.received_at) > SANDBOX_CORRELATION_WINDOW {
+        return false;
+    }
+    new_text.matches(&pending.text).count() > pending.baseline_occurrences
+}
 
 #[derive(Clone, PartialEq)]
 pub(super) struct OptionItem {
@@ -91,7 +114,6 @@ pub struct Settings {
     nav_index: usize,
     page_scroll: ScrollHandle,
     sidebar_search: Entity<InputState>,
-    shortcut_filter: Option<Entity<InputState>>,
     pub(super) controls: HashMap<&'static str, Control>,
     pub(super) prompts: HashMap<&'static str, Entity<TextareaState>>,
     edit_rev: u64,
@@ -141,6 +163,11 @@ pub struct Settings {
     pub(super) rerun_confirm: bool,
     pub(super) advanced_sections: HashMap<&'static str, bool>,
     pub(super) onboarding_step: usize,
+    pub(super) onboarding_sandbox: Option<Entity<TextareaState>>,
+    pub(super) onboarding_first_dictation_ok: bool,
+    pub(super) onboarding_mic_troubleshoot_open: bool,
+    pending_sandbox_dictation: Option<PendingSandboxDictation>,
+    sandbox_focused: Arc<AtomicBool>,
     pub(super) history_filter: &'static str,
     history: pages::HistoryCache,
     history_page: components::ListPage,
@@ -157,6 +184,15 @@ pub fn open(
     commands: CommandSink,
     cx: &mut App,
 ) -> anyhow::Result<(AnyWindowHandle, Entity<Settings>)> {
+    open_with_sandbox_focus(snapshot, commands, Arc::new(AtomicBool::new(false)), cx)
+}
+
+pub fn open_with_sandbox_focus(
+    snapshot: Value,
+    commands: CommandSink,
+    sandbox_focused: Arc<AtomicBool>,
+    cx: &mut App,
+) -> anyhow::Result<(AnyWindowHandle, Entity<Settings>)> {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::centered(size(px(890.), px(687.)), cx)),
         window_min_size: Some(size(px(640.), px(480.))),
@@ -171,7 +207,7 @@ pub fn open(
         ..Default::default()
     };
     gpui_kit::open_window(options, cx, move |window, cx| {
-        cx.new(|cx| Settings::new(snapshot, commands, window, cx))
+        cx.new(|cx| Settings::new(snapshot, commands, sandbox_focused, window, cx))
     })
     .map_err(|error| anyhow::anyhow!(error.to_string()))
 }
@@ -196,6 +232,7 @@ impl Settings {
     fn new(
         mut snapshot: Value,
         commands: CommandSink,
+        sandbox_focused: Arc<AtomicBool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -227,7 +264,6 @@ impl Settings {
             nav_index: 0,
             page_scroll: ScrollHandle::new(),
             sidebar_search: cx.new(|cx| InputState::new(window, cx)),
-            shortcut_filter: None,
             narrow: false,
             focus_recording: snapshot["focus_recording_id"].as_str().map(str::to_owned),
             snapshot,
@@ -277,6 +313,11 @@ impl Settings {
             rerun_confirm: false,
             advanced_sections: HashMap::new(),
             onboarding_step: 0,
+            onboarding_sandbox: None,
+            onboarding_first_dictation_ok: false,
+            onboarding_mic_troubleshoot_open: false,
+            pending_sandbox_dictation: None,
+            sandbox_focused,
             history_filter: "all",
             history: Default::default(),
             history_page: Default::default(),
@@ -327,7 +368,175 @@ impl Settings {
             }
         })
         .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.sync_sandbox_focus(window, cx);
+            if window.is_window_active() && get(this.config(), "icloud_sync.enabled") == true {
+                this.commands
+                    .request("sync_icloud_now", json!({"reason": "activate"}));
+            }
+        })
+        .detach();
         this
+    }
+    pub fn sandbox_focused(&self) -> bool {
+        self.sandbox_focused.load(Ordering::Acquire)
+    }
+    fn onboarding_sandbox_placeholder(&self) -> &'static str {
+        self.text(
+            "点击这里，按住 Fn 轻声说一句，松开看文字自动上屏…",
+            "Click here, hold Fn and whisper a sentence, then release to see it paste…",
+        )
+    }
+    fn ensure_onboarding_sandbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.onboarding_sandbox.is_some() {
+            return;
+        }
+        let placeholder = self.onboarding_sandbox_placeholder();
+        let sandbox = cx.new(|cx| TextareaState::new(window, cx).placeholder(placeholder));
+        cx.subscribe_in(
+            &sandbox,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Focus => {
+                    this.stop_mic_preview_for_sandbox();
+                    this.sync_sandbox_focus(window, cx);
+                }
+                InputEvent::Blur => {
+                    this.sync_sandbox_focus(window, cx);
+                }
+                InputEvent::Change => {
+                    this.on_sandbox_text_changed(input, cx);
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        self.onboarding_sandbox = Some(sandbox);
+    }
+    fn stop_mic_preview_for_sandbox(&mut self) {
+        self.mic_auto_play = false;
+        if self.mic_playing || self.mic_playback_requested {
+            self.commands.request("stop_mic_test_playback", json!({}));
+            self.mic_playing = false;
+            self.mic_playback_requested = false;
+        }
+        if self.calibration.phase.is_none() {
+            self.stop_mic();
+        }
+    }
+    pub(super) fn sync_sandbox_focus(&self, window: &Window, cx: &App) {
+        let focused = !self.closed
+            && get(self.config(), "ui.onboarding_completed") != true
+            && self.onboarding_step == 2
+            && !self.calibration.open
+            && window.is_window_active()
+            && self
+                .onboarding_sandbox
+                .as_ref()
+                .is_some_and(|sandbox| sandbox.focus_handle(cx).is_focused(window));
+        self.sandbox_focused.store(focused, Ordering::Release);
+    }
+    pub(super) fn focus_onboarding_sandbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_mic_preview_for_sandbox();
+        self.ensure_onboarding_sandbox(window, cx);
+        if let Some(sandbox) = &self.onboarding_sandbox {
+            let handle = sandbox.focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+        self.sync_sandbox_focus(window, cx);
+    }
+    pub(super) fn set_onboarding_step(
+        &mut self,
+        step: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let step = step.min(2);
+        let entering_step3 = step == 2 && self.onboarding_step != 2;
+        self.onboarding_step = step;
+        if step == 2 {
+            self.stop_mic_preview_for_sandbox();
+            self.ensure_onboarding_sandbox(window, cx);
+            if entering_step3 {
+                self.focus_onboarding_sandbox(window, cx);
+            } else {
+                self.sync_sandbox_focus(window, cx);
+            }
+        } else {
+            self.pending_sandbox_dictation = None;
+            self.sync_sandbox_focus(window, cx);
+        }
+        cx.notify();
+    }
+    fn reset_onboarding_sandbox_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.onboarding_first_dictation_ok = false;
+        self.pending_sandbox_dictation = None;
+        self.onboarding_mic_troubleshoot_open = false;
+        if let Some(sandbox) = &self.onboarding_sandbox {
+            sandbox.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.sync_sandbox_focus(window, cx);
+    }
+    fn handle_onboarding_completed_transition(
+        &mut self,
+        was_completed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now_completed = get(self.config(), "ui.onboarding_completed") == true;
+        if was_completed && !now_completed {
+            self.reset_onboarding_sandbox_state(window, cx);
+        } else if !was_completed && now_completed {
+            self.pending_sandbox_dictation = None;
+            self.sync_sandbox_focus(window, cx);
+        }
+    }
+    fn on_final_result(&mut self, params: &Value, cx: &mut Context<Self>) {
+        if get(self.config(), "ui.onboarding_completed") == true
+            || self.onboarding_step != 2
+            || self.onboarding_first_dictation_ok
+        {
+            return;
+        }
+        let Some(trimmed) = params["text"]
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        else {
+            return;
+        };
+        let baseline_occurrences = self
+            .onboarding_sandbox
+            .as_ref()
+            .map(|sandbox| sandbox.read(cx).value().as_ref().matches(trimmed).count())
+            .unwrap_or(0);
+        self.pending_sandbox_dictation = Some(PendingSandboxDictation {
+            text: trimmed.to_owned(),
+            baseline_occurrences,
+            received_at: Instant::now(),
+        });
+    }
+    fn on_sandbox_text_changed(&mut self, input: &Entity<TextareaState>, cx: &mut Context<Self>) {
+        if self.onboarding_first_dictation_ok
+            || self.onboarding_step != 2
+            || get(self.config(), "ui.onboarding_completed") == true
+        {
+            return;
+        }
+        let now = Instant::now();
+        let Some(pending) = &self.pending_sandbox_dictation else {
+            return;
+        };
+        if now.saturating_duration_since(pending.received_at) > SANDBOX_CORRELATION_WINDOW {
+            self.pending_sandbox_dictation = None;
+            return;
+        }
+        let new_text = input.read(cx).value();
+        if matches_sandbox_dictation(pending, new_text.as_ref(), now) {
+            self.onboarding_first_dictation_ok = true;
+            self.pending_sandbox_dictation = None;
+            cx.notify();
+        }
     }
     fn ensure_visible_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if get(self.config(), "ui.onboarding_completed") == &json!(true) {
@@ -338,7 +547,9 @@ impl Settings {
                 window,
                 cx,
             );
+            self.ensure_onboarding_sandbox(window, cx);
         }
+        self.sync_sandbox_focus(window, cx);
     }
 
     fn ensure_tab_controls(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
@@ -380,16 +591,6 @@ impl Settings {
                 })
                 .detach();
                 self.filter = Some(filter);
-            }
-            Tab::Audio if self.shortcut_filter.is_none() => {
-                let filter = cx.new(|cx| InputState::new(window, cx));
-                cx.subscribe(&filter, |_, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        cx.notify();
-                    }
-                })
-                .detach();
-                self.shortcut_filter = Some(filter);
             }
             Tab::Dictionary if self.term.is_none() => {
                 let mut create = || {
@@ -478,7 +679,7 @@ impl Settings {
                     .detach();
                     Control::Input(input)
                 }
-                Kind::Choice(_) | Kind::Model | Kind::Device => {
+                Kind::Choice(_) | Kind::Device => {
                     let items = self.options(*field);
                     let selected = items
                         .iter()
@@ -491,16 +692,12 @@ impl Settings {
                             window,
                             cx,
                         )
-                        .searchable(matches!(field.kind, Kind::Model | Kind::Device))
+                        .searchable(matches!(field.kind, Kind::Device))
                     });
                     let key = field.key;
                     cx.subscribe_in(&select,window,move |this,_,event:&SelectEvent<Vec<OptionItem>>,window,cx| {
                         let SelectEvent::Confirm(Some(value))=event else {return;};
                         match key {
-                            "asr.model"=>{
-                                let transport=this.array("asr_models").iter().find(|item|item["id"].as_str()==Some(value.as_ref())).map(|item|item["transport"].clone()).unwrap_or(Value::Null);
-                                this.action("setAsrModel",json!({"model":value.as_ref(),"backend":transport}), cx);
-                            },
                             "audio.input_device"=>{this.action("setDevice",json!({"device":if value.is_empty(){Value::Null}else{json!(value.as_ref())}}), cx);},
                             _=>this.set_config(key,json!(value.as_ref()),window,cx),
                         }
@@ -606,39 +803,6 @@ impl Settings {
             .map(Vec::as_slice)
             .unwrap_or_default()
     }
-    pub(super) fn native_asr(&self) -> bool {
-        self.array("asr_models")
-            .iter()
-            .find(|model| &model["id"] == get(self.config(), "asr.model"))
-            .is_some_and(|model| model["pipeline"] == "native_asr")
-    }
-    pub(super) fn hybrid_asr(&self) -> bool {
-        self.array("asr_models")
-            .iter()
-            .find(|model| &model["id"] == get(self.config(), "asr.model"))
-            .is_some_and(|model| model["pipeline"] == "hybrid_asr")
-    }
-    pub(super) fn hybrid_needs_second_stage(&self) -> bool {
-        if get(self.config(), "enable_polish") != true {
-            return false;
-        }
-        let llm = &self.config()["llm"];
-        let has_override = llm["prompt_overrides"].as_object().is_some_and(|map| {
-            map.values().any(|item| {
-                item["enabled"] == true
-                    && item["prompt"]
-                        .as_str()
-                        .is_some_and(|p| !p.trim().is_empty())
-            })
-        });
-        llm["polish_mode"] != "dictation"
-            || llm["output_language"] != "auto"
-            || llm["level"] != "minimal"
-            || llm["tone"] != "neutral"
-            || llm["persona"] != "default"
-            || llm["structured"] == true
-            || has_override
-    }
     pub(super) fn accessibility_ready(&self) -> bool {
         !self
             .array("environment_checks")
@@ -687,19 +851,7 @@ impl Settings {
                         && self.snapshot["audio_input_status"]["gain_control"] == "apple_agc")
             }
             "audio.highpass_freq" => get(self.config(), "audio.highpass_filter") == false,
-            "enable_polish" => self.native_asr(),
-            "llm.enable_thinking" => {
-                self.native_asr()
-                    || get(self.config(), "enable_polish") == false
-                    || !self
-                        .array("llm_models")
-                        .iter()
-                        .find(|model| &model["id"] == get(self.config(), "llm.model"))
-                        .is_some_and(|model| model["supports_thinking"] == true)
-            }
-            _ if key.starts_with("llm.") => {
-                self.native_asr() || get(self.config(), "enable_polish") == false
-            }
+            _ if key.starts_with("llm.") => get(self.config(), "enable_polish") == false,
             _ => false,
         }
     }
@@ -718,25 +870,6 @@ impl Settings {
                         value.to_string(),
                         if english { en } else { zh }.to_string(),
                         false,
-                    )
-                })
-                .collect(),
-            Kind::Model => self
-                .array(if field.key == "asr.model" {
-                    "asr_models"
-                } else {
-                    "llm_models"
-                })
-                .iter()
-                .enumerate()
-                .map(|(index, model)| {
-                    item(
-                        model["id"]
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("separator-{index}")),
-                        model["display_name"].as_str().unwrap_or("Model").to_owned(),
-                        model["separator"] == true,
                     )
                 })
                 .collect(),
@@ -889,7 +1022,9 @@ impl Settings {
         } else if let Some((&key, Control::Input(_))) = self.controls.get_key_value(key) {
             self.track_config_drafts(request, vec![ConfigDraft::Input(key)]);
         }
+        let was_onboarding_completed = get(self.config(), "ui.onboarding_completed") == true;
         put(self.config_mut(), key, value);
+        self.handle_onboarding_completed_transition(was_onboarding_completed, window, cx);
         if clear_key {
             self.clear_key_input(window, cx);
         }
@@ -983,7 +1118,9 @@ impl Settings {
             }))
             .collect();
         self.track_config_drafts(request, drafts);
+        let was_onboarding_completed = get(self.config(), "ui.onboarding_completed") == true;
         merge_config_patch(self.config_mut(), &patch);
+        self.handle_onboarding_completed_transition(was_onboarding_completed, window, cx);
         if patch.pointer("/asr/scenes").is_some() {
             self.scenes = parse_scenes(self.config());
         }
@@ -1245,7 +1382,7 @@ impl Settings {
             {
                 (None, Some("audio"), None)
             }
-            Tab::Recognition if matches_any("端点 规格 model studio endpoint specs token") => {
+            Tab::Recognition if matches_any("端点 实时 model studio endpoint realtime") => {
                 (None, Some("recognition"), None)
             }
             Tab::Recognition if matches_any("提示词 prompt prompts custom 覆盖 自定义提示词") => {
@@ -1256,17 +1393,29 @@ impl Settings {
             {
                 (None, Some("polish-style"), None)
             }
-            Tab::SmartContext if matches_any("诊断 diagnostics") => (
+            Tab::SmartContext if matches_any("诊断 最近一次 diagnostics latest") => (
                 None,
-                None,
+                Some("smart-context-diagnostics"),
                 Some(SharedString::from("smart-context-diagnostics-card")),
             ),
+            Tab::SmartContext
+                if matches_any(
+                    "预测 热词 衔接 详细 prediction hotwords boundary context detail",
+                ) =>
+            {
+                (None, Some("smart-context-prediction"), None)
+            }
+            Tab::SmartContext if matches_any("隐私 排除 权限 privacy excluded permissions") => {
+                (
+                    None,
+                    None,
+                    Some(SharedString::from("smart-context-privacy-card")),
+                )
+            }
             Tab::SmartContext if matches_any("听写场景 场景 scene scenes") => {
                 (None, None, Some(SharedString::from("smart-context-scenes")))
             }
-            Tab::SmartContext
-                if matches_any("记忆 语义 整理 长期偏好 memory semantic digest model") =>
-            {
+            Tab::SmartContext if matches_any("记忆 语义 整理 长期偏好 memory semantic digest") => {
                 (None, Some("semantic-memory"), None)
             }
             Tab::Dictionary if matches_any("bundle id yaml 词典文件 本地文件 file") => (
@@ -1313,11 +1462,13 @@ impl Settings {
             | "audio.waveform_ceiling_dbfs"
             | "audio.tail_padding_ms" => Some("audio"),
             "asr.realtime_url" => Some("recognition"),
-            "semantic_memory.model" => Some("semantic-memory"),
+            "smart_context.prediction_enabled"
+            | "smart_context.dynamic_hotwords_enabled"
+            | "smart_context.boundary_adjustment_enabled"
+            | "smart_context.context_detail" => Some("smart-context-prediction"),
             "llm.polish_mode" | "llm.structured" | "llm.tone" | "llm.persona" => {
                 Some("polish-style")
             }
-            "llm.model" | "llm.temperature" | "llm.enable_thinking" => Some("polish"),
             "dictionary_learning.excluded_bundle_ids" => Some("dictionary-advanced"),
             _ => None,
         }
@@ -1414,6 +1565,10 @@ impl Settings {
             "refreshSemanticMemory" => self
                 .commands
                 .request_checked("refresh_semantic_memory", params),
+            "syncIcloudNow" => self.commands.request_checked("sync_icloud_now", params),
+            "openFilesAndFoldersSettings" => self
+                .commands
+                .request_checked("open_files_and_folders_settings", params),
             _ => {
                 params["action"] = json!(action);
                 self.commands.request_checked("ui_action", params)
@@ -1486,11 +1641,6 @@ impl Settings {
             ),
             (Some(&self.sidebar_search), "搜索设置", "Search settings"),
             (
-                self.shortcut_filter.as_ref(),
-                "筛选快捷键…",
-                "Filter shortcuts…",
-            ),
-            (
                 self.memory_note_input.as_ref(),
                 "例如：常写 Rust 与 GPUI，偏好简洁表达…",
                 "e.g. Writes Rust and GPUI, prefers concise phrasing…",
@@ -1502,6 +1652,12 @@ impl Settings {
                     input.set_placeholder(placeholder, window, cx)
                 });
             }
+        }
+        if let Some(sandbox) = &self.onboarding_sandbox {
+            let placeholder = self.onboarding_sandbox_placeholder();
+            sandbox.update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx)
+            });
         }
         self.dict.sync_placeholders(self.english(), window, cx);
     }
@@ -1793,9 +1949,17 @@ impl Settings {
         if merged_smart_context.is_object() {
             snapshot["smart_context"] = merged_smart_context;
         }
+        if !snapshot["icloud_sync"].is_object() {
+            snapshot["icloud_sync"] = if self.snapshot["icloud_sync"].is_object() {
+                self.snapshot["icloud_sync"].clone()
+            } else {
+                default_icloud_sync_status()
+            };
+        }
         if self.snapshot == snapshot {
             return false;
         }
+        let was_onboarding_completed = get(self.config(), "ui.onboarding_completed") == true;
         let config_changed = self.config() != &snapshot["config"];
         let recordings_changed = self.snapshot["recordings"] != snapshot["recordings"];
         let dictionary_changed = self.snapshot["dictionary"] != snapshot["dictionary"];
@@ -1805,6 +1969,7 @@ impl Settings {
             self.scenes = parse_scenes(&snapshot["config"]);
         }
         self.snapshot = snapshot;
+        self.handle_onboarding_completed_transition(was_onboarding_completed, window, cx);
         if config_changed {
             self.update_preferences(prefs, window, cx);
         }
@@ -1976,10 +2141,13 @@ impl Settings {
                 if self.config() == &config {
                     return;
                 }
+                let was_onboarding_completed =
+                    get(self.config(), "ui.onboarding_completed") == true;
                 if self.config()["asr"]["scenes"] != config["asr"]["scenes"] {
                     self.scenes = parse_scenes(&config);
                 }
                 self.snapshot["config"] = config;
+                self.handle_onboarding_completed_transition(was_onboarding_completed, window, cx);
                 self.update_preferences(prefs, window, cx);
                 self.sync_controls(window, cx);
             }
@@ -2052,6 +2220,12 @@ impl Settings {
                 ) {
                     changed |= replace_smart_context(&mut self.snapshot["smart_context"], diag);
                 }
+                if let Some(icloud) = icloud_sync_rpc_result(
+                    params["method"].as_str().unwrap_or_default(),
+                    &params["result"],
+                ) {
+                    changed |= replace_value(&mut self.snapshot["icloud_sync"], icloud);
+                }
                 if !changed {
                     return;
                 }
@@ -2113,7 +2287,6 @@ impl Settings {
                         || key.starts_with("llm.prompt_overrides.")
                         || schema::FIELDS.iter().any(|field| field.key == key)
                         || [
-                            "setAsrModel",
                             "setDevice",
                             "setActiveHotkeys",
                             "llm.prompt_overrides",
@@ -2159,6 +2332,14 @@ impl Settings {
             }
             "environment_changed" => {
                 if !replace_value(&mut self.snapshot["environment_checks"], params) {
+                    return;
+                }
+            }
+            "icloud_sync_changed" => {
+                if !replace_value(&mut self.snapshot["icloud_sync"], params) {
+                    return;
+                }
+                if self.tab != Tab::General {
                     return;
                 }
             }
@@ -2496,6 +2677,10 @@ impl Settings {
                 }
                 return;
             }
+            "final_result" => {
+                self.on_final_result(params, cx);
+                return;
+            }
             "backend_disconnected" => {
                 self.stop_mic();
                 let error = "Backend disconnected; restart Vocal More";
@@ -2592,6 +2777,8 @@ impl Settings {
         }
         self.show_key = false;
         self.snapshot["config"]["api_key"] = json!("");
+        self.pending_sandbox_dictation = None;
+        self.sandbox_focused.store(false, Ordering::Release);
         self.closed = true;
     }
 }
@@ -2607,7 +2794,22 @@ fn parse_scenes(config: &Value) -> vocal_more_backend::scenes::Scenes {
     serde_json::from_value(config["asr"]["scenes"].clone()).unwrap_or_default()
 }
 
+fn default_icloud_sync_status() -> Value {
+    json!({
+        "enabled": false,
+        "available": true,
+        "status": "disabled",
+        "device_count": 0,
+        "last_synced_at": null,
+        "pending_downloads": 0,
+        "last_error": null
+    })
+}
+
 fn normalize_snapshot(snapshot: &mut Value) -> UiPreferences {
+    if !snapshot["icloud_sync"].is_object() {
+        snapshot["icloud_sync"] = default_icloud_sync_status();
+    }
     let api_key_set = snapshot["api_key_set"].clone();
     let version = snapshot["version"].clone();
     normalize_config(&mut snapshot["config"], &api_key_set, &version)
@@ -2619,9 +2821,6 @@ fn normalize_config(config: &mut Value, api_key_set: &Value, version: &Value) ->
     }
     config["_api_key_set"] = api_key_set.clone();
     config["_version"] = version.clone();
-    if config["update_channel"].is_null() {
-        config["update_channel"] = json!("stable");
-    }
     if !config["ui"].is_object() {
         config["ui"] = json!({});
     }
@@ -2703,6 +2902,26 @@ fn smart_context_rpc_result<'a>(method: &str, result: &'a Value) -> Option<&'a V
     }
 }
 
+fn icloud_sync_rpc_result<'a>(method: &str, result: &'a Value) -> Option<&'a Value> {
+    if method != "sync_icloud_now" {
+        return None;
+    }
+    if let Some(nested) = result
+        .get("status")
+        .or_else(|| result.get("icloud_sync"))
+        .filter(|value| value.is_object())
+    {
+        Some(nested)
+    } else if result.is_object()
+        && result.get("status").and_then(Value::as_str).is_some()
+        && result.get("enabled").is_some()
+    {
+        Some(result)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod semantic_memory_rpc_tests {
     use super::{replace_semantic_memory, semantic_memory_rpc_result};
@@ -2779,6 +2998,57 @@ mod semantic_memory_rpc_tests {
         let unversioned = json!({"schema_version": 2, "apps": [], "long_term": []});
         assert!(replace_semantic_memory(&mut slot, &unversioned));
         assert_eq!(slot, unversioned);
+    }
+
+    #[test]
+    fn sandbox_dictation_correlation_requires_fresh_new_occurrence() {
+        use super::{
+            PendingSandboxDictation, SANDBOX_CORRELATION_WINDOW, matches_sandbox_dictation,
+        };
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let pending = PendingSandboxDictation {
+            text: "你好世界".into(),
+            baseline_occurrences: 0,
+            received_at: t0,
+        };
+        assert!(!matches_sandbox_dictation(
+            &pending,
+            "手动打字",
+            t0 + Duration::from_millis(50)
+        ));
+        assert!(matches_sandbox_dictation(
+            &pending,
+            "你好世界",
+            t0 + Duration::from_millis(120)
+        ));
+        assert!(matches_sandbox_dictation(
+            &pending,
+            "前缀 你好世界 后缀",
+            t0 + Duration::from_millis(120)
+        ));
+        assert!(!matches_sandbox_dictation(
+            &pending,
+            "你好世界",
+            t0 + SANDBOX_CORRELATION_WINDOW + Duration::from_millis(1)
+        ));
+
+        let repeated = PendingSandboxDictation {
+            text: "你好世界".into(),
+            baseline_occurrences: 1,
+            received_at: t0,
+        };
+        assert!(!matches_sandbox_dictation(
+            &repeated,
+            "你好世界!",
+            t0 + Duration::from_millis(50)
+        ));
+        assert!(matches_sandbox_dictation(
+            &repeated,
+            "你好世界 你好世界",
+            t0 + Duration::from_millis(50)
+        ));
     }
 }
 
@@ -3497,16 +3767,11 @@ mod tests {
         let mut config = json!({});
         put(&mut config, "ui.onboarding_completed", json!(true));
         put(&mut config, "semantic_memory.enabled", json!(true));
-        put(&mut config, "semantic_memory.model", json!("qwen4-max"));
         let (window, settings) = app.update(|cx| {
             super::open(
                 json!({
                     "config": config,
                     "initial_tab": "smart-context",
-                    "llm_models": [
-                        {"id": "qwen4-max", "display_name": "Qwen 4 Max"},
-                        {"id": "qwen3.8-flash", "display_name": "Qwen 3.8 Flash"}
-                    ]
                 }),
                 sink,
                 cx,
@@ -3807,6 +4072,105 @@ mod tests {
                     cx,
                 );
                 assert_eq!(settings.snapshot["semantic_memory"], after_refresh);
+            });
+        })?;
+        app.update_window(window, |_, window, _| window.remove_window())?;
+        drop(settings);
+        app.run_until_parked();
+        Ok(())
+    }
+
+    #[test]
+    fn icloud_sync_snapshot_default_events_and_actions() -> anyhow::Result<()> {
+        let mut snap = json!({"config": {}});
+        super::normalize_snapshot(&mut snap);
+        assert_eq!(snap["icloud_sync"]["enabled"], json!(false));
+        assert_eq!(snap["icloud_sync"]["available"], json!(true));
+        assert_eq!(snap["icloud_sync"]["status"], json!("disabled"));
+        assert_eq!(snap["icloud_sync"]["device_count"], json!(0));
+        assert_eq!(snap["icloud_sync"]["pending_downloads"], json!(0));
+        assert!(snap["icloud_sync"]["last_synced_at"].is_null());
+        assert!(snap["icloud_sync"]["last_error"].is_null());
+
+        let data = tempfile::tempdir()?;
+        let (_driver, sink, ui) = BackendDriver::start(Options::new(data.path().into()))?;
+        let events = ui.events;
+        let mut app = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+        app.update(gpui_kit::init);
+        app.update(theme::install)?;
+        let (window, settings) = app.update(|cx| {
+            super::open(
+                json!({
+                    "version": "0.9.6",
+                    "config_revision": 1,
+                    "initial_tab": "general",
+                    "config": {
+                        "ui": {"onboarding_completed": true, "language": "zh"},
+                        "icloud_sync": {"enabled": true}
+                    }
+                }),
+                sink,
+                cx,
+            )
+        })?;
+        app.update_window(window, |_, window, cx| {
+            settings.update(cx, |settings, cx| {
+                settings.switch_tab(super::Tab::General, window, cx);
+                assert_eq!(settings.snapshot["icloud_sync"]["status"], "disabled");
+
+                let synced = json!({
+                    "enabled": true,
+                    "available": true,
+                    "status": "synced",
+                    "device_count": 2,
+                    "last_synced_at": 1_760_000_000.0,
+                    "pending_downloads": 0,
+                    "last_error": null
+                });
+                settings.on_event("icloud_sync_changed", &synced, window, cx);
+                assert_eq!(settings.snapshot["icloud_sync"], synced);
+
+                let sync_req_id = settings.action("syncIcloudNow", json!({}), cx);
+                let files_req_id = settings.action("openFilesAndFoldersSettings", json!({}), cx);
+                assert_ne!(sync_req_id, 0);
+                assert_ne!(files_req_id, 0);
+
+                let requests: Vec<(u64, String, serde_json::Value)> =
+                    std::iter::from_fn(|| events.try_recv().ok())
+                        .filter_map(|event| match event {
+                            UiEvent::Request(req) => Some((req.id, req.method, req.params)),
+                            _ => None,
+                        })
+                        .collect();
+                assert!(
+                    requests.iter().any(|(id, method, _)| {
+                        *id == sync_req_id && method == "sync_icloud_now"
+                    })
+                );
+                assert!(requests.iter().any(|(id, method, _)| {
+                    *id == files_req_id && method == "open_files_and_folders_settings"
+                }));
+
+                let syncing_view = json!({
+                    "enabled": true,
+                    "available": true,
+                    "status": "syncing",
+                    "device_count": 2,
+                    "last_synced_at": 1_760_000_000.0,
+                    "pending_downloads": 0,
+                    "last_error": null
+                });
+                settings.on_event(
+                    "rpc_response",
+                    &json!({
+                        "request_id": sync_req_id,
+                        "method": "sync_icloud_now",
+                        "result": {"started": true, "status": syncing_view}
+                    }),
+                    window,
+                    cx,
+                );
+                assert_eq!(settings.snapshot["icloud_sync"], syncing_view);
             });
         })?;
         app.update_window(window, |_, window, _| window.remove_window())?;

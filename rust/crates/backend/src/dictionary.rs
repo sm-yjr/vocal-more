@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::{config::py_string, persistence};
+use crate::{
+    config::py_string,
+    persistence,
+    sync::crdt::{DictionaryCrdt, HlcClock, canonical_dict_key},
+};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -44,6 +48,80 @@ pub struct Mutation {
     pub term: String,
     pub term_created: bool,
     pub aliases_added: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DictionarySyncDelta {
+    Upsert {
+        term: String,
+        aliases: Vec<String>,
+    },
+    EditAliases {
+        term: String,
+        added: Vec<String>,
+        removed: Vec<String>,
+    },
+    Remove {
+        term: String,
+    },
+    Rename {
+        old_term: String,
+        new_term: String,
+        aliases: Vec<String>,
+    },
+    RemoveAliases {
+        term: String,
+        aliases: Vec<String>,
+    },
+    Reloaded,
+}
+
+pub fn apply_dictionary_sync_deltas(
+    crdt: &mut DictionaryCrdt,
+    deltas: &[DictionarySyncDelta],
+    current_entries: &[Entry],
+    clock: &mut HlcClock,
+    now_ms: u64,
+) -> bool {
+    let mut changed = false;
+    for delta in deltas {
+        match delta {
+            DictionarySyncDelta::Upsert { term, aliases } => {
+                let stamp = clock.tick(now_ms);
+                changed |= crdt.record_upsert_term(term, aliases, stamp);
+            }
+            DictionarySyncDelta::EditAliases {
+                term,
+                added,
+                removed,
+            } => {
+                let stamp = clock.tick(now_ms);
+                changed |= crdt.record_edit_aliases(term, added, removed, stamp);
+            }
+            DictionarySyncDelta::Remove { term } => {
+                let stamp = clock.tick(now_ms);
+                changed |= crdt.record_remove_term(term, stamp);
+            }
+            DictionarySyncDelta::Rename {
+                old_term,
+                new_term,
+                aliases,
+            } => {
+                let stamp = clock.tick(now_ms);
+                changed |= crdt.record_rename_term(old_term, new_term, aliases, stamp);
+            }
+            DictionarySyncDelta::RemoveAliases { term, aliases } => {
+                for alias in aliases {
+                    let stamp = clock.tick(now_ms);
+                    changed |= crdt.record_remove_alias(term, alias, stamp);
+                }
+            }
+            DictionarySyncDelta::Reloaded => {
+                changed |= crdt.reconcile_local_entries(current_entries, false, clock, now_ms);
+            }
+        }
+    }
+    changed
 }
 
 pub fn normalize_term(value: &Value) -> String {
@@ -452,6 +530,8 @@ pub struct Dictionary {
     pub path: PathBuf,
     identities: Vec<EntryIdentity>,
     identities_persisted: bool,
+    pending_sync_deltas: Vec<(u64, DictionarySyncDelta)>,
+    sync_rev: u64,
 }
 
 impl Dictionary {
@@ -466,7 +546,120 @@ impl Dictionary {
             path: path.into(),
             identities,
             identities_persisted,
+            pending_sync_deltas: Vec::new(),
+            sync_rev: 0,
         })
+    }
+
+    fn record_sync_delta(&mut self, delta: DictionarySyncDelta) {
+        self.sync_rev = self.sync_rev.wrapping_add(1);
+        self.pending_sync_deltas.push((self.sync_rev, delta));
+    }
+
+    fn record_edit_sync_deltas(&mut self, edit: &DictionaryEdit) {
+        match &edit.before {
+            None => {
+                self.record_sync_delta(DictionarySyncDelta::Upsert {
+                    term: edit.after.entry.term.clone(),
+                    aliases: edit.after.entry.aliases.clone(),
+                });
+            }
+            Some(before) => {
+                if before.entry == edit.after.entry {
+                    return;
+                }
+                let old_key = canonical_dict_key(&before.entry.term);
+                let new_key = canonical_dict_key(&edit.after.entry.term);
+                if old_key != new_key {
+                    self.record_sync_delta(DictionarySyncDelta::Rename {
+                        old_term: before.entry.term.clone(),
+                        new_term: edit.after.entry.term.clone(),
+                        aliases: edit.after.entry.aliases.clone(),
+                    });
+                } else {
+                    let after_alias_keys: HashSet<String> = edit
+                        .after
+                        .entry
+                        .aliases
+                        .iter()
+                        .map(|a| canonical_dict_key(a))
+                        .collect();
+                    let removed_aliases: Vec<String> = before
+                        .entry
+                        .aliases
+                        .iter()
+                        .filter(|a| !after_alias_keys.contains(&canonical_dict_key(a)))
+                        .cloned()
+                        .collect();
+                    let added_aliases: Vec<String> = edit
+                        .after
+                        .entry
+                        .aliases
+                        .iter()
+                        .filter(|a| !before.entry.aliases.contains(a))
+                        .cloned()
+                        .collect();
+                    if before.entry.term == edit.after.entry.term {
+                        if !added_aliases.is_empty() || !removed_aliases.is_empty() {
+                            self.record_sync_delta(DictionarySyncDelta::EditAliases {
+                                term: edit.after.entry.term.clone(),
+                                added: added_aliases,
+                                removed: removed_aliases,
+                            });
+                        }
+                    } else {
+                        if !removed_aliases.is_empty() {
+                            self.record_sync_delta(DictionarySyncDelta::RemoveAliases {
+                                term: edit.after.entry.term.clone(),
+                                aliases: removed_aliases,
+                            });
+                        }
+                        self.record_sync_delta(DictionarySyncDelta::Upsert {
+                            term: edit.after.entry.term.clone(),
+                            aliases: edit.after.entry.aliases.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn pending_sync_deltas(&self) -> Vec<DictionarySyncDelta> {
+        self.pending_sync_deltas
+            .iter()
+            .map(|(_, delta)| delta.clone())
+            .collect()
+    }
+
+    pub fn take_pending_sync_deltas(&mut self) -> Vec<DictionarySyncDelta> {
+        self.pending_sync_deltas
+            .drain(..)
+            .map(|(_, delta)| delta)
+            .collect()
+    }
+
+    pub(crate) fn pending_sync_deltas_after(
+        &self,
+        after_seq: u64,
+    ) -> Vec<(u64, DictionarySyncDelta)> {
+        self.pending_sync_deltas
+            .iter()
+            .filter(|(seq, _)| *seq > after_seq)
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn prune_sync_deltas_through(&mut self, through_seq: u64) {
+        self.pending_sync_deltas
+            .retain(|(seq, _)| *seq > through_seq);
+    }
+
+    pub(crate) fn clear_pending_sync_deltas(&mut self) {
+        self.pending_sync_deltas.clear();
+    }
+
+    pub fn sync_revision(&self) -> u64 {
+        self.sync_rev
     }
 
     fn read_identities(raw: &Value, entries: &[Entry]) -> (Vec<EntryIdentity>, bool) {
@@ -519,7 +712,7 @@ impl Dictionary {
         }
     }
 
-    fn replace(&mut self, entries: Vec<Entry>) -> Result<()> {
+    pub(crate) fn replace(&mut self, entries: Vec<Entry>) -> Result<()> {
         if self.entries.as_ref() == entries {
             return Ok(());
         }
@@ -652,12 +845,14 @@ impl Dictionary {
             .zip(&self.identities)
             .any(|(entry, identity)| *entry == edit.after.entry && *identity == edit.after.identity)
         {
+            self.record_edit_sync_deltas(edit);
             return Ok(true);
         }
         let Some((entries, identities)) = self.edited_entries(edit) else {
             return Ok(false);
         };
         self.install(entries, identities)?;
+        self.record_edit_sync_deltas(edit);
         Ok(true)
     }
 
@@ -702,16 +897,23 @@ impl Dictionary {
         else {
             return Ok(false);
         };
+        let term = self.entries[index].term.clone();
         let mut entries = self.entries.to_vec();
         let mut identities = self.identities.clone();
         let identity = &mut identities[index];
+        let mut removed_aliases = Vec::new();
         entries[index].aliases.retain(|alias| {
-            !identity
+            let owned = identity
                 .aliases
                 .get(alias)
-                .is_some_and(|id| ownership.aliases.contains(id))
+                .is_some_and(|id| ownership.aliases.contains(id));
+            if owned {
+                removed_aliases.push(alias.clone());
+            }
+            !owned
         });
-        if ownership.created && entries[index].aliases.is_empty() {
+        let removed_term = ownership.created && entries[index].aliases.is_empty();
+        if removed_term {
             entries.remove(index);
             identities.remove(index);
         } else {
@@ -720,6 +922,22 @@ impl Dictionary {
                 .retain(|alias, _| entries[index].aliases.contains(alias));
         }
         self.install(entries, identities)?;
+        if removed_term {
+            self.record_sync_delta(DictionarySyncDelta::Remove { term });
+        } else if !removed_aliases.is_empty() {
+            let surviving_keys: HashSet<String> = self.entries[index]
+                .aliases
+                .iter()
+                .map(|a| canonical_dict_key(a))
+                .collect();
+            removed_aliases.retain(|a| !surviving_keys.contains(&canonical_dict_key(a)));
+            if !removed_aliases.is_empty() {
+                self.record_sync_delta(DictionarySyncDelta::RemoveAliases {
+                    term,
+                    aliases: removed_aliases,
+                });
+            }
+        }
         Ok(true)
     }
 
@@ -738,15 +956,22 @@ impl Dictionary {
             }
         }
         self.replace(kept)?;
+        if let Some(first) = removed.first() {
+            self.record_sync_delta(DictionarySyncDelta::Remove {
+                term: first.term.clone(),
+            });
+        }
         Ok(removed)
     }
     pub fn restore(&mut self, items: &[RemovedEntry]) -> Result<usize> {
         let mut entries = self.entries.to_vec();
-        let pre_existing: std::collections::HashSet<String> =
+        let pre_existing: HashSet<String> =
             entries.iter().map(|entry| entry.term.clone()).collect();
         let mut sorted = items.to_vec();
         sorted.sort_by_key(|item| item.index);
         let mut restored = 0usize;
+        let mut touched_terms = Vec::new();
+        let mut touched_set = HashSet::new();
         for item in sorted {
             let term = item.term.trim();
             if term.is_empty() {
@@ -774,10 +999,27 @@ impl Dictionary {
                     },
                 );
             }
+            if touched_set.insert(term.to_owned()) {
+                touched_terms.push(term.to_owned());
+            }
             restored += 1;
         }
         if restored > 0 {
             self.replace(entries)?;
+            for term in touched_terms {
+                let mut merged_aliases = Vec::new();
+                for entry in self.entries.iter().filter(|entry| entry.term == term) {
+                    for alias in &entry.aliases {
+                        if !merged_aliases.contains(alias) {
+                            merged_aliases.push(alias.clone());
+                        }
+                    }
+                }
+                self.record_sync_delta(DictionarySyncDelta::Upsert {
+                    term,
+                    aliases: merged_aliases,
+                });
+            }
         }
         Ok(restored)
     }
@@ -867,6 +1109,10 @@ impl Dictionary {
             added_aliases: 0,
             skipped: 0,
         };
+        let initial_len = self.entries.len();
+        let mut touched_indices = Vec::new();
+        let mut touched_set = HashSet::new();
+        let mut existing_added: HashMap<usize, Vec<String>> = HashMap::new();
         for (raw_term, raw_aliases) in items {
             let term = raw_term.trim();
             if term.is_empty() {
@@ -888,20 +1134,52 @@ impl Dictionary {
                 } else {
                     summary.updated_terms += 1;
                     summary.added_aliases += added.len();
+                    if index < initial_len {
+                        existing_added
+                            .entry(index)
+                            .or_default()
+                            .extend(added.iter().cloned());
+                    }
                     entry.aliases.extend(added);
+                    if touched_set.insert(index) {
+                        touched_indices.push(index);
+                    }
                 }
             } else {
+                let index = entries.len();
                 summary.added_terms += 1;
                 summary.added_aliases += normalized.len();
-                positions.insert(term, entries.len());
+                positions.insert(term, index);
                 entries.push(Entry {
                     term: term.into(),
                     aliases: normalized,
                 });
+                if touched_set.insert(index) {
+                    touched_indices.push(index);
+                }
             }
         }
         if summary.added_terms > 0 || summary.updated_terms > 0 {
             self.replace(entries)?;
+            for index in touched_indices {
+                let entry = &self.entries[index];
+                if index < initial_len {
+                    if let Some(added) = existing_added.remove(&index)
+                        && !added.is_empty()
+                    {
+                        self.record_sync_delta(DictionarySyncDelta::EditAliases {
+                            term: entry.term.clone(),
+                            added,
+                            removed: Vec::new(),
+                        });
+                    }
+                } else {
+                    self.record_sync_delta(DictionarySyncDelta::Upsert {
+                        term: entry.term.clone(),
+                        aliases: entry.aliases.clone(),
+                    });
+                }
+            }
         }
         Ok(summary)
     }
@@ -960,6 +1238,7 @@ impl Dictionary {
         self.refresh(parsed);
         self.identities = identities;
         self.identities_persisted = persisted;
+        self.record_sync_delta(DictionarySyncDelta::Reloaded);
         Ok(self.entries.len())
     }
     pub fn undo(&mut self, mutation: &Mutation) -> Result<bool> {
@@ -967,13 +1246,36 @@ impl Dictionary {
         let Some(index) = entries.iter().position(|e| e.term == mutation.term) else {
             return Ok(false);
         };
-        entries[index]
-            .aliases
-            .retain(|a| !mutation.aliases_added.contains(a));
-        if mutation.term_created && entries[index].aliases.is_empty() {
+        let term = entries[index].term.clone();
+        let mut removed_aliases = Vec::new();
+        entries[index].aliases.retain(|a| {
+            let remove = mutation.aliases_added.contains(a);
+            if remove {
+                removed_aliases.push(a.clone());
+            }
+            !remove
+        });
+        let removed_term = mutation.term_created && entries[index].aliases.is_empty();
+        if removed_term {
             entries.remove(index);
         }
         self.replace(entries)?;
+        if removed_term {
+            self.record_sync_delta(DictionarySyncDelta::Remove { term });
+        } else if !removed_aliases.is_empty() {
+            let surviving_keys: HashSet<String> = self.entries[index]
+                .aliases
+                .iter()
+                .map(|a| canonical_dict_key(a))
+                .collect();
+            removed_aliases.retain(|a| !surviving_keys.contains(&canonical_dict_key(a)));
+            if !removed_aliases.is_empty() {
+                self.record_sync_delta(DictionarySyncDelta::RemoveAliases {
+                    term,
+                    aliases: removed_aliases,
+                });
+            }
+        }
         Ok(true)
     }
 }
@@ -1140,6 +1442,142 @@ mod cache_tests {
         dictionary.add("AudioUnit", &json!(["audio unit"]))?;
         assert!(!Arc::ptr_eq(&compiled, &dictionary.compiled));
         assert!(dictionary.compiled.prompt().contains("AudioUnit"));
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_sync_deltas_capture_all_mutations_and_skip_noops_and_errors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dictionary.yaml");
+        let mut dict = Dictionary::open(&path)?;
+
+        // Failed add emits no delta.
+        assert!(
+            dict.add(&"x".repeat(MAX_TERM_BYTES + 1), &Value::Null)
+                .is_err()
+        );
+        assert!(dict.pending_sync_deltas().is_empty());
+
+        // Add + duplicate no-op add.
+        dict.add("Kubernetes", &json!(["k8s", "库伯"]))?;
+        dict.add("Kubernetes", &json!(["k8s"]))?;
+        assert_eq!(
+            dict.take_pending_sync_deltas(),
+            vec![DictionarySyncDelta::Upsert {
+                term: "Kubernetes".into(),
+                aliases: vec!["k8s".into(), "库伯".into()],
+            }]
+        );
+
+        // In-place alias edit removing one alias and adding another emits EditAliases (never Upsert).
+        dict.update("Kubernetes", "Kubernetes", &json!(["k8s", "K8S中文"]), None)?;
+        assert_eq!(
+            dict.take_pending_sync_deltas(),
+            vec![DictionarySyncDelta::EditAliases {
+                term: "Kubernetes".into(),
+                added: vec!["K8S中文".into()],
+                removed: vec!["库伯".into()],
+            }]
+        );
+
+        // Adding a new alias to an existing term also emits EditAliases.
+        dict.add("Kubernetes", &json!(["kube"]))?;
+        assert_eq!(
+            dict.take_pending_sync_deltas(),
+            vec![DictionarySyncDelta::EditAliases {
+                term: "Kubernetes".into(),
+                added: vec!["kube".into()],
+                removed: vec![],
+            }]
+        );
+
+        // True rename emits explicit Rename delta.
+        dict.update("Kubernetes", "KubeCluster", &json!(["k8s"]), None)?;
+        assert_eq!(
+            dict.take_pending_sync_deltas(),
+            vec![DictionarySyncDelta::Rename {
+                old_term: "Kubernetes".into(),
+                new_term: "KubeCluster".into(),
+                aliases: vec!["k8s".into()],
+            }]
+        );
+
+        // Remove + Restore.
+        let removed = dict.remove("KubeCluster")?;
+        assert_eq!(
+            dict.take_pending_sync_deltas(),
+            vec![DictionarySyncDelta::Remove {
+                term: "KubeCluster".into(),
+            }]
+        );
+        assert_eq!(dict.restore(&removed)?, 1);
+        assert_eq!(
+            dict.take_pending_sync_deltas(),
+            vec![DictionarySyncDelta::Upsert {
+                term: "KubeCluster".into(),
+                aliases: vec!["k8s".into()],
+            }]
+        );
+
+        // Batch add deduplicates touched terms.
+        dict.batch_add(&[
+            ("Alpha".into(), json!(["a1"])),
+            ("Alpha".into(), json!(["a2"])),
+            ("".into(), json!(["ignored"])),
+        ])?;
+        assert_eq!(
+            dict.take_pending_sync_deltas(),
+            vec![DictionarySyncDelta::Upsert {
+                term: "Alpha".into(),
+                aliases: vec!["a1".into(), "a2".into()],
+            }]
+        );
+
+        // Reload emits Reloaded.
+        dict.reload()?;
+        assert_eq!(
+            dict.take_pending_sync_deltas(),
+            vec![DictionarySyncDelta::Reloaded]
+        );
+
+        // Apply deltas to CRDT and verify tombstones & projections.
+        let mut crdt = DictionaryCrdt::default();
+        let mut clock = HlcClock::new("unit-dev");
+        apply_dictionary_sync_deltas(
+            &mut crdt,
+            &[
+                DictionarySyncDelta::Upsert {
+                    term: "Kubernetes".into(),
+                    aliases: vec!["k8s".into(), "库伯".into()],
+                },
+                DictionarySyncDelta::RemoveAliases {
+                    term: "Kubernetes".into(),
+                    aliases: vec!["库伯".into()],
+                },
+                DictionarySyncDelta::Rename {
+                    old_term: "Kubernetes".into(),
+                    new_term: "KubeCluster".into(),
+                    aliases: vec!["k8s".into()],
+                },
+            ],
+            &dict.entries,
+            &mut clock,
+            10_000,
+        );
+        assert!(!crdt.terms["kubernetes"].is_alive());
+        assert!(
+            crdt.terms["kubernetes"].aliases["库伯"]
+                .deleted_at
+                .is_some()
+        );
+        assert!(crdt.terms["kubecluster"].is_alive());
+        assert_eq!(
+            crdt.project_entries(),
+            vec![Entry {
+                term: "KubeCluster".into(),
+                aliases: vec!["k8s".into()],
+            }]
+        );
         Ok(())
     }
 }

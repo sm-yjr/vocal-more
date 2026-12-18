@@ -32,6 +32,10 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use vocal_more_core::diagnostics::{self, Stage};
@@ -175,20 +179,23 @@ impl SessionPasteTarget {
 struct PasteWork {
     data: Value,
     epoch: u64,
-    snapshot: Value,
-    waiting_for_ax: Option<Instant>,
+    bound_identity: Option<platform::AxIdentity>,
+    observe_identity: Option<platform::AxIdentity>,
 }
-impl PasteWork {
-    fn accepts_ax(&self, request: &Value) -> bool {
-        self.accepts_ax_at(request, Instant::now())
+
+fn select_post_paste_identity<T: Clone>(
+    observe_correction: bool,
+    pasted: bool,
+    bound: Option<&T>,
+    actual: Option<&T>,
+    same: impl Fn(&T, &T) -> bool,
+) -> Option<T> {
+    if !observe_correction || !pasted {
+        return None;
     }
-    fn accepts_ax_at(&self, request: &Value, now: Instant) -> bool {
-        self.waiting_for_ax.is_some_and(|deadline| now < deadline)
-            && request["epoch"].as_u64() == Some(self.epoch)
-            && request["generation"] == self.data["generation"]
-    }
-    fn ax_expired(&self, now: Instant) -> bool {
-        self.waiting_for_ax.is_some_and(|deadline| now >= deadline)
+    match (bound, actual) {
+        (Some(expected), Some(live)) if same(expected, live) => Some(live.clone()),
+        _ => None,
     }
 }
 enum Pending {
@@ -497,6 +504,7 @@ pub struct DesktopHost {
     applied_ui_preferences: Option<UiPreferences>,
     termination: platform::TerminationGate,
     settings: Option<(AnyWindowHandle, Entity<Settings>)>,
+    sandbox_focused: Arc<AtomicBool>,
     snapshot: Value,
     learning_snapshot_revision: u64,
     no_hotkeys: bool,
@@ -552,6 +560,7 @@ impl DesktopHost {
             applied_ui_preferences: None,
             termination,
             settings: None,
+            sandbox_focused: Arc::new(AtomicBool::new(false)),
             snapshot: json!({}),
             learning_snapshot_revision: 0,
             no_hotkeys,
@@ -1093,7 +1102,8 @@ impl DesktopHost {
             && prep.need_paste_target
             && self.commands.can_start_in_epoch(prep.epoch)
         {
-            let target = platform::capture_target();
+            let target =
+                platform::capture_target_with_sandbox(self.sandbox_focused.load(Ordering::Acquire));
             if self.commands.can_start_in_epoch(prep.epoch) {
                 self.session_paste_target = Some(SessionPasteTarget {
                     request: prep.request_id,
@@ -1152,7 +1162,11 @@ impl DesktopHost {
                     self.no_hotkeys,
                 ) {
                     Ok(mut platform) => {
+                        platform.update_excluded_bundles(platform::effective_excluded_bundle_ids(
+                            &self.snapshot,
+                        ));
                         platform.set_paste_wake(self.wake.clone());
+                        platform.set_sandbox_focused(self.sandbox_focused.clone());
                         platform.set_has_result(!self.last_text.is_empty());
                         platform.update_menu(&self.snapshot);
                         let suspended = platform.is_suspended();
@@ -1257,9 +1271,11 @@ impl DesktopHost {
                 if current(&self.snapshot, &params)
                     && self.event_epoch(&params)
                     && let Some(capsule) = &mut self.capsule
-                    && capsule.queue_audio_level(params["waveform_level"].as_f64().unwrap_or(0.))
                 {
-                    let _ = self.wake.try_send(());
+                    let (level, rms) = audio_level_sample(&params);
+                    if capsule.queue_audio_level_with_rms(level, rms) {
+                        let _ = self.wake.try_send(());
+                    }
                 }
             }
             "partial_result" => {
@@ -1300,40 +1316,39 @@ impl DesktopHost {
                 }
             }
             "final_result" => {
-                if current(&self.snapshot, &params) && self.event_epoch(&params) {
-                    self.snapshot["last_result"] = params.clone();
-                    self.last_text = params["text"].as_str().unwrap_or("").into();
-                    if let Some(platform) = &mut self.platform {
-                        platform.set_has_result(!self.last_text.is_empty());
-                    }
-                    if params["audio_discontinuity"] == true || params["partial"] == true {
-                        let title = if language(&self.snapshot) == "zh" {
-                            "麦克风已变更，录音已提前结束"
+                if !(current(&self.snapshot, &params) && self.event_epoch(&params)) {
+                    return;
+                }
+                self.snapshot["last_result"] = params.clone();
+                self.last_text = params["text"].as_str().unwrap_or("").into();
+                if let Some(platform) = &mut self.platform {
+                    platform.set_has_result(!self.last_text.is_empty());
+                }
+                if params["audio_discontinuity"] == true || params["partial"] == true {
+                    let title = if language(&self.snapshot) == "zh" {
+                        "麦克风已变更，录音已提前结束"
+                    } else {
+                        "Microphone changed — recording stopped"
+                    };
+                    self.show_transcript_notice(title);
+                } else if self.snapshot["config"]["auto_paste"] != true
+                    && !self.last_text.is_empty()
+                    && self.commands.can_paste(
+                        params["_ui_epoch"].as_u64().unwrap_or(u64::MAX),
+                        params["generation"].as_u64().unwrap_or(0),
+                    )
+                    && let Some(platform) = &self.platform
+                {
+                    if platform.paste_is_pending() {
+                        self.show_paste_fallback("Previous paste is still reading the clipboard");
+                    } else if let Err(error) = platform.copy_text(&self.last_text) {
+                        self.show_paste_fallback(&error.to_string());
+                    } else {
+                        self.notify(if language(&self.snapshot) == "zh" {
+                            "转写完成，已复制到剪贴板"
                         } else {
-                            "Microphone changed — recording stopped"
-                        };
-                        self.show_transcript_notice(title);
-                    } else if self.snapshot["config"]["auto_paste"] != true
-                        && !self.last_text.is_empty()
-                        && self.commands.can_paste(
-                            params["_ui_epoch"].as_u64().unwrap_or(u64::MAX),
-                            params["generation"].as_u64().unwrap_or(0),
-                        )
-                        && let Some(platform) = &self.platform
-                    {
-                        if platform.paste_is_pending() {
-                            self.show_paste_fallback(
-                                "Previous paste is still reading the clipboard",
-                            );
-                        } else if let Err(error) = platform.copy_text(&self.last_text) {
-                            self.show_paste_fallback(&error.to_string());
-                        } else {
-                            self.notify(if language(&self.snapshot) == "zh" {
-                                "转写完成，已复制到剪贴板"
-                            } else {
-                                "Transcription copied to clipboard"
-                            });
-                        }
+                            "Transcription copied to clipboard"
+                        });
                     }
                 }
             }
@@ -1354,7 +1369,6 @@ impl DesktopHost {
                 self.enqueue_paste(&params);
                 self.next_delivery();
             }
-            "platform_focused_snapshot" => self.focused_snapshot(&params, cx),
             "platform_cursor_context" => self.cursor_context_captured(&params),
             "observation_poll" => {
                 if let Some(platform) = &mut self.platform
@@ -1387,6 +1401,7 @@ impl DesktopHost {
                     }
                     let _ = self.wake.try_send(());
                 }
+                self.maybe_trigger_icloud_sync_on_activate();
             }
             "platform_error" => self.notify(
                 params["message"]
@@ -1394,9 +1409,13 @@ impl DesktopHost {
                     .unwrap_or("Platform operation failed"),
             ),
             "platform_status_invalidated" => {
+                let refresh_permissions = params["refresh_permissions"] == true;
                 if let Some(platform) = &mut self.platform {
-                    platform.invalidate_status(params["refresh_permissions"] == true);
+                    platform.invalidate_status(refresh_permissions);
                     let _ = self.wake.try_send(());
+                }
+                if refresh_permissions {
+                    self.maybe_trigger_icloud_sync_on_activate();
                 }
             }
             "config_changed" => {
@@ -1406,6 +1425,18 @@ impl DesktopHost {
                 self.snapshot["config"] = params["config"].clone();
                 self.snapshot["api_key_set"] = params["api_key_set"].clone();
                 self.snapshot["config_revision"] = params["config_revision"].clone();
+                if params
+                    .get("effective_excluded_bundle_ids")
+                    .is_some_and(Value::is_array)
+                    && effective_excluded_rev(&params) >= effective_excluded_rev(&self.snapshot)
+                {
+                    self.snapshot["effective_excluded_bundle_ids"] =
+                        params["effective_excluded_bundle_ids"].clone();
+                    if params.get("effective_excluded_rev").is_some() {
+                        self.snapshot["effective_excluded_rev"] =
+                            params["effective_excluded_rev"].clone();
+                    }
+                }
                 if let Some(capsule) = &mut self.capsule {
                     capsule.set_language(language(&self.snapshot));
                     capsule.set_placement(&self.snapshot["config"]);
@@ -1414,7 +1445,10 @@ impl DesktopHost {
                     self.screen = None;
                 }
                 if let Some(platform) = &mut self.platform {
-                    platform.update_config(&self.snapshot["config"]);
+                    platform.update_config(
+                        &self.snapshot["config"],
+                        platform::effective_excluded_bundle_ids(&self.snapshot),
+                    );
                     platform.update_menu(&self.snapshot);
                     let _ = self.wake.try_send(());
                 }
@@ -1445,6 +1479,23 @@ impl DesktopHost {
             }
             "dictionary_changed" => self.snapshot["dictionary"] = params.clone(),
             "semantic_memory_changed" => self.snapshot["semantic_memory"] = params.clone(),
+            "icloud_sync_changed" => self.snapshot["icloud_sync"] = params.clone(),
+            "effective_excluded_changed" => {
+                if let Some(ids) = params.get("bundle_ids").filter(|value| value.is_array())
+                    && effective_excluded_rev(&params) >= effective_excluded_rev(&self.snapshot)
+                {
+                    self.snapshot["effective_excluded_bundle_ids"] = ids.clone();
+                    if params.get("effective_excluded_rev").is_some() {
+                        self.snapshot["effective_excluded_rev"] =
+                            params["effective_excluded_rev"].clone();
+                    }
+                    if let Some(platform) = &mut self.platform {
+                        platform.update_excluded_bundles(platform::effective_excluded_bundle_ids(
+                            &self.snapshot,
+                        ));
+                    }
+                }
+            }
             "smart_context_updated" | "smart_context_cleared" => {
                 let incoming_rev = params.get("view_rev").and_then(Value::as_u64);
                 let current_rev = self.snapshot["smart_context"]
@@ -1731,6 +1782,7 @@ impl DesktopHost {
 
     fn apply_snapshot(&mut self, params: &mut Value, cx: &mut Context<Self>) {
         let config_current = guard_config_snapshot(&self.snapshot, params);
+        guard_effective_excluded(&self.snapshot, params);
         guard_learning_snapshot(&mut self.learning_snapshot_revision, &self.snapshot, params);
         if let (Some(current_rev), Some(incoming_rev)) = (
             self.snapshot["semantic_memory"]
@@ -1877,49 +1929,35 @@ impl DesktopHost {
                     self.complete_delivery(&delivery);
                     return;
                 }
-                let observe = data["observe_correction"] == true
-                    && self.session_paste_target.as_ref().is_some_and(|target| {
-                        target.generation == Some(generation)
-                            && matches!(&target.target, TargetBinding::AxTextElement { .. })
-                    });
                 self.pastes.insert(
                     token.clone(),
                     PasteWork {
                         data,
                         epoch,
-                        snapshot: Value::Null,
-                        waiting_for_ax: observe
-                            .then(|| Instant::now() + platform::AX_CAPTURE_BUDGET),
+                        bound_identity: None,
+                        observe_identity: None,
                     },
                 );
                 let _ = self.wake.try_send(());
-                if observe {
-                    let request = json!({"token":token,"epoch":epoch,"generation":generation});
-                    if let Some(platform) = &mut self.platform
-                        && let Some(target) = &self.session_paste_target
-                    {
-                        if let Err(error) = platform.capture_paste_field(request, &target.target) {
-                            self.notify(&error.to_string());
-                            self.deliver_paste(&token, Value::Null, cx);
-                        }
-                    } else {
-                        self.deliver_paste(&token, Value::Null, cx);
-                    }
-                } else {
-                    self.deliver_paste(&token, Value::Null, cx);
-                }
+                self.deliver_paste(&token, cx);
             }
             Some(Pending::Prepare(delivery)) => {
                 let Some(work) = self.pastes.remove(&delivery.token) else {
                     self.complete_delivery(&delivery);
                     return;
                 };
-                if let Some(id) = result["observation_id"].as_str()
-                    && !work.snapshot.is_null()
-                    && self.commands.can_paste(work.epoch, delivery.generation)
-                    && let Some(platform) = &mut self.platform
-                {
-                    let _ = platform.retain_observation(id, &work.snapshot);
+                if let Some(id) = result["observation_id"].as_str() {
+                    let retained = work
+                        .observe_identity
+                        .filter(|_| self.commands.can_paste(work.epoch, delivery.generation))
+                        .is_some_and(|identity| {
+                            self.platform.as_mut().is_some_and(|platform| {
+                                platform.retain_observation_identity(id, identity).is_ok()
+                            })
+                        });
+                    if !retained {
+                        self.send("cancel_observation", json!({"observation_id": id}), None);
+                    }
                 }
                 self.complete_delivery(&delivery);
             }
@@ -1988,18 +2026,7 @@ impl DesktopHost {
             None,
         );
     }
-    fn focused_snapshot(&mut self, params: &Value, cx: &mut Context<Self>) {
-        if let Some(token) = params["request_id"]["token"].as_str()
-            && self
-                .pastes
-                .get(token)
-                .is_some_and(|work| work.accepts_ax(&params["request_id"]))
-        {
-            self.deliver_paste(token, params["snapshot"].clone(), cx);
-        }
-    }
-
-    fn deliver_paste(&mut self, token: &str, snapshot: Value, cx: &mut Context<Self>) {
+    fn deliver_paste(&mut self, token: &str, cx: &mut Context<Self>) {
         let Some(work) = self.pastes.get_mut(token) else {
             return;
         };
@@ -2009,7 +2036,6 @@ impl DesktopHost {
             generation: work.data["generation"].as_u64().unwrap_or_default(),
             final_paste: true,
         };
-        work.waiting_for_ax = None;
         let target = self
             .session_paste_target
             .take_if(|target| {
@@ -2021,7 +2047,13 @@ impl DesktopHost {
             .unwrap_or(TargetBinding::Blocked(
                 "The original paste target could not be verified",
             ));
-        work.snapshot = snapshot;
+        work.bound_identity = match &target {
+            TargetBinding::AxTextElement { element_ref, .. } => {
+                Some(platform::AxIdentity::new(element_ref))
+            }
+            _ => None,
+        };
+        work.observe_identity = None;
         let result = if let Some(platform) = &mut self.platform {
             platform.paste_bound(
                 work.data["text"].as_str().unwrap_or(""),
@@ -2033,7 +2065,7 @@ impl DesktopHost {
         } else {
             Err(anyhow::anyhow!("Platform integration is unavailable"))
         };
-        if matches!(result, Ok(true))
+        if matches!(&result, Ok(paste) if paste.pasted)
             && self
                 .platform
                 .as_ref()
@@ -2046,27 +2078,39 @@ impl DesktopHost {
         self.update_activity(cx);
     }
 
-    fn finish_native_delivery(&mut self, delivery: Delivery, result: Result<bool>) {
+    fn finish_native_delivery(
+        &mut self,
+        delivery: Delivery,
+        result: Result<platform::PasteResult>,
+    ) {
         let Some(work) = self.pastes.get_mut(&delivery.token) else {
             return;
         };
-        if !matches!(result, Ok(true)) {
-            work.snapshot = Value::Null;
-            if self.commands.can_paste(delivery.epoch, delivery.generation) {
-                let message = result
-                    .as_ref()
-                    .err()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| "Clipboard ownership changed before paste".into());
-                self.show_paste_fallback(&message);
-            }
+        let pasted = matches!(&result, Ok(paste) if paste.pasted);
+        let post_paste_identity = select_post_paste_identity(
+            work.data["observe_correction"] == true,
+            pasted,
+            work.bound_identity.as_ref(),
+            result
+                .as_ref()
+                .ok()
+                .and_then(|paste| paste.target_identity.as_ref()),
+            platform::AxIdentity::same_identity,
+        );
+        work.observe_identity = post_paste_identity;
+        let post_paste = work.observe_identity.is_some();
+        if !pasted && self.commands.can_paste(delivery.epoch, delivery.generation) {
+            let message = result
+                .as_ref()
+                .err()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "Clipboard ownership changed before paste".into());
+            self.show_paste_fallback(&message);
         }
-        // The backend may close the previous AX observation during prepare.
-        // Only ask it to do so after the actual clipboard post/rollback.
-        let snapshot = self.pastes[&delivery.token].snapshot.clone();
+        // Only prepare post-paste observation after the actual clipboard post/rollback.
         self.send(
             "prepare_paste_observation",
-            json!({"token":delivery.token,"snapshot":snapshot}),
+            json!({"token":delivery.token,"snapshot":null,"post_paste":post_paste}),
             Some(Pending::Prepare(delivery)),
         );
     }
@@ -2187,7 +2231,7 @@ impl DesktopHost {
             generation: screen.generation,
             initial,
             previous: screen.dedup.0,
-            excluded_bundle_ids: platform::excluded_bundle_ids(&self.snapshot["config"]),
+            excluded_bundle_ids: platform::effective_excluded_bundle_ids(&self.snapshot),
         };
         if self.screen_worker.is_none() {
             match ScreenWorker::new(self.wake.clone()) {
@@ -2256,7 +2300,11 @@ impl DesktopHost {
         let Some((generation, (frame, source))) = screen.take_pending_frame() else {
             return;
         };
-        let params = json!({"generation":generation, "jpeg_base64":frame.jpeg_base64});
+        let params = json!({
+            "generation": generation,
+            "jpeg_base64": frame.jpeg_base64,
+            "bundle_id": frame.bundle_id,
+        });
         if let Some(id) = self.driver.try_send_screen_frame(screen.epoch, params) {
             self.screen_receipt = Some(ScreenReceipt {
                 id,
@@ -2319,7 +2367,15 @@ impl DesktopHost {
         self.applied_ui_preferences = Some(prefs);
     }
 
+    fn maybe_trigger_icloud_sync_on_activate(&self) {
+        if self.snapshot["config"]["icloud_sync"]["enabled"] == true {
+            self.commands
+                .request("sync_icloud_now", json!({"reason": "activate"}));
+        }
+    }
+
     fn open_settings(&mut self, tab: &str, open_calibration: bool, cx: &mut Context<Self>) {
+        self.maybe_trigger_icloud_sync_on_activate();
         if let Some((window, view)) = &self.settings {
             let view = view.clone();
             if window
@@ -2346,7 +2402,12 @@ impl DesktopHost {
         snapshot["initial_tab"] = json!(tab);
         snapshot["open_calibration"] = json!(open_calibration);
         self.display_channel(&mut snapshot["config"]);
-        match settings::open(snapshot, self.commands.clone(), cx) {
+        match settings::open_with_sandbox_focus(
+            snapshot,
+            self.commands.clone(),
+            self.sandbox_focused.clone(),
+            cx,
+        ) {
             Ok(settings) => {
                 self.settings = Some(settings);
                 let needs_perm = self.needs_permission_poll();
@@ -2367,8 +2428,10 @@ impl DesktopHost {
                     let key = check["key"].as_str().unwrap_or("");
                     let missing = check["status"] != "ok";
                     missing
-                        && (matches!(key, "microphone" | "accessibility")
-                            || (screen_enabled && key == "screen_recording"))
+                        && (matches!(
+                            key,
+                            "microphone_permission" | "microphone" | "accessibility"
+                        ) || (screen_enabled && key == "screen_recording"))
                 })
             })
     }
@@ -2414,6 +2477,7 @@ impl DesktopHost {
             .is_some_and(|(window, _)| window.window_id() == id)
             && let Some((_, view)) = self.settings.take()
         {
+            self.sandbox_focused.store(false, Ordering::Release);
             if let Some(platform) = &mut self.platform {
                 platform.set_permission_poll_active(false);
                 platform.end_hotkey_capture(None);
@@ -2586,11 +2650,6 @@ impl DesktopHost {
         if let Some(deadline) = self.screen_deadline(now) {
             ui = ui.min(deadline.saturating_duration_since(now));
         }
-        for work in self.pastes.values() {
-            if let Some(deadline) = work.waiting_for_ax {
-                ui = ui.min(deadline.saturating_duration_since(now));
-            }
-        }
         self.platform.as_ref().map_or(ui, |platform| {
             ui.min(platform.next_tick_delay(self.activity.is_none()))
         })
@@ -2606,19 +2665,10 @@ impl DesktopHost {
         let now = Instant::now();
         self.session_paste_target
             .take_if(|target| !target.is_live_at(now));
-        let expired: Vec<_> = self
-            .pastes
-            .iter()
-            .filter(|(_, work)| work.ax_expired(now))
-            .map(|(token, _)| token.clone())
-            .collect();
-        for token in expired {
-            self.deliver_paste(&token, Value::Null, cx);
-        }
         if let Some(capsule) = &mut self.capsule {
             capsule.tick();
         }
-        let delivery = self.platform.as_mut().and_then(Platform::poll_paste);
+        let delivery = self.platform.as_mut().and_then(Platform::poll_paste_bound);
         if let Some(result) = delivery
             && let Some(delivery) = self.native_delivery.take()
         {
@@ -2815,10 +2865,12 @@ fn settings_handles(method: &str) -> bool {
             | "devices_changed"
             | "audio_input_status"
             | "state_changed"
+            | "final_result"
             | "environment_changed"
             | "dictionary_changed"
             | "dictionary_learning_changed"
             | "semantic_memory_changed"
+            | "icloud_sync_changed"
             | "smart_context_updated"
             | "smart_context_cleared"
             | "recordings_changed"
@@ -2886,6 +2938,24 @@ const DEVICE_FIELDS: [&str; 3] = ["devices", "audio_input_status", "devices_revi
 fn guard_config_snapshot(cached: &Value, incoming: &mut Value) -> bool {
     if config_revision(incoming) < config_revision(cached) {
         preserve_snapshot_config(cached, incoming);
+        return false;
+    }
+    true
+}
+
+fn effective_excluded_rev(payload: &Value) -> u64 {
+    payload["effective_excluded_rev"].as_u64().unwrap_or(0)
+}
+
+fn guard_effective_excluded(cached: &Value, incoming: &mut Value) -> bool {
+    if effective_excluded_rev(incoming) < effective_excluded_rev(cached) {
+        if cached.get("effective_excluded_bundle_ids").is_some() {
+            incoming["effective_excluded_bundle_ids"] =
+                cached["effective_excluded_bundle_ids"].clone();
+        }
+        if cached.get("effective_excluded_rev").is_some() {
+            incoming["effective_excluded_rev"] = cached["effective_excluded_rev"].clone();
+        }
         return false;
     }
     true
@@ -3049,6 +3119,13 @@ mod lifecycle_tests;
 pub use lifecycle_tests::{
     run_host_delivery_trace, run_host_lifecycle_checks, validate_host_delivery_trace,
 };
+
+fn audio_level_sample(params: &Value) -> (f64, Option<f64>) {
+    (
+        params["waveform_level"].as_f64().unwrap_or(0.0),
+        params["rms"].as_f64(),
+    )
+}
 
 #[cfg(test)]
 mod tests {
@@ -3247,6 +3324,7 @@ mod tests {
             [("refresh_devices", None), ("snapshot", Some(Pending::SnapshotForSettings(tab, true)))]
                 if tab == "dictionary"
         ));
+        assert!(settings_handles("icloud_sync_changed"));
     }
 
     #[test]
@@ -3359,6 +3437,14 @@ mod tests {
             Endpoints::loopback(&format!("http://{address}"), &format!("ws://{address}"))?;
         let (driver, commands, ui) = BackendDriver::start(options)?;
         trace_event(&ui, "initialized", |_| true).await?;
+        trace_call(
+            &driver,
+            &commands,
+            &ui,
+            "set_config",
+            json!({"key":"asr.model","value":"qwen3.5-omni-plus"}),
+        )
+        .await?;
         let mut quartz = platform::QuartzReplay::new(commands.clone());
 
         quartz.edge(true)?;
@@ -3766,6 +3852,7 @@ mod tests {
                             jpeg: vec![serial as u8; platform::MAX_JPEG_BYTES],
                             jpeg_base64: String::new(),
                             fingerprint: None,
+                            bundle_id: None,
                         },
                         ScreenSource::Window(1),
                     ))),
@@ -3801,6 +3888,7 @@ mod tests {
                 jpeg: b"fixture-jpeg".to_vec(),
                 jpeg_base64: String::new(),
                 fingerprint: None,
+                bundle_id: None,
             },
             ScreenSource::Window(1),
         ));
@@ -3822,6 +3910,26 @@ mod tests {
         assert_eq!(recovered_text(&snapshot, 4), None);
         let stale = json!({"generation":9,"last_result":snapshot["last_result"]});
         assert_eq!(recovered_text(&stale, 3), None);
+    }
+    #[test]
+    fn delayed_snapshot_with_same_config_revision_never_overwrites_newer_effective_excluded() {
+        let cached = json!({
+            "config_revision": 5,
+            "effective_excluded_rev": 2,
+            "effective_excluded_bundle_ids": ["com.example.a", "com.example.overflow280"]
+        });
+        let mut delayed_snapshot = json!({
+            "config_revision": 5,
+            "effective_excluded_rev": 1,
+            "effective_excluded_bundle_ids": ["com.example.a"]
+        });
+        assert!(guard_config_snapshot(&cached, &mut delayed_snapshot));
+        assert!(!guard_effective_excluded(&cached, &mut delayed_snapshot));
+        assert_eq!(delayed_snapshot["effective_excluded_rev"], 2);
+        assert_eq!(
+            delayed_snapshot["effective_excluded_bundle_ids"],
+            json!(["com.example.a", "com.example.overflow280"])
+        );
     }
     #[test]
     fn rapid_second_toggle_finish_releases_its_activity_marker() {
@@ -3881,35 +3989,53 @@ mod tests {
     }
 
     #[test]
-    fn ax_snapshot_after_deadline_is_rejected_even_with_matching_session() {
-        let work = PasteWork {
-            data: json!({"generation":8}),
-            epoch: 3,
-            snapshot: Value::Null,
-            waiting_for_ax: Some(Instant::now() - Duration::from_millis(1)),
-        };
-        assert!(!work.accepts_ax(&json!({"epoch":3,"generation":8})));
+    fn post_paste_observation_requires_same_bound_ax_field_and_skips_on_field_switch() {
+        // Same field in same app with observe_correction=true and pasted=true -> observe.
+        assert_eq!(
+            select_post_paste_identity(true, true, Some(&"field-a"), Some(&"field-a"), |a, b| a
+                == b),
+            Some("field-a")
+        );
+        // Switching to a different input field in the same app -> paste still succeeds,
+        // observation is skipped for safety so we never learn from the wrong field.
+        assert_eq!(
+            select_post_paste_identity(true, true, Some(&"field-a"), Some(&"field-b"), |a, b| a
+                == b),
+            None
+        );
+        // Session bound to non-text PidAndWindow or missing live AX target -> skip observation.
+        assert_eq!(
+            select_post_paste_identity(true, true, None, Some(&"field-a"), |a, b| a == b),
+            None
+        );
+        assert_eq!(
+            select_post_paste_identity(true, true, Some(&"field-a"), None, |a, b| a == b),
+            None
+        );
+        // Paste failed or observe_correction=false -> skip observation even on same field.
+        assert_eq!(
+            select_post_paste_identity(true, false, Some(&"field-a"), Some(&"field-a"), |a, b| a
+                == b),
+            None
+        );
+        assert_eq!(
+            select_post_paste_identity(false, true, Some(&"field-a"), Some(&"field-a"), |a, b| a
+                == b),
+            None
+        );
     }
+
     #[test]
-    fn lost_ax_callback_expires_and_late_callbacks_cannot_prepare_twice() {
-        let now = Instant::now();
-        let mut work = PasteWork {
-            data: json!({"generation":8}),
+    fn paste_work_has_zero_pre_paste_ax_wait_state() {
+        let work = PasteWork {
+            data: json!({"generation": 8, "observe_correction": true, "text": "hello"}),
             epoch: 3,
-            snapshot: Value::Null,
-            waiting_for_ax: Some(now + platform::AX_CAPTURE_BUDGET),
+            bound_identity: None,
+            observe_identity: None,
         };
-        assert!(work.accepts_ax_at(&json!({"epoch":3,"generation":8}), now));
-        assert!(!work.accepts_ax_at(
-            &json!({"epoch":3,"generation":8}),
-            now + platform::AX_CAPTURE_BUDGET
-        ));
-        assert!(!work.accepts_ax(&json!({"epoch":1,"generation":8})));
-        assert!(!work.ax_expired(now));
-        assert!(work.ax_expired(now + Duration::from_secs(5)));
-        work.waiting_for_ax = None;
-        assert!(!work.accepts_ax(&json!({"epoch":3,"generation":8})));
-        assert!(!work.ax_expired(now + Duration::from_secs(10)));
+        assert_eq!(work.epoch, 3);
+        assert!(work.bound_identity.is_none());
+        assert!(work.observe_identity.is_none());
     }
 
     #[test]
@@ -4324,5 +4450,30 @@ mod tests {
             "屏幕帧 JPEG 编码失败"
         )));
         Ok(())
+    }
+
+    #[test]
+    fn audio_level_event_extracts_visual_waveform_and_linear_rms_separately() {
+        assert_eq!(
+            audio_level_sample(&json!({"waveform_level": 0.0, "rms": 0.001})),
+            (0.0, Some(0.001))
+        );
+        assert_eq!(
+            audio_level_sample(&json!({"waveform_level": 0.15, "rms": 0.002})),
+            (0.15, Some(0.002))
+        );
+        assert_eq!(
+            audio_level_sample(&json!({"waveform_level": 0.0, "rms": 0.0})),
+            (0.0, Some(0.0))
+        );
+        assert_eq!(
+            audio_level_sample(&json!({"waveform_level": 0.35, "rms": 0.015})),
+            (0.35, Some(0.015))
+        );
+        assert_eq!(
+            audio_level_sample(&json!({"waveform_level": 0.4})),
+            (0.4, None)
+        );
+        assert_eq!(audio_level_sample(&json!({"rms": 0.01})), (0.0, Some(0.01)));
     }
 }

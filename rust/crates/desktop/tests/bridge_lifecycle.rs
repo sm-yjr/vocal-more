@@ -502,6 +502,10 @@ fn priority_release_and_cancel_complete_while_history_deletion_has_no_receipt() 
         }
     });
     let mut host = Host::start_with(options)?;
+    host.call(
+        "set_config",
+        json!({"key":"asr.model","value":"qwen3.5-omni-plus"}),
+    )?;
     let start = host.call(
         "hotkey_pressed",
         json!({"source":{"kind":"stream"},"edge_ms":1_000}),

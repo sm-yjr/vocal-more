@@ -3,7 +3,8 @@ use serde_json::{Value, json};
 use vocal_more_backend::{
     dictionary::{Dictionary, Entry},
     learning::{self, Decision},
-    learning_store::LearningStore,
+    learning_store::{LearningStore, LearningWorker},
+    sync::crdt::{DictionaryCrdt, HlcClock, canonical_dict_key},
 };
 
 #[test]
@@ -596,5 +597,542 @@ fn common_homophone_guard_review_dedup_conflicts_and_notification_isolation() ->
         Some(vec![]),
         "manual approval must not emit automatic-learning notification"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn learning_worker_captures_explicit_deltas_for_apply_remove_edit_rename_and_undo()
+-> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dict_path = temp.path().join("dictionary.yaml");
+    let (mut worker, _) = LearningWorker::open(temp.path().to_owned(), 1.0).await?;
+
+    // Seed initial user terms via LearningWorker and sync push-only.
+    worker
+        .submit(|_store, dictionary| -> Result<()> {
+            dictionary.add("Zebra", &json!(["斑马"]))?;
+            dictionary.add("Alpha", &json!(["a1", "a2"]))?;
+            dictionary.add("Beta", &json!(["b1"]))?;
+            dictionary.add("OldTerm", &json!(["old_a"]))?;
+            Ok(())
+        })?
+        .await??;
+
+    // Append a trailing comment to dictionary.yaml to prove push-only sync
+    // does NOT rewrite dictionary.yaml when semantically unchanged (even though
+    // Zebra precedes Alpha locally while CRDT projects alphabetically).
+    let mut disk_before = std::fs::read(&dict_path)?;
+    disk_before.extend_from_slice(b"# untouched push-only marker\n");
+    std::fs::write(&dict_path, &disk_before)?;
+
+    let push1 = worker
+        .reconcile_sync(
+            DictionaryCrdt::default(),
+            DictionaryCrdt::default(),
+            false,
+            HlcClock::new("mac-a"),
+            10_000,
+        )?
+        .await??;
+    assert!(!push1.local_changed);
+    assert!(push1.crdt_changed);
+    assert_eq!(std::fs::read(&dict_path)?, disk_before);
+
+    // Queue auto-learning apply, user remove, in-place alias edit, staged rename,
+    // partial alias undo, and full term undo on LearningWorker before next sync.
+    worker
+        .submit(|store, dictionary| -> Result<()> {
+            // 1. Auto-learning apply creates "Claude" with "克劳德".
+            let j1 = store
+                .enqueue(&[json!({"observation_id": "obs-claude-1"})], 20.0)?
+                .remove(0);
+            store.apply(
+                &j1,
+                &decision("Claude", "克劳德"),
+                dictionary,
+                "automatic",
+                20.0,
+            )?;
+
+            // 2. Second auto-learning apply adds alias "克老德" to "Claude", then user undoes J2.
+            let j2 = store
+                .enqueue(&[json!({"observation_id": "obs-claude-2"})], 21.0)?
+                .remove(0);
+            store.apply(
+                &j2,
+                &decision("Claude", "克老德"),
+                dictionary,
+                "automatic",
+                21.0,
+            )?;
+            assert!(store.undo(&j2.id, dictionary, 22.0)?);
+
+            // 3. Third auto-learning apply creates "TempTerm", then user undoes J3 completely.
+            let j3 = store
+                .enqueue(&[json!({"observation_id": "obs-temp"})], 23.0)?
+                .remove(0);
+            store.apply(
+                &j3,
+                &decision("TempTerm", "临时词"),
+                dictionary,
+                "automatic",
+                23.0,
+            )?;
+            assert!(store.undo(&j3.id, dictionary, 24.0)?);
+
+            // 4. User removes "Beta".
+            assert_eq!(dictionary.remove("Beta")?.len(), 1);
+
+            // 5. User edits "Alpha" in-place: removes "a2", adds "a3".
+            dictionary.update("Alpha", "Alpha", &json!(["a1", "a3"]), None)?;
+
+            // 6. User renames "OldTerm" -> "NewTerm" via staged update_dictionary.
+            store.update_dictionary(
+                dictionary,
+                "OldTerm",
+                "NewTerm",
+                &json!(["old_a", "new_a"]),
+                None,
+                25.0,
+            )?;
+            Ok(())
+        })?
+        .await??;
+
+    let push2 = worker
+        .reconcile_sync(
+            push1.crdt,
+            DictionaryCrdt::default(),
+            false,
+            push1.clock,
+            20_000,
+        )?
+        .await??;
+    assert!(!push2.local_changed);
+    assert!(push2.crdt_changed);
+
+    // Verify explicit CRDT tombstones and surviving entries.
+    let crdt = &push2.crdt;
+    assert!(
+        crdt.terms[&canonical_dict_key("Beta")].deleted_at.is_some()
+            && !crdt.terms[&canonical_dict_key("Beta")].is_alive()
+    );
+    assert!(
+        crdt.terms[&canonical_dict_key("TempTerm")]
+            .deleted_at
+            .is_some()
+            && !crdt.terms[&canonical_dict_key("TempTerm")].is_alive()
+    );
+    assert!(
+        crdt.terms[&canonical_dict_key("OldTerm")]
+            .deleted_at
+            .is_some()
+            && !crdt.terms[&canonical_dict_key("OldTerm")].is_alive()
+    );
+    assert!(crdt.terms[&canonical_dict_key("NewTerm")].is_alive());
+
+    let alpha = &crdt.terms[&canonical_dict_key("Alpha")];
+    assert!(alpha.is_alive());
+    assert!(alpha.aliases["a2"].deleted_at.is_some());
+    assert!(!alpha.aliases["a2"].is_alive(alpha.deleted_at.as_ref()));
+    assert!(alpha.aliases["a1"].is_alive(alpha.deleted_at.as_ref()));
+    assert!(alpha.aliases["a3"].is_alive(alpha.deleted_at.as_ref()));
+
+    let claude = &crdt.terms[&canonical_dict_key("Claude")];
+    assert!(claude.is_alive());
+    assert!(claude.aliases["克劳德"].is_alive(claude.deleted_at.as_ref()));
+    assert!(claude.aliases["克老德"].deleted_at.is_some());
+    assert!(!claude.aliases["克老德"].is_alive(claude.deleted_at.as_ref()));
+
+    worker.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn learning_worker_remote_merge_preserves_local_identity_for_subsequent_undo() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (mut worker, _) = LearningWorker::open(temp.path().to_owned(), 1.0).await?;
+
+    // Local auto-learning creates "Claude" with alias "克劳德".
+    let job_id = worker
+        .submit(|store, dictionary| -> Result<String> {
+            let job = store
+                .enqueue(&[json!({"observation_id": "obs-local"})], 10.0)?
+                .remove(0);
+            store.apply(
+                &job,
+                &decision("Claude", "克劳德"),
+                dictionary,
+                "automatic",
+                10.0,
+            )?;
+            Ok(job.id)
+        })?
+        .await??;
+
+    // Push local state to CRDT.
+    let pushed = worker
+        .reconcile_sync(
+            DictionaryCrdt::default(),
+            DictionaryCrdt::default(),
+            false,
+            HlcClock::new("mac-a"),
+            10_000,
+        )?
+        .await??;
+    assert!(!pushed.local_changed);
+
+    // Remote Mac B adds another alias on "Claude" AND adds a new remote term "GPUI".
+    let mut remote = DictionaryCrdt::default();
+    let mut remote_clock = HlcClock::new("mac-b");
+    let st1 = remote_clock.tick(15_000);
+    remote.record_upsert_term("Claude", &["克老德".into()], st1);
+    let st2 = remote_clock.tick(15_001);
+    remote.record_upsert_term("GPUI", &["gp ui".into()], st2);
+
+    // Merge remote into local worker.
+    let merged = worker
+        .reconcile_sync(pushed.crdt, remote.clone(), false, pushed.clock, 20_000)?
+        .await??;
+    assert!(merged.local_changed);
+    assert_eq!(merged.snapshot.entries.len(), 2);
+    assert_eq!(merged.snapshot.compiled.normalize("克老德"), "Claude");
+    assert_eq!(merged.snapshot.compiled.normalize("克劳德"), "Claude");
+    assert_eq!(merged.snapshot.compiled.normalize("gp ui"), "GPUI");
+
+    // Subsequent local undo MUST still work by preserved `_identity` UUID:
+    // removes ONLY locally owned "克劳德", leaving remote alias "克老德" and "GPUI" intact.
+    let after_undo = worker
+        .submit(move |store, dictionary| -> Result<Vec<Entry>> {
+            assert!(store.undo(&job_id, dictionary, 30.0)?);
+            Ok(dictionary.entries.to_vec())
+        })?
+        .await??;
+    let claude = after_undo
+        .iter()
+        .find(|e| e.term == "Claude")
+        .expect("Claude must survive with remote alias");
+    assert_eq!(claude.aliases, vec!["克老德"]);
+    assert!(after_undo.iter().any(|e| e.term == "GPUI"));
+
+    // Next sync records explicit alias tombstone for "克劳德" and propagates to Mac B.
+    let synced = worker
+        .reconcile_sync(
+            merged.crdt,
+            DictionaryCrdt::default(),
+            false,
+            merged.clock,
+            30_000,
+        )?
+        .await??;
+    assert!(!synced.local_changed);
+    assert!(synced.crdt_changed);
+    remote.merge(&synced.crdt);
+    let remote_projected = remote.project_entries();
+    let remote_claude = remote_projected
+        .iter()
+        .find(|e| e.term == "Claude")
+        .unwrap();
+    assert_eq!(remote_claude.aliases, vec!["克老德"]);
+
+    worker.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn learning_worker_fifo_rebase_never_clobbers_concurrent_local_edits() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (mut worker, _) = LearningWorker::open(temp.path().to_owned(), 1.0).await?;
+
+    // Initial shared baseline on Mac A and Mac B at t = 1_000.
+    worker
+        .submit(|_store, dictionary| -> Result<()> {
+            dictionary.add("Kubernetes", &json!(["k8s"]))?;
+            dictionary.add("LegacyTool", &json!(["legacy"]))?;
+            Ok(())
+        })?
+        .await??;
+
+    let baseline = worker
+        .reconcile_sync(
+            DictionaryCrdt::default(),
+            DictionaryCrdt::default(),
+            false,
+            HlcClock::new("mac-a"),
+            1_000,
+        )?
+        .await??;
+
+    // Mac B holds an older snapshot (t = 1_500) where LegacyTool is still alive
+    // and Kubernetes only has ["k8s"], plus Mac B added RemoteOnly.
+    let mut remote_b = baseline.crdt.clone();
+    let mut clock_b = HlcClock::new("mac-b");
+    let st_old_leg = clock_b.tick(1_500);
+    remote_b.record_upsert_term("LegacyTool", &["legacy".into()], st_old_leg);
+    let st_remote = clock_b.tick(1_501);
+    remote_b.record_upsert_term("RemoteOnly", &["rmt".into()], st_remote);
+
+    // Queue 3 concurrent local mutations AND reconcile_sync back-to-back on the FIFO worker
+    // WITHOUT awaiting the edits first.
+    let rx_remove = worker.submit(|_store, dictionary| dictionary.remove("LegacyTool"))?;
+    let rx_update = worker.submit(|_store, dictionary| {
+        dictionary.update("Kubernetes", "Kubernetes", &json!(["k8s", "库伯"]), None)
+    })?;
+    let rx_learn = worker.submit(|store, dictionary| -> Result<()> {
+        let job = store
+            .enqueue(&[json!({"observation_id": "obs-concurrent"})], 2.0)?
+            .remove(0);
+        store.apply(
+            &job,
+            &decision("DeepSeek", "深度求索"),
+            dictionary,
+            "automatic",
+            2.0,
+        )
+    })?;
+    let rx_sync = worker.reconcile_sync(baseline.crdt, remote_b, false, baseline.clock, 2_000)?;
+
+    assert_eq!(rx_remove.await??.len(), 1);
+    rx_update.await??;
+    rx_learn.await??;
+    let outcome = rx_sync.await??;
+
+    // RemoteOnly was added -> local_changed is true, while ALL 3 local mutations survived!
+    assert!(outcome.local_changed);
+    let entries = outcome.snapshot.entries.as_ref();
+    assert!(
+        !entries.iter().any(|e| e.term == "LegacyTool"),
+        "older remote snapshot must not resurrect locally deleted LegacyTool"
+    );
+    let k8s = entries
+        .iter()
+        .find(|e| e.term == "Kubernetes")
+        .expect("Kubernetes must survive");
+    assert!(k8s.aliases.contains(&"k8s".into()));
+    assert!(k8s.aliases.contains(&"库伯".into()));
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.term == "DeepSeek" && e.aliases == vec!["深度求索"]),
+        "concurrent auto-learning commit must not be clobbered"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.term == "RemoteOnly" && e.aliases == vec!["rmt"]),
+        "new remote term must be merged"
+    );
+
+    worker.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn learning_worker_bootstrap_with_remote_tombstones_does_not_resurrect_deleted_terms()
+-> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dict_path = temp.path().join("dictionary.yaml");
+
+    // Pre-populate Mac B's dictionary.yaml on disk BEFORE enabling sync.
+    {
+        let mut dict = Dictionary::open(&dict_path)?;
+        dict.add("OldTerm", &json!(["old_a"]))?;
+        dict.add("Kubernetes", &json!(["k8s"]))?;
+    }
+
+    // Remote Mac A already created & deleted OldTerm, and has GPUI alive.
+    let mut remote_a = DictionaryCrdt::default();
+    let mut clock_a = HlcClock::new("mac-a");
+    let st_add_old = clock_a.tick(1_000_000);
+    remote_a.record_upsert_term("OldTerm", &["old_a".into()], st_add_old);
+    let st_add_gpui = clock_a.tick(2_000_000);
+    remote_a.record_upsert_term("GPUI", &["gp ui".into()], st_add_gpui);
+    let st_del_old = clock_a.tick(2_500_000);
+    remote_a.record_remove_term("OldTerm", st_del_old);
+
+    let (mut worker, _) = LearningWorker::open(temp.path().to_owned(), 3_000.0).await?;
+    let outcome = worker
+        .reconcile_sync(
+            DictionaryCrdt::default(),
+            remote_a.clone(),
+            true,
+            HlcClock::new("mac-b"),
+            3_000_000,
+        )?
+        .await??;
+
+    assert!(outcome.local_changed);
+    let terms: Vec<&str> = outcome
+        .snapshot
+        .entries
+        .iter()
+        .map(|e| e.term.as_str())
+        .collect();
+    assert_eq!(terms, vec!["GPUI", "Kubernetes"]);
+    assert!(
+        !terms.contains(&"OldTerm"),
+        "bootstrap must not resurrect remotely tombstoned OldTerm"
+    );
+
+    // Merging Mac B's bootstrapped CRDT back into Mac A also keeps OldTerm dead.
+    remote_a.merge(&outcome.crdt);
+    let converged_terms: Vec<String> = remote_a
+        .project_entries()
+        .into_iter()
+        .map(|e| e.term)
+        .collect();
+    assert_eq!(converged_terms, vec!["GPUI", "Kubernetes"]);
+
+    // Disk file matches converged entries, and external hand-edit + reload reconciles via Reloaded.
+    let reloaded_from_disk = Dictionary::open(&dict_path)?;
+    assert_eq!(reloaded_from_disk.entries.len(), 2);
+
+    std::fs::write(
+        &dict_path,
+        "entries:\n  - term: GPUI\n    aliases:\n      - gp ui\n  - term: HandEdited\n    aliases:\n      - hand\n",
+    )?;
+    worker
+        .submit(|_store, dictionary| dictionary.reload())?
+        .await??;
+    let after_reload = worker
+        .reconcile_sync(
+            outcome.crdt,
+            DictionaryCrdt::default(),
+            false,
+            outcome.clock,
+            4_000_000,
+        )?
+        .await??;
+    assert!(!after_reload.crdt.terms["kubernetes"].is_alive());
+    assert!(after_reload.crdt.terms["handedited"].is_alive());
+
+    worker.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn learning_worker_edit_aliases_never_resurrects_renamed_term_and_bootstrap_discards_pre_enable_removals()
+-> Result<()> {
+    // Part 1 (P1 #8): Editing aliases on an existing term (via update or add/apply) emits
+    // EditAliases and does NOT bump `added_at`, so an offline alias edit with a LATER
+    // timestamp never resurrects a term renamed on another Mac.
+    let temp = tempfile::tempdir()?;
+    let (mut worker, _) = LearningWorker::open(temp.path().to_owned(), 1.0).await?;
+
+    worker
+        .submit(|_store, dictionary| -> Result<()> {
+            dictionary.add("OldTerm", &json!(["old_a"]))?;
+            Ok(())
+        })?
+        .await??;
+
+    let baseline = worker
+        .reconcile_sync(
+            DictionaryCrdt::default(),
+            DictionaryCrdt::default(),
+            true,
+            HlcClock::new("mac-b"),
+            10_000,
+        )?
+        .await??;
+    let initial_added_at = baseline.crdt.terms["oldterm"].added_at.clone();
+
+    // Mac A renames OldTerm -> NewTerm at t = 20_000.
+    let mut remote_a = baseline.crdt.clone();
+    let mut clock_a = HlcClock::new("mac-a");
+    let st_rename = clock_a.tick(20_000);
+    remote_a.record_rename_term("OldTerm", "NewTerm", &["old_a".into()], st_rename);
+
+    // Mac B (offline) edits aliases on OldTerm at an even LATER timestamp t = 30_000
+    // via both update() and add().
+    let deltas = worker
+        .submit(
+            |_store,
+             dictionary|
+             -> Result<Vec<vocal_more_backend::dictionary::DictionarySyncDelta>> {
+                dictionary.update("OldTerm", "OldTerm", &json!(["old_a", "offline_1"]), None)?;
+                dictionary.add("OldTerm", &json!(["offline_2"]))?;
+                Ok(dictionary.pending_sync_deltas())
+            },
+        )?
+        .await??;
+    assert_eq!(
+        deltas,
+        vec![
+            vocal_more_backend::dictionary::DictionarySyncDelta::EditAliases {
+                term: "OldTerm".into(),
+                added: vec!["offline_1".into()],
+                removed: vec![],
+            },
+            vocal_more_backend::dictionary::DictionarySyncDelta::EditAliases {
+                term: "OldTerm".into(),
+                added: vec!["offline_2".into()],
+                removed: vec![],
+            },
+        ]
+    );
+
+    let merged = worker
+        .reconcile_sync(baseline.crdt, remote_a, false, baseline.clock, 30_000)?
+        .await??;
+    assert_eq!(
+        merged.crdt.terms["oldterm"].added_at, initial_added_at,
+        "EditAliases must NOT bump term added_at"
+    );
+    assert!(!merged.crdt.terms["oldterm"].is_alive());
+    assert!(merged.crdt.terms["newterm"].is_alive());
+    let terms: Vec<&str> = merged
+        .snapshot
+        .entries
+        .iter()
+        .map(|e| e.term.as_str())
+        .collect();
+    assert_eq!(terms, vec!["NewTerm"]);
+    worker.close().await?;
+
+    // Part 2 (P0 #1): Pre-enable local removals queued in pending_sync_deltas MUST be
+    // discarded on bootstrap (`is_bootstrap == true`) so they never manufacture tombstones
+    // that wipe another Mac's already-synced terms.
+    let temp2 = tempfile::tempdir()?;
+    let (mut worker2, _) = LearningWorker::open(temp2.path().to_owned(), 1.0).await?;
+
+    // Pre-enable user adds and deletes "MacATerm" in the same process before enabling sync.
+    worker2
+        .submit(|_store, dictionary| -> Result<()> {
+            dictionary.add("MacATerm", &json!(["a"]))?;
+            dictionary.remove("MacATerm")?;
+            dictionary.add("LocalOnly", &json!(["l"]))?;
+            Ok(())
+        })?
+        .await??;
+
+    let mut remote_synced = DictionaryCrdt::default();
+    let mut clock_remote = HlcClock::new("mac-a");
+    let st_a = clock_remote.tick(5_000);
+    remote_synced.record_upsert_term("MacATerm", &["a".into()], st_a);
+
+    let bootstrapped = worker2
+        .reconcile_sync(
+            DictionaryCrdt::default(),
+            remote_synced.clone(),
+            true,
+            HlcClock::new("mac-b"),
+            50_000,
+        )?
+        .await??;
+    assert!(
+        bootstrapped.crdt.terms["macaterm"].is_alive()
+            && bootstrapped.crdt.terms["macaterm"].deleted_at.is_none(),
+        "bootstrap must discard pre-enable Remove delta and never tombstone MacATerm"
+    );
+    let b_terms: Vec<&str> = bootstrapped
+        .snapshot
+        .entries
+        .iter()
+        .map(|e| e.term.as_str())
+        .collect();
+    assert_eq!(b_terms, vec!["LocalOnly", "MacATerm"]);
+
+    worker2.close().await?;
     Ok(())
 }

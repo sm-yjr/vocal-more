@@ -50,7 +50,9 @@ fn session_parameters_match_installed_python_sdk_for_every_conversation_model() 
     let cases: Vec<Value> =
         serde_json::from_str(include_str!("fixtures/realtime-session.json")).unwrap();
     for case in cases {
-        let provider = provider(Config::from_persisted(&case["config"]), "ws://127.0.0.1:1");
+        let mut config = Config::default();
+        config.apply_form(&case["config"]).unwrap();
+        let provider = provider(config, "ws://127.0.0.1:1");
         assert_eq!(
             provider.session_update()["session"],
             case["session"],

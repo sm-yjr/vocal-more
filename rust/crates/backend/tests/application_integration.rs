@@ -223,8 +223,18 @@ impl Fixture {
                     } else {
                         json!({"input_tokens":40,"output_tokens":8})
                     };
-                    let body=if compatible {json!({"choices":[{"message":{"content":text},"finish_reason":"stop"}],"usage":usage})}
-                        else {json!({"output":{"choices":[{"message":{"content":[{"text":text}]},"finish_reason":"stop"}]},"usage":usage})}.to_string();
+                    let body = if headers.contains("/embeddings") {
+                        let count = payload["input"].as_array().map_or(1, Vec::len);
+                        let data: Vec<Value> = (0..count)
+                            .map(|index| json!({"index": index, "embedding": [1.0, 0.0, 0.0]}))
+                            .collect();
+                        json!({"data": data})
+                    } else if compatible {
+                        json!({"choices":[{"message":{"content":text},"finish_reason":"stop"}],"usage":usage})
+                    } else {
+                        json!({"output":{"choices":[{"message":{"content":[{"text":text}]},"finish_reason":"stop"}]},"usage":usage})
+                    }
+                    .to_string();
                     let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
                     let _=stream.write_all(response.as_bytes()).await;
                 });},_=clients.join_next(),if !clients.is_empty()=>{}}
@@ -869,36 +879,11 @@ async fn settings_restart_model_check_and_learning_use_only_rust_services() -> R
     app.call("ui_action", json!({"action":"checkDashScopeModels"}))
         .await?;
     let models = event(&mut events, "model_check_complete").await?;
-    assert_eq!(
-        models.as_array().unwrap().len(),
-        CONTRACT["asr_models"].as_array().unwrap().len()
-            + CONTRACT["llm_models"].as_array().unwrap().len()
-    );
-    assert!(
-        models
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|model| model["status"] == "ok")
-    );
-    assert_eq!(
-        models
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|model| model["family"] == "asr")
-            .count(),
-        CONTRACT["asr_models"].as_array().unwrap().len()
-    );
-    assert_eq!(
-        models
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|model| model["family"] == "llm")
-            .count(),
-        CONTRACT["llm_models"].as_array().unwrap().len()
-    );
+    let models = models.as_array().unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["family"], "asr");
+    assert_eq!(models[0]["model"], "qwen3.8-omni-flash-realtime");
+    assert_eq!(models[0]["status"], "ok");
     // Prefiltered edits (filler deletion & numeric version bump) must resolve
     // locally without sending any HTTP request to the classifier model.
     let requests_before_prefilter = fixture.requests.lock().unwrap().len();
@@ -4323,8 +4308,8 @@ async fn default_semantic_memory_keeps_observe_correction_off_and_bills_malforme
     let app = fixture.app(temp.path()).await?;
     let mut events = app.subscribe();
 
-    // Default config has semantic_memory.enabled == true, dictionary_learning.enabled == false:
-    // paste_requested must have observe_correction == false (zero pre-paste AX overhead).
+    // Default config has semantic_memory.enabled == true and dictionary_learning.enabled == true:
+    // paste_requested has observe_correction == true (post-paste async observation adds 0ms to paste).
     let started = app
         .call(
             "start",
@@ -4338,13 +4323,13 @@ async fn default_semantic_memory_keeps_observe_correction_off_and_bills_malforme
     let _ = event(&mut events, "final_result").await?;
     let paste = event(&mut events, "paste_requested").await?;
     assert_eq!(paste["generation"], started["generation"]);
-    assert_eq!(paste["observe_correction"], false);
+    assert_eq!(paste["observe_correction"], true);
     idle(&app).await?;
 
-    // Enabling dictionary_learning turns observe_correction on.
+    // Disabling dictionary_learning turns observe_correction off.
     app.call(
         "set_config",
-        json!({"key": "dictionary_learning.enabled", "value": true}),
+        json!({"key": "dictionary_learning.enabled", "value": false}),
     )
     .await?;
     let started2 = app
@@ -4360,7 +4345,7 @@ async fn default_semantic_memory_keeps_observe_correction_off_and_bills_malforme
     let _ = event(&mut events, "final_result").await?;
     let paste2 = event(&mut events, "paste_requested").await?;
     assert_eq!(paste2["generation"], started2["generation"]);
-    assert_eq!(paste2["observe_correction"], true);
+    assert_eq!(paste2["observe_correction"], false);
     idle(&app).await?;
 
     // Malformed JSON response from digest LLM must still record billed API cost and surface last_error.
@@ -5157,5 +5142,3874 @@ async fn smart_context_prediction_boundary_delivery_and_diagnostics_clear_end_to
     assert_eq!(cleared_ev["empty"], true);
 
     app.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn post_paste_observation_tracks_edits_rejects_excluded_bundle_and_lost_focus_on_poll1()
+-> Result<()> {
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let app = fixture.app(temp.path()).await?;
+    let mut events = app.subscribe();
+    app.call(
+        "set_config",
+        json!({"key": "dictionary_learning.enabled", "value": true}),
+    )
+    .await?;
+    app.call(
+        "set_config",
+        json!({
+            "key": "dictionary_learning.excluded_bundle_ids",
+            "value": ["com.example.excluded"]
+        }),
+    )
+    .await?;
+
+    // 1. Legacy compatibility: snapshot == null without post_paste == true returns observation_id: null.
+    audio(&app).await?;
+    let paste = event(&mut events, "paste_requested").await?;
+    app.call("claim_paste", json!({"token": paste["token"]}))
+        .await?;
+    let legacy_null = app
+        .call(
+            "prepare_paste_observation",
+            json!({"token": paste["token"], "snapshot": null}),
+        )
+        .await?;
+    assert!(legacy_null["observation_id"].is_null());
+    idle(&app).await?;
+
+    // 2. Post-paste mode: Poll #1 with excluded bundle ID is rejected immediately before any edit.
+    audio(&app).await?;
+    let paste = event(&mut events, "paste_requested").await?;
+    let pasted_text = paste["text"].as_str().context("paste text")?.to_owned();
+    app.call("claim_paste", json!({"token": paste["token"]}))
+        .await?;
+    let prepared = app
+        .call(
+            "prepare_paste_observation",
+            json!({"token": paste["token"], "snapshot": null, "post_paste": true}),
+        )
+        .await?;
+    let obs_excluded = prepared["observation_id"].clone();
+    assert!(obs_excluded.is_string());
+    let poll = event(&mut events, "observation_poll").await?;
+    assert_eq!(poll["observation_id"], obs_excluded);
+    app.call(
+        "poll_observation",
+        json!({
+            "observation_id": obs_excluded,
+            "poll_seq": poll["poll_seq"],
+            "focused_matches_target": true,
+            "focused": {
+                "pid": 42,
+                "target_id": "secret-field",
+                "value": pasted_text,
+                "app_bundle_id": "com.example.excluded",
+                "app_name": "Excluded",
+                "is_secure": false,
+                "selection_start": pasted_text.chars().count(),
+                "selection_length": 0
+            }
+        }),
+    )
+    .await?;
+    let ended = event(&mut events, "observation_ended").await?;
+    assert_eq!(ended["observation_id"], obs_excluded);
+    idle(&app).await?;
+
+    // 3. Post-paste mode: focus lost before Poll #1 (focused_matches_target == false) fails closed.
+    audio(&app).await?;
+    let paste = event(&mut events, "paste_requested").await?;
+    let pasted_text = paste["text"].as_str().context("paste text")?.to_owned();
+    app.call("claim_paste", json!({"token": paste["token"]}))
+        .await?;
+    let prepared = app
+        .call(
+            "prepare_paste_observation",
+            json!({"token": paste["token"], "snapshot": null, "post_paste": true}),
+        )
+        .await?;
+    let obs_lost = prepared["observation_id"].clone();
+    let poll = event(&mut events, "observation_poll").await?;
+    app.call(
+        "poll_observation",
+        json!({
+            "observation_id": obs_lost,
+            "poll_seq": poll["poll_seq"],
+            "focused_matches_target": false,
+            "focused": {
+                "pid": 42,
+                "target_id": "other-field",
+                "value": pasted_text,
+                "app_bundle_id": "com.example.editor",
+                "app_name": "Editor",
+                "is_secure": false,
+                "selection_start": pasted_text.chars().count(),
+                "selection_length": 0
+            }
+        }),
+    )
+    .await?;
+    let ended = event(&mut events, "observation_ended").await?;
+    assert_eq!(ended["observation_id"], obs_lost);
+    idle(&app).await?;
+
+    // 4. Post-paste mode: happy path locks baseline on Poll #1 and learns correction on finish.
+    audio(&app).await?;
+    let paste = event(&mut events, "paste_requested").await?;
+    let pasted_text = paste["text"].as_str().context("paste text")?.to_owned();
+    let edited_text = pasted_text.replace("rust", "Rust");
+    assert_ne!(edited_text, pasted_text);
+    app.call("claim_paste", json!({"token": paste["token"]}))
+        .await?;
+    let prepared = app
+        .call(
+            "prepare_paste_observation",
+            json!({"token": paste["token"], "snapshot": null, "post_paste": true}),
+        )
+        .await?;
+    let obs_ok = prepared["observation_id"].clone();
+    let poll = event(&mut events, "observation_poll").await?;
+    let prefix = "前文 ";
+    let suffix = " 后文";
+    let baseline_full = format!("{prefix}{pasted_text}{suffix}");
+    let caret = prefix.chars().count() + pasted_text.chars().count();
+    app.call(
+        "poll_observation",
+        json!({
+            "observation_id": obs_ok,
+            "poll_seq": poll["poll_seq"],
+            "focused_matches_target": true,
+            "focused": {
+                "pid": 42,
+                "target_id": "editor",
+                "value": baseline_full,
+                "app_bundle_id": "com.example.editor",
+                "app_name": "Editor",
+                "is_secure": false,
+                "selection_start": caret,
+                "selection_length": 0
+            }
+        }),
+    )
+    .await?;
+    app.call(
+        "finish_observation",
+        json!({
+            "observation_id": obs_ok,
+            "focused": {
+                "pid": 42,
+                "target_id": "editor",
+                "value": format!("{prefix}{edited_text}{suffix}"),
+                "app_bundle_id": "com.example.editor",
+                "app_name": "Editor",
+                "is_secure": false,
+                "selection_start": caret,
+                "selection_length": 0
+            }
+        }),
+    )
+    .await?;
+    let ended = event(&mut events, "observation_ended").await?;
+    assert_eq!(ended["observation_id"], obs_ok);
+    let stored = event(&mut events, "dictionary_learning_changed").await?;
+    assert_eq!(stored["source"], "observation");
+    assert_eq!(stored["records"][0]["observation_id"], obs_ok);
+
+    app.close().await
+}
+
+#[tokio::test]
+async fn rapid_back_to_back_dictation_flushes_prior_observation_and_stale_cancel_preserves_new_one()
+-> Result<()> {
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let app = fixture.app(temp.path()).await?;
+    let mut events = app.subscribe();
+    app.call(
+        "set_config",
+        json!({"key": "dictionary_learning.enabled", "value": true}),
+    )
+    .await?;
+
+    // Dictation #1 -> post-paste observation locks baseline and sees an edit.
+    audio(&app).await?;
+    let paste1 = event(&mut events, "paste_requested").await?;
+    let text1 = paste1["text"].as_str().context("paste1 text")?.to_owned();
+    let edited1 = text1.replace("rust", "Rust");
+    assert_ne!(edited1, text1);
+    app.call("claim_paste", json!({"token": paste1["token"]}))
+        .await?;
+    let obs1 = app
+        .call(
+            "prepare_paste_observation",
+            json!({"token": paste1["token"], "snapshot": null, "post_paste": true}),
+        )
+        .await?["observation_id"]
+        .clone();
+    assert!(obs1.is_string());
+    let poll1 = event(&mut events, "observation_poll").await?;
+    app.call(
+        "poll_observation",
+        json!({
+            "observation_id": obs1,
+            "poll_seq": poll1["poll_seq"],
+            "focused_matches_target": true,
+            "focused": {
+                "pid": 42,
+                "target_id": "editor",
+                "value": text1,
+                "app_bundle_id": "com.example.editor",
+                "app_name": "Editor",
+                "is_secure": false,
+                "selection_start": text1.chars().count(),
+                "selection_length": 0
+            }
+        }),
+    )
+    .await?;
+    let poll2 = event(&mut events, "observation_poll").await?;
+    app.call(
+        "poll_observation",
+        json!({
+            "observation_id": obs1,
+            "poll_seq": poll2["poll_seq"],
+            "focused_matches_target": true,
+            "focused": {
+                "pid": 42,
+                "target_id": "editor",
+                "value": edited1,
+                "app_bundle_id": "com.example.editor",
+                "app_name": "Editor",
+                "is_secure": false,
+                "selection_start": edited1.chars().count(),
+                "selection_length": 0
+            }
+        }),
+    )
+    .await?;
+    idle(&app).await?;
+
+    // Immediately start Dictation #2 before obs1 reaches idle commit!
+    // start() must asynchronously flush obs1, emit observation_ended(obs1),
+    // enqueue obs1's correction, and NEVER feed Paste #2 into obs1.
+    let started2 = app
+        .call("start", json!({"source": {"kind": "stream"}}))
+        .await?;
+    let ended1 = event(&mut events, "observation_ended").await?;
+    assert_eq!(ended1["observation_id"], obs1);
+    let stored1 = event(&mut events, "dictionary_learning_changed").await?;
+    assert_eq!(stored1["source"], "observation");
+    assert_eq!(stored1["records"][0]["observation_id"], obs1);
+
+    // Finish Dictation #2 and prepare Observation #2.
+    finish_stream(&app, &started2["generation"]).await?;
+    let paste2 = event(&mut events, "paste_requested").await?;
+    let text2 = paste2["text"].as_str().context("paste2 text")?.to_owned();
+    app.call("claim_paste", json!({"token": paste2["token"]}))
+        .await?;
+    let obs2 = app
+        .call(
+            "prepare_paste_observation",
+            json!({"token": paste2["token"], "snapshot": null, "post_paste": true}),
+        )
+        .await?["observation_id"]
+        .clone();
+    assert!(obs2.is_string());
+    assert_ne!(obs2, obs1);
+
+    // A stale cancel_observation referencing obs1 MUST NOT drop active obs2.
+    app.call("cancel_observation", json!({"observation_id": obs1}))
+        .await?;
+    let poll_obs2 = event(&mut events, "observation_poll").await?;
+    assert_eq!(poll_obs2["observation_id"], obs2);
+    let poll_reply = app
+        .call(
+            "poll_observation",
+            json!({
+                "observation_id": obs2,
+                "poll_seq": poll_obs2["poll_seq"],
+                "focused_matches_target": true,
+                "focused": {
+                    "pid": 42,
+                    "target_id": "editor",
+                    "value": text2,
+                    "app_bundle_id": "com.example.editor",
+                    "app_name": "Editor",
+                    "is_secure": false,
+                    "selection_start": text2.chars().count(),
+                    "selection_length": 0
+                }
+            }),
+        )
+        .await?;
+    assert_ne!(poll_reply["stale"], true);
+
+    // Matching cancel_observation with obs2 DOES end obs2 cleanly.
+    app.call("cancel_observation", json!({"observation_id": obs2}))
+        .await?;
+    let ended2 = event(&mut events, "observation_ended").await?;
+    assert_eq!(ended2["observation_id"], obs2);
+
+    app.close().await
+}
+
+#[tokio::test]
+async fn small_dictionary_with_learning_enabled_skips_embedding_sync() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let temp = tempfile::tempdir()?;
+    let batches = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let recorded = batches.clone();
+    let mut options = fixture.options(temp.path())?;
+    options.set_embedding_sync_hook_for_test(move |missing| {
+        recorded.lock().unwrap().push(missing.to_vec());
+    });
+    let app = Application::open(options).await?;
+
+    // Disable semantic_memory; enable cursor_context so start() triggers schedule_embedding_sync
+    // with the cursor query, letting us verify whether dictionary entries are included.
+    app.call(
+        "set_config",
+        json!({"key": "semantic_memory.enabled", "value": false}),
+    )
+    .await?;
+    app.call(
+        "set_config",
+        json!({"key": "cursor_context_enabled", "value": true}),
+    )
+    .await?;
+    app.call(
+        "set_config",
+        json!({"key": "dictionary_learning.enabled", "value": true}),
+    )
+    .await?;
+
+    // Add 35 dictionary entries (at the <= 35 threshold).
+    for i in 1..=35 {
+        app.call("add_dict_entry", json!({"term": format!("TermSmall{i}")}))
+            .await?;
+    }
+    let started1 = app
+        .call(
+            "start",
+            json!({
+                "source": {"kind": "stream"},
+                "cursor_context": {
+                    "app_bundle_id": "com.apple.Notes",
+                    "app_name": "Notes",
+                    "window_title": "SmallDictCheck",
+                    "before_cursor": "small dict query",
+                    "range_quality": "exact"
+                }
+            }),
+        )
+        .await?;
+    assert!(started1["generation"].is_u64());
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if !batches.lock().unwrap().is_empty() {
+                return Ok::<_, anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    {
+        let captured = batches.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert!(
+            !captured[0].iter().any(|s| s.contains("TermSmall")),
+            "dictionary with <= 35 entries must not be sent to /embeddings: {:?}",
+            captured[0]
+        );
+    }
+    app.call("cancel", json!({})).await?;
+    idle(&app).await?;
+    // Allow the fixture's failed call_embeddings task to clear embedding_sync_inflight.
+    sleep(Duration::from_millis(30)).await;
+
+    // Adding the 36th entry crosses > 35 and includes dictionary entries in embedding sync.
+    app.call("add_dict_entry", json!({"term": "TermOverflow36"}))
+        .await?;
+    let started2 = app
+        .call(
+            "start",
+            json!({
+                "source": {"kind": "stream"},
+                "cursor_context": {
+                    "app_bundle_id": "com.apple.Notes",
+                    "app_name": "Notes",
+                    "window_title": "LargeDictCheck",
+                    "before_cursor": "large dict query",
+                    "range_quality": "exact"
+                }
+            }),
+        )
+        .await?;
+    assert!(started2["generation"].is_u64());
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let has_dict_entry = batches
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|batch| batch.iter().any(|s| s.contains("TermSmall")));
+            if has_dict_entry {
+                return Ok::<_, anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    app.call("cancel", json!({})).await?;
+    idle(&app).await?;
+
+    app.close().await
+}
+
+#[cfg(target_os = "macos")]
+fn native_file_backed_devices_fixture(
+    dir: &Path,
+    devices_file: &Path,
+    barrier: Option<(&Path, &Path)>,
+) -> Result<vocal_more_core::audio::NativeAudio> {
+    let wait_block = match barrier {
+        Some((entered, release)) => format!(
+            r#"
+    if (access({release:?}, F_OK) != 0) {{
+        FILE *marker = fopen({entered:?}, "w");
+        if (!marker) return -1;
+        fclose(marker);
+        while (access({release:?}, F_OK) != 0 && access({dir:?}, F_OK) == 0) usleep(1000);
+    }}
+"#
+        ),
+        None => String::new(),
+    };
+    native_device_fixture(
+        dir,
+        &format!(
+            r#"
+#define vm_audio_list_devices fixture_list_devices
+#include "native_fixture.c"
+#undef vm_audio_list_devices
+
+int32_t vm_audio_list_devices(char *buffer, size_t capacity) {{
+    atomic_fetch_add(&enumerations, 1);
+    {wait_block}
+    FILE *file = fopen({devices_file:?}, "rb");
+    if (!file) return -1;
+    size_t read = fread(buffer, 1, capacity > 0 ? capacity - 1 : 0, file);
+    int failed = ferror(file);
+    fclose(file);
+    if (failed || capacity == 0 || read >= capacity) return -1;
+    buffer[read] = '\0';
+    return 0;
+}}
+"#
+        ),
+    )
+}
+
+#[cfg(target_os = "macos")]
+async fn wait_for_devices_revision(app: &Application, min_revision: u64) -> Result<Value> {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot = app.call("snapshot", json!({})).await?;
+            if snapshot["devices_revision"].as_u64().unwrap_or(0) >= min_revision {
+                return Ok::<_, anyhow::Error>(snapshot);
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn fresh_install_builtin_mic_auto_applies_whisper_and_persists_across_reopen() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let devices_file = temp.path().join("devices.json");
+    std::fs::write(&devices_file, "[]")?;
+    let native = native_file_backed_devices_fixture(temp.path(), &devices_file, None)?;
+
+    let data = temp.path().join("data");
+    let mut options = Options::new(data.clone());
+    options.native = Some(native);
+    let app = Application::open(options).await?;
+
+    // Empty initial device enumeration must not prematurely burn the one-shot flag.
+    let empty_snapshot = wait_for_devices_revision(&app, 1).await?;
+    assert_eq!(empty_snapshot["devices"], json!([]));
+    let before = app.call("get_config", json!({})).await?;
+    assert_eq!(before["audio"]["auto_preset_applied"], false);
+    assert_eq!(before["audio"]["gain_mode"], "automatic");
+    assert_eq!(before["audio"]["gain"], 2.0);
+
+    // First non-empty enumeration with a BuiltIn mic applies whisper and emits config_changed.
+    let mut events = app.subscribe();
+    std::fs::write(
+        &devices_file,
+        json!([{
+            "name": "MacBook Pro Microphone",
+            "uid": "builtin-mic",
+            "manufacturer": "Apple Inc.",
+            "transport": "built_in",
+            "is_default": true,
+            "max_input_channels": 1
+        }])
+        .to_string(),
+    )?;
+    app.call("refresh_devices", json!({})).await?;
+    let changed = event(&mut events, "config_changed").await?;
+    assert_eq!(changed["config"]["audio"]["gain_mode"], "manual");
+    assert_eq!(changed["config"]["audio"]["gain"], 8.0);
+    assert_eq!(changed["config"]["audio"]["highpass_filter"], true);
+    assert_eq!(changed["config"]["audio"]["highpass_freq"], 220);
+    assert_eq!(changed["config"]["audio"]["soft_limiter"], true);
+    assert_eq!(changed["config"]["audio"]["noise_gate"], false);
+    assert_eq!(changed["config"]["audio"]["auto_preset_applied"], true);
+    app.close().await?;
+
+    // Reopening with a different default device keeps the persisted whisper preset.
+    std::fs::write(
+        &devices_file,
+        json!([{
+            "name": "Razer Seiren X",
+            "uid": "seiren-x",
+            "manufacturer": "Razer Inc.",
+            "transport": "usb",
+            "is_default": true,
+            "max_input_channels": 1
+        }])
+        .to_string(),
+    )?;
+    let reopen_dir = temp.path().join("reopen_fixture");
+    std::fs::create_dir_all(&reopen_dir)?;
+    let mut reopen_options = Options::new(data);
+    reopen_options.native = Some(native_file_backed_devices_fixture(
+        &reopen_dir,
+        &devices_file,
+        None,
+    )?);
+    let reopened = Application::open(reopen_options).await?;
+    wait_for_devices_revision(&reopened, 1).await?;
+    let persisted = reopened.call("get_config", json!({})).await?;
+    assert_eq!(persisted["audio"]["gain_mode"], "manual");
+    assert_eq!(persisted["audio"]["gain"], 8.0);
+    assert_eq!(persisted["audio"]["highpass_freq"], 220);
+    assert_eq!(persisted["audio"]["noise_gate"], false);
+    assert_eq!(persisted["audio"]["auto_preset_applied"], true);
+    reopened.close().await
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn fresh_install_cardioid_usb_mic_auto_applies_cardioid_preset() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let devices_file = temp.path().join("devices.json");
+    std::fs::write(
+        &devices_file,
+        json!([{
+            "name": "Razer Seiren X",
+            "uid": "seiren-x",
+            "manufacturer": "Razer Inc.",
+            "transport": "usb",
+            "is_default": true,
+            "max_input_channels": 1,
+            "input_muted": false,
+            "input_volume": 0.75
+        }])
+        .to_string(),
+    )?;
+    let mut options = Options::new(temp.path().join("data"));
+    options.native = Some(native_file_backed_devices_fixture(
+        temp.path(),
+        &devices_file,
+        None,
+    )?);
+    let app = Application::open(options).await?;
+    let snapshot = wait_for_devices_revision(&app, 1).await?;
+    let cfg = app.call("get_config", json!({})).await?;
+    assert_eq!(cfg["audio"]["gain_mode"], "manual");
+    assert_eq!(cfg["audio"]["gain"], 1.41);
+    assert_eq!(cfg["audio"]["highpass_filter"], true);
+    assert_eq!(cfg["audio"]["highpass_freq"], 120);
+    assert_eq!(cfg["audio"]["soft_limiter"], true);
+    assert_eq!(cfg["audio"]["noise_gate"], true);
+    assert_eq!(cfg["audio"]["noise_gate_threshold_db"], -38.0);
+    assert_eq!(cfg["audio"]["capture_backend"], "low_latency");
+    assert_eq!(cfg["audio"]["auto_preset_applied"], true);
+    assert_eq!(
+        snapshot["audio_input_status"]["device_profile"],
+        "cardioid_usb"
+    );
+    assert_eq!(
+        snapshot["audio_input_status"]["profile_advisory"],
+        Value::Null
+    );
+    app.close().await
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn fresh_install_bluetooth_mic_auto_applies_normal_preset() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let devices_file = temp.path().join("devices.json");
+    std::fs::write(
+        &devices_file,
+        json!([{
+            "name": "AirPods Pro",
+            "uid": "airpods-pro",
+            "manufacturer": "Apple Inc.",
+            "transport": "bluetooth",
+            "is_default": true,
+            "max_input_channels": 1
+        }])
+        .to_string(),
+    )?;
+    let mut options = Options::new(temp.path().join("data"));
+    options.native = Some(native_file_backed_devices_fixture(
+        temp.path(),
+        &devices_file,
+        None,
+    )?);
+    let app = Application::open(options).await?;
+    let snapshot = wait_for_devices_revision(&app, 1).await?;
+    let cfg = app.call("get_config", json!({})).await?;
+    assert_eq!(cfg["audio"]["gain_mode"], "manual");
+    assert_eq!(cfg["audio"]["gain"], 4.0);
+    assert_eq!(cfg["audio"]["highpass_filter"], true);
+    assert_eq!(cfg["audio"]["highpass_freq"], 200);
+    assert_eq!(cfg["audio"]["soft_limiter"], true);
+    assert_eq!(cfg["audio"]["noise_gate"], false);
+    assert_eq!(cfg["audio"]["auto_preset_applied"], true);
+    assert_eq!(
+        snapshot["audio_input_status"]["device_profile"],
+        "bluetooth"
+    );
+    app.close().await
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn existing_persisted_config_never_overwrites_audio_even_when_onboarding_reset() -> Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("data");
+    std::fs::create_dir_all(&data)?;
+    std::fs::write(
+        data.join("config.yaml"),
+        "audio:\n  gain_mode: manual\n  gain: 3.25\n  highpass_freq: 160\n  noise_gate: true\nui:\n  onboarding_completed: true\n",
+    )?;
+    let devices_file = temp.path().join("devices.json");
+    std::fs::write(
+        &devices_file,
+        json!([
+            {
+                "name": "MacBook Pro Microphone",
+                "uid": "builtin-mic",
+                "manufacturer": "Apple Inc.",
+                "transport": "built_in",
+                "is_default": true,
+                "max_input_channels": 1
+            },
+            {
+                "name": "Razer Seiren X",
+                "uid": "seiren-x",
+                "manufacturer": "Razer Inc.",
+                "transport": "usb",
+                "is_default": false,
+                "max_input_channels": 1
+            }
+        ])
+        .to_string(),
+    )?;
+    let mut options = Options::new(data);
+    options.native = Some(native_file_backed_devices_fixture(
+        temp.path(),
+        &devices_file,
+        None,
+    )?);
+    let app = Application::open(options).await?;
+    wait_for_devices_revision(&app, 1).await?;
+
+    let initial = app.call("get_config", json!({})).await?;
+    assert_eq!(initial["audio"]["auto_preset_applied"], true);
+    assert_eq!(initial["audio"]["gain_mode"], "manual");
+    assert_eq!(initial["audio"]["gain"], 3.25);
+    assert_eq!(initial["audio"]["highpass_freq"], 160);
+    assert_eq!(initial["audio"]["noise_gate"], true);
+
+    // Re-running onboarding on an established config must still protect user audio DSP settings.
+    app.call(
+        "set_config",
+        json!({"key": "ui.onboarding_completed", "value": false}),
+    )
+    .await?;
+    app.call("refresh_devices", json!({})).await?;
+    app.call("set_device", json!({"device": "Razer Seiren X"}))
+        .await?;
+    let after = app.call("get_config", json!({})).await?;
+    assert_eq!(after["audio"]["input_device"], "Razer Seiren X");
+    assert_eq!(after["audio"]["gain_mode"], "manual");
+    assert_eq!(after["audio"]["gain"], 3.25);
+    assert_eq!(after["audio"]["highpass_freq"], 160);
+    assert_eq!(after["audio"]["noise_gate"], true);
+    app.close().await
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn manual_audio_edit_before_device_enumeration_disarms_auto_preset_across_entrypoints()
+-> Result<()> {
+    let cases = [
+        (
+            "set_config",
+            "set_config",
+            json!({"key": "audio.gain", "value": 5.25}),
+            "gain",
+            json!(5.25),
+        ),
+        (
+            "set_config_batch",
+            "set_config_batch",
+            json!({"updates": {"audio.highpass_freq": 175}}),
+            "highpass_freq",
+            json!(175),
+        ),
+        (
+            "set_config_batch_with_stale_flag",
+            "set_config_batch",
+            json!({"updates": {"audio.highpass_freq": 175, "audio.auto_preset_applied": false}}),
+            "highpass_freq",
+            json!(175),
+        ),
+        (
+            "sync_form_state",
+            "sync_form_state",
+            json!({"state": {"audio": {"noise_gate": true}}}),
+            "noise_gate",
+            json!(true),
+        ),
+        (
+            "onboarding_completed",
+            "set_config",
+            json!({"key": "ui.onboarding_completed", "value": true}),
+            "gain",
+            json!(2.0),
+        ),
+    ];
+
+    for (label, method, params, field, expected) in cases {
+        let temp = tempfile::tempdir()?;
+        let entered = temp.path().join("entered");
+        let release = temp.path().join("release");
+        let devices_file = temp.path().join("devices.json");
+        std::fs::write(
+            &devices_file,
+            json!([{
+                "name": "MacBook Pro Microphone",
+                "uid": "builtin-mic",
+                "manufacturer": "Apple Inc.",
+                "transport": "built_in",
+                "is_default": true,
+                "max_input_channels": 1
+            }])
+            .to_string(),
+        )?;
+        let mut options = Options::new(temp.path().join("data"));
+        options.native = Some(native_file_backed_devices_fixture(
+            temp.path(),
+            &devices_file,
+            Some((&entered, &release)),
+        )?);
+        let app = Application::open(options).await?;
+        timeout(Duration::from_secs(3), async {
+            while !entered.exists() {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("{label}: enumeration did not reach barrier"))?;
+        assert_eq!(
+            app.call("snapshot", json!({})).await?["devices_revision"],
+            0
+        );
+
+        app.call(method, params).await?;
+        let before_devices = app.call("get_config", json!({})).await?;
+        assert_eq!(
+            before_devices["audio"]["auto_preset_applied"], true,
+            "{label}: edit should set audio.auto_preset_applied = true atomically"
+        );
+
+        std::fs::write(&release, [])?;
+        wait_for_devices_revision(&app, 1).await?;
+
+        let after_devices = app.call("get_config", json!({})).await?;
+        assert_eq!(
+            after_devices["audio"][field], expected,
+            "{label}: slow device enumeration must not clobber edit"
+        );
+        assert_ne!(
+            after_devices["audio"]["gain"], 8.0,
+            "{label}: whisper auto-preset must stay disarmed"
+        );
+        app.close().await?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn onboarding_device_switch_rematches_until_manual_dsp_edit_or_completion() -> Result<()> {
+    let devices = json!([
+        {
+            "name": "MacBook Pro Microphone",
+            "uid": "builtin-mic",
+            "manufacturer": "Apple Inc.",
+            "transport": "built_in",
+            "is_default": true,
+            "max_input_channels": 1
+        },
+        {
+            "name": "Razer Seiren X",
+            "uid": "seiren-x",
+            "manufacturer": "Razer Inc.",
+            "transport": "usb",
+            "is_default": false,
+            "max_input_channels": 1
+        },
+        {
+            "name": "AirPods Pro",
+            "uid": "airpods-pro",
+            "manufacturer": "Apple Inc.",
+            "transport": "bluetooth",
+            "is_default": false,
+            "max_input_channels": 1
+        }
+    ]);
+
+    // Part A: device switching re-matches during onboarding, then locks after manual DSP edit.
+    {
+        let temp = tempfile::tempdir()?;
+        let devices_file = temp.path().join("devices.json");
+        std::fs::write(&devices_file, devices.to_string())?;
+        let mut options = Options::new(temp.path().join("data"));
+        options.native = Some(native_file_backed_devices_fixture(
+            temp.path(),
+            &devices_file,
+            None,
+        )?);
+        let app = Application::open(options).await?;
+        wait_for_devices_revision(&app, 1).await?;
+
+        let initial = app.call("get_config", json!({})).await?;
+        assert_eq!(initial["audio"]["gain"], 8.0);
+        assert_eq!(initial["audio"]["highpass_freq"], 220);
+        assert_eq!(initial["audio"]["auto_preset_applied"], true);
+
+        app.call("set_device", json!({"device": "Razer Seiren X"}))
+            .await?;
+        let cardioid = app.call("get_config", json!({})).await?;
+        assert_eq!(cardioid["audio"]["input_device"], "Razer Seiren X");
+        assert_eq!(cardioid["audio"]["gain"], 1.41);
+        assert_eq!(cardioid["audio"]["highpass_freq"], 120);
+        assert_eq!(cardioid["audio"]["noise_gate"], true);
+        assert_eq!(cardioid["audio"]["capture_backend"], "low_latency");
+        assert_eq!(cardioid["audio"]["auto_preset_applied"], true);
+
+        app.call(
+            "set_config",
+            json!({"key": "audio.input_device", "value": "AirPods Pro"}),
+        )
+        .await?;
+        let normal = app.call("get_config", json!({})).await?;
+        assert_eq!(normal["audio"]["input_device"], "AirPods Pro");
+        assert_eq!(normal["audio"]["gain"], 4.0);
+        assert_eq!(normal["audio"]["highpass_freq"], 200);
+        assert_eq!(normal["audio"]["noise_gate"], false);
+
+        app.call("set_device", json!({"device": Value::Null}))
+            .await?;
+        let builtin = app.call("get_config", json!({})).await?;
+        assert_eq!(builtin["audio"]["input_device"], Value::Null);
+        assert_eq!(builtin["audio"]["gain"], 8.0);
+        assert_eq!(builtin["audio"]["highpass_freq"], 220);
+
+        // Once the user manually edits any audio DSP setting, switching devices stops overwriting.
+        app.call("set_config", json!({"key": "audio.gain", "value": 6.25}))
+            .await?;
+        app.call("set_device", json!({"device": "Razer Seiren X"}))
+            .await?;
+        let locked = app.call("get_config", json!({})).await?;
+        assert_eq!(locked["audio"]["input_device"], "Razer Seiren X");
+        assert_eq!(locked["audio"]["gain"], 6.25);
+        assert_eq!(locked["audio"]["highpass_freq"], 220);
+        assert_eq!(locked["audio"]["noise_gate"], false);
+        app.close().await?;
+    }
+
+    // Part B: once onboarding completes, device switches never overwrite DSP (even if reset later).
+    {
+        let temp = tempfile::tempdir()?;
+        let devices_file = temp.path().join("devices.json");
+        std::fs::write(&devices_file, devices.to_string())?;
+        let mut options = Options::new(temp.path().join("data"));
+        options.native = Some(native_file_backed_devices_fixture(
+            temp.path(),
+            &devices_file,
+            None,
+        )?);
+        let app = Application::open(options).await?;
+        wait_for_devices_revision(&app, 1).await?;
+        assert_eq!(
+            app.call("get_config", json!({})).await?["audio"]["gain"],
+            8.0
+        );
+
+        app.call(
+            "set_config",
+            json!({"key": "ui.onboarding_completed", "value": true}),
+        )
+        .await?;
+        app.call("set_device", json!({"device": "Razer Seiren X"}))
+            .await?;
+        let after_complete = app.call("get_config", json!({})).await?;
+        assert_eq!(after_complete["audio"]["input_device"], "Razer Seiren X");
+        assert_eq!(after_complete["audio"]["gain"], 8.0);
+        assert_eq!(after_complete["audio"]["highpass_freq"], 220);
+        assert_eq!(after_complete["audio"]["noise_gate"], false);
+
+        // Even resetting onboarding_completed in the same session must not re-enable overwriting.
+        app.call(
+            "set_config",
+            json!({"key": "ui.onboarding_completed", "value": false}),
+        )
+        .await?;
+        app.call("set_device", json!({"device": "AirPods Pro"}))
+            .await?;
+        let after_reset = app.call("get_config", json!({})).await?;
+        assert_eq!(after_reset["audio"]["input_device"], "AirPods Pro");
+        assert_eq!(after_reset["audio"]["gain"], 8.0);
+        assert_eq!(after_reset["audio"]["highpass_freq"], 220);
+        app.close().await?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn full_form_manual_dsp_edit_with_stale_auto_preset_flag_survives_restart() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("data");
+    let devices_file = temp.path().join("devices.json");
+    std::fs::write(&devices_file, "[]")?;
+
+    let mut options = Options::new(data.clone());
+    options.native = Some(native_file_backed_devices_fixture(
+        temp.path(),
+        &devices_file,
+        None,
+    )?);
+    let app = Application::open(options).await?;
+    wait_for_devices_revision(&app, 1).await?;
+
+    let mut form = app.call("get_config", json!({})).await?;
+    assert_eq!(form["audio"]["auto_preset_applied"], false);
+    assert_eq!(form["ui"]["onboarding_completed"], false);
+
+    // Full-form submit changing only ui.language must not falsely mark manual DSP customization.
+    form["ui"]["language"] = json!("en");
+    app.call("sync_form_state", json!({"state": form.clone()}))
+        .await?;
+    let after_lang = app.call("get_config", json!({})).await?;
+    assert_eq!(after_lang["ui"]["language"], "en");
+    assert_eq!(after_lang["audio"]["auto_preset_applied"], false);
+
+    // Full-form manual DSP edit carrying stale auto_preset_applied: false must persist true.
+    form["audio"]["gain"] = json!(5.25);
+    assert_eq!(form["audio"]["auto_preset_applied"], false);
+    app.call("sync_form_state", json!({"state": form})).await?;
+    let after_edit = app.call("get_config", json!({})).await?;
+    assert_eq!(after_edit["audio"]["gain"], 5.25);
+    assert_eq!(after_edit["audio"]["auto_preset_applied"], true);
+    assert_eq!(after_edit["ui"]["onboarding_completed"], false);
+    app.close().await?;
+
+    // Reopen before onboarding completes with a BuiltIn MacBook mic: must never overwrite gain to 8.0.
+    std::fs::write(
+        &devices_file,
+        json!([{
+            "name": "MacBook Pro Microphone",
+            "uid": "builtin-mic",
+            "manufacturer": "Apple Inc.",
+            "transport": "built_in",
+            "is_default": true,
+            "max_input_channels": 1
+        }])
+        .to_string(),
+    )?;
+    let reopen_dir = temp.path().join("reopen_fixture");
+    std::fs::create_dir_all(&reopen_dir)?;
+    let mut reopen_options = Options::new(data);
+    reopen_options.native = Some(native_file_backed_devices_fixture(
+        &reopen_dir,
+        &devices_file,
+        None,
+    )?);
+    let reopened = Application::open(reopen_options).await?;
+    wait_for_devices_revision(&reopened, 1).await?;
+    let persisted = reopened.call("get_config", json!({})).await?;
+    assert_eq!(persisted["audio"]["gain"], 5.25);
+    assert_eq!(persisted["audio"]["auto_preset_applied"], true);
+    assert_eq!(persisted["ui"]["onboarding_completed"], false);
+    reopened.close().await
+}
+
+fn icloud_test_options(data_dir: std::path::PathBuf, sync_dir: std::path::PathBuf) -> Options {
+    let mut options = Options::new(data_dir);
+    options.endpoints =
+        Endpoints::loopback("http://127.0.0.1:1", "ws://127.0.0.1:1").expect("loopback endpoints");
+    options.icloud_sync_dir = Some(sync_dir);
+    options
+}
+
+async fn wait_for_icloud_sync_terminal(events: &mut broadcast::Receiver<Value>) -> Result<Value> {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.context("event stream closed")?;
+            if event["method"] == "icloud_sync_changed"
+                && event["params"]["status"].as_str() != Some("syncing")
+            {
+                return Ok::<Value, anyhow::Error>(event["params"].clone());
+            }
+        }
+    })
+    .await
+    .context("timed out waiting for icloud_sync_changed terminal status")?
+}
+
+async fn sync_icloud_and_wait(app: &Application) -> Result<Value> {
+    let mut events = app.subscribe();
+    let res = app
+        .call("sync_icloud_now", json!({"reason": "manual"}))
+        .await?;
+    ensure!(
+        res["started"] == true,
+        "expected manual sync_icloud_now to start, got {res}"
+    );
+    wait_for_icloud_sync_terminal(&mut events).await
+}
+
+async fn enable_icloud_sync_and_wait(app: &Application) -> Result<Value> {
+    let mut events = app.subscribe();
+    app.call(
+        "set_config",
+        json!({"key": "icloud_sync.enabled", "value": true}),
+    )
+    .await?;
+    wait_for_icloud_sync_terminal(&mut events).await
+}
+
+#[tokio::test]
+async fn icloud_sync_disabled_by_default_and_merges_dictionary_aliases_and_tombstones_across_two_macs()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let data_a = root.path().join("mac-a");
+    let data_b = root.path().join("mac-b");
+
+    let mac_a =
+        Application::open(icloud_test_options(data_a.clone(), shared_sync_dir.clone())).await?;
+    let mac_b =
+        Application::open(icloud_test_options(data_b.clone(), shared_sync_dir.clone())).await?;
+
+    // Disabled by default: never probes iCloud or creates sidecar/device files while disabled.
+    for (label, app, dir) in [("mac_a", &mac_a, &data_a), ("mac_b", &mac_b, &data_b)] {
+        let snap = app.call("snapshot", json!({})).await?;
+        assert_eq!(snap["config"]["icloud_sync"]["enabled"], false, "{label}");
+        assert_eq!(
+            snap["icloud_sync"],
+            json!({
+                "enabled": false,
+                "available": true,
+                "status": "disabled",
+                "device_count": 0,
+                "last_synced_at": null,
+                "pending_downloads": 0,
+                "last_error": null
+            }),
+            "{label}"
+        );
+        assert!(
+            !dir.join("icloud-sync-state.json").exists(),
+            "{label}: sidecar must not exist before enabling sync"
+        );
+        let noop = app.call("sync_icloud_now", json!({})).await?;
+        assert_eq!(noop["started"], false, "{label}");
+        assert_eq!(noop["status"]["status"], "disabled", "{label}");
+    }
+    assert!(
+        !shared_sync_dir.join("devices").exists(),
+        "devices dir must not be touched while disabled"
+    );
+
+    // Pre-existing terms on both Macs before enabling sync.
+    mac_a
+        .call(
+            "add_dict_entry",
+            json!({"term": "GitHub", "aliases": ["github", "git hub"]}),
+        )
+        .await?;
+    mac_a
+        .call(
+            "add_dict_entry",
+            json!({"term": "AlphaTerm", "aliases": ["alpha"]}),
+        )
+        .await?;
+    mac_b
+        .call(
+            "add_dict_entry",
+            json!({"term": "GitHub", "aliases": ["gh"]}),
+        )
+        .await?;
+    mac_b
+        .call(
+            "add_dict_entry",
+            json!({"term": "BetaTerm", "aliases": ["beta"]}),
+        )
+        .await?;
+
+    // Enable sync on both Macs and converge.
+    let status_a1 = enable_icloud_sync_and_wait(&mac_a).await?;
+    assert_eq!(status_a1["status"], "synced");
+    assert_eq!(status_a1["device_count"], 1);
+    assert!(status_a1["last_synced_at"].as_u64().is_some());
+
+    let status_b1 = enable_icloud_sync_and_wait(&mac_b).await?;
+    assert_eq!(status_b1["status"], "synced");
+    assert_eq!(status_b1["device_count"], 2);
+
+    let status_a2 = sync_icloud_and_wait(&mac_a).await?;
+    assert_eq!(status_a2["status"], "synced");
+    assert_eq!(status_a2["device_count"], 2);
+
+    for (label, app) in [("mac_a", &mac_a), ("mac_b", &mac_b)] {
+        let dict = app.call("get_dictionary", json!({})).await?;
+        let entries = dict.as_array().context("dictionary array")?;
+        let terms: std::collections::BTreeSet<&str> =
+            entries.iter().filter_map(|e| e["term"].as_str()).collect();
+        assert_eq!(
+            terms,
+            std::collections::BTreeSet::from(["AlphaTerm", "BetaTerm", "GitHub"]),
+            "{label}: converged terms mismatch"
+        );
+        let github = entries
+            .iter()
+            .find(|e| e["term"] == "GitHub")
+            .context("missing GitHub")?;
+        let aliases: std::collections::BTreeSet<&str> = github["aliases"]
+            .as_array()
+            .context("aliases array")?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            aliases,
+            std::collections::BTreeSet::from(["gh", "git hub", "github"]),
+            "{label}: GitHub aliases must include case-variant 'github' and union of both Macs"
+        );
+    }
+
+    // Mac A deletes BetaTerm and removes alias "git hub" from GitHub.
+    mac_a
+        .call("remove_dict_entry", json!({"term": "BetaTerm"}))
+        .await?;
+    mac_a
+        .call(
+            "update_dict_entry",
+            json!({
+                "old_term": "GitHub",
+                "term": "GitHub",
+                "aliases": ["github", "gh"]
+            }),
+        )
+        .await?;
+
+    let status_a3 = sync_icloud_and_wait(&mac_a).await?;
+    assert_eq!(status_a3["status"], "synced");
+
+    let status_b2 = sync_icloud_and_wait(&mac_b).await?;
+    assert_eq!(status_b2["status"], "synced");
+
+    // Sync back B -> A -> B to ensure tombstones NEVER resurrect deleted term or alias.
+    let _ = sync_icloud_and_wait(&mac_b).await?;
+    let _ = sync_icloud_and_wait(&mac_a).await?;
+    let _ = sync_icloud_and_wait(&mac_b).await?;
+
+    for (label, app) in [("mac_a", &mac_a), ("mac_b", &mac_b)] {
+        let dict = app.call("get_dictionary", json!({})).await?;
+        let entries = dict.as_array().context("dictionary array")?;
+        let terms: std::collections::BTreeSet<&str> =
+            entries.iter().filter_map(|e| e["term"].as_str()).collect();
+        assert_eq!(
+            terms,
+            std::collections::BTreeSet::from(["AlphaTerm", "GitHub"]),
+            "{label}: BetaTerm must remain deleted"
+        );
+        let github = entries
+            .iter()
+            .find(|e| e["term"] == "GitHub")
+            .context("missing GitHub")?;
+        let aliases: std::collections::BTreeSet<&str> = github["aliases"]
+            .as_array()
+            .context("aliases array")?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            aliases,
+            std::collections::BTreeSet::from(["gh", "github"]),
+            "{label}: removed alias 'git hub' must not resurrect"
+        );
+    }
+
+    mac_a.close().await?;
+    mac_b.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_sync_privacy_exclusion_propagates_and_purges_semantic_memory_across_macs()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let data_a = root.path().join("mac-a");
+    let data_b = root.path().join("mac-b");
+    std::fs::create_dir_all(&data_b)?;
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    // Seed Mac B with semantic memory for com.secret.notes (app ledger + sole-source auto long_term)
+    // and a manual user note that must survive privacy exclusion and sync to Mac A.
+    let seeded_sm = json!({
+        "schema_version": 2,
+        "profile_revision": 1,
+        "long_term": [
+            {
+                "id": "lt-secret-auto",
+                "kind": "domain",
+                "text": "机密笔记专属自动记忆",
+                "updated_at": now_secs,
+                "manual": false,
+                "source_apps": ["com.secret.notes"]
+            }
+        ],
+        "apps": {
+            "com.secret.notes": {
+                "incarnation": "inc-secret",
+                "app_bundle_id": "com.secret.notes",
+                "app_name": "Secret Notes",
+                "last_used_at": now_secs,
+                "last_compacted_at": now_secs,
+                "revision": 1,
+                "recent_turns": [],
+                "pending_signals": [],
+                "focus": [
+                    {
+                        "id": "f-secret-1",
+                        "kind": "focus",
+                        "text": "绝密草案评审",
+                        "confidence": "high",
+                        "updated_at": now_secs,
+                        "mentions": 2
+                    }
+                ],
+                "durable": [
+                    {
+                        "id": "d-secret-1",
+                        "kind": "term",
+                        "text": "SecretVaultCodename",
+                        "confidence": "high",
+                        "updated_at": now_secs,
+                        "mentions": 3
+                    }
+                ]
+            }
+        },
+        "working_thread": [
+            {
+                "recording_id": "rec-secret",
+                "app_bundle_id": "com.secret.notes",
+                "app_name": "Secret Notes",
+                "window_title": "Vault",
+                "text": "secret working turn",
+                "timestamp": now_secs
+            }
+        ],
+        "compacted_since_dream": 0,
+        "last_compacted_at": now_secs,
+        "last_dream_at": null,
+        "last_error": null,
+        "total_digest_cost_cny": 0.0,
+        "total_digest_runs": 1,
+        "daily_budget": {"utc_day": now_secs / 86400, "micro_runs": 1, "dream_runs": 0}
+    });
+    std::fs::write(
+        data_b.join("semantic-memory.json"),
+        serde_json::to_vec_pretty(&seeded_sm)?,
+    )?;
+
+    let mac_a =
+        Application::open(icloud_test_options(data_a.clone(), shared_sync_dir.clone())).await?;
+    let mac_b =
+        Application::open(icloud_test_options(data_b.clone(), shared_sync_dir.clone())).await?;
+
+    mac_b
+        .call(
+            "add_semantic_memory_note",
+            json!({"text": "手工备注：保留英文专有名词"}),
+        )
+        .await?;
+
+    let initial_b = mac_b.call("get_semantic_memory", json!({})).await?;
+    assert!(
+        initial_b["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|app| app["app_bundle_id"] == "com.secret.notes")
+    );
+
+    // Mac A adds com.secret.notes to excluded_bundle_ids and syncs.
+    enable_icloud_sync_and_wait(&mac_a).await?;
+    mac_a
+        .call(
+            "set_config",
+            json!({
+                "key": "dictionary_learning.excluded_bundle_ids",
+                "value": ["com.secret.notes"]
+            }),
+        )
+        .await?;
+    let status_a = sync_icloud_and_wait(&mac_a).await?;
+    assert_eq!(status_a["status"], "synced");
+
+    // Mac B enables sync -> Stage 2 excludes com.secret.notes FIRST, purges its semantic memory,
+    // and preserves Mac B's manual user note.
+    let status_b = enable_icloud_sync_and_wait(&mac_b).await?;
+    assert_eq!(status_b["status"], "synced");
+
+    let cfg_b = mac_b.call("get_config", json!({})).await?;
+    assert_eq!(
+        cfg_b["dictionary_learning"]["excluded_bundle_ids"],
+        json!(["com.secret.notes"])
+    );
+    let sm_b = mac_b.call("get_semantic_memory", json!({})).await?;
+    assert!(
+        !sm_b["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|app| app["app_bundle_id"] == "com.secret.notes"),
+        "Mac B semantic memory for com.secret.notes must be purged"
+    );
+    let lt_b: Vec<&str> = sm_b["long_term"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .collect();
+    assert_eq!(lt_b, vec!["手工备注：保留英文专有名词"]);
+
+    // Verify persisted semantic-memory.json on Mac B has zero com.secret.notes leakage.
+    let disk_b = std::fs::read_to_string(data_b.join("semantic-memory.json"))?;
+    assert!(!disk_b.contains("com.secret.notes"));
+    assert!(!disk_b.contains("SecretVaultCodename"));
+    assert!(disk_b.contains("手工备注：保留英文专有名词"));
+
+    // Mac A syncs -> receives Mac B's surviving manual user note and zero excluded data.
+    let status_a2 = sync_icloud_and_wait(&mac_a).await?;
+    assert_eq!(status_a2["status"], "synced");
+    let sm_a = mac_a.call("get_semantic_memory", json!({})).await?;
+    let lt_a: Vec<&str> = sm_a["long_term"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .collect();
+    assert_eq!(lt_a, vec!["手工备注：保留英文专有名词"]);
+    assert!(sm_a["apps"].as_array().unwrap().is_empty());
+
+    mac_a.close().await?;
+    mac_b.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_sync_semantic_memory_notes_and_empty_app_clear_converge_without_wiping_local_state()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let data_a = root.path().join("mac-a");
+    let data_b = root.path().join("mac-b");
+    std::fs::create_dir_all(&data_b)?;
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    // Seed Mac B with Slack durable memory plus device-local working_thread & daily_budget.
+    let seeded_b = json!({
+        "schema_version": 2,
+        "profile_revision": 2,
+        "long_term": [],
+        "apps": {
+            "com.slack.slack": {
+                "incarnation": "inc-slack",
+                "app_bundle_id": "com.slack.slack",
+                "app_name": "Slack",
+                "last_used_at": now_secs,
+                "last_compacted_at": now_secs,
+                "revision": 1,
+                "recent_turns": [
+                    {
+                        "recording_id": "rec-slack-local",
+                        "text": "local recent slack turn",
+                        "timestamp": now_secs
+                    }
+                ],
+                "pending_signals": [],
+                "focus": [
+                    {
+                        "id": "slack-focus-1",
+                        "kind": "focus",
+                        "text": "Slack 发布排查",
+                        "confidence": "high",
+                        "updated_at": now_secs,
+                        "mentions": 1
+                    }
+                ],
+                "durable": [
+                    {
+                        "id": "slack-durable-1",
+                        "kind": "term",
+                        "text": "SlackOnlyProject",
+                        "confidence": "high",
+                        "updated_at": now_secs,
+                        "mentions": 4
+                    }
+                ]
+            }
+        },
+        "working_thread": [
+            {
+                "recording_id": "rec-local-thread",
+                "app_bundle_id": "com.apple.dt.xcode",
+                "app_name": "Xcode",
+                "window_title": "application.rs",
+                "text": "Mac B local working thread turn",
+                "timestamp": now_secs
+            }
+        ],
+        "compacted_since_dream": 3,
+        "last_compacted_at": now_secs,
+        "last_dream_at": null,
+        "last_error": null,
+        "total_digest_cost_cny": 0.12,
+        "total_digest_runs": 5,
+        "daily_budget": {
+            "utc_day": now_secs / 86400,
+            "micro_runs": 5,
+            "dream_runs": 2
+        }
+    });
+    std::fs::write(
+        data_b.join("semantic-memory.json"),
+        serde_json::to_vec_pretty(&seeded_b)?,
+    )?;
+
+    let mac_a =
+        Application::open(icloud_test_options(data_a.clone(), shared_sync_dir.clone())).await?;
+    let mac_b =
+        Application::open(icloud_test_options(data_b.clone(), shared_sync_dir.clone())).await?;
+
+    enable_icloud_sync_and_wait(&mac_a).await?;
+    enable_icloud_sync_and_wait(&mac_b).await?;
+
+    // Mac A adds manual note #1, Mac B adds manual note #2.
+    mac_a
+        .call(
+            "add_semantic_memory_note",
+            json!({"text": "Mac A 手工笔记一号"}),
+        )
+        .await?;
+    mac_b
+        .call(
+            "add_semantic_memory_note",
+            json!({"text": "Mac B 手工笔记二号"}),
+        )
+        .await?;
+
+    // Before Mac A pulls Slack, Mac A clears com.slack.Slack even though Mac A has never used it locally.
+    assert!(
+        mac_a.call("get_semantic_memory", json!({})).await?["apps"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    sleep(Duration::from_millis(5)).await;
+    mac_a
+        .call(
+            "clear_semantic_memory",
+            json!({"scope": "app", "app_bundle_id": "com.slack.Slack"}),
+        )
+        .await?;
+
+    // Converge A -> B -> A.
+    let _ = sync_icloud_and_wait(&mac_a).await?;
+    let _ = sync_icloud_and_wait(&mac_b).await?;
+    let _ = sync_icloud_and_wait(&mac_a).await?;
+
+    for (label, app) in [("mac_a", &mac_a), ("mac_b", &mac_b)] {
+        let sm = app.call("get_semantic_memory", json!({})).await?;
+        let notes: std::collections::BTreeSet<&str> = sm["long_term"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["text"].as_str())
+            .collect();
+        assert_eq!(
+            notes,
+            std::collections::BTreeSet::from(["Mac A 手工笔记一号", "Mac B 手工笔记二号"]),
+            "{label}: both manual notes must converge"
+        );
+        let slack_durable_count: usize = sm["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["app_bundle_id"] == "com.slack.slack")
+            .map(|a| a["durable"].as_array().unwrap().len() + a["focus"].as_array().unwrap().len())
+            .sum();
+        assert_eq!(
+            slack_durable_count, 0,
+            "{label}: Slack durable/focus items must be cleared by Mac A's empty-app clear"
+        );
+    }
+
+    // Verify Mac B's device-local working_thread & daily_budget are completely preserved on disk.
+    let persisted_b: Value =
+        serde_json::from_slice(&std::fs::read(data_b.join("semantic-memory.json"))?)?;
+    assert_eq!(
+        persisted_b["working_thread"][0]["text"],
+        "Mac B local working thread turn"
+    );
+    assert_eq!(persisted_b["daily_budget"]["micro_runs"], 5);
+    assert_eq!(persisted_b["daily_budget"]["dream_runs"], 2);
+
+    mac_a.close().await?;
+    mac_b.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_sync_manual_and_throttled_activate_trigger_and_corrupt_remote_safety() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let devices_dir = shared_sync_dir.join("devices");
+    std::fs::create_dir_all(&devices_dir)?;
+
+    let corrupt_id = uuid::Uuid::new_v4().to_string();
+    let evicted_id = uuid::Uuid::new_v4().to_string();
+    std::fs::write(
+        devices_dir.join(format!("{corrupt_id}.json")),
+        b"{not-valid-json",
+    )?;
+    let placeholder_path = devices_dir.join(format!(".{evicted_id}.json.icloud"));
+    std::fs::write(&placeholder_path, b"evicted-placeholder")?;
+
+    let data_a = root.path().join("mac-a");
+    let mac_a =
+        Application::open(icloud_test_options(data_a.clone(), shared_sync_dir.clone())).await?;
+
+    // Verify open_files_and_folders_settings RPC and ui_action alias emit Privacy_FilesAndFolders URL.
+    {
+        let mut events = mac_a.subscribe();
+        let direct = mac_a
+            .call("open_files_and_folders_settings", json!({}))
+            .await?;
+        assert_eq!(direct["ok"], true);
+        let ev1 = timeout(Duration::from_secs(2), async {
+            loop {
+                let ev = events.recv().await?;
+                if ev["method"] == "open_url" {
+                    return Ok::<Value, anyhow::Error>(ev);
+                }
+            }
+        })
+        .await??;
+        assert_eq!(
+            ev1["params"]["url"],
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
+        );
+
+        let via_ui = mac_a
+            .call(
+                "ui_action",
+                json!({"action": "openFilesAndFoldersSettings"}),
+            )
+            .await?;
+        assert_eq!(via_ui["ok"], true);
+        let ev2 = timeout(Duration::from_secs(2), async {
+            loop {
+                let ev = events.recv().await?;
+                if ev["method"] == "open_url" {
+                    return Ok::<Value, anyhow::Error>(ev);
+                }
+            }
+        })
+        .await??;
+        assert_eq!(
+            ev2["params"]["url"],
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
+        );
+    }
+
+    // Add local term before enabling sync.
+    mac_a
+        .call(
+            "add_dict_entry",
+            json!({"term": "LocalKeep", "aliases": ["localkeep"]}),
+        )
+        .await?;
+
+    // Enabling sync with malformed + evicted remote files must succeed in "downloading" state
+    // without deleting LocalKeep.
+    let status = enable_icloud_sync_and_wait(&mac_a).await?;
+    assert_eq!(status["enabled"], true);
+    assert_eq!(status["available"], true);
+    assert_eq!(status["status"], "downloading");
+    assert_eq!(status["pending_downloads"], 1);
+    assert_eq!(status["device_count"], 1);
+    assert_eq!(status["last_error"], Value::Null);
+
+    let dict = mac_a.call("get_dictionary", json!({})).await?;
+    assert!(
+        dict.as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["term"] == "LocalKeep"),
+        "corrupt/evicted remote files must never delete local dictionary items"
+    );
+
+    // Activate trigger within 30s of last completed sync is throttled (started: false).
+    let throttled = mac_a
+        .call("sync_icloud_now", json!({"reason": "activate"}))
+        .await?;
+    assert_eq!(throttled["started"], false);
+    assert_eq!(throttled["status"]["status"], "downloading");
+    assert_eq!(throttled["status"]["pending_downloads"], 1);
+
+    // Manual trigger via ui_action alias bypasses the 30s activate throttle.
+    std::fs::remove_file(&placeholder_path)?;
+    {
+        let mut events = mac_a.subscribe();
+        let manual = mac_a
+            .call(
+                "ui_action",
+                json!({"action": "syncIcloudNow", "reason": "manual"}),
+            )
+            .await?;
+        assert_eq!(manual["started"], true);
+        let done = wait_for_icloud_sync_terminal(&mut events).await?;
+        assert_eq!(done["status"], "synced");
+        assert_eq!(done["pending_downloads"], 0);
+        assert_eq!(done["device_count"], 1);
+    }
+
+    // Rollback/read-only resilience: a second Mac with a future-schema semantic-memory.json
+    // must still sync dictionary terms without overwriting its future-schema semantic memory file.
+    let data_c = root.path().join("mac-c");
+    std::fs::create_dir_all(&data_c)?;
+    let future_sm_bytes = br#"{"schema_version":99,"future_payload":"keep-intact"}"#;
+    std::fs::write(data_c.join("semantic-memory.json"), future_sm_bytes)?;
+    let mac_c =
+        Application::open(icloud_test_options(data_c.clone(), shared_sync_dir.clone())).await?;
+    let status_c = enable_icloud_sync_and_wait(&mac_c).await?;
+    assert_eq!(status_c["status"], "synced");
+    assert_eq!(status_c["device_count"], 2);
+    let dict_c = mac_c.call("get_dictionary", json!({})).await?;
+    assert!(
+        dict_c
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["term"] == "LocalKeep")
+    );
+    assert_eq!(
+        std::fs::read(data_c.join("semantic-memory.json"))?,
+        future_sm_bytes,
+        "future-schema semantic-memory.json must remain untouched"
+    );
+
+    // Disabling sync drops back to disabled status cleanly.
+    {
+        let mut events = mac_a.subscribe();
+        mac_a
+            .call(
+                "set_config",
+                json!({"key": "icloud_sync.enabled", "value": false}),
+            )
+            .await?;
+        let disabled = wait_for_icloud_sync_terminal(&mut events).await?;
+        assert_eq!(disabled["enabled"], false);
+        assert_eq!(disabled["status"], "disabled");
+    }
+
+    mac_a.close().await?;
+    mac_c.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_sync_concurrent_edits_rollback_resilience_and_startup_convergence() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let data_a = root.path().join("mac-a");
+    let data_b = root.path().join("mac-b");
+
+    let mac_a =
+        Application::open(icloud_test_options(data_a.clone(), shared_sync_dir.clone())).await?;
+    let mac_b =
+        Application::open(icloud_test_options(data_b.clone(), shared_sync_dir.clone())).await?;
+
+    enable_icloud_sync_and_wait(&mac_a).await?;
+    enable_icloud_sync_and_wait(&mac_b).await?;
+
+    // 1. Concurrent-edit safety: submit dictionary edits right alongside manual sync_icloud_now
+    // and verify the FIFO LearningWorker + coalesced pending rerun never drops an edit.
+    let mut events_a = mac_a.subscribe();
+    let (sync_res, add1, add2) = tokio::join!(
+        mac_a.call("sync_icloud_now", json!({"reason": "manual"})),
+        mac_a.call(
+            "add_dict_entry",
+            json!({"term": "ConcurrentOne", "aliases": ["c1"]})
+        ),
+        mac_a.call(
+            "add_dict_entry",
+            json!({"term": "ConcurrentTwo", "aliases": ["c2"]})
+        ),
+    );
+    let _ = sync_res?;
+    add1?;
+    add2?;
+    let _ = wait_for_icloud_sync_terminal(&mut events_a).await?;
+    // Ensure any coalesced rerun completes and Mac B converges to both concurrent edits.
+    let _ = sync_icloud_and_wait(&mac_a).await?;
+    let _ = sync_icloud_and_wait(&mac_b).await?;
+    let dict_b = mac_b.call("get_dictionary", json!({})).await?;
+    let terms_b: std::collections::BTreeSet<&str> = dict_b
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["term"].as_str())
+        .collect();
+    assert!(terms_b.contains("ConcurrentOne"));
+    assert!(terms_b.contains("ConcurrentTwo"));
+
+    // 2. Rollback resilience: Mac A adds a manual note and syncs; on Mac B we block
+    // semantic-memory.json atomic replace by placing a non-empty directory at the target path.
+    // Stage 4 must roll back semantic_memory and emit status="error" without advancing ledger;
+    // once unblocked, the next sync must converge cleanly!
+    mac_a
+        .call(
+            "add_semantic_memory_note",
+            json!({"text": "回滚恢复测试笔记"}),
+        )
+        .await?;
+    let _ = sync_icloud_and_wait(&mac_a).await?;
+
+    let sm_path_b = data_b.join("semantic-memory.json");
+    if sm_path_b.exists() {
+        std::fs::remove_file(&sm_path_b)?;
+    }
+    std::fs::create_dir_all(sm_path_b.join("blocker"))?;
+
+    let failed = sync_icloud_and_wait(&mac_b).await?;
+    assert_eq!(failed["status"], "error");
+    assert!(failed["last_error"].as_str().is_some());
+    // In-memory semantic_memory on Mac B was rolled back cleanly (note not leaked before save).
+    let sm_b_rolled_back = mac_b.call("get_semantic_memory", json!({})).await?;
+    assert!(
+        sm_b_rolled_back["long_term"].as_array().unwrap().is_empty(),
+        "failed save must roll back projected semantic memory"
+    );
+
+    // Unblock semantic-memory.json and retry sync -> must recover and converge!
+    std::fs::remove_dir_all(&sm_path_b)?;
+    let recovered = sync_icloud_and_wait(&mac_b).await?;
+    assert_eq!(recovered["status"], "synced");
+    let sm_b_after = mac_b.call("get_semantic_memory", json!({})).await?;
+    let lt_b: Vec<&str> = sm_b_after["long_term"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .collect();
+    assert_eq!(lt_b, vec!["回滚恢复测试笔记"]);
+
+    // 3. Startup sync when icloud_sync.enabled == true across restart:
+    // Close Mac A, have Mac B add a new term and sync, then reopen Mac A -> startup sync pulls it!
+    mac_a.close().await?;
+    mac_b
+        .call(
+            "add_dict_entry",
+            json!({"term": "OfflineAddedTerm", "aliases": ["offline"]}),
+        )
+        .await?;
+    let _ = sync_icloud_and_wait(&mac_b).await?;
+
+    let mac_a_reopened =
+        Application::open(icloud_test_options(data_a.clone(), shared_sync_dir.clone())).await?;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let dict = mac_a_reopened.call("get_dictionary", json!({})).await?;
+            if dict
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["term"] == "OfflineAddedTerm")
+            {
+                return Ok::<(), anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+
+    mac_a_reopened.close().await?;
+    mac_b.close().await?;
+    Ok(())
+}
+
+fn read_all_device_json_contents(sync_dir: &std::path::Path) -> Result<Vec<(String, String)>> {
+    let devices_dir = sync_dir.join("devices");
+    if !devices_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&devices_dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".json") && !name.starts_with('.') {
+            out.push((name, std::fs::read_to_string(entry.path())?));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+fn seeded_app_semantic_memory_json(bundle_id: &str, app_name: &str, secret_text: &str) -> Value {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    json!({
+        "schema_version": 2,
+        "profile_revision": 1,
+        "long_term": [],
+        "apps": {
+            bundle_id: {
+                "incarnation": format!("inc-{bundle_id}"),
+                "app_bundle_id": bundle_id,
+                "app_name": app_name,
+                "last_used_at": now_secs,
+                "last_compacted_at": now_secs,
+                "revision": 1,
+                "recent_turns": [],
+                "pending_signals": [],
+                "focus": [
+                    {
+                        "id": format!("focus-{bundle_id}"),
+                        "kind": "focus",
+                        "text": secret_text,
+                        "confidence": "high",
+                        "updated_at": now_secs,
+                        "mentions": 2
+                    }
+                ],
+                "durable": [
+                    {
+                        "id": format!("durable-{bundle_id}"),
+                        "kind": "term",
+                        "text": format!("{secret_text}_DURABLE"),
+                        "confidence": "high",
+                        "updated_at": now_secs,
+                        "mentions": 3
+                    }
+                ]
+            }
+        },
+        "working_thread": [],
+        "compacted_since_dream": 0,
+        "last_compacted_at": now_secs,
+        "last_dream_at": null,
+        "last_error": null,
+        "total_digest_cost_cny": 0.0,
+        "total_digest_runs": 1,
+        "daily_budget": {"utc_day": now_secs / 86400, "micro_runs": 1, "dream_runs": 0}
+    })
+}
+
+#[tokio::test]
+async fn icloud_sync_p0_1_first_enable_bootstrap_never_replays_pre_enable_clear_or_delete()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let data_a = root.path().join("mac-a");
+    let data_b = root.path().join("mac-b");
+
+    let mac_a =
+        Application::open(icloud_test_options(data_a.clone(), shared_sync_dir.clone())).await?;
+    let mac_b =
+        Application::open(icloud_test_options(data_b.clone(), shared_sync_dir.clone())).await?;
+
+    // Mac A enables sync and publishes a manual note and a dictionary term.
+    enable_icloud_sync_and_wait(&mac_a).await?;
+    mac_a
+        .call(
+            "add_semantic_memory_note",
+            json!({"text": "Mac A 重要长期笔记"}),
+        )
+        .await?;
+    mac_a
+        .call(
+            "add_dict_entry",
+            json!({"term": "MacASharedTerm", "aliases": ["shared_a"]}),
+        )
+        .await?;
+    let status_a1 = sync_icloud_and_wait(&mac_a).await?;
+    assert_eq!(status_a1["status"], "synced");
+
+    // Mac B (sync OFF, never enabled) adds a note + clears ALL semantic memory,
+    // and adds + deletes MacASharedTerm locally before enabling sync in the SAME process.
+    sleep(Duration::from_millis(5)).await;
+    mac_b
+        .call(
+            "add_semantic_memory_note",
+            json!({"text": "Mac B 临时笔记"}),
+        )
+        .await?;
+    mac_b
+        .call("clear_semantic_memory", json!({"scope": "all"}))
+        .await?;
+    mac_b
+        .call(
+            "add_dict_entry",
+            json!({"term": "MacASharedTerm", "aliases": ["shared_a"]}),
+        )
+        .await?;
+    mac_b
+        .call("remove_dict_entry", json!({"term": "MacASharedTerm"}))
+        .await?;
+
+    // Mac B enables sync for the first time -> pre-enable destructive ops must be discarded!
+    let status_b1 = enable_icloud_sync_and_wait(&mac_b).await?;
+    assert_eq!(status_b1["status"], "synced");
+    let status_a2 = sync_icloud_and_wait(&mac_a).await?;
+    assert_eq!(status_a2["status"], "synced");
+
+    for (label, app) in [("mac_a", &mac_a), ("mac_b", &mac_b)] {
+        let sm = app.call("get_semantic_memory", json!({})).await?;
+        let notes: Vec<&str> = sm["long_term"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["text"].as_str())
+            .collect();
+        assert_eq!(
+            notes,
+            vec!["Mac A 重要长期笔记"],
+            "{label}: Mac A's manual note must survive Mac B's pre-enable clear_all"
+        );
+        let dict = app.call("get_dictionary", json!({})).await?;
+        let terms: Vec<&str> = dict
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["term"].as_str())
+            .collect();
+        assert_eq!(
+            terms,
+            vec!["MacASharedTerm"],
+            "{label}: Mac A's term must survive Mac B's pre-enable remove"
+        );
+    }
+
+    mac_a.close().await?;
+    mac_b.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_sync_p0_2_deleted_sensitive_note_plaintext_never_leaks_to_uploaded_device_json()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let data_a = root.path().join("mac-a");
+    let data_b = root.path().join("mac-b");
+
+    let mac_a =
+        Application::open(icloud_test_options(data_a.clone(), shared_sync_dir.clone())).await?;
+
+    // Part A: Pre-enable sensitive note added and deleted before enabling sync.
+    let added_pre = mac_a
+        .call(
+            "add_semantic_memory_note",
+            json!({"text": "SECRET_TOKEN_999"}),
+        )
+        .await?;
+    let pre_id = added_pre["item"]["id"]
+        .as_str()
+        .context("missing note id")?
+        .to_owned();
+    let del_pre = mac_a
+        .call(
+            "delete_semantic_memory_item",
+            json!({"layer": "long_term", "id": pre_id}),
+        )
+        .await?;
+    assert_eq!(del_pre["deleted"], true);
+
+    let status_a1 = enable_icloud_sync_and_wait(&mac_a).await?;
+    assert_eq!(status_a1["status"], "synced");
+
+    let uploaded_after_pre = read_all_device_json_contents(&shared_sync_dir)?;
+    assert_eq!(uploaded_after_pre.len(), 1);
+    for (name, raw) in &uploaded_after_pre {
+        assert!(
+            !raw.contains("SECRET_TOKEN_999"),
+            "uploaded device file {name} leaked pre-enable deleted plaintext"
+        );
+    }
+
+    // Part B: Post-bootstrap sensitive note synced to Mac B, then deleted on Mac A.
+    let mac_b =
+        Application::open(icloud_test_options(data_b.clone(), shared_sync_dir.clone())).await?;
+    enable_icloud_sync_and_wait(&mac_b).await?;
+
+    let added_post = mac_a
+        .call(
+            "add_semantic_memory_note",
+            json!({"text": "SECRET_TOKEN_999_POST"}),
+        )
+        .await?;
+    let post_id = added_post["item"]["id"]
+        .as_str()
+        .context("missing post note id")?
+        .to_owned();
+    sync_icloud_and_wait(&mac_a).await?;
+    sync_icloud_and_wait(&mac_b).await?;
+
+    mac_a
+        .call(
+            "delete_semantic_memory_item",
+            json!({"layer": "long_term", "id": post_id}),
+        )
+        .await?;
+    sync_icloud_and_wait(&mac_a).await?;
+    sync_icloud_and_wait(&mac_b).await?;
+
+    let sm_b = mac_b.call("get_semantic_memory", json!({})).await?;
+    assert!(
+        sm_b["long_term"].as_array().unwrap().is_empty(),
+        "post-bootstrap delete tombstone must propagate to Mac B"
+    );
+
+    let uploaded_after_post = read_all_device_json_contents(&shared_sync_dir)?;
+    assert_eq!(uploaded_after_post.len(), 2);
+    for (name, raw) in &uploaded_after_post {
+        assert!(
+            !raw.contains("SECRET_TOKEN_999"),
+            "uploaded device file {name} leaked deleted note plaintext"
+        );
+    }
+
+    mac_a.close().await?;
+    mac_b.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_sync_p1_3_two_level_uncreated_vocal_more_sync_dir_succeeds_first_sync() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let cloud_root = root.path().join("iCloudDocs");
+    std::fs::create_dir_all(&cloud_root)?;
+    let nested_sync_dir = cloud_root.join("Vocal More").join("sync");
+    assert!(
+        !cloud_root.join("Vocal More").exists(),
+        "two-level Vocal More/sync must not pre-exist"
+    );
+
+    let data_a = root.path().join("mac-a");
+    let data_b = root.path().join("mac-b");
+
+    let mut opts_a = Options::new(data_a.clone());
+    opts_a.endpoints =
+        Endpoints::loopback("http://127.0.0.1:1", "ws://127.0.0.1:1").expect("loopback");
+    opts_a.set_icloud_cloud_and_sync_root_for_test(cloud_root.clone(), nested_sync_dir.clone());
+
+    let mut opts_b = Options::new(data_b.clone());
+    opts_b.endpoints =
+        Endpoints::loopback("http://127.0.0.1:1", "ws://127.0.0.1:1").expect("loopback");
+    opts_b.set_icloud_cloud_and_sync_root_for_test(cloud_root.clone(), nested_sync_dir.clone());
+
+    let mac_a = Application::open(opts_a).await?;
+    let mac_b = Application::open(opts_b).await?;
+
+    mac_a
+        .call(
+            "add_dict_entry",
+            json!({"term": "FreshCloudTerm", "aliases": ["freshcloud"]}),
+        )
+        .await?;
+
+    let status_a = enable_icloud_sync_and_wait(&mac_a).await?;
+    assert_eq!(status_a["status"], "synced");
+    assert_eq!(status_a["available"], true);
+    let device_files = read_all_device_json_contents(&nested_sync_dir)?;
+    assert_eq!(
+        device_files.len(),
+        1,
+        "first sync must create Vocal More/sync/devices/<uuid>.json"
+    );
+
+    let status_b = enable_icloud_sync_and_wait(&mac_b).await?;
+    assert_eq!(status_b["status"], "synced");
+    assert_eq!(status_b["device_count"], 2);
+    let dict_b = mac_b.call("get_dictionary", json!({})).await?;
+    assert!(
+        dict_b
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["term"] == "FreshCloudTerm"),
+        "Mac B must converge via two-level created Vocal More/sync"
+    );
+
+    mac_a.close().await?;
+    mac_b.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_sync_p1_4_edit_time_ledger_persistence_survives_immediate_close_and_disabled_restart()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let data_a = root.path().join("mac-a");
+    let data_b = root.path().join("mac-b");
+
+    let mac_a =
+        Application::open(icloud_test_options(data_a.clone(), shared_sync_dir.clone())).await?;
+    let mac_b =
+        Application::open(icloud_test_options(data_b.clone(), shared_sync_dir.clone())).await?;
+
+    enable_icloud_sync_and_wait(&mac_a).await?;
+    enable_icloud_sync_and_wait(&mac_b).await?;
+
+    // Part 1: Edit term + manual note and close IMMEDIATELY (well before 2s debounce!).
+    mac_a
+        .call(
+            "add_dict_entry",
+            json!({"term": "FastQuitTerm", "aliases": ["fastquit"]}),
+        )
+        .await?;
+    let note_res = mac_a
+        .call("add_semantic_memory_note", json!({"text": "FastQuitNote"}))
+        .await?;
+    let fast_quit_note_id = note_res["item"]["id"]
+        .as_str()
+        .context("missing FastQuitNote id")?
+        .to_owned();
+    mac_a.close().await?;
+
+    // Reopen Mac A -> startup sync pushes persisted edit-time CRDT state -> Mac B converges.
+    let mac_a2 =
+        Application::open(icloud_test_options(data_a.clone(), shared_sync_dir.clone())).await?;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = mac_a2.call("snapshot", json!({})).await?;
+            if snap["icloud_sync"]["status"] == "synced" {
+                return Ok::<(), anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    sync_icloud_and_wait(&mac_b).await?;
+
+    let dict_b = mac_b.call("get_dictionary", json!({})).await?;
+    assert!(
+        dict_b
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["term"] == "FastQuitTerm"),
+        "dictionary term added right before close must survive and sync to Mac B"
+    );
+    let sm_b = mac_b.call("get_semantic_memory", json!({})).await?;
+    assert!(
+        sm_b["long_term"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["text"] == "FastQuitNote"),
+        "manual note added right before close must survive and sync to Mac B"
+    );
+
+    // Part 2: Disable sync -> edit dictionary & notes (including delete) -> restart -> re-enable.
+    mac_a2
+        .call(
+            "set_config",
+            json!({"key": "icloud_sync.enabled", "value": false}),
+        )
+        .await?;
+    sleep(Duration::from_millis(5)).await;
+    mac_a2
+        .call(
+            "add_dict_entry",
+            json!({"term": "DisabledEditTerm", "aliases": ["disablededit"]}),
+        )
+        .await?;
+    mac_a2
+        .call(
+            "add_semantic_memory_note",
+            json!({"text": "DisabledEditNote"}),
+        )
+        .await?;
+    mac_a2
+        .call(
+            "delete_semantic_memory_item",
+            json!({"layer": "long_term", "id": fast_quit_note_id}),
+        )
+        .await?;
+    mac_a2.close().await?;
+
+    let mac_a3 =
+        Application::open(icloud_test_options(data_a.clone(), shared_sync_dir.clone())).await?;
+    assert_eq!(
+        mac_a3.call("snapshot", json!({})).await?["icloud_sync"]["status"],
+        "disabled"
+    );
+    let status_a3 = enable_icloud_sync_and_wait(&mac_a3).await?;
+    assert_eq!(status_a3["status"], "synced");
+    sync_icloud_and_wait(&mac_b).await?;
+
+    let dict_b2 = mac_b.call("get_dictionary", json!({})).await?;
+    assert!(
+        dict_b2
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["term"] == "DisabledEditTerm"),
+        "dictionary edit made while disabled + restarted must survive and sync"
+    );
+    let sm_b2 = mac_b.call("get_semantic_memory", json!({})).await?;
+    let notes_b2: Vec<&str> = sm_b2["long_term"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["text"].as_str())
+        .collect();
+    assert_eq!(
+        notes_b2,
+        vec!["DisabledEditNote"],
+        "edits & deletes made while disabled + restarted must converge to Mac B"
+    );
+
+    mac_a3.close().await?;
+    mac_b.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_sync_p1_5_mid_sync_exclusion_aborts_stale_stage4_and_reruns_cleanly() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let data_a = root.path().join("mac-a");
+    let data_b = root.path().join("mac-b");
+    std::fs::create_dir_all(&data_b)?;
+
+    // Seed Mac B with semantic memory for com.mid.sync.secret and publish it.
+    std::fs::write(
+        data_b.join("semantic-memory.json"),
+        serde_json::to_vec_pretty(&seeded_app_semantic_memory_json(
+            "com.mid.sync.secret",
+            "MidSyncSecretApp",
+            "MID_SYNC_SECRET_PAYLOAD",
+        ))?,
+    )?;
+    let mac_b =
+        Application::open(icloud_test_options(data_b.clone(), shared_sync_dir.clone())).await?;
+    enable_icloud_sync_and_wait(&mac_b).await?;
+
+    // Bootstrap Mac A first (with empty sync dir? No, bootstrap before Mac B OR disable & reopen).
+    // Here we bootstrap Mac A against an isolated empty dir first? Easier: bootstrap Mac A BEFORE Mac B syncs!
+    // Actually Mac B already synced, so let's open Mac A with Stage 3 hook armed right from first enable!
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let entered_hook = entered.clone();
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+
+    let mut opts_a = icloud_test_options(data_a.clone(), shared_sync_dir.clone());
+    opts_a.set_icloud_stage3_hook_for_test(move || {
+        if armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            entered_hook.notify_one();
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        }
+    });
+
+    let mac_a = Application::open(opts_a).await?;
+    let mut events_a = mac_a.subscribe();
+    mac_a
+        .call(
+            "set_config",
+            json!({"key": "icloud_sync.enabled", "value": true}),
+        )
+        .await?;
+
+    // Wait until Mac A has completed Stage 2 (without exclusion) and is paused in Stage 3!
+    timeout(Duration::from_secs(5), entered.notified()).await?;
+
+    // User excludes com.mid.sync.secret mid-sync BEFORE Stage 4 runs!
+    mac_a
+        .call(
+            "set_config",
+            json!({
+                "key": "dictionary_learning.excluded_bundle_ids",
+                "value": ["com.mid.sync.secret"]
+            }),
+        )
+        .await?;
+
+    // Release Stage 3 -> actor must abort stale Stage 4/5 and rerun cleanly with exclusion!
+    release_tx.send(())?;
+    let terminal = wait_for_icloud_sync_terminal(&mut events_a).await?;
+    assert_eq!(terminal["status"], "synced");
+
+    let sm_a = mac_a.call("get_semantic_memory", json!({})).await?;
+    assert!(
+        sm_a["apps"].as_array().unwrap().is_empty(),
+        "mid-sync excluded app must NEVER enter Mac A's semantic memory"
+    );
+    if data_a.join("semantic-memory.json").exists() {
+        let disk_a = std::fs::read_to_string(data_a.join("semantic-memory.json"))?;
+        assert!(
+            !disk_a.contains("MID_SYNC_SECRET_PAYLOAD"),
+            "mid-sync excluded app memory must NEVER be written to local disk"
+        );
+    }
+
+    // Verify Mac A's uploaded device file does NOT contain MID_SYNC_SECRET_PAYLOAD.
+    let ledger_a = vocal_more_backend::sync::LocalSyncLedger::load_or_init(&data_a)?;
+    let mac_a_device_json = std::fs::read_to_string(
+        shared_sync_dir
+            .join("devices")
+            .join(format!("{}.json", ledger_a.device_id)),
+    )?;
+    assert!(
+        !mac_a_device_json.contains("MID_SYNC_SECRET_PAYLOAD"),
+        "mid-sync excluded app memory must NEVER be uploaded to Mac A's device JSON"
+    );
+    assert!(ledger_a.state.excluded.is_excluded("com.mid.sync.secret"));
+
+    mac_a.close().await?;
+    mac_b.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_sync_p1_6_quick_exclude_and_unexclude_preserves_barrier_and_suppresses_older_remote_memory()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let data_a = root.path().join("mac-a");
+    let data_b = root.path().join("mac-b");
+    std::fs::create_dir_all(&data_b)?;
+
+    // Seed Mac B with semantic memory for com.ephemeral.app.
+    std::fs::write(
+        data_b.join("semantic-memory.json"),
+        serde_json::to_vec_pretty(&seeded_app_semantic_memory_json(
+            "com.ephemeral.app",
+            "EphemeralApp",
+            "EPHEMERAL_OLD_MEMORY",
+        ))?,
+    )?;
+
+    let mac_a =
+        Application::open(icloud_test_options(data_a.clone(), shared_sync_dir.clone())).await?;
+    let mac_b =
+        Application::open(icloud_test_options(data_b.clone(), shared_sync_dir.clone())).await?;
+
+    // Bootstrap Mac A first (so Mac A is bootstrapped before seeing Mac B's file).
+    enable_icloud_sync_and_wait(&mac_a).await?;
+    // Now Mac B enables sync and publishes its older com.ephemeral.app memory.
+    enable_icloud_sync_and_wait(&mac_b).await?;
+
+    // Wait a few ms so Mac A's exclude/unexclude barrier is strictly newer than Mac B's bootstrap stamp.
+    sleep(Duration::from_millis(10)).await;
+
+    // Mac A excludes and IMMEDIATELY unexcludes com.ephemeral.app within <100ms (before 2s debounce!).
+    mac_a
+        .call(
+            "set_config",
+            json!({
+                "key": "dictionary_learning.excluded_bundle_ids",
+                "value": ["com.ephemeral.app"]
+            }),
+        )
+        .await?;
+    mac_a
+        .call(
+            "set_config",
+            json!({
+                "key": "dictionary_learning.excluded_bundle_ids",
+                "value": []
+            }),
+        )
+        .await?;
+
+    // Now Mac A syncs -> preserved barrier_at MUST suppress Mac B's older com.ephemeral.app memory!
+    sync_icloud_and_wait(&mac_a).await?;
+    sync_icloud_and_wait(&mac_b).await?;
+
+    for (label, app) in [("mac_a", &mac_a), ("mac_b", &mac_b)] {
+        let cfg = app.call("get_config", json!({})).await?;
+        assert_eq!(
+            cfg["dictionary_learning"]["excluded_bundle_ids"],
+            json!([]),
+            "{label}: app was unexcluded"
+        );
+        let sm = app.call("get_semantic_memory", json!({})).await?;
+        assert!(
+            !sm["apps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["app_bundle_id"] == "com.ephemeral.app"),
+            "{label}: older com.ephemeral.app memory must be suppressed by preserved barrier_at"
+        );
+    }
+
+    mac_a.close().await?;
+    mac_b.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_sync_p1_7_more_than_256_excluded_apps_across_two_macs_manufactures_zero_tombstones()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let data_a = root.path().join("mac-a");
+    let data_b = root.path().join("mac-b");
+
+    let mac_a =
+        Application::open(icloud_test_options(data_a.clone(), shared_sync_dir.clone())).await?;
+    let mac_b =
+        Application::open(icloud_test_options(data_b.clone(), shared_sync_dir.clone())).await?;
+
+    let list_a: Vec<String> = (0..150).map(|i| format!("com.mac-a.app{i:03}")).collect();
+    let list_b: Vec<String> = (0..150).map(|i| format!("com.mac-b.app{i:03}")).collect();
+
+    mac_a
+        .call(
+            "set_config",
+            json!({"key": "dictionary_learning.excluded_bundle_ids", "value": list_a}),
+        )
+        .await?;
+    mac_b
+        .call(
+            "set_config",
+            json!({"key": "dictionary_learning.excluded_bundle_ids", "value": list_b}),
+        )
+        .await?;
+
+    enable_icloud_sync_and_wait(&mac_a).await?;
+    enable_icloud_sync_and_wait(&mac_b).await?;
+
+    // Sync back and forth 3 full rounds across both Macs.
+    for _ in 0..3 {
+        sync_icloud_and_wait(&mac_a).await?;
+        sync_icloud_and_wait(&mac_b).await?;
+    }
+
+    for (label, dir) in [("mac_a", &data_a), ("mac_b", &data_b)] {
+        let ledger = vocal_more_backend::sync::LocalSyncLedger::load_or_init(dir)?;
+        assert_eq!(
+            ledger.state.excluded.entries.len(),
+            300,
+            "{label}: CRDT must retain all 300 distinct excluded apps"
+        );
+        let tombstoned: Vec<&String> = ledger
+            .state
+            .excluded
+            .entries
+            .iter()
+            .filter(|(_, rec)| rec.removed_at.is_some() || !rec.is_alive())
+            .map(|(k, _)| k)
+            .collect();
+        assert!(
+            tombstoned.is_empty(),
+            "{label}: 256-cap config projection must NEVER manufacture fake removed_at tombstones: {tombstoned:?}"
+        );
+    }
+
+    let cfg_a = mac_a.call("get_config", json!({})).await?;
+    assert_eq!(
+        cfg_a["dictionary_learning"]["excluded_bundle_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        256
+    );
+
+    mac_a.close().await?;
+    mac_b.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_sync_p1_8_offline_alias_edit_never_resurrects_remotely_renamed_term() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let data_a = root.path().join("mac-a");
+    let data_b = root.path().join("mac-b");
+
+    let mac_a =
+        Application::open(icloud_test_options(data_a.clone(), shared_sync_dir.clone())).await?;
+    let mac_b =
+        Application::open(icloud_test_options(data_b.clone(), shared_sync_dir.clone())).await?;
+
+    mac_a
+        .call(
+            "add_dict_entry",
+            json!({"term": "OldTerm", "aliases": ["old_a"]}),
+        )
+        .await?;
+    enable_icloud_sync_and_wait(&mac_a).await?;
+    enable_icloud_sync_and_wait(&mac_b).await?;
+
+    // Mac B disables sync (goes offline).
+    mac_b
+        .call(
+            "set_config",
+            json!({"key": "icloud_sync.enabled", "value": false}),
+        )
+        .await?;
+
+    // Mac A renames OldTerm -> NewTerm and syncs.
+    mac_a
+        .call(
+            "update_dict_entry",
+            json!({
+                "old_term": "OldTerm",
+                "term": "NewTerm",
+                "aliases": ["old_a"]
+            }),
+        )
+        .await?;
+    sync_icloud_and_wait(&mac_a).await?;
+
+    // Wait so Mac B's offline alias edit has a strictly LATER timestamp than Mac A's rename.
+    sleep(Duration::from_millis(10)).await;
+    mac_b
+        .call(
+            "update_dict_entry",
+            json!({
+                "old_term": "OldTerm",
+                "term": "OldTerm",
+                "aliases": ["old_a", "offline_edited_alias"]
+            }),
+        )
+        .await?;
+    mac_b
+        .call(
+            "add_dict_entry",
+            json!({"term": "OldTerm", "aliases": ["offline_added_alias"]}),
+        )
+        .await?;
+
+    // Mac B re-enables sync and converges with Mac A.
+    enable_icloud_sync_and_wait(&mac_b).await?;
+    sync_icloud_and_wait(&mac_a).await?;
+    sync_icloud_and_wait(&mac_b).await?;
+
+    for (label, app) in [("mac_a", &mac_a), ("mac_b", &mac_b)] {
+        let dict = app.call("get_dictionary", json!({})).await?;
+        let terms: Vec<&str> = dict
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["term"].as_str())
+            .collect();
+        assert_eq!(
+            terms,
+            vec!["NewTerm"],
+            "{label}: offline alias edit must NEVER resurrect renamed OldTerm"
+        );
+    }
+
+    mac_a.close().await?;
+    mac_b.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_sync_p1_9_disable_and_rapid_reenable_blocks_stale_stage5_overwrite() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let data_a = root.path().join("mac-a");
+
+    // Bootstrap Mac A first and close it with icloud_sync.enabled == true.
+    {
+        let mac_a_init =
+            Application::open(icloud_test_options(data_a.clone(), shared_sync_dir.clone())).await?;
+        mac_a_init
+            .call(
+                "add_dict_entry",
+                json!({"term": "InitialTerm", "aliases": ["init"]}),
+            )
+            .await?;
+        enable_icloud_sync_and_wait(&mac_a_init).await?;
+        mac_a_init.close().await?;
+    }
+
+    // Reopen Mac A with a Stage 5 hook that stalls ONLY the first epoch (epoch == 0)
+    // right before acquiring icloud_write_lock!
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let entered_hook = entered.clone();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+
+    let mut opts_a = icloud_test_options(data_a.clone(), shared_sync_dir.clone());
+    opts_a.set_icloud_stage5_before_write_hook_for_test(move |epoch| {
+        if epoch == 0 {
+            entered_hook.notify_one();
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        }
+    });
+
+    let mac_a = Application::open(opts_a).await?;
+    // Wait until startup sync (epoch 0) is paused right at Stage 5!
+    timeout(Duration::from_secs(5), entered.notified()).await?;
+
+    // Disable sync (bumps epoch -> 1), add a new term, and immediately re-enable sync!
+    mac_a
+        .call(
+            "set_config",
+            json!({"key": "icloud_sync.enabled", "value": false}),
+        )
+        .await?;
+    mac_a
+        .call(
+            "add_dict_entry",
+            json!({"term": "NewAfterReenable", "aliases": ["after"]}),
+        )
+        .await?;
+    let status2 = enable_icloud_sync_and_wait(&mac_a).await?;
+    assert_eq!(status2["status"], "synced");
+
+    // Release the stalled old Stage 5 (epoch 0), then close() to guarantee it finishes running!
+    release_tx.send(())?;
+    mac_a.close().await?;
+
+    // Inspect BOTH the uploaded cloud device JSON AND local icloud-sync-state.json:
+    // neither may have been overwritten by the stale epoch-0 Stage 5!
+    let ledger = vocal_more_backend::sync::LocalSyncLedger::load_or_init(&data_a)?;
+    assert!(
+        ledger
+            .state
+            .dictionary
+            .terms
+            .contains_key("newafterreenable"),
+        "local icloud-sync-state.json must retain NewAfterReenable after stale Stage 5 exits"
+    );
+    let device_json = std::fs::read_to_string(
+        shared_sync_dir
+            .join("devices")
+            .join(format!("{}.json", ledger.device_id)),
+    )?;
+    assert!(
+        device_json.contains("NewAfterReenable"),
+        "cloud devices/<uuid>.json must retain NewAfterReenable after stale Stage 5 exits"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_sync_p1_5_stage5_exclusion_blocks_stale_upload_and_reruns() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let data_a = root.path().join("mac-a");
+    std::fs::create_dir_all(&data_a)?;
+
+    // Seed Mac A with semantic memory for com.stage5.secret before first enable.
+    std::fs::write(
+        data_a.join("semantic-memory.json"),
+        serde_json::to_vec_pretty(&seeded_app_semantic_memory_json(
+            "com.stage5.secret",
+            "Stage5SecretApp",
+            "STAGE5_SECRET_PAYLOAD",
+        ))?,
+    )?;
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let entered_hook = entered.clone();
+    let stage5_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stage5_calls_hook = stage5_calls.clone();
+    let saw_cloud_file_before_second_run = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_cloud_file_hook = saw_cloud_file_before_second_run.clone();
+    let shared_sync_dir_hook = shared_sync_dir.clone();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+
+    let mut opts_a = icloud_test_options(data_a.clone(), shared_sync_dir.clone());
+    opts_a.set_icloud_stage5_before_write_hook_for_test(move |_epoch| {
+        let call = stage5_calls_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if call == 0 {
+            entered_hook.notify_one();
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        } else {
+            // If the first (stale) Stage 5 aborted cleanly before writing, no device
+            // JSON file should exist yet when the rerun reaches Stage 5!
+            let devices_dir = shared_sync_dir_hook.join("devices");
+            if let Ok(rd) = std::fs::read_dir(&devices_dir) {
+                for entry in rd.flatten() {
+                    if let Ok(content) = std::fs::read_to_string(entry.path())
+                        && content.contains("STAGE5_SECRET_PAYLOAD")
+                    {
+                        saw_cloud_file_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+    });
+
+    let mac_a = Application::open(opts_a).await?;
+    let mut events_a = mac_a.subscribe();
+    mac_a
+        .call(
+            "set_config",
+            json!({"key": "icloud_sync.enabled", "value": true}),
+        )
+        .await?;
+
+    // Wait until Stage 5 is paused right before write_lock (with stale Stage 4 snapshot containing com.stage5.secret).
+    timeout(Duration::from_secs(5), entered.notified()).await?;
+
+    // Exclude com.stage5.secret WHILE Stage 5 is paused!
+    mac_a
+        .call(
+            "set_config",
+            json!({
+                "key": "dictionary_learning.excluded_bundle_ids",
+                "value": ["com.stage5.secret"]
+            }),
+        )
+        .await?;
+
+    // Release stalled Stage 5 -> MUST abort without writing stale cloud file and rerun!
+    release_tx.send(())?;
+    let terminal = wait_for_icloud_sync_terminal(&mut events_a).await?;
+    assert_eq!(terminal["status"], "synced");
+    assert!(
+        stage5_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "expected aborted Stage 5 followed by coalesced rerun"
+    );
+    assert!(
+        !saw_cloud_file_before_second_run.load(std::sync::atomic::Ordering::SeqCst),
+        "aborted Stage 5 must NEVER have written excluded app payload to cloud"
+    );
+
+    let ledger_a = vocal_more_backend::sync::LocalSyncLedger::load_or_init(&data_a)?;
+    assert!(ledger_a.state.excluded.is_excluded("com.stage5.secret"));
+    let cloud_json = std::fs::read_to_string(
+        shared_sync_dir
+            .join("devices")
+            .join(format!("{}.json", ledger_a.device_id)),
+    )?;
+    assert!(
+        !cloud_json.contains("STAGE5_SECRET_PAYLOAD"),
+        "cloud device JSON must NEVER contain Stage 5 excluded app payload"
+    );
+    let sidecar_json = std::fs::read_to_string(data_a.join("icloud-sync-state.json"))?;
+    assert!(
+        !sidecar_json.contains("STAGE5_SECRET_PAYLOAD"),
+        "local sidecar must NOT retain Stage 5 excluded app payload"
+    );
+
+    mac_a.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_sync_p1_6_quick_exclude_unexclude_during_first_bootstrap_preserves_barrier()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let data_a = root.path().join("mac-a");
+    let data_b = root.path().join("mac-b");
+    std::fs::create_dir_all(&data_b)?;
+
+    // Seed Mac B with semantic memory for com.bootstrap.ephemeral and publish it first.
+    std::fs::write(
+        data_b.join("semantic-memory.json"),
+        serde_json::to_vec_pretty(&seeded_app_semantic_memory_json(
+            "com.bootstrap.ephemeral",
+            "BootstrapEphemeralApp",
+            "BOOTSTRAP_EPHEMERAL_OLD_MEMORY",
+        ))?,
+    )?;
+    let mac_b =
+        Application::open(icloud_test_options(data_b.clone(), shared_sync_dir.clone())).await?;
+    enable_icloud_sync_and_wait(&mac_b).await?;
+
+    // Ensure Mac A's exclusion barrier stamp is strictly newer than Mac B's bootstrap stamp.
+    sleep(Duration::from_millis(10)).await;
+
+    // Open unbootstrapped Mac A with Stage 3 hook armed on the FIRST bootstrap run!
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let entered_hook = entered.clone();
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+
+    let mut opts_a = icloud_test_options(data_a.clone(), shared_sync_dir.clone());
+    opts_a.set_icloud_stage3_hook_for_test(move || {
+        if armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            entered_hook.notify_one();
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        }
+    });
+
+    let mac_a = Application::open(opts_a).await?;
+    let mut events_a = mac_a.subscribe();
+    mac_a
+        .call(
+            "set_config",
+            json!({"key": "icloud_sync.enabled", "value": true}),
+        )
+        .await?;
+
+    // Wait until Mac A is paused inside Stage 3 of first-enable bootstrap (!bootstrapped).
+    timeout(Duration::from_secs(5), entered.notified()).await?;
+
+    // Quick exclude + unexclude during first-enable bootstrap!
+    mac_a
+        .call(
+            "set_config",
+            json!({
+                "key": "dictionary_learning.excluded_bundle_ids",
+                "value": ["com.bootstrap.ephemeral"]
+            }),
+        )
+        .await?;
+    mac_a
+        .call(
+            "set_config",
+            json!({
+                "key": "dictionary_learning.excluded_bundle_ids",
+                "value": []
+            }),
+        )
+        .await?;
+
+    // Resume bootstrap -> rerun must preserve barrier_at and block Mac B's older remote memory!
+    release_tx.send(())?;
+    let terminal = wait_for_icloud_sync_terminal(&mut events_a).await?;
+    assert_eq!(terminal["status"], "synced");
+    sync_icloud_and_wait(&mac_b).await?;
+
+    let ledger_a = vocal_more_backend::sync::LocalSyncLedger::load_or_init(&data_a)?;
+    let rec = ledger_a
+        .state
+        .excluded
+        .entries
+        .get("com.bootstrap.ephemeral")
+        .expect("barrier record must be preserved across first-enable bootstrap");
+    assert!(rec.barrier_at.is_some());
+    assert!(rec.removed_at.is_some());
+    assert!(!rec.is_alive());
+
+    for (label, app) in [("mac_a", &mac_a), ("mac_b", &mac_b)] {
+        let cfg = app.call("get_config", json!({})).await?;
+        assert_eq!(
+            cfg["dictionary_learning"]["excluded_bundle_ids"],
+            json!([]),
+            "{label}: app was unexcluded"
+        );
+        let sm = app.call("get_semantic_memory", json!({})).await?;
+        assert!(
+            !sm["apps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["app_bundle_id"] == "com.bootstrap.ephemeral"),
+            "{label}: older remote memory must be suppressed by preserved first-bootstrap barrier"
+        );
+    }
+
+    mac_a.close().await?;
+    mac_b.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_sync_new_p1_2_failed_config_sync_rollback_never_manufactures_unexclusion()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let data_a = root.path().join("mac-a");
+    let data_b = root.path().join("mac-b");
+
+    let mac_a =
+        Application::open(icloud_test_options(data_a.clone(), shared_sync_dir.clone())).await?;
+    let mac_b =
+        Application::open(icloud_test_options(data_b.clone(), shared_sync_dir.clone())).await?;
+
+    enable_icloud_sync_and_wait(&mac_a).await?;
+    enable_icloud_sync_and_wait(&mac_b).await?;
+
+    // Mac B excludes com.remote.vault and publishes it.
+    mac_b
+        .call(
+            "set_config",
+            json!({
+                "key": "dictionary_learning.excluded_bundle_ids",
+                "value": ["com.remote.vault"]
+            }),
+        )
+        .await?;
+    sync_icloud_and_wait(&mac_b).await?;
+
+    // Block Mac A's config.yaml write by replacing config.yaml with a directory so
+    // ConfigWriter fails and triggers reconcile_config_write rollback!
+    let config_path = data_a.join("config.yaml");
+    let config_backup = data_a.join("config.yaml.bak");
+    std::fs::rename(&config_path, &config_backup)?;
+    std::fs::create_dir(&config_path)?;
+
+    let failed = sync_icloud_and_wait(&mac_a).await?;
+    assert_eq!(failed["status"], "error");
+
+    // Trigger actor select cycle so config_writes.changed() rollback runs.
+    let cfg_a = mac_a.call("get_config", json!({})).await?;
+    assert_eq!(
+        cfg_a["dictionary_learning"]["excluded_bundle_ids"],
+        json!([]),
+        "failed config write must roll back live config to persisted state"
+    );
+
+    // Local sidecar must NOT have manufactured a removed_at tombstone for com.remote.vault!
+    let ledger_a_after_fail = vocal_more_backend::sync::LocalSyncLedger::load_or_init(&data_a)?;
+    assert!(
+        ledger_a_after_fail
+            .state
+            .excluded
+            .entries
+            .get("com.remote.vault")
+            .is_none_or(|rec| rec.removed_at.is_none()),
+        "rollback after failed synced-config write must NEVER emit removed_at"
+    );
+
+    // Restore config.yaml and resync both Macs -> com.remote.vault MUST stay excluded everywhere!
+    std::fs::remove_dir(&config_path)?;
+    std::fs::rename(&config_backup, &config_path)?;
+
+    let recovered = sync_icloud_and_wait(&mac_a).await?;
+    assert_eq!(recovered["status"], "synced");
+    sync_icloud_and_wait(&mac_b).await?;
+
+    for (label, app, dir) in [("mac_a", &mac_a, &data_a), ("mac_b", &mac_b, &data_b)] {
+        let cfg = app.call("get_config", json!({})).await?;
+        assert_eq!(
+            cfg["dictionary_learning"]["excluded_bundle_ids"],
+            json!(["com.remote.vault"]),
+            "{label}: com.remote.vault must remain excluded after recovery"
+        );
+        let ledger = vocal_more_backend::sync::LocalSyncLedger::load_or_init(dir)?;
+        let rec = ledger
+            .state
+            .excluded
+            .entries
+            .get("com.remote.vault")
+            .expect("com.remote.vault must exist in ledger");
+        assert_eq!(
+            rec.removed_at, None,
+            "{label}: rollback must never manufacture removed_at"
+        );
+        assert!(rec.is_alive());
+    }
+
+    mac_a.close().await?;
+    mac_b.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_sync_new_p1_3_more_than_256_excluded_apps_all_enforced_at_runtime() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let data_a = root.path().join("mac-a");
+    let data_b = root.path().join("mac-b");
+
+    let mut opts_a = fixture.options(&data_a)?;
+    opts_a.icloud_sync_dir = Some(shared_sync_dir.clone());
+    let mac_a = Application::open(opts_a).await?;
+    let mac_b =
+        Application::open(icloud_test_options(data_b.clone(), shared_sync_dir.clone())).await?;
+
+    let list_a: Vec<String> = (0..150).map(|i| format!("com.mac-a.app{i:03}")).collect();
+    let list_b: Vec<String> = (0..150).map(|i| format!("com.mac-b.app{i:03}")).collect();
+
+    mac_a
+        .call(
+            "set_config",
+            json!({"key": "dictionary_learning.excluded_bundle_ids", "value": list_a}),
+        )
+        .await?;
+    mac_b
+        .call(
+            "set_config",
+            json!({"key": "dictionary_learning.excluded_bundle_ids", "value": list_b}),
+        )
+        .await?;
+
+    enable_icloud_sync_and_wait(&mac_a).await?;
+    enable_icloud_sync_and_wait(&mac_b).await?;
+    sync_icloud_and_wait(&mac_a).await?;
+
+    let cfg_a = mac_a.call("get_config", json!({})).await?;
+    let config_excluded: std::collections::HashSet<String> =
+        cfg_a["dictionary_learning"]["excluded_bundle_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+    assert_eq!(config_excluded.len(), 256);
+
+    let ledger_a = vocal_more_backend::sync::LocalSyncLedger::load_or_init(&data_a)?;
+    let all_active = ledger_a.state.excluded.all_active_bundle_ids_lower();
+    assert_eq!(all_active.len(), 300);
+
+    // Pick an excluded app that is beyond the 256 config cap (in CRDT, NOT in config.yaml).
+    let mut overflow_apps: Vec<String> = all_active.difference(&config_excluded).cloned().collect();
+    overflow_apps.sort();
+    assert_eq!(overflow_apps.len(), 44);
+    let overflow_app = overflow_apps[20].clone();
+    assert!(!config_excluded.contains(&overflow_app));
+
+    mac_a
+        .call(
+            "add_semantic_memory_note",
+            json!({"text": "OVERFLOW_EXCLUDED_APP_MUST_NOT_SEE_THIS"}),
+        )
+        .await?;
+
+    let mut events_a = mac_a.subscribe();
+    let jpeg = STANDARD.encode([0xff, 0xd8, 0xff, 0xdb, 1, 2, 3, 0xff, 0xd9]);
+
+    // Case 1: start() with cursor_context from overflow_app (>256) MUST reject screen & memory!
+    let started = mac_a
+        .call(
+            "start",
+            json!({
+                "source": {"kind": "stream"},
+                "screen_context": true,
+                "cursor_context": {
+                    "app_name": "OverflowSecret",
+                    "app_bundle_id": overflow_app,
+                    "window_title": "Private"
+                }
+            }),
+        )
+        .await?;
+    let frame_resp = mac_a
+        .call(
+            "append_screen_frame",
+            json!({"generation": started["generation"], "jpeg_base64": jpeg}),
+        )
+        .await?;
+    assert_eq!(
+        frame_resp["accepted"], false,
+        "excluded app beyond 256 cap must block screen context at start()"
+    );
+    finish_stream(&mac_a, &started["generation"]).await?;
+    let _ = event(&mut events_a, "final_result").await?;
+    idle(&mac_a).await?;
+
+    let session = fixture.sessions.lock().unwrap()[0].clone();
+    assert!(
+        !session["session"]["instructions"]
+            .as_str()
+            .unwrap_or("")
+            .contains("OVERFLOW_EXCLUDED_APP_MUST_NOT_SEE_THIS"),
+        "excluded app beyond 256 cap must not receive semantic memory"
+    );
+    assert_eq!(
+        mac_a.call("get_semantic_memory", json!({})).await?["pending_count"],
+        0,
+        "excluded app beyond 256 cap must not record semantic memory signals"
+    );
+
+    // Case 2: update_session_context with overflow_app MUST return accepted == false!
+    let started2 = mac_a
+        .call(
+            "start",
+            json!({
+                "source": {"kind": "stream"},
+                "screen_context": true
+            }),
+        )
+        .await?;
+    let late = mac_a
+        .call(
+            "update_session_context",
+            json!({
+                "generation": started2["generation"],
+                "snapshot": {
+                    "app_name": "OverflowSecret",
+                    "app_bundle_id": overflow_app,
+                    "window_title": "Private"
+                }
+            }),
+        )
+        .await?;
+    assert_eq!(
+        late["accepted"], false,
+        "excluded app beyond 256 cap must be rejected by update_session_context"
+    );
+    finish_stream(&mac_a, &started2["generation"]).await?;
+    let _ = event(&mut events_a, "final_result").await?;
+    idle(&mac_a).await?;
+
+    // Control check: an allowed app is still accepted.
+    let started3 = mac_a
+        .call(
+            "start",
+            json!({
+                "source": {"kind": "stream"},
+                "await_cursor_context": true
+            }),
+        )
+        .await?;
+    let allowed = mac_a
+        .call(
+            "update_session_context",
+            json!({
+                "generation": started3["generation"],
+                "snapshot": {
+                    "app_name": "AllowedEditor",
+                    "app_bundle_id": "com.allowed.editor",
+                    "window_title": "main.rs"
+                }
+            }),
+        )
+        .await?;
+    assert_eq!(allowed["accepted"], true);
+    finish_stream(&mac_a, &started3["generation"]).await?;
+    let _ = event(&mut events_a, "final_result").await?;
+    idle(&mac_a).await?;
+
+    mac_a.close().await?;
+    mac_b.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_sync_new_p1_4_exclusion_while_sync_disabled_immediately_scrubs_local_ledger_plaintext()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let data_a = root.path().join("mac-a");
+    std::fs::create_dir_all(&data_a)?;
+
+    // Seed Mac A with BOTH an app ledger AND a sole-source auto long-term item from com.disabled.bank,
+    // plus an unrelated manual note.
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut seeded = seeded_app_semantic_memory_json(
+        "com.disabled.bank",
+        "DisabledBankApp",
+        "DISABLED_BANK_APP_SECRET",
+    );
+    seeded["long_term"] = json!([
+        {
+            "id": "lt-auto-bank",
+            "kind": "domain",
+            "text": "DISABLED_BANK_AUTO_LT_SECRET",
+            "updated_at": now_secs,
+            "manual": false,
+            "source_apps": ["com.disabled.bank"]
+        },
+        {
+            "id": "lt-manual-keep",
+            "kind": "user_note",
+            "text": "KEEP_UNRELATED_MANUAL_NOTE",
+            "updated_at": now_secs,
+            "manual": true,
+            "source_apps": []
+        }
+    ]);
+    std::fs::write(
+        data_a.join("semantic-memory.json"),
+        serde_json::to_vec_pretty(&seeded)?,
+    )?;
+
+    let mac_a =
+        Application::open(icloud_test_options(data_a.clone(), shared_sync_dir.clone())).await?;
+
+    // Bootstrap sync -> local sidecar now contains the plaintext.
+    enable_icloud_sync_and_wait(&mac_a).await?;
+    let sidecar_path = data_a.join("icloud-sync-state.json");
+    let before_raw = std::fs::read_to_string(&sidecar_path)?;
+    assert!(before_raw.contains("DISABLED_BANK_APP_SECRET"));
+    assert!(before_raw.contains("DISABLED_BANK_AUTO_LT_SECRET"));
+
+    // Disable sync!
+    mac_a
+        .call(
+            "set_config",
+            json!({"key": "icloud_sync.enabled", "value": false}),
+        )
+        .await?;
+
+    // Exclude com.disabled.bank while sync is DISABLED.
+    mac_a
+        .call(
+            "set_config",
+            json!({
+                "key": "dictionary_learning.excluded_bundle_ids",
+                "value": ["com.disabled.bank"]
+            }),
+        )
+        .await?;
+
+    // Immediately inspect raw sidecar bytes on disk (WITHOUT re-enabling sync or closing!).
+    let after_raw = std::fs::read_to_string(&sidecar_path)?;
+    assert!(
+        !after_raw.contains("DISABLED_BANK_APP_SECRET"),
+        "app memory plaintext must be scrubbed from local sidecar immediately even when sync is disabled"
+    );
+    assert!(
+        !after_raw.contains("DISABLED_BANK_AUTO_LT_SECRET"),
+        "sole-source auto long-term plaintext must be scrubbed from local sidecar immediately even when sync is disabled"
+    );
+    assert!(
+        !after_raw.contains("DisabledBankApp"),
+        "excluded app display name must be scrubbed from local sidecar immediately"
+    );
+    assert!(
+        after_raw.contains("KEEP_UNRELATED_MANUAL_NOTE"),
+        "unrelated manual note must remain intact"
+    );
+
+    mac_a.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_sync_p1_4_sidecar_save_failure_retains_unacknowledged_deltas() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let data_a = root.path().join("mac-a");
+    let data_b = root.path().join("mac-b");
+
+    let mac_a =
+        Application::open(icloud_test_options(data_a.clone(), shared_sync_dir.clone())).await?;
+    let mac_b =
+        Application::open(icloud_test_options(data_b.clone(), shared_sync_dir.clone())).await?;
+
+    enable_icloud_sync_and_wait(&mac_a).await?;
+    enable_icloud_sync_and_wait(&mac_b).await?;
+
+    // Force local sidecar save to fail by replacing icloud-sync-state.json with a directory!
+    let sidecar_path = data_a.join("icloud-sync-state.json");
+    std::fs::remove_file(&sidecar_path)?;
+    std::fs::create_dir(&sidecar_path)?;
+
+    // Edit dictionary -> dictionary.yaml succeeds, but sidecar save MUST fail and surface last_error!
+    mac_a
+        .call(
+            "add_dict_entry",
+            json!({"term": "UnackedDeltaTerm", "aliases": ["unacked"]}),
+        )
+        .await?;
+
+    let snap = mac_a.call("snapshot", json!({})).await?;
+    assert!(
+        snap["icloud_sync"]["last_error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("Failed to persist local iCloud sync ledger")),
+        "sidecar save failure must be surfaced in icloud_sync.last_error, got: {}",
+        snap["icloud_sync"]
+    );
+    assert!(
+        sidecar_path.is_dir(),
+        "blocking directory should still be intact while save failed"
+    );
+
+    // Clear the disk failure and close Mac A -> close() MUST retry saving the dirty ledger!
+    std::fs::remove_dir(&sidecar_path)?;
+    mac_a.close().await?;
+
+    let persisted_ledger = vocal_more_backend::sync::LocalSyncLedger::load_or_init(&data_a)?;
+    assert!(
+        persisted_ledger
+            .state
+            .dictionary
+            .terms
+            .contains_key("unackeddeltaterm"),
+        "close() retry must persist the dirty ledger with UnackedDeltaTerm once disk recovers"
+    );
+
+    // Reopen Mac A -> startup sync pushes UnackedDeltaTerm -> Mac B converges!
+    let mac_a2 =
+        Application::open(icloud_test_options(data_a.clone(), shared_sync_dir.clone())).await?;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = mac_a2.call("snapshot", json!({})).await?;
+            if snap["icloud_sync"]["status"] == "synced" {
+                return Ok::<(), anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    sync_icloud_and_wait(&mac_b).await?;
+
+    let dict_b = mac_b.call("get_dictionary", json!({})).await?;
+    assert!(
+        dict_b
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["term"] == "UnackedDeltaTerm"),
+        "UnackedDeltaTerm must survive sidecar save failure and converge to Mac B"
+    );
+
+    mac_a2.close().await?;
+    mac_b.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_sync_p1_4_stage3_sidecar_save_failure_retains_worker_deltas() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let data_a = root.path().join("mac-a");
+    let data_b = root.path().join("mac-b");
+
+    let mac_a =
+        Application::open(icloud_test_options(data_a.clone(), shared_sync_dir.clone())).await?;
+    let mac_b =
+        Application::open(icloud_test_options(data_b.clone(), shared_sync_dir.clone())).await?;
+
+    enable_icloud_sync_and_wait(&mac_a).await?;
+    enable_icloud_sync_and_wait(&mac_b).await?;
+
+    // Break sidecar persistence before adding a dictionary term, so both
+    // edit-time persistence AND Stage 3 persistence fail.
+    let sidecar_path = data_a.join("icloud-sync-state.json");
+    std::fs::remove_file(&sidecar_path)?;
+    std::fs::create_dir(&sidecar_path)?;
+
+    mac_a
+        .call(
+            "add_dict_entry",
+            json!({"term": "Stage3RetainedTerm", "aliases": ["s3ret"]}),
+        )
+        .await?;
+
+    // Run a manual sync while sidecar save fails in Stage 3 -> must fail without
+    // losing or prematurely acknowledging worker deltas.
+    let mut events_a = mac_a.subscribe();
+    mac_a
+        .call("sync_icloud_now", json!({"reason": "manual"}))
+        .await?;
+    let terminal = wait_for_icloud_sync_terminal(&mut events_a).await?;
+    assert_eq!(
+        terminal["status"], "error",
+        "Stage 3 sidecar save failure must fail the sync run, got: {terminal}"
+    );
+
+    // Recover disk and run manual sync again -> retained worker deltas must persist and sync!
+    std::fs::remove_dir(&sidecar_path)?;
+    sync_icloud_and_wait(&mac_a).await?;
+    sync_icloud_and_wait(&mac_b).await?;
+
+    let dict_b = mac_b.call("get_dictionary", json!({})).await?;
+    assert!(
+        dict_b
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["term"] == "Stage3RetainedTerm"),
+        "retained Stage 3 deltas must sync to Mac B after sidecar recovery, got: {dict_b}"
+    );
+
+    mac_a.close().await?;
+    mac_b.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_sync_p1_6_stage1_first_enable_quick_exclude_unexclude_preserves_barrier()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let data_a = root.path().join("mac-a");
+    let data_b = root.path().join("mac-b");
+
+    // Mac A seeds an older memory for com.example.stage1secret and syncs it to iCloud.
+    std::fs::create_dir_all(&data_a)?;
+    std::fs::write(
+        data_a.join("semantic-memory.json"),
+        serde_json::to_vec_pretty(&seeded_app_semantic_memory_json(
+            "com.example.stage1secret",
+            "Stage1 Secret",
+            "OLD_STAGE1_SECRET_NOTE",
+        ))?,
+    )?;
+
+    let mac_a =
+        Application::open(icloud_test_options(data_a.clone(), shared_sync_dir.clone())).await?;
+    enable_icloud_sync_and_wait(&mac_a).await?;
+    sleep(Duration::from_millis(10)).await;
+
+    // Configure Mac B with a Stage 1 hook that pauses right inside the very first scan.
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let entered_hook = entered.clone();
+    let release_hook = release.clone();
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let armed_hook = armed.clone();
+
+    let mut opts_b = icloud_test_options(data_b.clone(), shared_sync_dir.clone());
+    opts_b.set_icloud_stage1_hook_for_test(move || {
+        if armed_hook.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            entered_hook.store(true, std::sync::atomic::Ordering::Release);
+            while !release_hook.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+    let mac_b = Application::open(opts_b).await?;
+    let mut events_b = mac_b.subscribe();
+
+    // Trigger first-ever sync enable; wait until Stage 1 scan is paused in-flight.
+    mac_b
+        .call(
+            "set_config",
+            json!({"key": "icloud_sync.enabled", "value": true}),
+        )
+        .await?;
+    timeout(Duration::from_secs(5), async {
+        while !entered.load(std::sync::atomic::Ordering::Acquire) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+
+    // Quickly exclude and immediately unexclude com.example.stage1secret during Stage 1!
+    mac_b
+        .call(
+            "set_config",
+            json!({
+                "key": "dictionary_learning.excluded_bundle_ids",
+                "value": ["com.example.stage1secret"]
+            }),
+        )
+        .await?;
+    mac_b
+        .call(
+            "set_config",
+            json!({
+                "key": "dictionary_learning.excluded_bundle_ids",
+                "value": []
+            }),
+        )
+        .await?;
+
+    // Release Stage 1 and wait for bootstrap sync to complete.
+    release.store(true, std::sync::atomic::Ordering::Release);
+    let terminal = wait_for_icloud_sync_terminal(&mut events_b).await?;
+    assert_eq!(terminal["status"], "synced");
+
+    let sm_b = mac_b.call("get_semantic_memory", json!({})).await?;
+    let sm_b_str = sm_b.to_string();
+    assert!(
+        !sm_b_str.contains("OLD_STAGE1_SECRET_NOTE"),
+        "Stage 1 quick exclude+unexclude barrier must block older remote memory, got: {sm_b_str}"
+    );
+
+    mac_a.close().await?;
+    mac_b.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_sync_p1_new3_uncapped_effective_excluded_and_screen_frame_guard() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let data_a = root.path().join("mac-a");
+    let data_b = root.path().join("mac-b");
+
+    let mut opts_a = fixture.options(&data_a)?;
+    opts_a.icloud_sync_dir = Some(shared_sync_dir.clone());
+    let mac_a = Application::open(opts_a).await?;
+    let mac_b =
+        Application::open(icloud_test_options(data_b.clone(), shared_sync_dir.clone())).await?;
+
+    let list_a: Vec<String> = (0..150).map(|i| format!("com.example.app{i:03}")).collect();
+    let list_b: Vec<String> = (150..300)
+        .map(|i| format!("com.example.app{i:03}"))
+        .collect();
+
+    mac_a
+        .call(
+            "set_config",
+            json!({"key": "dictionary_learning.excluded_bundle_ids", "value": list_a}),
+        )
+        .await?;
+    mac_b
+        .call(
+            "set_config",
+            json!({"key": "dictionary_learning.excluded_bundle_ids", "value": list_b}),
+        )
+        .await?;
+
+    enable_icloud_sync_and_wait(&mac_a).await?;
+    enable_icloud_sync_and_wait(&mac_b).await?;
+    let mut events_a = mac_a.subscribe();
+    sync_icloud_and_wait(&mac_a).await?;
+
+    // Verify effective_excluded_changed was emitted with all 300 entries.
+    let mut saw_effective_event = false;
+    while let Ok(ev) = events_a.try_recv() {
+        if ev["method"] == "effective_excluded_changed"
+            && ev["params"]["bundle_ids"]
+                .as_array()
+                .is_some_and(|arr| arr.len() == 300)
+        {
+            saw_effective_event = true;
+        }
+    }
+    assert!(
+        saw_effective_event,
+        "Stage 2 merge must emit effective_excluded_changed with full uncapped 300-app union"
+    );
+
+    // Snapshot must expose all 300 effective excluded bundle IDs even though config caps at 256.
+    let snap = mac_a.call("snapshot", json!({})).await?;
+    let config_excluded = snap["config"]["dictionary_learning"]["excluded_bundle_ids"]
+        .as_array()
+        .unwrap();
+    let effective_excluded = snap["effective_excluded_bundle_ids"].as_array().unwrap();
+    assert_eq!(config_excluded.len(), 256);
+    assert_eq!(effective_excluded.len(), 300);
+    assert!(
+        effective_excluded
+            .iter()
+            .any(|v| v.as_str() == Some("com.example.app280")),
+        "overflow app #280 must be present in snapshot effective_excluded_bundle_ids"
+    );
+
+    // Even during a recording started in an allowed app, append_screen_frame carrying
+    // overflow-excluded app #280 must be rejected!
+    mac_a
+        .call(
+            "set_config",
+            json!({"key": "screen_context_enabled", "value": true}),
+        )
+        .await?;
+    let started = mac_a
+        .call(
+            "start",
+            json!({
+                "source": {"kind": "stream"},
+                "screen_context": true,
+                "cursor_context": {"app_bundle_id": "com.apple.Notes", "app_name": "Notes"}
+            }),
+        )
+        .await?;
+    let generation = started["generation"].as_u64().unwrap();
+    let tiny_jpeg = STANDARD.encode([0xff_u8, 0xd8, 0xff, 0xdb, 1, 2, 3, 0xff, 0xd9]);
+    let rejected = mac_a
+        .call(
+            "append_screen_frame",
+            json!({
+                "generation": generation,
+                "jpeg_base64": tiny_jpeg,
+                "bundle_id": "com.example.app280"
+            }),
+        )
+        .await?;
+    assert_eq!(
+        rejected["accepted"], false,
+        "append_screen_frame from overflow-excluded app #280 must be rejected"
+    );
+
+    mac_a.call("cancel", json!({})).await?;
+    mac_a.close().await?;
+    mac_b.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_sync_p1_overflow_exclusion_revokes_active_session_and_purges_pending_signals()
+-> Result<()> {
+    let fixture = Fixture::new().await?;
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let data_a = root.path().join("mac-a");
+    let data_b = root.path().join("mac-b");
+
+    let mut opts_a = fixture.options(&data_a)?;
+    opts_a.icloud_sync_dir = Some(shared_sync_dir.clone());
+    let mac_a = Application::open(opts_a).await?;
+    let mac_b =
+        Application::open(icloud_test_options(data_b.clone(), shared_sync_dir.clone())).await?;
+
+    // Mac A already has 256 excluded apps (000..255), filling the config cap exactly.
+    let list_a: Vec<String> = (0..256).map(|i| format!("com.example.app{i:03}")).collect();
+    mac_a
+        .call(
+            "set_config",
+            json!({"key": "dictionary_learning.excluded_bundle_ids", "value": list_a}),
+        )
+        .await?;
+    mac_a
+        .call(
+            "set_config",
+            json!({"key": "screen_context_enabled", "value": true}),
+        )
+        .await?;
+    mac_a
+        .call(
+            "set_config",
+            json!({"key": "semantic_memory.enabled", "value": true}),
+        )
+        .await?;
+    enable_icloud_sync_and_wait(&mac_a).await?;
+
+    // Mac A finishes one dictation in com.example.zoverflow (not yet excluded), queuing a pending signal.
+    let mut events_a = mac_a.subscribe();
+    let first = mac_a
+        .call(
+            "start",
+            json!({
+                "source": {"kind": "stream"},
+                "cursor_context": {
+                    "app_bundle_id": "com.example.zoverflow",
+                    "app_name": "ZOverflow",
+                    "window_title": "Doc"
+                }
+            }),
+        )
+        .await?;
+    finish_stream(&mac_a, &first["generation"]).await?;
+    let _ = event(&mut events_a, "final_result").await?;
+    idle(&mac_a).await?;
+    assert!(
+        mac_a.call("get_semantic_memory", json!({})).await?["pending_count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "precondition: Mac A should have a queued pending semantic-memory signal for com.example.zoverflow"
+    );
+
+    // Mac B excludes com.example.zoverflow (which sorts after app000..app255, so it overflows 256!)
+    mac_b
+        .call(
+            "set_config",
+            json!({
+                "key": "dictionary_learning.excluded_bundle_ids",
+                "value": ["com.example.zoverflow"]
+            }),
+        )
+        .await?;
+    enable_icloud_sync_and_wait(&mac_b).await?;
+
+    // Mac A starts an active dictation in com.example.zoverflow, then syncs Stage 2 overflow exclusion!
+    let active = mac_a
+        .call(
+            "start",
+            json!({
+                "source": {"kind": "stream"},
+                "screen_context": true,
+                "cursor_context": {
+                    "app_bundle_id": "com.example.zoverflow",
+                    "app_name": "ZOverflow",
+                    "window_title": "Secret"
+                }
+            }),
+        )
+        .await?;
+    let active_gen = active["generation"].as_u64().unwrap();
+
+    sync_icloud_and_wait(&mac_a).await?;
+
+    // Overflow exclusion must have revoked the active session AND purged queued pending signals!
+    let tiny_jpeg = STANDARD.encode([0xff_u8, 0xd8, 0xff, 0xdb, 1, 2, 3, 0xff, 0xd9]);
+    let frame_resp = mac_a
+        .call(
+            "append_screen_frame",
+            json!({"generation": active_gen, "jpeg_base64": tiny_jpeg}),
+        )
+        .await?;
+    assert_eq!(
+        frame_resp["accepted"], false,
+        "Stage 2 overflow exclusion must revoke active session screen context even when config_revision did not change"
+    );
+    assert_eq!(
+        mac_a.call("get_semantic_memory", json!({})).await?["pending_count"],
+        0,
+        "Stage 2 overflow exclusion must purge queued pending semantic-memory signals for the overflow app"
+    );
+
+    mac_a.call("cancel", json!({})).await?;
+    mac_a.close().await?;
+    mac_b.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn icloud_sync_p1_6_pre_bootstrap_barrier_survives_disable_and_restart() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let shared_sync_dir = root.path().join("icloud-sync");
+    let data_a = root.path().join("mac-a");
+    let data_b = root.path().join("mac-b");
+
+    // Mac A publishes an older memory for com.example.restartsecret.
+    std::fs::create_dir_all(&data_a)?;
+    std::fs::write(
+        data_a.join("semantic-memory.json"),
+        serde_json::to_vec_pretty(&seeded_app_semantic_memory_json(
+            "com.example.restartsecret",
+            "Restart Secret",
+            "OLD_RESTART_SECRET_MEMORY",
+        ))?,
+    )?;
+    let mac_a =
+        Application::open(icloud_test_options(data_a.clone(), shared_sync_dir.clone())).await?;
+    enable_icloud_sync_and_wait(&mac_a).await?;
+    sleep(Duration::from_millis(10)).await;
+
+    // Mac B pauses during its first-ever Stage 1 scan, excludes + unexcludes, disables sync, and restarts!
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let entered_hook = entered.clone();
+    let release_hook = release.clone();
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let armed_hook = armed.clone();
+
+    let mut opts_b = icloud_test_options(data_b.clone(), shared_sync_dir.clone());
+    opts_b.set_icloud_stage1_hook_for_test(move || {
+        if armed_hook.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            entered_hook.store(true, std::sync::atomic::Ordering::Release);
+            while !release_hook.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+    let mac_b = Application::open(opts_b).await?;
+    mac_b
+        .call(
+            "set_config",
+            json!({"key": "icloud_sync.enabled", "value": true}),
+        )
+        .await?;
+    timeout(Duration::from_secs(5), async {
+        while !entered.load(std::sync::atomic::Ordering::Acquire) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+
+    mac_b
+        .call(
+            "set_config",
+            json!({
+                "key": "dictionary_learning.excluded_bundle_ids",
+                "value": ["com.example.restartsecret"]
+            }),
+        )
+        .await?;
+    mac_b
+        .call(
+            "set_config",
+            json!({
+                "key": "dictionary_learning.excluded_bundle_ids",
+                "value": []
+            }),
+        )
+        .await?;
+    mac_b
+        .call(
+            "set_config",
+            json!({"key": "icloud_sync.enabled", "value": false}),
+        )
+        .await?;
+    release.store(true, std::sync::atomic::Ordering::Release);
+    mac_b.close().await?;
+
+    // Restart Mac B and re-enable sync -> persisted pre-bootstrap barrier MUST still block Mac A's old memory!
+    let mac_b2 =
+        Application::open(icloud_test_options(data_b.clone(), shared_sync_dir.clone())).await?;
+    enable_icloud_sync_and_wait(&mac_b2).await?;
+
+    let sm_b = mac_b2.call("get_semantic_memory", json!({})).await?;
+    let sm_b_str = sm_b.to_string();
+    assert!(
+        !sm_b_str.contains("OLD_RESTART_SECRET_MEMORY"),
+        "pre-bootstrap exclusion barrier must survive disable + restart, got: {sm_b_str}"
+    );
+
+    mac_a.close().await?;
+    mac_b2.close().await?;
     Ok(())
 }

@@ -38,6 +38,7 @@ def test_config_load(tmp_path, monkeypatch):
     assert config.cursor_context_enabled is True
     assert config.semantic_memory.enabled is True
     assert config.semantic_memory.model == "qwen4-max"
+    assert config.icloud_sync.enabled is False
     assert config.audio.tail_padding_ms == 100
     assert config.update_channel is None
     assert config.network.proxy_url == ""
@@ -324,12 +325,12 @@ def test_config_new_fields_defaults():
     assert config.ui.language == "zh"
     assert config.ui.onboarding_completed is False
     assert config.ui.advanced_settings is False
-    assert config.dictionary_learning.enabled is False
+    assert config.dictionary_learning.enabled is True
     assert config.dictionary_learning.excluded_bundle_ids == []
 
 
 def test_existing_config_migrates_without_interrupting_established_users():
-    """Legacy users should keep the expert UI and should not be re-onboarded."""
+    """Legacy users should not be re-onboarded, and advanced drawers stay collapsed unless opted in."""
     from vocal_more.config import Config
 
     config = Config.from_dict(
@@ -340,7 +341,7 @@ def test_existing_config_migrates_without_interrupting_established_users():
     )
 
     assert config.ui.onboarding_completed is True
-    assert config.ui.advanced_settings is True
+    assert config.ui.advanced_settings is False
 
 
 def test_productization_ui_flags_round_trip():
@@ -1423,6 +1424,7 @@ def test_fresh_defaults_enable_qwen38_omni_screen_context_and_semantic_memory():
     assert config.screen_context_enabled is True
     assert config.semantic_memory.enabled is True
     assert config.semantic_memory.model == "qwen4-max"
+    assert config.icloud_sync.enabled is False
     assert config.to_dict()["semantic_memory"] == {
         "enabled": True,
         "model": "qwen4-max",
@@ -1562,3 +1564,56 @@ def test_smart_context_migration_and_form_roundtrip():
         assert reloaded.smart_context.context_detail == "balanced"
     with pytest.raises(ValueError):
         reloaded.apply_update("smart_context.cursor_enabled", True)
+
+
+def test_icloud_sync_is_opt_in_and_round_trips():
+    from vocal_more.domain.config_models import AppConfig
+
+    config = AppConfig()
+    assert config.icloud_sync.enabled is False
+    assert config.to_dict()["icloud_sync"] == {"enabled": False}
+    assert AppConfig.from_dict({}).icloud_sync.enabled is False
+    assert AppConfig.from_dict({"api_key": "legacy-key"}).icloud_sync.enabled is False
+
+    config.apply_update("icloud_sync.enabled", True)
+    assert config.icloud_sync.enabled is True
+    assert AppConfig.from_dict(config.to_dict()).icloud_sync.enabled is True
+
+    for raw, expected in (
+        (False, False),
+        (True, True),
+        (None, True),
+        (0, False),
+        (1, True),
+        ("false", False),
+        ("yes", True),
+        ("invalid", True),
+    ):
+        config.apply_update("icloud_sync.enabled", raw)
+        assert config.icloud_sync.enabled is expected
+
+    form_config = AppConfig()
+    form_config.apply_form_state({"icloud_sync": {"enabled": True}})
+    assert form_config.icloud_sync.enabled is True
+    assert AppConfig.from_dict(form_config.to_dict()).icloud_sync.enabled is True
+
+    with pytest.raises(ValueError):
+        form_config.apply_update("icloud_sync.unknown", True)
+
+
+def test_excluded_bundle_ids_dedupes_case_insensitively_and_caps_at_256():
+    from vocal_more.domain.config_models import AppConfig
+
+    config = AppConfig()
+    raw = [
+        " com.Example.Vault ",
+        "com.example.vault",
+        "COM.EXAMPLE.VAULT",
+        "",
+        *[f"com.vendor.App{i}" for i in range(300)],
+    ]
+    config.apply_update("dictionary_learning.excluded_bundle_ids", raw)
+    assert len(config.dictionary_learning.excluded_bundle_ids) == 256
+    assert config.dictionary_learning.excluded_bundle_ids[0] == "com.Example.Vault"
+    assert config.dictionary_learning.excluded_bundle_ids[1] == "com.vendor.App0"
+    assert config.dictionary_learning.excluded_bundle_ids[255] == "com.vendor.App254"

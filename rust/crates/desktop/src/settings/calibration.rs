@@ -49,10 +49,12 @@ impl Calibration {
         self.quiet.clear();
         self.whisper.clear();
         self.result = None;
-        self.measurement_gain = if get(config, "audio.gain_mode") == "manual" {
-            get(config, "audio.gain").as_f64().unwrap_or(1.).max(0.001)
-        } else {
+        let apple_agc_active = get(config, "audio.gain_mode") == "automatic"
+            && get(config, "audio.capture_backend") == "voice_processing";
+        self.measurement_gain = if apple_agc_active {
             1.
+        } else {
+            get(config, "audio.gain").as_f64().unwrap_or(1.).max(0.001)
         };
     }
     pub fn sample(&mut self, rms: f64) {
@@ -259,7 +261,13 @@ mod tests {
             open: true,
             ..Default::default()
         };
-        state.begin(&json!({"audio":{"gain_mode":"automatic","gain":8}}));
+        state.begin(&json!({
+            "audio": {
+                "gain_mode": "automatic",
+                "capture_backend": "voice_processing",
+                "gain": 8
+            }
+        }));
         assert_eq!(state.measurement_gain, 1.);
         state.sample(0.1);
         assert!(state.quiet.is_empty());
@@ -299,5 +307,26 @@ mod tests {
         let low_snr = recommend(&[0.01; 12], &[0.012; 12], 1.).unwrap();
         assert!(!low_snr.noise_gate);
         assert_eq!(low_snr.noise_gate_threshold_db, None);
+    }
+    #[test]
+    fn automatic_mode_uses_software_gain_under_low_latency_backend() {
+        let mut state = Calibration::default();
+        state.begin(&json!({
+            "audio": {
+                "gain_mode": "automatic",
+                "capture_backend": "low_latency",
+                "gain": 2.0
+            }
+        }));
+        assert_eq!(state.measurement_gain, 2.0);
+
+        state.begin(&json!({
+            "audio": {
+                "gain_mode": "manual",
+                "capture_backend": "voice_processing",
+                "gain": 4.0
+            }
+        }));
+        assert_eq!(state.measurement_gain, 4.0);
     }
 }

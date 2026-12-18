@@ -246,7 +246,7 @@ class UIConfig:
 class DictionaryLearningConfig:
     """Privacy-sensitive automatic dictionary-learning settings."""
 
-    enabled: bool = False
+    enabled: bool = True
     excluded_bundle_ids: list[str] = field(default_factory=list)
 
 
@@ -271,6 +271,13 @@ class SemanticMemoryConfig:
 
     enabled: bool = True
     model: str = "qwen4-max"
+
+
+@dataclass
+class ICloudSyncConfig:
+    """Opt-in iCloud Drive sync settings."""
+
+    enabled: bool = False
 
 
 def _validate_custom_key(raw: object) -> Optional[dict]:
@@ -443,11 +450,12 @@ def _parse_excluded_bundle_ids(raw: object) -> list[str]:
         if not isinstance(item, str):
             continue
         bundle_id = item.strip()[:255]
-        if not bundle_id or bundle_id in seen:
+        key = bundle_id.lower()
+        if not bundle_id or key in seen:
             continue
-        seen.add(bundle_id)
+        seen.add(key)
         result.append(bundle_id)
-        if len(result) >= 100:
+        if len(result) >= 256:
             break
     return result
 
@@ -470,6 +478,7 @@ class AppConfig:
     semantic_memory: SemanticMemoryConfig = field(
         default_factory=SemanticMemoryConfig
     )
+    icloud_sync: ICloudSyncConfig = field(default_factory=ICloudSyncConfig)
     enable_polish: bool = True
     auto_paste: bool = True
     streaming_paste: bool = False
@@ -519,6 +528,7 @@ class AppConfig:
             "network",
             "semantic_memory",
             "smart_context",
+            "icloud_sync",
         ):
             section_data = data.get(section)
             if not isinstance(section_data, dict):
@@ -538,11 +548,6 @@ class AppConfig:
             or "onboarding_completed" not in ui_data
         ):
             config.ui.onboarding_completed = True
-        if legacy_existing_config and (
-            not isinstance(ui_data, dict)
-            or "advanced_settings" not in ui_data
-        ):
-            config.ui.advanced_settings = True
         # Before gain_mode existed, every saved gain value meant Vocal More's
         # software gain. Keep that behavior on upgrade so Apple AGC is never
         # silently stacked on top of an existing low-voice preset.
@@ -626,6 +631,7 @@ class AppConfig:
             "network",
             "semantic_memory",
             "smart_context",
+            "icloud_sync",
         ):
             section_data = form_state.get(section)
             if not isinstance(section_data, dict):
@@ -716,6 +722,10 @@ class AppConfig:
                 raise ValueError(f"Unknown config key: smart_context.{field_name}")
         elif section == "semantic_memory":
             self._apply_semantic_memory_update(field_name, value)
+        elif section == "icloud_sync":
+            if field_name != "enabled":
+                raise ValueError(f"Unknown config key: icloud_sync.{field_name}")
+            self.icloud_sync.enabled = parse_bool(value, self.icloud_sync.enabled)
         else:
             raise ValueError(f"Unknown config section: {section}")
 
@@ -1036,6 +1046,9 @@ class AppConfig:
                 "enabled": self.semantic_memory.enabled,
                 "model": self.semantic_memory.model,
             },
+            "icloud_sync": {
+                "enabled": self.icloud_sync.enabled,
+            },
 
             "enable_polish": self.enable_polish,
             "auto_paste": self.auto_paste,
@@ -1073,6 +1086,7 @@ __all__ = [
     "DictionaryLearningConfig",
     "HOTKEY_ALIASES",
     "HotkeyConfig",
+    "ICloudSyncConfig",
     "LEGACY_BUILT_IN_HOTKEYS",
     "LLMConfig",
     "MAX_CUSTOM_POLISH_PROMPT_LENGTH",

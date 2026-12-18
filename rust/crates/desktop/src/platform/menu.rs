@@ -8,6 +8,7 @@ use objc2::{
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 use serde_json::{Value, json};
 use std::cell::Cell;
+use vocal_more_backend::audio_profile::{AUDIO_PRESETS, active_audio_preset};
 
 struct TargetIvars {
     commands: CommandSink,
@@ -55,10 +56,8 @@ pub struct Menu {
     current_is_recording: Option<bool>,
     audio_controls: Vec<Retained<AnyObject>>,
     audio_busy: Option<bool>,
-    models: Vec<(String, Retained<AnyObject>)>,
     structure: Vec<Value>,
     selected_audio_preset: Option<&'static str>,
-    selected_model: Option<String>,
     last_status_title: String,
     language: String,
     /// Name of the first active trigger key, shown in the idle status line;
@@ -70,7 +69,7 @@ pub struct Menu {
     /// True when API key or any macOS environment check needs user action.
     has_issue: bool,
 }
-pub(super) fn menu_structure_fields(snapshot: &Value) -> [&Value; 16] {
+pub(super) fn menu_structure_fields(snapshot: &Value) -> [&Value; 15] {
     let config = &snapshot["config"];
     [
         &config["ui"]["language"],
@@ -86,14 +85,9 @@ pub(super) fn menu_structure_fields(snapshot: &Value) -> [&Value; 16] {
         &config["screen_context_enabled"],
         &config["smart_context"]["prediction_enabled"],
         &snapshot["devices"],
-        &snapshot["asr_models"],
         &snapshot["version"],
         &snapshot["dictionary_path"],
     ]
-}
-
-fn audio_preset(config: &Value) -> Option<&'static str> {
-    crate::settings::schema::active_audio_preset(config)
 }
 
 fn menu(title: &str) -> Retained<AnyObject> {
@@ -167,10 +161,8 @@ impl Menu {
             current_is_recording: None,
             audio_controls: Vec::new(),
             audio_busy: None,
-            models: Vec::new(),
             structure: Vec::new(),
             selected_audio_preset: None,
-            selected_model: None,
             last_status_title: String::new(),
             language: "zh".into(),
             trigger: Some("Fn".into()),
@@ -246,12 +238,11 @@ impl Menu {
     pub fn update(&mut self, snapshot: &Value) {
         let structure = menu_structure_fields(snapshot);
         let config = &snapshot["config"];
-        let model = config["asr"]["model"].as_str();
-        let preset = audio_preset(config);
+        let preset = active_audio_preset(config);
         if self.structure.iter().eq(structure) {
             if self.selected_audio_preset != preset {
                 self.selected_audio_preset = preset;
-                for (id, item) in crate::settings::schema::AUDIO_PRESETS
+                for (id, item) in AUDIO_PRESETS
                     .iter()
                     .map(|spec| spec.id)
                     .zip(&self.audio_controls)
@@ -259,19 +250,11 @@ impl Menu {
                     Self::check_item(item, preset == Some(id));
                 }
             }
-            if self.selected_model.as_deref() != model {
-                self.selected_model = model.map(str::to_owned);
-                for (id, item) in &self.models {
-                    Self::check_item(item, model == Some(id));
-                }
-            }
             self.update_status(snapshot);
             return;
         }
         self.structure = structure.map(Value::clone).into();
-        self.models.clear();
         self.selected_audio_preset = preset;
-        self.selected_model = model.map(str::to_owned);
         self.language = snapshot
             .pointer("/config/ui/language")
             .and_then(Value::as_str)
@@ -438,21 +421,6 @@ impl Menu {
             json!({}),
             false,
         );
-        let models = self.sub(&menu, self.t("识别模型", "Recognition Model"));
-        if let Some(values) = snapshot["asr_models"].as_array() {
-            for model in values {
-                if let Some(id) = model["id"].as_str() {
-                    let item = self.add(
-                        &models,
-                        model["display_name"].as_str().unwrap_or(id),
-                        Some("set_asr_model"),
-                        json!({"model":id}),
-                        model["id"] == config["asr"]["model"],
-                    );
-                    self.models.push((id.to_owned(), item));
-                }
-            }
-        }
 
         Self::separator(&menu);
         Self::header(&menu, self.t("文字", "Text"));

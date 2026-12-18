@@ -3788,7 +3788,9 @@
   {
     "key": "dictionary_learning.enabled",
     "input": false,
-    "changes": {}
+    "changes": {
+      "dictionary_learning.enabled": false
+    }
   },
   {
     "key": "dictionary_learning.enabled",
@@ -3798,52 +3800,48 @@
   {
     "key": "dictionary_learning.enabled",
     "input": true,
-    "changes": {
-      "dictionary_learning.enabled": true
-    }
+    "changes": {}
   },
   {
     "key": "dictionary_learning.enabled",
     "input": false,
-    "changes": {}
+    "changes": {
+      "dictionary_learning.enabled": false
+    }
   },
   {
     "key": "dictionary_learning.enabled",
     "input": 0,
-    "changes": {}
+    "changes": {
+      "dictionary_learning.enabled": false
+    }
   },
   {
     "key": "dictionary_learning.enabled",
     "input": 1,
-    "changes": {
-      "dictionary_learning.enabled": true
-    }
+    "changes": {}
   },
   {
     "key": "dictionary_learning.enabled",
     "input": -10,
-    "changes": {
-      "dictionary_learning.enabled": true
-    }
+    "changes": {}
   },
   {
     "key": "dictionary_learning.enabled",
     "input": 999999,
-    "changes": {
-      "dictionary_learning.enabled": true
-    }
+    "changes": {}
   },
   {
     "key": "dictionary_learning.enabled",
     "input": 0.25,
-    "changes": {
-      "dictionary_learning.enabled": true
-    }
+    "changes": {}
   },
   {
     "key": "dictionary_learning.enabled",
     "input": "",
-    "changes": {}
+    "changes": {
+      "dictionary_learning.enabled": false
+    }
   },
   {
     "key": "dictionary_learning.enabled",
@@ -3853,14 +3851,14 @@
   {
     "key": "dictionary_learning.enabled",
     "input": "false",
-    "changes": {}
+    "changes": {
+      "dictionary_learning.enabled": false
+    }
   },
   {
     "key": "dictionary_learning.enabled",
     "input": "yes",
-    "changes": {
-      "dictionary_learning.enabled": true
-    }
+    "changes": {}
   },
   {
     "key": "dictionary_learning.enabled",
@@ -5367,5 +5365,70 @@
     "key": "smart_context.cursor_enabled",
     "input": true,
     "error": true
+  },
+  {
+    "key": "icloud_sync.enabled",
+    "input": false,
+    "changes": {}
+  },
+  {
+    "key": "icloud_sync.enabled",
+    "input": true,
+    "changes": {
+      "icloud_sync.enabled": true
+    }
+  },
+  {
+    "key": "icloud_sync.enabled",
+    "input": null,
+    "changes": {}
+  },
+  {
+    "key": "icloud_sync.enabled",
+    "input": 0,
+    "changes": {}
+  },
+  {
+    "key": "icloud_sync.enabled",
+    "input": 1,
+    "changes": {
+      "icloud_sync.enabled": true
+    }
+  },
+  {
+    "key": "icloud_sync.enabled",
+    "input": "yes",
+    "changes": {
+      "icloud_sync.enabled": true
+    }
+  },
+  {
+    "key": "icloud_sync.enabled",
+    "input": "false",
+    "changes": {}
+  },
+  {
+    "key": "icloud_sync.enabled",
+    "input": "invalid",
+    "changes": {}
+  },
+  {
+    "key": "icloud_sync.unknown",
+    "input": true,
+    "error": true
+  },
+  {
+    "key": "dictionary_learning.excluded_bundle_ids",
+    "input": [
+      " com.example.Vault ",
+      "COM.EXAMPLE.VAULT",
+      "com.other.App"
+    ],
+    "changes": {
+      "dictionary_learning.excluded_bundle_ids": [
+        "com.example.Vault",
+        "com.other.App"
+      ]
+    }
   }
 ]

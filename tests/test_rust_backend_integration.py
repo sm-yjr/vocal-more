@@ -115,6 +115,7 @@ def test_native_preparation_and_reuse_through_real_application_process(tmp_path)
         with RustBackendClient(BINARY, data, native_library=native, on_event=events.put,
             extra_args=("--allow-test-sources", "--fixture-http", f"http://127.0.0.1:{port}",
                         "--fixture-websocket", f"ws://127.0.0.1:{port}/realtime")) as connection:
+            connection.call("set_config", {"key": "asr.model", "value": "qwen3-asr-flash"})
             deadline = time.monotonic() + 5
             while not connection.call("snapshot")["audio_input_status"]["warm_prepared"]:
                 assert time.monotonic() < deadline

@@ -285,6 +285,14 @@ fn each_terminal_control_ends_an_active_recording_with_the_driver_control_queue_
         options.allow_test_sources = true;
         options.environment_key = Some("fixture-only".into());
         let host = Host::start_with(options)?;
+        let set_model = host.admit(
+            "set_config",
+            json!({"key":"asr.model","value":"qwen3.5-omni-plus"}),
+            true,
+        )?;
+        let set_model_id = set_model.id;
+        host.driver.send(set_model);
+        host.response(set_model_id)?;
         let press = host.sink.request_checked(
             "hotkey_pressed",
             json!({"gesture_id":1,"edge_ms":1_000,"source":{"kind":"stream"}}),
@@ -434,6 +442,14 @@ fn saturated_ui_keeps_the_admitted_gestures_hold_release() -> Result<()> {
     options.allow_test_sources = true;
     options.environment_key = Some("fixture-only".into());
     let host = Host::start_with(options)?;
+    let set_model = host.admit(
+        "set_config",
+        json!({"key":"asr.model","value":"qwen3.5-omni-plus"}),
+        true,
+    )?;
+    let set_model_id = set_model.id;
+    host.driver.send(set_model);
+    host.response(set_model_id)?;
     let a = host.sink.request_checked(
         "hotkey_pressed",
         json!({"gesture_id":1,"edge_ms":1_000,"source":{"kind":"stream"}}),

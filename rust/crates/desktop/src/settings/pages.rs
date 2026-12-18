@@ -5,8 +5,9 @@ use super::{
     components::{
         Tone, advanced_section_divider, badge, banner, brand_mark, bytes, card, disclosure_header,
         disclosure_subheading, format_db_from_linear, keycap, literal_markdown, localized_mode,
-        localized_status, money, number, readable_timestamp, readout, recessed_disclosure_card,
-        row_divider, section_heading, status_dot, summary_strip, titled_card,
+        localized_status, money, number, readable_timestamp, readable_unix_timestamp, readout,
+        recessed_disclosure_card, row_divider, row_icon_anchor, section_heading, status_dot,
+        summary_strip, titled_card,
     },
     schema::{self, Kind, Tab, get},
     shortcut,
@@ -471,9 +472,12 @@ impl Settings {
             }
         };
         let hint = self.field_hint(key, field);
+        let row_icon = (!field.advanced).then(|| schema::field_icon(key)).flatten();
+        let featured = !field.advanced && schema::field_featured(key);
         let stack = (self.narrow && !matches!(field.kind, Kind::Toggle))
             || matches!(field.kind, Kind::Secret | Kind::Text | Kind::List);
         let row_id = SharedString::from(format!("setting-row-{key}"));
+        let icon_id = SharedString::from(format!("setting-row-icon-{key}"));
         let anchor = self.scroll_anchor(row_id.as_ref(), cx);
         h_flex()
             .id(row_id)
@@ -492,30 +496,48 @@ impl Settings {
             })
             .when_some(anchor, |row, anchor| row.child(anchor))
             .child(
-                v_flex()
-                    .flex_1()
+                h_flex()
+                    .when(!stack, |label| label.flex_1())
                     .min_w_0()
                     .w_full()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .when(!hint.is_empty(), |col| {
-                        col.child(
+                    .gap_2p5()
+                    .when(hint.is_empty(), |label| label.items_center())
+                    .when(!hint.is_empty(), |label| label.items_start())
+                    .when_some(row_icon, |label, icon| {
+                        label.child(
                             div()
-                                .text_size(px(11.5))
-                                .whitespace_normal()
-                                .text_color(if disabled {
-                                    cx.theme().yellow
-                                } else {
-                                    cx.theme().muted_foreground
-                                })
-                                .child(hint),
+                                .id(icon_id)
+                                .test_support()
+                                .flex_shrink_0()
+                                .when(!hint.is_empty(), |tile| tile.pt_0p5())
+                                .child(row_icon_anchor(icon, featured, cx)),
                         )
-                    }),
+                    })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            )
+                            .when(!hint.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .whitespace_normal()
+                                        .text_color(if disabled {
+                                            cx.theme().yellow
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        })
+                                        .child(hint),
+                                )
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -532,25 +554,6 @@ impl Settings {
                 "密钥已保存。点击“显示”查看，或点击“清除”移除。",
                 "API key saved locally. Click Show to view or Clear to remove.",
             );
-        }
-        if key == "enable_polish" && self.native_asr() {
-            return self.text(
-                "当前识别模型直接输出文本，跳过二阶段润色。",
-                "This recognition model outputs directly and skips second-stage polish.",
-            );
-        }
-        if key == "enable_polish" && self.hybrid_asr() {
-            return if self.hybrid_needs_second_stage() {
-                self.text(
-                    "当前风格会调用二阶段润色模型。切回“原话轻修”可恢复单步输出。",
-                    "This style uses the polish model. Switch to Light clean for single-pass output.",
-                )
-            } else {
-                self.text(
-                    "原话轻修由 3.1 模型直接完成。切换结构化、风格或翻译时会自动调用润色模型。",
-                    "Light clean runs inside the 3.1 model. Structured, styled, or translated output uses the polish model.",
-                )
-            };
         }
         if matches!(
             key,
@@ -581,8 +584,8 @@ impl Settings {
         }
         if key == "restore_clipboard" && get(self.config(), "auto_paste") == false {
             return self.text(
-                "需先开启“自动粘贴”才会生效。",
-                "Requires Automatically paste results to be enabled.",
+                "需先在“音频与快捷键”中开启“自动粘贴”才会生效。",
+                "Requires Automatically paste results to be enabled in Input.",
             );
         }
         if key == "smart_context.boundary_adjustment_enabled"
@@ -649,8 +652,10 @@ impl Settings {
         )
     }
 
-    pub(super) fn advanced_divider(&self, cx: &App) -> Div {
+    pub(super) fn advanced_divider(&self, cx: &App) -> impl IntoElement {
         advanced_section_divider(self.text("高级选项", "Advanced"), cx)
+            .id("advanced-section-divider")
+            .test_support()
     }
 
     pub(super) fn disclosure(
@@ -697,69 +702,14 @@ impl Settings {
     // -------------------------------------------------------------------------
     fn engine_page(&self, attention: usize, cx: &mut Context<Self>) -> Div {
         let input = &self.snapshot["audio_input_status"];
-        let hero = card(cx).child(
-            h_flex()
-                .items_center()
-                .gap_2p5()
-                .flex_wrap()
-                .child(self.active_icon(40.))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(self.text("Vocal More", "Vocal More")),
-                        )
-                        .child(
-                            div()
-                                .id("readiness-summary")
-                                .child(note(self.engine_state(attention), cx)),
-                        ),
-                )
-                .child(
-                    Button::new("home-refresh-env")
-                        .small()
-                        .rounded(px(20.))
-                        .label(self.text("刷新状态", "Refresh status"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.action("refreshEnvironment", json!({}), cx);
-                            this.action("refreshDevices", json!({}), cx);
-                        })),
-                ),
-        );
-        let device = input["device_name"]
-            .as_str()
-            .filter(|name| !name.is_empty())
-            .unwrap_or(self.text("未检测到设备", "No input detected"));
-        let source_rate = input["source_sample_rate_hz"].as_f64();
-        let rate = source_rate
-            .or_else(|| input["output_sample_rate_hz"].as_f64())
-            .map(|rate| {
-                format!(
-                    " · {} {rate:.0} Hz",
-                    if source_rate.is_some() {
-                        self.text("采集", "Input")
-                    } else {
-                        self.text("输出", "Output")
-                    }
-                )
-            })
-            .unwrap_or_default();
-        let channels = input["capture_channels"]
-            .as_u64()
-            .map(|count| format!(" · {count} {}", self.text("声道", "ch")))
-            .unwrap_or_default();
-        let recording = matches!(self.mic, MicState::Starting | MicState::Recording);
-        let quick_input = card(cx)
+        let preset_label = self.active_audio_preset_short_label();
+        let hero = card(cx)
             .child(
                 h_flex()
                     .items_center()
                     .gap_2p5()
                     .flex_wrap()
+                    .child(self.active_icon(40.))
                     .child(
                         v_flex()
                             .flex_1()
@@ -769,9 +719,83 @@ impl Settings {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.text("当前输入设备", "Current input device")),
+                                    .child(self.text("Vocal More", "Vocal More")),
                             )
-                            .child(note(format!("{device}{channels}{rate}"), cx)),
+                            .child(
+                                div()
+                                    .id("readiness-summary")
+                                    .child(note(self.engine_state(attention), cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("home-refresh-env")
+                            .small()
+                            .rounded(px(20.))
+                            .label(self.text("刷新状态", "Refresh status"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.action("refreshEnvironment", json!({}), cx);
+                                this.action("refreshDevices", json!({}), cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("home-summary-strip")
+                    .test_support()
+                    .w_full()
+                    .min_w_0()
+                    .child(summary_strip(
+                        [
+                            (
+                                self.text("触发方式", "Trigger"),
+                                self.home_trigger_summary(),
+                            ),
+                            (
+                                self.text("声音预设", "Voice preset"),
+                                preset_label.to_owned(),
+                            ),
+                            (
+                                self.text("润色风格", "Polish style"),
+                                self.home_polish_summary().to_owned(),
+                            ),
+                        ],
+                        false,
+                        cx,
+                    )),
+            );
+        let detected_device = input["device_name"]
+            .as_str()
+            .filter(|name| !name.is_empty());
+        let input_summary = match detected_device {
+            Some(name) => format!("{name} · {preset_label}"),
+            None => self.text("未检测到设备", "No input detected").to_owned(),
+        };
+        let recording = matches!(self.mic, MicState::Starting | MicState::Recording);
+        let quick_input = card(cx)
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2p5()
+                    .flex_wrap()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2p5()
+                            .child(row_icon_anchor(IconName::Mic, false, cx))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
+                                            self.text("当前输入设备", "Current input device"),
+                                        ),
+                                    )
+                                    .child(note(input_summary, cx)),
+                            ),
                     )
                     .child(
                         Button::new("home-goto-audio")
@@ -1010,40 +1034,15 @@ impl Settings {
                     .child(active_device),
             );
 
-        let polish_on = get(self.config(), "enable_polish") == true && !self.native_asr();
-        let polish_summary = if self.native_asr() {
-            self.text("模型直接输出", "Direct model output")
-        } else if polish_on {
-            let base = match self.active_polish_style() {
+        let polish_on = get(self.config(), "enable_polish") == true;
+        let polish_summary = if polish_on {
+            match self.active_polish_style() {
                 Some("structured") => self.text("清晰结构化", "Structured"),
                 Some("technical") => self.text("技术文档", "Technical"),
                 Some("chat") => self.text("轻松聊天", "Casual chat"),
                 Some("prompt") => self.text("AI 提示词", "AI prompt"),
                 Some("minimal") => self.text("原话轻修", "Light clean"),
                 _ => self.text("自定义风格", "Custom style"),
-            };
-            if self.hybrid_asr() {
-                if self.hybrid_needs_second_stage() {
-                    match self.active_polish_style() {
-                        Some("structured") => {
-                            self.text("清晰结构化 · 润色模型", "Structured · Polish model")
-                        }
-                        Some("technical") => {
-                            self.text("技术文档 · 润色模型", "Technical · Polish model")
-                        }
-                        Some("chat") => {
-                            self.text("轻松聊天 · 润色模型", "Casual chat · Polish model")
-                        }
-                        Some("prompt") => {
-                            self.text("AI 提示词 · 润色模型", "AI prompt · Polish model")
-                        }
-                        _ => self.text("自定义风格 · 润色模型", "Custom · Polish model"),
-                    }
-                } else {
-                    self.text("原话轻修 · 单步输出", "Light clean · Single pass")
-                }
-            } else {
-                base
             }
         } else {
             self.text("已关闭", "Off")
@@ -1066,7 +1065,6 @@ impl Settings {
                         Switch::new("home-enable-polish")
                             .accessibility_label(self.text("文本润色", "Polish"))
                             .checked(polish_on)
-                            .disabled(self.native_asr())
                             .on_change(cx.listener(|this, checked, window, cx| {
                                 this.set_config("enable_polish", json!(checked), window, cx)
                             })),
@@ -1083,7 +1081,7 @@ impl Settings {
                     .xsmall()
                     .ghost()
                     .justify_start()
-                    .label(self.text("模型与润色风格", "Model and polish style"))
+                    .label(self.text("润色风格与提示词", "Polish style and prompts"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.switch_tab(Tab::Recognition, window, cx)
                     })),
@@ -2289,6 +2287,7 @@ impl Settings {
             .w_full()
             .min_w_0()
             .gap_4()
+            .child(self.shortcuts_section(cx))
             .child(titled(
                 self.text("输入设备", "Input device"),
                 mic_section,
@@ -2395,59 +2394,6 @@ impl Settings {
     // Recognition and polish
     // -------------------------------------------------------------------------
     fn recognition_page(&self, cx: &mut Context<Self>) -> Div {
-        let selected_model = self
-            .array("asr_models")
-            .iter()
-            .find(|model| &model["id"] == get(self.config(), "asr.model"));
-
-        // Keep at most 2 concise, user-facing capability pills in the primary card.
-        let mut cap_badges = h_flex().gap_1p5().flex_wrap();
-        let mut badge_count = 0usize;
-        if let Some(model) = selected_model {
-            if model["pipeline"] == "hybrid_asr" {
-                cap_badges = cap_badges.child(badge(
-                    self.text("原生去口语", "Built-in cleanup"),
-                    Tone::Success,
-                    cx,
-                ));
-                badge_count += 1;
-            } else if model["pipeline"] == "native_asr" {
-                cap_badges = cap_badges.child(badge(
-                    self.text("直接输出", "Direct output"),
-                    Tone::Warning,
-                    cx,
-                ));
-                badge_count += 1;
-            } else if model["transport"] == "realtime_ws" {
-                cap_badges =
-                    cap_badges.child(badge(self.text("实时流式", "Realtime"), Tone::Neutral, cx));
-                badge_count += 1;
-            }
-            if badge_count < 2 && model["supports_screen_context"] == true {
-                cap_badges = cap_badges.child(badge(
-                    self.text("支持读屏幕", "Reads screen"),
-                    Tone::Primary,
-                    cx,
-                ));
-                badge_count += 1;
-            } else if badge_count < 2 && model["supports_super_hotwords"] == true {
-                cap_badges = cap_badges.child(badge(
-                    self.text("热词增强", "Hotword boost"),
-                    Tone::Primary,
-                    cx,
-                ));
-                badge_count += 1;
-            }
-        }
-
-        let recognition_card = card(cx)
-            .gap_2()
-            .child(self.field_row("asr.model", badge_count == 0, cx))
-            .when(badge_count > 0, |card| {
-                card.child(cap_badges).child(row_divider(cx))
-            })
-            .child(self.field_row("asr.language", false, cx));
-
         let smart_context_link = card(cx).child(
             h_flex()
                 .w_full()
@@ -2494,24 +2440,12 @@ impl Settings {
         } else {
             self.text("自定义空间端点", "Custom workspace endpoint")
         };
-        let capacity_summary = selected_model
-            .and_then(|model| model["max_input_tokens"].as_u64())
-            .map(|tokens| {
-                schema::format_model_spec_value("max_input_tokens", &json!(tokens), self.english())
-            })
-            .unwrap_or_default();
-        let advanced_summary = if capacity_summary.is_empty() {
-            endpoint_summary.to_owned()
-        } else {
-            format!("{endpoint_summary} · {capacity_summary}")
-        };
-        let advanced_recognition = self.disclosure(
-            "recognition",
-            self.text("端点与模型规格", "Endpoint and model specs"),
-            advanced_summary,
-            |this, cx| {
-                let english = this.english();
-                let mut inner =
+        let advanced_recognition =
+            self.disclosure(
+                "recognition",
+                self.text("空间实时端点", "Workspace realtime endpoint"),
+                endpoint_summary.to_owned(),
+                |this, cx| {
                     v_flex()
                         .w_full()
                         .min_w_0()
@@ -2538,72 +2472,31 @@ impl Settings {
                                         this.set_config("asr.realtime_url", json!(""), window, cx);
                                     })),
                             ),
-                        );
-                if let Some(model) = this
-                    .array("asr_models")
-                    .iter()
-                    .find(|model| &model["id"] == get(this.config(), "asr.model"))
-                {
-                    let mut specs = v_flex()
-                        .gap_1()
-                        .p_3()
-                        .rounded_md()
-                        .bg(cx.theme().group_box.opacity(0.65))
-                        .border_1()
-                        .border_color(cx.theme().border.opacity(0.65));
-                    for (key, zh, en) in [
-                        ("transport", "传输方式", "Transport"),
-                        ("pipeline", "处理流水线", "Pipeline"),
-                        ("supports_super_hotwords", "热词增强", "Hotword boost"),
-                        (
-                            "supports_native_disfluency_removal",
-                            "原生去口语",
-                            "Native disfluency removal",
-                        ),
-                        ("supports_screen_context", "看当前窗口", "Screen context"),
-                        ("language_count", "支持语言", "Languages"),
-                        ("chinese_dialect_count", "中文方言", "Chinese dialects"),
-                        ("max_input_tokens", "上下文上限", "Context token limit"),
-                        ("max_audio_seconds", "单次音频上限", "Max audio duration"),
-                        ("rollover_audio_seconds", "长录音续接", "Rollover window"),
-                    ] {
-                        if !model[key].is_null() {
-                            specs = specs.child(readout(
-                                this.text(zh, en),
-                                schema::format_model_spec_value(key, &model[key], english),
-                                cx,
-                            ));
-                        }
-                    }
-                    inner = inner
-                        .child(row_divider(cx))
-                        .child(disclosure_subheading(
-                            this.text("当前模型规格", "Selected model specs"),
-                            cx,
-                        ))
-                        .child(specs);
-                }
-                inner
-            },
-            cx,
-        );
+                        )
+                },
+                cx,
+            );
+        let (polish_primary, style_details, advanced_polish) = self.polish_sections(cx);
         v_flex()
             .gap_4()
             .w_full()
             .min_w_0()
-            .child(titled(
-                self.text("语音识别", "Speech recognition"),
-                recognition_card,
-                cx,
-            ))
+            .child(polish_primary)
             .child(smart_context_link)
             .child(self.advanced_divider(cx))
-            .child(advanced_recognition)
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2p5()
+                    .child(style_details)
+                    .child(advanced_polish)
+                    .child(advanced_recognition),
+            )
     }
 
-    fn polish_page(&self, cx: &mut Context<Self>) -> Div {
+    fn polish_sections(&self, cx: &mut Context<Self>) -> (Div, Div, Div) {
         let active_style = self.active_polish_style();
-        let polish_disabled = self.native_asr();
         let style_bar = h_flex().gap_1p5().flex_wrap().children(
             [
                 ("minimal", "原话轻修", "Light clean"),
@@ -2617,55 +2510,16 @@ impl Settings {
                 Button::new(SharedString::from(format!("polish-style-{style_id}")))
                     .xsmall()
                     .label(self.text(zh, en))
-                    .selected(active_style == Some(style_id) && !polish_disabled)
-                    .disabled(polish_disabled)
+                    .selected(active_style == Some(style_id))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.apply_polish_style(style_id, window, cx)
                     }))
             }),
         );
 
-        let has_pipeline_banner =
-            self.native_asr() || (self.hybrid_asr() && get(self.config(), "enable_polish") == true);
-        let mut polish_card = card(cx)
+        let polish_card = card(cx)
             .py_1()
-            .when(has_pipeline_banner, |card| card.pb_3())
             .child(self.field_row("enable_polish", false, cx));
-
-        if self.native_asr() {
-            polish_card = polish_card.child(banner(
-                self.text(
-                    "当前模型直接输出文本，跳过二阶段润色。",
-                    "This model outputs directly and skips second-stage polish.",
-                ),
-                Tone::Warning,
-                cx,
-            ));
-        } else if self.hybrid_asr() && get(self.config(), "enable_polish") == true {
-            let llm_model = get(self.config(), "llm.model")
-                .as_str()
-                .unwrap_or("qwen3.8-flash");
-            if self.hybrid_needs_second_stage() {
-                polish_card = polish_card.child(banner(
-                    if self.english() {
-                        format!("Transcribes with 3.1, then polishes with {llm_model}.")
-                    } else {
-                        format!("当前使用 3.1 识别，再由 {llm_model} 润色。")
-                    },
-                    Tone::Primary,
-                    cx,
-                ));
-            } else {
-                polish_card = polish_card.child(banner(
-                    self.text(
-                        "当前由 3.1 模型单步输出，不调用二阶段润色模型。",
-                        "Runs in a single pass inside the 3.1 model without a second-stage LLM.",
-                    ),
-                    Tone::Success,
-                    cx,
-                ));
-            }
-        }
 
         let style_card = card(cx)
             .gap_2()
@@ -2729,42 +2583,25 @@ impl Settings {
             cx,
         );
 
-        let llm_display_name = self
-            .array("llm_models")
-            .iter()
-            .find(|model| &model["id"] == get(self.config(), "llm.model"))
-            .and_then(|model| model["display_name"].as_str())
-            .unwrap_or(self.text("默认润色模型", "Default polish model"));
         let custom_prompt_count = schema::PROMPT_CATEGORIES
             .iter()
             .filter(|&&(cat, _, _)| self.prompt_enabled(cat))
             .count();
         let advanced_summary = if custom_prompt_count > 0 {
             if self.english() {
-                format!("{llm_display_name} · {custom_prompt_count} custom prompt(s)")
+                format!("{custom_prompt_count} custom prompt(s)")
             } else {
-                format!("{llm_display_name} · {custom_prompt_count} 项自定义提示词")
+                format!("已启用 {custom_prompt_count} 项")
             }
         } else {
-            llm_display_name.to_owned()
+            self.text("使用系统预设", "System presets").to_owned()
         };
 
         let advanced = self.disclosure(
             "polish",
-            self.text("润色模型与自定义提示词", "Polish model and custom prompts"),
+            self.text("自定义提示词", "Custom prompts"),
             advanced_summary,
             |this, cx| {
-                let inner =
-                    v_flex()
-                        .gap_2p5()
-                        .child(disclosure_subheading(
-                            this.text("模型与参数", "Model and parameters"),
-                            cx,
-                        ))
-                        .child(this.field_group(
-                            &["llm.model", "llm.temperature", "llm.enable_thinking"],
-                            cx,
-                        ));
                 // 5-category Custom Prompt Override Editor
                 let category = this.prompt_category;
                 let enabled = this.prompt_enabled(category);
@@ -2802,109 +2639,99 @@ impl Settings {
                         this.set_prompt(category, *enabled, text, window, cx);
                     }));
 
-                inner.child(row_divider(cx)).child(
-                    v_flex()
-                        .gap_2p5()
-                        .p_3()
-                        .rounded_md()
-                        .bg(cx.theme().group_box.opacity(0.65))
-                        .border_1()
-                        .border_color(cx.theme().border.opacity(0.65))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(this.text("自定义提示词", "Custom prompt overrides")),
-                        )
-                        .child(categories)
-                        .child(custom_switch)
-                        .child(
-                            Textarea::new(&this.prompts[category])
-                                .aria_label(this.text("提示词内容", "Prompt text"))
-                                .h(px(180.))
-                                .readonly(!enabled)
-                                .disabled(disabled),
-                        )
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .gap_2()
-                                .flex_wrap()
-                                .child(
-                                    Button::new("reload-prompt-preset")
-                                        .xsmall()
-                                        .label(
-                                            this.text("重新载入系统预设", "Reload system preset"),
-                                        )
-                                        .disabled(disabled || !enabled)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            let preset = this.prompt_preset(category);
-                                            this.set_prompt(category, true, preset, window, cx);
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(this.text(
-                                            "失焦时自动保存。",
-                                            "Saves when focus leaves the editor.",
-                                        )),
-                                ),
-                        ),
-                )
-            },
-            cx,
-        );
-
-        v_flex()
-            .gap_4()
-            .w_full()
-            .min_w_0()
-            .child(polish_card)
-            .child(titled(
-                self.text("润色风格", "Polish style"),
-                style_card,
-                cx,
-            ))
-            .child(self.advanced_divider(cx))
-            .child(
                 v_flex()
                     .w_full()
                     .min_w_0()
                     .gap_2p5()
-                    .child(style_details)
-                    .child(advanced),
-            )
+                    .p_3()
+                    .rounded_md()
+                    .bg(cx.theme().group_box.opacity(0.65))
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.65))
+                    .child(categories)
+                    .child(custom_switch)
+                    .child(
+                        Textarea::new(&this.prompts[category])
+                            .aria_label(this.text("提示词内容", "Prompt text"))
+                            .h(px(180.))
+                            .readonly(!enabled)
+                            .disabled(disabled),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                Button::new("reload-prompt-preset")
+                                    .xsmall()
+                                    .label(this.text("重新载入系统预设", "Reload system preset"))
+                                    .disabled(disabled || !enabled)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let preset = this.prompt_preset(category);
+                                        this.set_prompt(category, true, preset, window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(this.text(
+                                        "失焦时自动保存。",
+                                        "Saves when focus leaves the editor.",
+                                    )),
+                            ),
+                    )
+            },
+            cx,
+        );
+
+        let primary = v_flex()
+            .gap_4()
+            .w_full()
+            .min_w_0()
+            .child(titled(
+                self.text("文本润色", "Text polish"),
+                polish_card,
+                cx,
+            ))
+            .child(titled(
+                self.text("润色风格", "Polish style"),
+                style_card,
+                cx,
+            ));
+
+        (primary, style_details, advanced)
     }
 
-    fn shortcuts_page(&self, cx: &mut Context<Self>) -> Div {
+    fn shortcuts_section(&self, cx: &mut Context<Self>) -> Div {
         let active = get(self.config(), "hotkey.active_hotkeys")
             .as_array()
             .cloned()
             .unwrap_or_else(|| vec![json!("fn")]);
         let fn_enabled = active.iter().any(|key| key == "fn");
         let keys = shortcut::custom_keys(self.config());
+        let walkie_only = get(self.config(), "default_mode") == "walkie_talkie";
+        let trigger_hint = if walkie_only {
+            self.text(
+                "仅按住说话模式：按住快捷键说话，松开结束。按 Esc 取消。",
+                "Push-to-talk only: hold a trigger key to speak and release to finish. Press Esc to cancel.",
+            )
+        } else {
+            self.text(
+                "按住说话，松开结束。轻按一次进入免提，再按一次结束。按 Esc 取消。",
+                "Hold to speak and release to finish. Tap once for hands-free, then tap again to finish. Press Esc to cancel.",
+            )
+        };
 
-        let query = self
-            .shortcut_filter
-            .as_ref()
-            .expect("shortcut controls")
-            .read(cx)
-            .value()
-            .trim()
-            .to_lowercase();
-        let fn_matches = self
-            .text("fn globe 地球键 内置热键", "fn globe built-in hotkeys")
-            .contains(&query);
-        let built_in = card(cx).py_1().child(
+        let mut shortcut_card = card(cx).gap_0().py_1().child(
             h_flex()
                 .w_full()
                 .justify_between()
                 .items_center()
                 .gap_3()
-                .py_2()
+                .py_2p5()
                 .child(
                     h_flex().items_center().gap_2().child(
                         div()
@@ -2937,67 +2764,59 @@ impl Settings {
                 ),
         );
 
-        let mut trigger_card = card(cx).gap_0().py_1();
-        let mut shown = 0;
         for key in &keys {
             let code = key["key_code"].clone();
             let name = key["display_name"].as_str().unwrap_or("Key").to_owned();
-            if !name.to_lowercase().contains(&query) {
-                continue;
-            }
-            shown += 1;
-            trigger_card = trigger_card
-                .child(
-                    h_flex()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .gap_2()
-                        .py_2p5()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(name.clone()),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .min_w(px(104.))
-                                        .flex()
-                                        .justify_center()
-                                        .child(keycap(name, cx)),
-                                )
-                                .child(
-                                    Button::new((
-                                        "remove-key",
-                                        code.as_u64().unwrap_or_default() as usize,
-                                    ))
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::X)
-                                    .accessibility_label(self.text("移除", "Remove"))
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            let keys = shortcut::custom_keys(this.config())
-                                                .into_iter()
-                                                .filter(|key| key["key_code"] != code)
-                                                .collect::<Vec<_>>();
-                                            this.set_config(
-                                                "hotkey.custom_keys",
-                                                json!(keys),
-                                                window,
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                                ),
-                        ),
-                )
-                .child(row_divider(cx));
+            shortcut_card = shortcut_card.child(row_divider(cx)).child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .py_2p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .min_w(px(104.))
+                                    .flex()
+                                    .justify_center()
+                                    .child(keycap(name, cx)),
+                            )
+                            .child(
+                                Button::new((
+                                    "remove-key",
+                                    code.as_u64().unwrap_or_default() as usize,
+                                ))
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::X)
+                                .accessibility_label(self.text("移除", "Remove"))
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        let keys = shortcut::custom_keys(this.config())
+                                            .into_iter()
+                                            .filter(|key| key["key_code"] != code)
+                                            .collect::<Vec<_>>();
+                                        this.set_config(
+                                            "hotkey.custom_keys",
+                                            json!(keys),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    ),
+            );
         }
 
         let capturing = self.capture.active || self.capture_begin_request.is_some();
@@ -3013,58 +2832,68 @@ impl Settings {
                     "Listening… Press a trigger key. Press a bare modifier twice, or Esc to cancel.",
                 )
             };
-            trigger_card = trigger_card.child(banner(capture_msg, Tone::Primary, cx));
+            shortcut_card = shortcut_card
+                .child(row_divider(cx))
+                .child(div().py_2().child(banner(capture_msg, Tone::Primary, cx)));
         }
 
-        trigger_card = trigger_card.child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .flex_wrap()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(self.text(
-                            "最多 8 个触发键，区分左右修饰键。",
-                            "Up to 8 trigger keys, distinguishing left and right modifiers.",
-                        )),
-                )
-                .child(
-                    Button::new("capture-key")
-                        .small()
-                        .primary()
-                        .label(self.text(
-                            if capturing {
-                                "取消录入"
-                            } else {
-                                "录制快捷键"
-                            },
-                            if capturing {
-                                "Cancel capture"
-                            } else {
-                                "Record shortcut"
-                            },
-                        ))
-                        .disabled(!capturing && keys.len() >= 8)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_shortcut_capture();
-                            cx.notify();
-                        })),
-                ),
-        );
+        shortcut_card = shortcut_card
+            .child(row_divider(cx))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .py_2p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(self.text(
+                                "最多 8 个触发键，区分左右修饰键。",
+                                "Up to 8 trigger keys, distinguishing left and right modifiers.",
+                            )),
+                    )
+                    .child(
+                        Button::new("capture-key")
+                            .small()
+                            .primary()
+                            .label(self.text(
+                                if capturing {
+                                    "取消录入"
+                                } else {
+                                    "录制快捷键"
+                                },
+                                if capturing {
+                                    "Cancel capture"
+                                } else {
+                                    "Record shortcut"
+                                },
+                            ))
+                            .disabled(!capturing && keys.len() >= 8)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_shortcut_capture();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(row_divider(cx))
+            .child(self.field_group(&["default_mode", "auto_paste"], cx))
+            .child(row_divider(cx))
+            .child(
+                div()
+                    .id("shortcut-trigger-hint")
+                    .test_support()
+                    .py_2()
+                    .child(note(trigger_hint, cx)),
+            );
 
-        v_flex().w_full().min_w_0().gap_5()
-            .child(v_flex().gap_2()
-                .child(self.filter_input("shortcut-filter", self.shortcut_filter.as_ref().expect("shortcut controls"), self.text("筛选快捷键", "Filter shortcuts"), cx))
-                .child(note(self.text(
-                    "按住说话，松开结束。轻按一次进入免提，再按一次结束。按 Esc 取消。",
-                    "Hold to speak and release to finish. Tap once for hands-free, then tap again to finish. Press Esc to cancel."
-                ), cx)))
-            .when(fn_matches, |page| page.child(titled(self.text("内置热键", "Built-in hotkeys"), built_in, cx)))
-            .when(!fn_matches && shown == 0, |page| page.child(note(self.text("没有匹配的快捷键", "No matching shortcuts"), cx)))
-            .child(titled(self.text("自定义触发键", "Custom trigger keys"), trigger_card, cx))
+        titled(
+            self.text("快捷键与触发", "Shortcuts and trigger"),
+            shortcut_card,
+            cx,
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -3083,12 +2912,12 @@ impl Settings {
                             if self.model_checking {
                                 "验证中…"
                             } else {
-                                "验证 API Key / 模型可用性"
+                                "验证连接"
                             },
                             if self.model_checking {
                                 "Checking…"
                             } else {
-                                "Check API key / models"
+                                "Verify connection"
                             },
                         ))
                         .disabled(self.model_checking || get(self.config(), "_api_key_set") != true)
@@ -3161,9 +2990,10 @@ impl Settings {
     }
 
     fn general_page(&self, cx: &mut Context<Self>) -> Div {
-        let updates = card(cx)
-            .gap_1()
-            .child(
+        let (appearance, capsule) = self.appearance_sections(cx);
+        let updates = titled(
+            self.text("更新", "Updates"),
+            card(cx).gap_1().child(
                 h_flex()
                     .items_center()
                     .gap_2p5()
@@ -3194,14 +3024,7 @@ impl Settings {
                                 this.action("checkForUpdates", json!({}), cx);
                             })),
                     ),
-            )
-            .child(row_divider(cx))
-            .child(self.field_row("update_channel", false, cx));
-        let dictation = titled(
-            self.text("听写与输入", "Dictation and input"),
-            card(cx)
-                .py_0()
-                .child(self.field_group(&["default_mode", "auto_paste"], cx)),
+            ),
             cx,
         );
         let interface = titled(
@@ -3314,13 +3137,17 @@ impl Settings {
             cx,
         ));
 
+        let icloud_sync = self.icloud_sync_section(cx);
+
         v_flex()
             .w_full()
             .min_w_0()
             .gap_4()
-            .child(updates)
-            .child(dictation)
+            .child(appearance)
+            .child(capsule)
             .child(interface)
+            .child(icloud_sync)
+            .child(updates)
             .child(self.advanced_divider(cx))
             .child(
                 v_flex()
@@ -3330,6 +3157,155 @@ impl Settings {
                     .child(advanced_general)
                     .child(advanced_default_toggle),
             )
+    }
+
+    fn icloud_sync_section(&self, cx: &mut Context<Self>) -> Div {
+        let icloud = &self.snapshot["icloud_sync"];
+        let enabled = get(self.config(), "icloud_sync.enabled") == true;
+        let raw_status = icloud["status"].as_str().unwrap_or("disabled");
+        let status = if enabled && raw_status == "disabled" {
+            "syncing"
+        } else {
+            raw_status
+        };
+        let show_status =
+            enabled || matches!(status, "unavailable" | "permission_denied" | "error");
+
+        let mut content = card(cx)
+            .gap_2()
+            .child(self.field_row("icloud_sync.enabled", false, cx));
+
+        if show_status {
+            let (tone, status_text) = match status {
+                "syncing" => (Tone::Primary, self.text("正在同步…", "Syncing…").to_owned()),
+                "downloading" => (
+                    Tone::Primary,
+                    self.text("正在从 iCloud 下载更新…", "Downloading updates from iCloud…")
+                        .to_owned(),
+                ),
+                "synced" => {
+                    let mut parts = vec![self.text("已同步", "Synced").to_owned()];
+                    if let Some(secs) = icloud["last_synced_at"]
+                        .as_f64()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                    {
+                        parts.push(readable_unix_timestamp(
+                            secs,
+                            std::time::SystemTime::now(),
+                            self.english(),
+                        ));
+                    } else if let Some(raw) = icloud["last_synced_at"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        parts.push(readable_timestamp(raw));
+                    }
+                    let device_count = icloud["device_count"].as_u64().unwrap_or(0);
+                    if device_count > 0 {
+                        parts.push(if self.english() {
+                            if device_count == 1 {
+                                "1 Mac".to_owned()
+                            } else {
+                                format!("{device_count} Macs")
+                            }
+                        } else {
+                            format!("{device_count} 台设备")
+                        });
+                    }
+                    (Tone::Success, parts.join(" · "))
+                }
+                "unavailable" => (
+                    Tone::Warning,
+                    self.text(
+                        "未检测到 iCloud 云盘，请在系统设置中登录并开启 iCloud 云盘。",
+                        "iCloud Drive not found. Sign in and enable iCloud Drive in System Settings.",
+                    )
+                    .to_owned(),
+                ),
+                "permission_denied" => (
+                    Tone::Warning,
+                    self.text(
+                        "需要“文件与文件夹”权限才能读写 iCloud 云盘。",
+                        "Files & Folders permission is required to access iCloud Drive.",
+                    )
+                    .to_owned(),
+                ),
+                "error" => (
+                    Tone::Danger,
+                    icloud["last_error"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|msg| !msg.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            self.text("同步遇到错误，请稍后重试。", "Sync failed. Please try again.")
+                                .to_owned()
+                        }),
+                ),
+                _ => (Tone::Neutral, self.text("未启用", "Disabled").to_owned()),
+            };
+
+            let action_buttons = h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_2()
+                .flex_wrap()
+                .when(status == "permission_denied", |row| {
+                    row.child(
+                        Button::new("icloud-open-files-settings")
+                            .small()
+                            .rounded(px(20.))
+                            .label(self.text("打开隐私设置", "Open Privacy Settings"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.action("openFilesAndFoldersSettings", json!({}), cx);
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("icloud-sync-now")
+                        .small()
+                        .rounded(px(20.))
+                        .label(self.text("立即同步", "Sync now"))
+                        .disabled(!enabled || status == "syncing")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.action("syncIcloudNow", json!({}), cx);
+                        })),
+                );
+
+            let status_strip = h_flex()
+                .id("icloud-sync-status")
+                .test_support()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_2p5()
+                .when(self.narrow, |row| row.flex_col().items_start())
+                .when(!self.narrow, |row| row.flex_wrap())
+                .child(
+                    h_flex()
+                        .when(!self.narrow, |row| row.flex_1())
+                        .min_w_0()
+                        .w_full()
+                        .items_start()
+                        .gap_2()
+                        .child(div().pt_1().flex_shrink_0().child(status_dot(tone, cx)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .whitespace_normal()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(status_text),
+                        ),
+                )
+                .child(action_buttons);
+
+            content = content.child(row_divider(cx)).child(status_strip);
+        }
+
+        titled(self.text("iCloud 同步", "iCloud Sync"), content, cx)
     }
 
     fn visual_picker(&self, key: &'static str, cx: &mut Context<Self>) -> Div {
@@ -3389,7 +3365,7 @@ impl Settings {
             }))
     }
 
-    fn appearance_page(&self, cx: &mut Context<Self>) -> Div {
+    fn appearance_sections(&self, cx: &mut Context<Self>) -> (Div, Div) {
         let appearance = titled(
             self.text("外观", "Appearance"),
             card(cx)
@@ -3507,15 +3483,14 @@ impl Settings {
                             "capsule_position": "bottom", "capsule_custom_x": null, "capsule_custom_y": null
                         }}), window, cx);
                     })))), cx);
-        v_flex().gap_5().w_full().min_w_0().child(appearance).child(
-            v_flex().gap_2().child(capsule).child(note(
-                self.text(
-                    "悬浮胶囊始终保持深色外观。",
-                    "The floating capsule always uses its dark appearance.",
-                ),
-                cx,
-            )),
-        )
+        let capsule_section = v_flex().gap_2().child(capsule).child(note(
+            self.text(
+                "悬浮胶囊始终保持深色外观。",
+                "The floating capsule always uses its dark appearance.",
+            ),
+            cx,
+        ));
+        (appearance, capsule_section)
     }
 
     // -------------------------------------------------------------------------
@@ -3527,12 +3502,330 @@ impl Settings {
             .any(|check| check["key"] == key && check["status"] == "ok")
     }
 
+    fn readiness_status(&self, key: &str) -> Option<&str> {
+        self.array("environment_checks")
+            .iter()
+            .find(|check| check["key"] == key)
+            .and_then(|check| check["status"].as_str())
+    }
+
+    fn onboarding_active_preset_label(&self) -> &'static str {
+        match self.active_audio_preset() {
+            Some("whisper") => self.text("已启用 · 轻声办公预设", "Active · Office Whisper"),
+            Some("normal") => self.text("已启用 · 普通说话预设", "Active · Normal Voice"),
+            Some("noisy") => self.text("已启用 · 嘈杂环境预设", "Active · Noisy Room"),
+            Some("cardioid") => self.text("已启用 · 心形麦降噪预设", "Active · Cardioid Mic"),
+            _ => self.text("已启用 · 自定义音频参数", "Active · Custom Audio"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn onboarding_permission_row(
+        &self,
+        row_id: &'static str,
+        button_id: &'static str,
+        key: &str,
+        title: &'static str,
+        subtitle: &'static str,
+        grant_label: &'static str,
+        optional: bool,
+        action_name: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ok = self.readiness(key);
+        let tone = if ok {
+            Tone::Success
+        } else if optional {
+            Tone::Neutral
+        } else {
+            Tone::Warning
+        };
+        let mut title_row = h_flex()
+            .items_center()
+            .gap_1p5()
+            .flex_wrap()
+            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title));
+        if optional {
+            title_row = title_row.child(badge(self.text("可选", "Optional"), Tone::Neutral, cx));
+        }
+
+        let trailing = if ok {
+            badge(self.text("已授权", "Granted"), Tone::Success, cx).into_any_element()
+        } else {
+            let mut button =
+                Button::new(button_id)
+                    .small()
+                    .label(grant_label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.action(action_name, json!({}), cx);
+                    }));
+            if !optional {
+                button = button.primary();
+            }
+            button.into_any_element()
+        };
+
+        h_flex()
+            .id(row_id)
+            .test_support()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .py_2()
+            .border_b_1()
+            .border_color(cx.theme().border.opacity(0.6))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_start()
+                    .gap_2()
+                    .child(div().pt_1p5().child(status_dot(tone, cx)))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(title_row)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .whitespace_normal()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(subtitle),
+                            ),
+                    ),
+            )
+            .child(trailing)
+            .into_any_element()
+    }
+
+    fn onboarding_step_three(&self, cx: &mut Context<Self>) -> Div {
+        let api_key_ready = get(self.config(), "_api_key_set") == true;
+        let accessibility_ready = self.readiness("accessibility");
+        let hotkey_ready = self.readiness("hotkey_listener");
+        let auto_paste_on = get(self.config(), "auto_paste") != false;
+        let needs_guard = !api_key_ready || !accessibility_ready || !hotkey_ready || !auto_paste_on;
+
+        let mut card = titled_card(
+            self.text("现场按 Fn 试说一句", "Press Fn to try your first dictation"),
+            Some(self.text(
+                "光标已自动就绪。按住 Fn 轻声说一句，松开即可看到文字自动上屏。",
+                "Cursor is ready. Hold Fn, whisper a sentence, and release to see it paste right here.",
+            )),
+            cx,
+        )
+        .child(self.field_row("audio.input_device", false, cx))
+        .child(
+            h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    badge(self.onboarding_active_preset_label(), Tone::Primary, cx)
+                        .id("onboarding-active-preset")
+                        .test_support(),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            Button::new("onboarding-whisper-preset")
+                                .small()
+                                .label(self.text("轻声预设", "Whisper preset"))
+                                .selected(self.active_audio_preset() == Some("whisper"))
+                                .disabled(
+                                    self.audio_busy()
+                                        && !(self.mic == MicState::Recording
+                                            && self.calibration.phase.is_none()),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.preset("whisper", window, cx);
+                                    this.focus_onboarding_sandbox(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("onboarding-calibrate")
+                                .small()
+                                .label(self.text("8 秒低声校准", "8-second calibration"))
+                                .disabled(self.audio_busy())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.calibration.open = true;
+                                    this.sync_sandbox_focus(window, cx);
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        );
+
+        if needs_guard {
+            let mut reasons = Vec::new();
+            if !api_key_ready {
+                reasons.push(self.text("尚未配置 API Key", "API key is not configured"));
+            }
+            if !accessibility_ready {
+                reasons.push(self.text(
+                    "尚未授予辅助功能权限",
+                    "Accessibility permission is missing",
+                ));
+            } else if !hotkey_ready {
+                reasons.push(self.text("快捷键监听尚未就绪", "Hotkey listener is not running"));
+            }
+            if !auto_paste_on {
+                reasons.push(self.text("自动粘贴已关闭", "Auto-paste is turned off"));
+            }
+            let message = if self.english() {
+                format!(
+                    "Live Fn dictation cannot auto-paste yet ({}). Fix it below to test right here:",
+                    reasons.join(", ")
+                )
+            } else {
+                format!(
+                    "暂时还不能直接按 Fn 上屏（{}），请先完成以下快捷处理：",
+                    reasons.join("、")
+                )
+            };
+            let mut guard_actions = h_flex().gap_2().flex_wrap();
+            if !api_key_ready {
+                guard_actions = guard_actions.child(
+                    Button::new("onboarding-guard-step1")
+                        .small()
+                        .label(self.text("前往第 1 步填写 API Key", "Go to Step 1: API key"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_onboarding_step(0, window, cx);
+                        })),
+                );
+            }
+            if !accessibility_ready || !hotkey_ready {
+                guard_actions = guard_actions.child(
+                    Button::new("onboarding-guard-step2")
+                        .small()
+                        .label(self.text("前往第 2 步检查权限", "Go to Step 2: Permissions"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_onboarding_step(1, window, cx);
+                        })),
+                );
+            }
+            if !auto_paste_on {
+                guard_actions = guard_actions.child(
+                    Button::new("onboarding-guard-enable-autopaste")
+                        .small()
+                        .primary()
+                        .label(self.text("开启自动粘贴", "Enable auto-paste"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_config("auto_paste", json!(true), window, cx);
+                            this.focus_onboarding_sandbox(window, cx);
+                        })),
+                );
+            }
+            card = card.child(
+                v_flex()
+                    .id("onboarding-sandbox-guard")
+                    .test_support()
+                    .w_full()
+                    .gap_2()
+                    .p_3()
+                    .rounded(cx.theme().radius)
+                    .bg(cx.theme().yellow_light)
+                    .border_1()
+                    .border_color(cx.theme().yellow.opacity(0.36))
+                    .child(
+                        h_flex()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .pt_0p5()
+                                    .text_color(cx.theme().yellow)
+                                    .child(Icon::new(IconName::TriangleAlert).small()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .whitespace_normal()
+                                    .text_color(cx.theme().foreground)
+                                    .child(message),
+                            ),
+                    )
+                    .child(guard_actions),
+            );
+        }
+
+        if let Some(sandbox) = &self.onboarding_sandbox {
+            card = card.child(
+                div()
+                    .id("onboarding-sandbox")
+                    .test_support()
+                    .w_full()
+                    .child(
+                        Textarea::new(sandbox)
+                            .aria_label(self.text("首次听写试说框", "First dictation sandbox"))
+                            .accessibility_id("onboarding-sandbox")
+                            .h(px(104.)),
+                    ),
+            );
+        }
+
+        if self.onboarding_first_dictation_ok {
+            card = card.child(
+                banner(
+                    self.text(
+                        "首次听写成功！你已经可以随时按 Fn 开始语音输入。",
+                        "First dictation succeeded! Press Fn anywhere to dictate.",
+                    ),
+                    Tone::Success,
+                    cx,
+                )
+                .id("onboarding-dictation-success")
+                .test_support(),
+            );
+        }
+
+        let mut troubleshoot = recessed_disclosure_card(cx)
+            .gap_2()
+            .child(disclosure_header(
+                SharedString::from("onboarding-mic-troubleshoot"),
+                self.text("麦克风排障试音", "Microphone troubleshooting"),
+                self.text(
+                    "仅在试说无声时用于录制并回放原始麦克风声音",
+                    "Optional raw mic loopback if dictation does not pick up your voice",
+                ),
+                self.onboarding_mic_troubleshoot_open,
+                self.narrow,
+                cx.listener(|this, _, _, cx| {
+                    this.onboarding_mic_troubleshoot_open = !this.onboarding_mic_troubleshoot_open;
+                    cx.notify();
+                }),
+                cx,
+            ));
+        if self.onboarding_mic_troubleshoot_open {
+            troubleshoot = troubleshoot.child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2p5()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border.opacity(0.6))
+                    .child(self.mic_card_body(true, cx)),
+            );
+        }
+
+        card.child(troubleshoot)
+    }
+
     fn onboarding(&self, cx: &mut Context<Self>) -> Div {
         let step = self.onboarding_step.min(2);
         let step_defs = [
             (0usize, "1. 连接服务", "1. Connect service"),
             (1usize, "2. 系统权限", "2. Permissions"),
-            (2usize, "3. 低声试音", "3. Test whisper"),
+            (2usize, "3. 按 Fn 试说", "3. Try dictating"),
         ];
 
         let stepper = h_flex()
@@ -3544,9 +3837,8 @@ impl Settings {
                     .ghost()
                     .label(self.text(zh, en))
                     .selected(step == idx)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.onboarding_step = idx;
-                        cx.notify();
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_onboarding_step(idx, window, cx);
                     }))
             }));
 
@@ -3642,170 +3934,95 @@ impl Settings {
                 let mut permissions = titled_card(
                     self.text("授予系统权限", "Grant macOS permissions"),
                     Some(self.text(
-                        "麦克风与辅助功能用于录音、热键和自动粘贴。屏幕录制为可选项，跳过也能正常使用。",
-                        "Microphone and Accessibility enable capture, hotkeys, and auto-paste. Screen Recording is optional.",
+                        "只需授予麦克风和辅助功能两项权限即可开始使用；屏幕录制按需开启。",
+                        "Grant Microphone and Accessibility to start dictating; Screen Recording is optional.",
                     )),
                     cx,
-                );
-                for (key, zh, en) in [
-                    ("api_key", "API Key", "API key"),
-                    (
-                        "microphone_permission",
-                        "麦克风权限",
-                        "Microphone permission",
+                )
+                .child(self.onboarding_permission_row(
+                    "onboarding-perm-microphone",
+                    "onboarding-microphone",
+                    "microphone_permission",
+                    self.text("麦克风权限", "Microphone"),
+                    self.text(
+                        "用于采集语音与低声耳语输入。",
+                        "Required to capture speech and whisper input.",
                     ),
-                    ("input_device", "输入设备", "Input device"),
-                    ("accessibility", "辅助功能权限", "Accessibility permission"),
-                    ("screen_recording", "屏幕录制权限", "Screen Recording"),
-                    ("hotkey_listener", "快捷键监听", "Hotkey listener"),
-                ] {
-                    let ok = self.readiness(key);
-                    let optional = key == "screen_recording";
+                    self.text("授权麦克风", "Grant"),
+                    false,
+                    "openMicrophoneSettings",
+                    cx,
+                ))
+                .child(self.onboarding_permission_row(
+                    "onboarding-perm-accessibility",
+                    "onboarding-accessibility",
+                    "accessibility",
+                    self.text("辅助功能权限", "Accessibility"),
+                    self.text(
+                        "用于全局快捷键监听与自动粘贴上屏。",
+                        "Required for global hotkeys and auto-paste.",
+                    ),
+                    self.text("授权辅助功能", "Grant"),
+                    false,
+                    "openAccessibilitySettings",
+                    cx,
+                ))
+                .child(self.onboarding_permission_row(
+                    "onboarding-perm-screen-recording",
+                    "onboarding-screen-recording",
+                    "screen_recording",
+                    self.text("屏幕录制权限", "Screen Recording"),
+                    self.text(
+                        "仅读取当前窗口、不保存截图，自动跳过密码框与排除应用。",
+                        "Reads the active window only, saves no screenshots, and skips password fields and excluded apps.",
+                    ),
+                    self.text("按需授权", "Grant"),
+                    true,
+                    "openScreenRecordingSettings",
+                    cx,
+                ));
+
+                let input_device_missing = self.readiness_status("input_device") == Some("error")
+                    || (self.readiness("microphone_permission") && !self.readiness("input_device"));
+                let hotkey_down =
+                    self.readiness("accessibility") && !self.readiness("hotkey_listener");
+                if input_device_missing || hotkey_down {
+                    let warning = match (input_device_missing, hotkey_down) {
+                        (true, true) => self.text(
+                            "未检测到可用输入设备，且快捷键监听尚未就绪，请检查系统音频输入后点击「重新检查」。",
+                            "No input device detected and the hotkey listener is not running. Check system audio input and click Check again.",
+                        ),
+                        (true, false) => self.text(
+                            "未检测到可用麦克风输入设备，请连接麦克风后点击「重新检查」。",
+                            "No microphone input device detected. Connect a microphone and click Check again.",
+                        ),
+                        (false, true) => self.text(
+                            "辅助功能已授权，但快捷键监听尚未就绪，请点击「重新检查」或重启应用。",
+                            "Accessibility is granted, but the hotkey listener is not running yet. Click Check again or relaunch the app.",
+                        ),
+                        (false, false) => "",
+                    };
                     permissions = permissions.child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .py_1p5()
-                            .border_b_1()
-                            .border_color(cx.theme().border.opacity(0.6))
-                            .child(
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(status_dot(
-                                        if ok {
-                                            Tone::Success
-                                        } else if optional {
-                                            Tone::Neutral
-                                        } else {
-                                            Tone::Warning
-                                        },
-                                        cx,
-                                    ))
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap_0p5()
-                                            .child(div().text_sm().child(self.text(zh, en)))
-                                            .when(optional, |col| {
-                                                col.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .whitespace_normal()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child(self.text(
-                                                            "仅读取当前窗口、不保存截图，自动跳过密码框与排除应用。",
-                                                            "Reads the active window only, saves no screenshots, and skips password fields and excluded apps.",
-                                                        )),
-                                                )
-                                            }),
-                                    ),
-                            )
-                            .child(badge(
-                                if ok {
-                                    self.text("已就绪", "Ready")
-                                } else if optional {
-                                    self.text("按需授权", "Optional")
-                                } else {
-                                    self.text("需要处理", "Needs attention")
-                                },
-                                if ok {
-                                    Tone::Success
-                                } else if optional {
-                                    Tone::Neutral
-                                } else {
-                                    Tone::Warning
-                                },
-                                cx,
-                            )),
+                        banner(warning, Tone::Warning, cx)
+                            .id("onboarding-step2-warning")
+                            .test_support(),
                     );
                 }
+
                 permissions.child(
-                    h_flex()
-                        .gap_2()
-                        .flex_wrap()
-                        .pt_1()
-                        .child(
-                            Button::new("onboarding-accessibility")
-                                .small()
-                                .primary()
-                                .label(self.text("授权辅助功能", "Grant Accessibility"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.action("openAccessibilitySettings", json!({}), cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("onboarding-microphone")
-                                .small()
-                                .label(self.text("授权麦克风", "Grant Microphone"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.action("openMicrophoneSettings", json!({}), cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("onboarding-screen-recording")
-                                .small()
-                                .label(self.text("授权屏幕录制", "Grant Screen Recording"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.action("openScreenRecordingSettings", json!({}), cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("onboarding-refresh")
-                                .small()
-                                .icon(IconName::RefreshCw)
-                                .label(self.text("重新检查", "Check again"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.action("refreshEnvironment", json!({}), cx);
-                                    this.action("refreshDevices", json!({}), cx);
-                                })),
-                        ),
-                )
-            }
-            _ => titled_card(
-                self.text("体验低声输入", "Try low-voice input"),
-                Some(self.text(
-                    "选择麦克风并试录一句，确认轻声说话可以清晰识别。",
-                    "Pick a microphone and record a short test to check quiet speech.",
-                )),
-                cx,
-            )
-            .child(self.field_row("audio.input_device", false, cx))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        Button::new("onboarding-whisper-preset")
+                    h_flex().gap_2().flex_wrap().pt_1().child(
+                        Button::new("onboarding-refresh")
                             .small()
-                            .label(self.text("使用低声预设", "Use whisper preset"))
-                            .selected(self.active_audio_preset() == Some("whisper"))
-                            .disabled(
-                                self.audio_busy()
-                                    && !(self.mic == MicState::Recording
-                                        && self.calibration.phase.is_none()),
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.preset("whisper", window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("onboarding-calibrate")
-                            .small()
-                            .label(self.text("8 秒低声校准", "8-second calibration"))
-                            .disabled(self.audio_busy())
+                            .icon(IconName::RefreshCw)
+                            .label(self.text("重新检查", "Check again"))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.calibration.open = true;
-                                cx.notify();
+                                this.action("refreshEnvironment", json!({}), cx);
+                                this.action("refreshDevices", json!({}), cx);
                             })),
                     ),
-            )
-            .child(self.mic_card_body(true, cx)),
+                )
+            }
+            _ => self.onboarding_step_three(cx),
         };
 
         let missing = [
@@ -3838,9 +4055,12 @@ impl Settings {
                 Button::new("onboarding-prev")
                     .small()
                     .label(self.text("上一步", "Back"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.onboarding_step = this.onboarding_step.saturating_sub(1);
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_onboarding_step(
+                            this.onboarding_step.saturating_sub(1),
+                            window,
+                            cx,
+                        );
                     })),
             );
         }
@@ -3850,16 +4070,15 @@ impl Settings {
                     .small()
                     .primary()
                     .label(self.text("下一步", "Continue"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.onboarding_step = (this.onboarding_step + 1).min(2);
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_onboarding_step((this.onboarding_step + 1).min(2), window, cx);
                     })),
             );
         }
         nav_buttons = nav_buttons.child(
             Button::new("finish-onboarding")
                 .small()
-                .primary()
+                .when(self.onboarding_first_dictation_ok, |btn| btn.primary())
                 .label(self.text("完成设置", "Finish setup"))
                 .disabled(!can_finish)
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -4077,16 +4296,16 @@ impl Settings {
         let keywords = match tab {
             Tab::Engine => "权限 麦克风 试音 API Key 屏幕录制 permissions microphone screen test",
             Tab::General => {
-                "配置文件 维护 首次设置 代理 外观 胶囊 主题 材质 proxy config file maintenance setup appearance capsule theme material"
+                "iCloud 同步 cloud sync 配置文件 维护 首次设置 代理 外观 胶囊 主题 材质 proxy config file maintenance setup appearance capsule theme material"
             }
             Tab::Audio => {
-                "低声场景预设 低语校准 诊断 丢块 dsp 信号处理 高通 增益 触发键 Fn 快捷键 心形 降噪门 指向 雷蛇 whisper presets calibration diagnostics trigger hotkeys cardioid noise gate seiren"
+                "低声场景预设 低语校准 诊断 丢块 dsp 信号处理 高通 增益 触发键 触发方式 模式 免提 按住说话 粘贴 自动粘贴 Fn 快捷键 心形 降噪门 指向 雷蛇 whisper presets calibration diagnostics trigger mode hands-free push to talk paste auto paste hotkeys cardioid noise gate seiren"
             }
             Tab::Recognition => {
-                "识别 模型 端点 规格 自定义提示词 微调 细节 语气 风格 润色 model studio endpoint specs token custom prompts fine-tune tone persona polish"
+                "识别 端点 实时 自定义提示词 微调 细节 语气 风格 润色 model studio endpoint realtime custom prompts fine-tune tone persona polish"
             }
             Tab::SmartContext => {
-                "智能上下文 语义记忆 看当前窗口 光标上下文 记忆模型 自定义听写场景 输入预测 动态热词 光标衔接 诊断 smart context semantic memory window cursor dictation scenes prediction hotwords boundary alignment diagnostics"
+                "智能上下文 语义记忆 看当前窗口 光标上下文 自定义听写场景 输入预测 动态热词 光标衔接 诊断 隐私 排除 权限 smart context semantic memory window cursor dictation scenes prediction hotwords boundary alignment diagnostics privacy excluded permissions"
             }
             Tab::Dictionary => {
                 "自定义词条 隐私 学习审查 bundle id yaml 词典文件 custom terms privacy learning review file"
@@ -4119,13 +4338,59 @@ impl Settings {
     fn engine_state(&self, attention: usize) -> &'static str {
         if attention > 0 {
             self.text("需要处理", "Needs attention")
-        } else if matches!(
-            self.snapshot["audio_input_status"]["processing_mode"].as_str(),
-            Some("macos_voice_processing")
-        ) {
-            self.text("就绪 · Apple 语音处理", "Ready · Apple Voice Processing")
         } else {
-            self.text("就绪 · 低延迟", "Ready · Low latency")
+            self.text("随时可以听写", "Ready to dictate")
+        }
+    }
+
+    fn active_audio_preset_short_label(&self) -> &'static str {
+        match self.active_audio_preset() {
+            Some("whisper") => self.text("轻声办公", "Office Whisper"),
+            Some("normal") => self.text("普通说话", "Normal Voice"),
+            Some("noisy") => self.text("嘈杂环境", "Noisy Room"),
+            Some("cardioid") => self.text("心形麦降噪", "Cardioid Mic"),
+            _ => self.text("自定义", "Custom"),
+        }
+    }
+
+    fn home_trigger_summary(&self) -> String {
+        let fn_enabled = get(self.config(), "hotkey.active_hotkeys")
+            .as_array()
+            .map(|keys| keys.iter().any(|key| key == "fn"))
+            .unwrap_or(true);
+        let custom_keys = shortcut::custom_keys(self.config());
+        let trigger_key = if fn_enabled {
+            Some("Fn".to_owned())
+        } else {
+            custom_keys
+                .first()
+                .and_then(|key| key["display_name"].as_str())
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+        };
+        let Some(trigger_key) = trigger_key else {
+            return self.text("快捷键已关闭", "Shortcuts off").to_owned();
+        };
+        let mode = if get(self.config(), "default_mode") == "walkie_talkie" {
+            self.text("按住说话", "Push to talk")
+        } else {
+            self.text("轻按免提", "Hands-free")
+        };
+        format!("{trigger_key} · {mode}")
+    }
+
+    fn home_polish_summary(&self) -> &'static str {
+        if get(self.config(), "enable_polish") == true {
+            match self.active_polish_style() {
+                Some("structured") => self.text("清晰结构化", "Structured"),
+                Some("technical") => self.text("技术文档", "Technical"),
+                Some("chat") => self.text("轻松聊天", "Casual chat"),
+                Some("prompt") => self.text("AI 提示词", "AI prompt"),
+                Some("minimal") => self.text("原话轻修", "Light clean"),
+                _ => self.text("自定义", "Custom"),
+            }
+        } else {
+            self.text("已关闭", "Off")
         }
     }
 
@@ -4415,30 +4680,12 @@ impl Render for Settings {
             let attention = self.attention_count();
             let page = match self.tab {
                 Tab::Engine => self.engine_page(attention, cx),
-                Tab::Audio => v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_6()
-                    .child(self.audio_page(cx))
-                    .child(row_divider(cx))
-                    .child(self.shortcuts_page(cx)),
-                Tab::Recognition => v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_6()
-                    .child(self.recognition_page(cx))
-                    .child(row_divider(cx))
-                    .child(self.polish_page(cx)),
+                Tab::Audio => self.audio_page(cx),
+                Tab::Recognition => self.recognition_page(cx),
                 Tab::SmartContext => self.smart_context_page(cx),
                 Tab::Dictionary => self.dictionary_page(cx),
                 Tab::History => self.history_page(cx),
-                Tab::General => v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_6()
-                    .child(self.general_page(cx))
-                    .child(row_divider(cx))
-                    .child(self.appearance_page(cx)),
+                Tab::General => self.general_page(cx),
             };
             root = root.child(self.settings_sidebar(attention, cx)).child(
                 v_flex()

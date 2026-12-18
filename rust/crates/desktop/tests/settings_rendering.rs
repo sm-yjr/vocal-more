@@ -75,6 +75,7 @@ mod macos {
             seed_learning_records(data.path())?;
             let mut options = Options::new(data.path().into());
             options.allow_test_sources = true;
+            options.icloud_sync_dir = Some(data.path().join("icloud-sync"));
             let (driver, sink, UiReceivers { events, controls }) = BackendDriver::start(options)?;
             let deadline = Instant::now() + Duration::from_secs(5);
             let snapshot = loop {
@@ -651,7 +652,7 @@ mod macos {
                             Tab::History => "history-filter",
                             Tab::Dictionary => "dictionary-term",
                             Tab::Audio => "calibrate-whisper",
-                            Tab::Recognition => "asr.model",
+                            Tab::Recognition => "enable_polish",
                             Tab::SmartContext => "cursor_context_enabled",
                             Tab::General => "check-updates",
                         };
@@ -678,6 +679,7 @@ mod macos {
         this.set("ui.language", json!("en"))?;
         this.click("engine")?;
         this.click("general")?;
+        this.scroll_to("check-updates")?;
         let update_mark = this.intents.len();
         this.click("check-updates")?;
         ensure!(
@@ -697,7 +699,7 @@ mod macos {
         assert!(this.find("dictionary-term")?.visible());
 
         this.click("nav-back")?;
-        assert!(this.find("check-updates")?.visible());
+        assert!(this.find("ui.reduce_motion")?.visible());
         this.click("nav-forward")?;
         assert!(this.find("dictionary-term")?.visible());
         this.click("nav-back")?;
@@ -706,12 +708,13 @@ mod macos {
         this.click("nav-forward")?;
         assert!(this.find("history-filter")?.role().is_some());
         this.click("nav-back")?;
-        assert!(this.find("check-updates")?.visible());
+        assert!(this.find("ui.reduce_motion")?.visible());
 
         this.edit("settings-sidebar-search", "fixture with no match")?;
         assert!(this.find("settings-search-empty")?.visible());
         this.edit("settings-sidebar-search", "API key")?;
-        assert!(this.find("home-goto-audio")?.visible());
+        assert!(this.find("api_key")?.visible());
+        assert!(this.find("home-goto-audio")?.role().is_some());
         Ok(())
     }
 
@@ -729,8 +732,7 @@ mod macos {
             || method == "ui_action"
                 && matches!(
                     (params["action"].as_str(), key),
-                    (Some("setAsrModel"), "asr.model")
-                        | (Some("setDevice"), "audio.input_device")
+                    (Some("setDevice"), "audio.input_device")
                         | (Some("setActiveHotkeys"), "hotkey.active_hotkeys")
                 )
     }
@@ -748,7 +750,7 @@ mod macos {
         let mark = this.intents.len();
         if matches!(field.kind, Kind::Slider { .. }) {
             this.drag_slider(id, 0.35)?;
-        } else if matches!(field.kind, Kind::Choice(_) | Kind::Model | Kind::Device) {
+        } else if matches!(field.kind, Kind::Choice(_) | Kind::Device) {
             this.window(|window, cx| window.within(id.clone()).click("input", cx))?;
             this.pump()?;
             ensure!(
@@ -778,11 +780,40 @@ mod macos {
 
     fn configuration_gates(this: &mut Harness) -> Result<Vec<Value>> {
         let mut gates = vec![];
+        this.click("engine")?;
+        this.top()?;
+        ensure!(
+            this.find("home-summary-strip")?.visible(),
+            "Home overview must render the at-a-glance summary strip"
+        );
+        ensure!(
+            this.window(|window, _| window.try_find("setting-row-icon-api_key").is_some())?,
+            "primary api_key row must render its icon anchor"
+        );
+
         this.click("general")?;
         this.ensure_toggle("ui.advanced_settings", false)?;
         // Global switch remains visible in collapsed mode while General's advanced items are hidden.
         this.scroll_to("ui.advanced_settings")?;
         ensure!(this.find("ui.advanced_settings")?.visible());
+        let general_divider = this.find("advanced-section-divider")?.bounds();
+        for primary in [
+            "ui.reduce_motion",
+            "reset-capsule-position",
+            "ui.language",
+            "icloud_sync.enabled",
+            "check-updates",
+        ] {
+            let bounds = this.find(primary)?.bounds();
+            ensure!(
+                bounds.bottom() <= general_divider.top(),
+                "general primary control {primary} rendered below advanced-section-divider"
+            );
+        }
+        ensure!(
+            this.find("disclosure-general")?.bounds().top() >= general_divider.bottom(),
+            "disclosure-general rendered above advanced-section-divider"
+        );
         for hidden_key in ["restore_clipboard", "network.proxy_url"] {
             ensure!(
                 this.window(|window, _| window.try_find(hidden_key).is_none())?,
@@ -795,8 +826,47 @@ mod macos {
             this.window(|window, _| window.try_find("network.proxy_url").is_some())?,
             "clicking disclosure-general did not expand network.proxy_url"
         );
+        ensure!(
+            this.window(|window, _| window.try_find("update_channel").is_none())?,
+            "retired update_channel control must not exist in General settings"
+        );
+        ensure!(
+            this.window(|window, _| window.try_find("setting-row-icon-ui.language").is_some())?,
+            "primary ui.language row must render its icon anchor"
+        );
+        ensure!(
+            this.window(|window, _| window
+                .try_find("setting-row-icon-icloud_sync.enabled")
+                .is_some())?,
+            "primary icloud_sync.enabled row must render its icon anchor"
+        );
+        ensure!(
+            this.window(|window, _| window
+                .try_find("setting-row-icon-network.proxy_url")
+                .is_none())?,
+            "recessed advanced row network.proxy_url must not render a row icon anchor"
+        );
 
         this.click("audio")?;
+        let audio_divider = this.find("advanced-section-divider")?.bounds();
+        for primary in [
+            "fn-hotkey",
+            "default_mode",
+            "auto_paste",
+            "audio.input_device",
+            "calibrate-whisper",
+            "start-mic-test",
+        ] {
+            let bounds = this.find(primary)?.bounds();
+            ensure!(
+                bounds.bottom() <= audio_divider.top(),
+                "audio primary control {primary} rendered below advanced-section-divider"
+            );
+        }
+        ensure!(
+            this.find("disclosure-audio")?.bounds().top() >= audio_divider.bottom(),
+            "disclosure-audio rendered above advanced-section-divider"
+        );
         let gain_id = this.control_id("audio.gain")?;
         let backend_id = this.control_id("audio.capture_backend")?;
         let gain_mode_id = this.control_id("audio.gain_mode")?;
@@ -814,6 +884,14 @@ mod macos {
                 && this.window(|window, _| window.try_find(gain_mode_id.clone()).is_some())?
                 && this.window(|window, _| window.try_find(gain_id.clone()).is_some())?,
             "clicking disclosure-audio did not expand engine and DSP controls"
+        );
+        ensure!(
+            this.window(|window, _| window.try_find("setting-row-icon-auto_paste").is_some())?,
+            "primary auto_paste row must render its icon anchor"
+        );
+        ensure!(
+            this.window(|window, _| window.try_find("setting-row-icon-audio.gain").is_none())?,
+            "recessed advanced row audio.gain must not render a row icon anchor"
         );
         this.shot("narrow-advanced-expanded-audio")?;
 
@@ -837,29 +915,40 @@ mod macos {
             "export-diagnostics did not emit platform_export_diagnostics"
         );
 
-        // Recognition: realtime endpoint hidden by default, expands on click.
-        this.click("recognition")?;
-        ensure!(
-            this.window(|window, _| window.try_find("asr.realtime_url").is_none())?,
-            "asr.realtime_url remained visible while disclosure-recognition was collapsed"
-        );
-        this.scroll_to("disclosure-recognition")?;
-        this.click("disclosure-recognition")?;
-        ensure!(
-            this.window(|window, _| window.try_find("asr.realtime_url").is_some())?,
-            "clicking disclosure-recognition did not expand asr.realtime_url"
-        );
-
-        // Polish (now inside Recognition): fine-tune style and advanced model hidden; preset works while both collapsed.
+        // Recognition: all primary polish controls + smart context link sit above a single bottom advanced divider.
         this.click("recognition")?;
         this.scroll_to("enable_polish")?;
         this.ensure_toggle("enable_polish", true)?;
+        let recognition_divider = this.find("advanced-section-divider")?.bounds();
+        for primary in [
+            "enable_polish",
+            "polish-style-technical",
+            "llm.output_language",
+            "llm.level",
+            "recognition-goto-smart-context",
+        ] {
+            let bounds = this.find(primary)?.bounds();
+            ensure!(
+                bounds.bottom() <= recognition_divider.top(),
+                "recognition primary control {primary} rendered below advanced-section-divider"
+            );
+        }
+        for disclosure in [
+            "disclosure-polish-style",
+            "disclosure-polish",
+            "disclosure-recognition",
+        ] {
+            ensure!(
+                this.find(disclosure)?.bounds().top() >= recognition_divider.bottom(),
+                "{disclosure} rendered above advanced-section-divider"
+            );
+        }
         let tone_id = this.control_id("llm.tone")?;
-        let llm_model_id = this.control_id("llm.model")?;
         ensure!(
             this.window(|window, _| window.try_find(tone_id.clone()).is_none())?
-                && this.window(|window, _| window.try_find(llm_model_id.clone()).is_none())?,
-            "advanced polish controls remained visible while disclosures were collapsed"
+                && this.window(|window, _| window.try_find("custom-prompt-enabled").is_none())?
+                && this.window(|window, _| window.try_find("asr.realtime_url").is_none())?,
+            "advanced recognition/polish controls remained visible while disclosures were collapsed"
         );
         let original_output_lang = saved_value(this, "llm.output_language")?;
         this.scroll_to("polish-style-technical")?;
@@ -877,12 +966,120 @@ mod macos {
             this.window(|window, _| window.try_find(tone_id.clone()).is_some())?,
             "clicking disclosure-polish-style did not expand fine-tune style controls"
         );
+        ensure!(
+            this.window(|window, _| window.try_find("setting-row-icon-enable_polish").is_some())?,
+            "primary enable_polish row must render its icon anchor"
+        );
+        ensure!(
+            this.window(|window, _| window.try_find("setting-row-icon-llm.tone").is_none())?,
+            "recessed advanced row llm.tone must not render a row icon anchor"
+        );
         this.scroll_to("disclosure-polish")?;
         this.click("disclosure-polish")?;
         ensure!(
-            this.window(|window, _| window.try_find(llm_model_id.clone()).is_some())?,
-            "clicking disclosure-polish did not expand advanced model controls"
+            this.window(|window, _| window.try_find("custom-prompt-enabled").is_some())?,
+            "clicking disclosure-polish did not expand custom prompt controls"
         );
+        this.scroll_to("disclosure-recognition")?;
+        this.click("disclosure-recognition")?;
+        ensure!(
+            this.window(|window, _| window.try_find("asr.realtime_url").is_some())?,
+            "clicking disclosure-recognition did not expand asr.realtime_url"
+        );
+        for retired in [
+            "asr.model",
+            "asr.language",
+            "llm.model",
+            "llm.temperature",
+            "llm.enable_thinking",
+        ] {
+            ensure!(
+                this.window(|window, _| window.try_find(retired).is_none())?,
+                "retired control {retired} must not exist in Recognition settings"
+            );
+        }
+
+        // Smart Context: prediction fine-tuning and diagnostics live collapsed below the single bottom divider.
+        this.click("smart-context")?;
+        let smart_divider = this.find("advanced-section-divider")?.bounds();
+        for primary in [
+            "screen_context_enabled",
+            "cursor_context_enabled",
+            "semantic_memory.enabled",
+            "smart-context-privacy-link",
+        ] {
+            let bounds = this.find(primary)?.bounds();
+            ensure!(
+                bounds.bottom() <= smart_divider.top(),
+                "smart-context primary control {primary} rendered below advanced-section-divider"
+            );
+        }
+        for hidden in [
+            "smart_context.prediction_enabled",
+            "smart-context-diagnostics-card",
+        ] {
+            ensure!(
+                this.window(|window, _| window.try_find(hidden).is_none())?,
+                "smart-context advanced element {hidden} remained visible while collapsed"
+            );
+        }
+        this.scroll_to("disclosure-smart-context-prediction")?;
+        this.click("disclosure-smart-context-prediction")?;
+        ensure!(
+            this.window(|window, _| window
+                .try_find("smart_context.prediction_enabled")
+                .is_some())?,
+            "clicking disclosure-smart-context-prediction did not expand prediction controls"
+        );
+        for primary_icon in [
+            "setting-row-icon-screen_context_enabled",
+            "setting-row-icon-cursor_context_enabled",
+            "setting-row-icon-semantic_memory.enabled",
+        ] {
+            ensure!(
+                this.window(|window, _| window.try_find(primary_icon).is_some())?,
+                "primary smart-context icon {primary_icon} missing"
+            );
+        }
+        ensure!(
+            this.window(|window, _| window
+                .try_find("setting-row-icon-smart_context.prediction_enabled")
+                .is_none())?,
+            "recessed advanced row smart_context.prediction_enabled must not render a row icon anchor"
+        );
+        this.scroll_to("disclosure-smart-context-diagnostics")?;
+        this.click("disclosure-smart-context-diagnostics")?;
+        ensure!(
+            this.window(|window, _| window.try_find("smart-context-diagnostics-card").is_some())?,
+            "clicking disclosure-smart-context-diagnostics did not expand diagnostics card"
+        );
+        this.scroll_to("toggle-semantic-memory-panel")?;
+        this.click("toggle-semantic-memory-panel")?;
+        ensure!(
+            this.window(|window, _| window.try_find("semantic_memory.model").is_none())?,
+            "retired semantic_memory.model control must not exist in Smart Context settings"
+        );
+        ensure!(
+            this.window(|window, _| window.try_find("screen-context-model-paused").is_none())?,
+            "retired screen-context-model-paused banner must not exist in Smart Context settings"
+        );
+        this.scroll_to("toggle-semantic-memory-panel")?;
+        this.click("toggle-semantic-memory-panel")?;
+        for retired in [
+            "asr.model",
+            "asr.language",
+            "llm.model",
+            "llm.temperature",
+            "llm.enable_thinking",
+            "semantic_memory.model",
+            "update_channel",
+        ] {
+            ensure!(
+                !schema::FIELDS.iter().any(|field| field.key == retired)
+                    && schema::RETIRED_UI_KEYS.contains(&retired),
+                "retired key {retired} must be absent from schema::FIELDS and present in RETIRED_UI_KEYS"
+            );
+        }
 
         // Dictionary Privacy: raw Bundle ID input and YAML file actions hidden in advanced drawer.
         this.click("dictionary")?;
@@ -987,7 +1184,34 @@ mod macos {
             "search for custom terms did not switch Dictionary back to Terms subtab"
         );
 
-        // 5) Engine -> Audio diagnostics shortcut opens Audio and expands diagnostics drawer.
+        // 5) Search auto-expands Smart Context disclosures (prediction + diagnostics).
+        this.click("settings-sidebar-search")?;
+        this.window(|window, cx| {
+            window.input("hotwords", cx);
+            window.press("enter", cx);
+        })?;
+        this.pump()?;
+        this.pump()?;
+        let hotwords_el = this.find("smart_context.dynamic_hotwords_enabled")?;
+        let viewport = this.find("settings-page")?.bounds();
+        ensure!(
+            hotwords_el.visible() && viewport.contains(&hotwords_el.bounds().center()),
+            "search Enter for hotwords did not auto-expand and scroll smart_context.dynamic_hotwords_enabled into viewport"
+        );
+        this.click("settings-sidebar-search")?;
+        this.window(|window, cx| window.input("diagnostics", cx))?;
+        this.pump()?;
+        this.click("smart-context")?;
+        this.pump()?;
+        this.pump()?;
+        let diag_el = this.find("smart-context-diagnostics-card")?;
+        let viewport = this.find("settings-page")?.bounds();
+        ensure!(
+            diag_el.visible() && viewport.contains(&diag_el.bounds().center()),
+            "sidebar click search for diagnostics on Smart Context did not auto-expand disclosure-smart-context-diagnostics"
+        );
+
+        // 6) Engine -> Audio diagnostics shortcut opens Audio and expands diagnostics drawer.
         this.click("engine")?;
         this.scroll_to("home-goto-audio-diagnostics")?;
         this.click("home-goto-audio-diagnostics")?;
@@ -1029,23 +1253,28 @@ mod macos {
             "reset-capsule-position produced an unexpected RPC error"
         );
 
-        this.click("general")?;
+        this.click("audio")?;
         this.ensure_toggle("auto_paste", false)?;
         for key in ["restore_clipboard"] {
             let field = *schema::FIELDS
                 .iter()
                 .find(|field| field.key == key)
                 .unwrap();
+            this.click("general")?;
             let mut gate = disabled_control(this, field)?;
+            this.click("audio")?;
             this.ensure_toggle("auto_paste", true)?;
+            this.click("general")?;
             this.scroll_to(key)?;
             ensure!(this.find(key)?.disabled() != Some(true));
             gate["dependency"] = json!("auto_paste");
             gate["disabled_flag_after_dependency"] = json!(this.find(key)?.disabled());
             gate["enabled_interaction_verified_by_field"] = json!(key);
             gates.push(gate);
+            this.click("audio")?;
             this.ensure_toggle("auto_paste", false)?;
         }
+        this.click("audio")?;
         this.ensure_toggle("auto_paste", true)?;
 
         this.click("audio")?;
@@ -1065,34 +1294,6 @@ mod macos {
         gates.push(gate);
 
         this.click("recognition")?;
-        let snapshot = this.call("snapshot", json!({}))?;
-        let models = snapshot["asr_models"]
-            .as_array()
-            .context("missing ASR catalog")?;
-        let native = models
-            .iter()
-            .position(|model| model["pipeline"] == "native_asr")
-            .context("catalog has no native ASR for the dependency test")?;
-        let inline = models
-            .iter()
-            .position(|model| model["pipeline"] != "native_asr" && model["id"].is_string())
-            .context("catalog has no polish-capable ASR")?;
-        this.select_index("asr.model", native)?;
-        this.click("recognition")?;
-        let field = *schema::FIELDS
-            .iter()
-            .find(|field| field.key == "enable_polish")
-            .unwrap();
-        let mut gate = disabled_control(this, field)?;
-        this.click("recognition")?;
-        this.select_index("asr.model", inline)?;
-        this.scroll_to("enable_polish")?;
-        ensure!(this.find("enable_polish")?.disabled() != Some(true));
-        gate["dependency"] = json!("asr.model: native_asr -> non-native pipeline");
-        gate["disabled_flag_after_dependency"] = json!(this.find("enable_polish")?.disabled());
-        gate["enabled_interaction_verified_by_field"] = json!("enable_polish");
-        gates.push(gate);
-
         this.ensure_toggle("enable_polish", false)?;
         for field in schema::FIELDS
             .iter()
@@ -1130,7 +1331,11 @@ mod macos {
             this.click(field.tab.id())?;
         }
         match field.key {
-            "restore_clipboard" => this.ensure_toggle("auto_paste", true)?,
+            "restore_clipboard" => {
+                this.click("audio")?;
+                this.ensure_toggle("auto_paste", true)?;
+                this.click("general")?;
+            }
             "audio.gain" | "audio.soft_limiter" | "audio.noise_gate" => {
                 this.select_index("audio.gain_mode", 1)?;
             }
@@ -1143,14 +1348,20 @@ mod macos {
                 this.scroll_to("dict-tab-privacy")?;
                 this.click("dict-tab-privacy")?;
             }
-            "semantic_memory.model" => {
-                if this.window(|window, _| window.try_find("semantic_memory.model").is_none())? {
-                    this.scroll_to("toggle-semantic-memory-panel")?;
-                    this.click("toggle-semantic-memory-panel")?;
+            "smart_context.prediction_enabled"
+            | "smart_context.dynamic_hotwords_enabled"
+            | "smart_context.context_detail" => {
+                if this.window(|window, _| window.try_find(field.key).is_none())? {
+                    this.scroll_to("disclosure-smart-context-prediction")?;
+                    this.click("disclosure-smart-context-prediction")?;
                 }
             }
             "smart_context.boundary_adjustment_enabled" => {
                 this.ensure_toggle("cursor_context_enabled", true)?;
+                if this.window(|window, _| window.try_find(field.key).is_none())? {
+                    this.scroll_to("disclosure-smart-context-prediction")?;
+                    this.click("disclosure-smart-context-prediction")?;
+                }
             }
             key if key.starts_with("llm.") => this.ensure_toggle("enable_polish", true)?,
             _ => {}
@@ -1197,7 +1408,7 @@ mod macos {
             Kind::Text | Kind::List => gpui_kit::Role::TextInput,
             Kind::Slider { .. } => gpui_kit::Role::Slider,
             Kind::Choice(_) if tile_value.is_some() => gpui_kit::Role::Button,
-            Kind::Choice(_) | Kind::Model | Kind::Device => gpui_kit::Role::ComboBox,
+            Kind::Choice(_) | Kind::Device => gpui_kit::Role::ComboBox,
         };
         ensure!(
             observed.role() == Some(expected_role),
@@ -1254,27 +1465,6 @@ mod macos {
                 desired = json!(options[target].0);
                 this.select_index(field.key, target)?;
                 "pointer-open-keyboard-arrow-enter"
-            }
-            Kind::Model => {
-                let snapshot = this.call("snapshot", json!({}))?;
-                let models = snapshot[if field.key == "asr.model" {
-                    "asr_models"
-                } else {
-                    "llm_models"
-                }]
-                .as_array()
-                .context("model catalog missing")?;
-                let target = models
-                    .iter()
-                    .position(|model| {
-                        model["id"].is_string()
-                            && model["id"] != before
-                            && (field.key != "asr.model" || model["pipeline"] != "native_asr")
-                    })
-                    .context("model catalog has no alternate enabled model")?;
-                desired = models[target]["id"].clone();
-                this.select_index(field.key, target)?;
-                "pointer-open-keyboard-model-selection"
             }
             Kind::Device => {
                 this.select_index(field.key, 0)?;
@@ -1433,12 +1623,10 @@ mod macos {
         let keys = saved_value(this, "hotkey.custom_keys")?;
         let legacy = saved_value(this, "hotkey.custom_key")?;
         ensure!(keys[0]["key_code"] == 105 && legacy == keys[0]);
-        this.scroll_to("shortcut-filter")?;
-        this.edit("shortcut-filter", "no matching shortcut")?;
-        ensure!(this.window(|window, _| window.try_find(("remove-key", 105usize)).is_none())?);
-        this.edit("shortcut-filter", "F13")?;
-        ensure!(this.find(("remove-key", 105usize))?.role() == Some(gpui_kit::Role::Button));
-        this.edit("shortcut-filter", "")?;
+        ensure!(
+            this.window(|window, _| window.try_find("shortcut-filter").is_none())?,
+            "redundant shortcut-filter search box must be removed"
+        );
         this.scroll_to(("remove-key", 105usize))?;
         this.click(("remove-key", 105usize))?;
         this.settle()?;
@@ -1645,7 +1833,7 @@ mod macos {
 
         // A real persistence failure restores the optimistic UI from backend
         // readback; no forged rpc_error and no provider or actual credential.
-        this.click("general")?;
+        this.click("audio")?;
         this.scroll_to("auto_paste")?;
         let before = this.find("auto_paste")?.checked();
         let config_path = this.data.path().join("config.yaml");
@@ -1671,7 +1859,7 @@ mod macos {
                 .update(|cx| view.read(cx).testing_input_masked("api_key", cx)),
             Some(true)
         );
-        this.click("general")?;
+        this.click("audio")?;
         this.scroll_to("auto_paste")?;
         let mark = this.intents.len();
         this.click("auto_paste")?;
@@ -1722,6 +1910,7 @@ mod macos {
                 .count(),
             2
         );
+        this.click("audio")?;
         let original = this.call("snapshot", json!({}))?["config"]["default_mode"].clone();
         this.scroll_to("default_mode")?;
         this.window(|window, cx| {
@@ -1801,6 +1990,10 @@ mod macos {
         this.click("recognition")?;
         this.top()?;
         this.set("enable_polish", json!(true))?;
+        if this.window(|window, _| window.try_find("custom-prompt-enabled").is_none())? {
+            this.scroll_to("disclosure-polish")?;
+            this.click("disclosure-polish")?;
+        }
         this.scroll_to("custom-prompt-enabled")?;
         if this.find("custom-prompt-enabled")?.checked() != Some(true) {
             this.click("custom-prompt-enabled")?;
@@ -1919,6 +2112,11 @@ mod macos {
 
     fn onboarding(this: &mut Harness) -> Result<()> {
         this.set("ui.onboarding_completed", json!(false))?;
+        let view = this.view.clone();
+        assert!(
+            !this.cx.update(|cx| view.read(cx).sandbox_focused()),
+            "Step 1 must never enable the sandbox fast path"
+        );
         this.scroll_to("finish-onboarding")?;
         let mark = this.intents.len();
         this.click("finish-onboarding")?;
@@ -1935,12 +2133,201 @@ mod macos {
                     && params["key"] == "ui.onboarding_completed"),
             "disabled Finish emitted a durable operation"
         );
+
+        // Step 2: 3 macOS permission rows with inline grant buttons and conditional warning banner.
+        this.scroll_to("onboarding-next")?;
+        this.click("onboarding-next")?;
+        assert!(!this.cx.update(|cx| view.read(cx).sandbox_focused()));
+        this.sink.emit(
+            "environment_changed",
+            json!([
+                {"key": "api_key", "status": "error"},
+                {"key": "microphone_permission", "status": "error"},
+                {"key": "input_device", "status": "unknown"},
+                {"key": "accessibility", "status": "error"},
+                {"key": "screen_recording", "status": "unknown"},
+                {"key": "hotkey_listener", "status": "error"}
+            ]),
+        );
+        this.pump()?;
+        for id in [
+            "onboarding-perm-microphone",
+            "onboarding-perm-accessibility",
+            "onboarding-perm-screen-recording",
+            "onboarding-microphone",
+            "onboarding-accessibility",
+            "onboarding-screen-recording",
+            "onboarding-refresh",
+        ] {
+            assert!(this.find(id)?.visible(), "Step 2 missing {id}");
+        }
+        assert!(
+            this.window(|window, _| window.try_find("onboarding-step2-warning").is_none())?,
+            "Step 2 should not show hardware/hotkey warning before permissions are granted"
+        );
+
+        this.sink.emit(
+            "environment_changed",
+            json!([
+                {"key": "api_key", "status": "ok"},
+                {"key": "microphone_permission", "status": "ok"},
+                {"key": "input_device", "status": "ok"},
+                {"key": "accessibility", "status": "ok"},
+                {"key": "screen_recording", "status": "unknown"},
+                {"key": "hotkey_listener", "status": "ok"}
+            ]),
+        );
+        this.pump()?;
+        assert!(
+            this.window(|window, _| window.try_find("onboarding-microphone").is_none())?,
+            "granted microphone permission should replace grant button with badge"
+        );
+        assert!(
+            this.window(|window, _| window.try_find("onboarding-accessibility").is_none())?,
+            "granted accessibility permission should replace grant button with badge"
+        );
+        assert!(
+            this.find("onboarding-screen-recording")?.visible(),
+            "optional screen recording grant button stays available until granted"
+        );
+        assert!(
+            this.window(|window, _| window.try_find("onboarding-step2-warning").is_none())?,
+            "Step 2 hides warning banner when input_device and hotkey_listener are ready"
+        );
+
+        this.sink.emit(
+            "environment_changed",
+            json!([
+                {"key": "api_key", "status": "ok"},
+                {"key": "microphone_permission", "status": "ok"},
+                {"key": "input_device", "status": "error"},
+                {"key": "accessibility", "status": "ok"},
+                {"key": "screen_recording", "status": "unknown"},
+                {"key": "hotkey_listener", "status": "ok"}
+            ]),
+        );
+        this.pump()?;
+        assert!(
+            this.find("onboarding-step2-warning")?.visible(),
+            "Step 2 must warn when input_device is missing"
+        );
+
+        this.sink.emit(
+            "environment_changed",
+            json!([
+                {"key": "api_key", "status": "ok"},
+                {"key": "microphone_permission", "status": "ok"},
+                {"key": "input_device", "status": "ok"},
+                {"key": "accessibility", "status": "ok"},
+                {"key": "screen_recording", "status": "unknown"},
+                {"key": "hotkey_listener", "status": "ok"}
+            ]),
+        );
+        this.pump()?;
+
+        // Step 3: Auto-focused sandbox, active preset badge, actionable guard, and correlated dictation badge.
+        this.scroll_to("onboarding-next")?;
+        this.click("onboarding-next")?;
+        assert!(this.find("onboarding-sandbox")?.visible());
+        assert!(this.find("onboarding-active-preset")?.visible());
+        assert!(
+            this.window(|window, _| window.try_find("mic-test").is_none())?,
+            "raw mic test must start collapsed inside troubleshooting disclosure"
+        );
+        assert!(
+            this.cx.update(|cx| view.read(cx).sandbox_focused()),
+            "entering Step 3 must auto-focus the onboarding sandbox"
+        );
+
+        // Actionable guard when auto_paste is false or accessibility is missing.
+        this.set("auto_paste", json!(false))?;
+        this.scroll_to("onboarding-guard-enable-autopaste")?;
+        assert!(this.find("onboarding-sandbox-guard")?.visible());
+        this.click("onboarding-guard-enable-autopaste")?;
+        this.settle()?;
+        assert_eq!(
+            this.call("snapshot", json!({}))?["config"]["auto_paste"],
+            true,
+            "1-click guard button must re-enable auto_paste"
+        );
+        assert!(
+            this.cx.update(|cx| view.read(cx).sandbox_focused()),
+            "enabling auto_paste from Step 3 guard must return focus to sandbox"
+        );
+
+        this.sink.emit(
+            "environment_changed",
+            json!([
+                {"key": "api_key", "status": "ok"},
+                {"key": "microphone_permission", "status": "ok"},
+                {"key": "input_device", "status": "ok"},
+                {"key": "accessibility", "status": "error"},
+                {"key": "screen_recording", "status": "unknown"},
+                {"key": "hotkey_listener", "status": "error"}
+            ]),
+        );
+        this.pump()?;
+        assert!(this.find("onboarding-sandbox-guard")?.visible());
+        assert!(this.find("onboarding-guard-step2")?.visible());
+
+        this.sink.emit(
+            "environment_changed",
+            json!([
+                {"key": "api_key", "status": "ok"},
+                {"key": "microphone_permission", "status": "ok"},
+                {"key": "input_device", "status": "ok"},
+                {"key": "accessibility", "status": "ok"},
+                {"key": "screen_recording", "status": "unknown"},
+                {"key": "hotkey_listener", "status": "ok"}
+            ]),
+        );
+        this.pump()?;
+
+        // Manual typing alone must never trigger onboarding-dictation-success.
+        this.scroll_to("onboarding-sandbox")?;
+        this.click("onboarding-sandbox")?;
+        this.window(|window, cx| window.input("manual typing check", cx))?;
+        this.pump()?;
+        assert!(
+            this.window(|window, _| window.try_find("onboarding-dictation-success").is_none())?,
+            "manual typing alone must not mark first dictation succeeded"
+        );
+
+        // final_result alone (before paste lands) must never trigger onboarding-dictation-success.
+        this.sink.emit(
+            "final_result",
+            json!({"text": "你好，首次听写测试", "generation": 1}),
+        );
+        this.pump()?;
+        assert!(
+            this.window(|window, _| window.try_find("onboarding-dictation-success").is_none())?,
+            "final_result alone without sandbox paste must not mark first dictation succeeded"
+        );
+
+        // Once the correlated dictated text actually lands in the sandbox, show verified success!
+        this.window(|window, cx| window.input(" 你好，首次听写测试", cx))?;
+        this.pump()?;
+        this.scroll_to("onboarding-dictation-success")?;
+        assert!(
+            this.find("onboarding-dictation-success")?.visible(),
+            "correlated final_result + sandbox change must reveal onboarding-dictation-success"
+        );
+
+        // Returning to Step 1 must immediately clear sandbox_focused so API key field stays protected.
+        this.scroll_to(("onboarding-step", 0usize))?;
+        this.click(("onboarding-step", 0usize))?;
+        assert!(
+            !this.cx.update(|cx| view.read(cx).sandbox_focused()),
+            "leaving Step 3 must immediately disable sandbox fast path"
+        );
+
         this.scroll_to("skip-onboarding")?;
         this.click("skip-onboarding")?;
         this.settle()?;
         let snapshot = this.call("snapshot", json!({}))?;
         assert_eq!(snapshot["config"]["ui"]["onboarding_completed"], true);
         assert_eq!(snapshot["config"]["ui"]["onboarding_skipped"], true);
+        assert!(!this.cx.update(|cx| view.read(cx).sandbox_focused()));
         assert!(this.find("general")?.visible());
         this.shot("onboarding-skip-native-readback")?;
         this.set("ui.onboarding_skipped", json!(false))?;
@@ -1949,7 +2336,7 @@ mod macos {
 
     fn admission_rejection(this: &mut Harness) -> Result<()> {
         this.resize(890., 687.)?;
-        this.click("general")?;
+        this.click("audio")?;
         this.top()?;
         this.scroll_to("auto_paste")?;
         let before = this.find("auto_paste")?.checked();
@@ -2066,6 +2453,10 @@ mod macos {
         this.click("recognition")?;
         this.top()?;
         this.set("enable_polish", json!(true))?;
+        if this.window(|window, _| window.try_find("custom-prompt-enabled").is_none())? {
+            this.scroll_to("disclosure-polish")?;
+            this.click("disclosure-polish")?;
+        }
         this.scroll_to("custom-prompt-enabled")?;
         this.ensure_toggle("custom-prompt-enabled", true)?;
         let prompt = this
@@ -2536,14 +2927,68 @@ mod macos {
         this.resize(890., 687.)?;
         this.set("ui.language", json!("zh"))?;
         this.set("ui.color_scheme", json!("light"))?;
+        let previous_advanced = saved_value(this, "ui.advanced_settings")? == true;
+        this.click("general")?;
+        this.ensure_toggle("ui.advanced_settings", false)?;
         this.click("smart-context")?;
         this.top()?;
 
-        // Verify Smart Context & prediction controls render cleanly on the dedicated Smart Context page.
+        // Verify both advanced disclosures start collapsed when ui.advanced_settings == false.
+        for hidden in [
+            "smart_context.prediction_enabled",
+            "smart_context.context_detail",
+            "smart-context-diagnostics-card",
+        ] {
+            ensure!(
+                this.window(|window, _| window.try_find(hidden).is_none())?,
+                "{hidden} must start collapsed when ui.advanced_settings is false"
+            );
+        }
+
+        // Verify primary everyday Smart Context controls render immediately.
         for key in [
             "screen_context_enabled",
             "cursor_context_enabled",
             "semantic_memory.enabled",
+        ] {
+            this.scroll_to(key)?;
+            ensure!(
+                this.find(key)?.role() == Some(gpui_kit::Role::Switch),
+                "{key} must render as a native switch"
+            );
+        }
+
+        // Verify quick privacy preset chips work directly on Smart Context and persist cleanly.
+        let preset_id = "com.1password.1password";
+        let preset_btn = format!("smart-context-privacy-preset-{preset_id}");
+        let initial_excluded = saved_value(this, "dictionary_learning.excluded_bundle_ids")?;
+        let had_preset = initial_excluded
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v == preset_id));
+        this.scroll_to(preset_btn.clone())?;
+        ensure!(this.find(preset_btn.clone())?.visible());
+        this.click(preset_btn.clone())?;
+        this.settle()?;
+        let toggled_excluded = saved_value(this, "dictionary_learning.excluded_bundle_ids")?;
+        let has_preset_after = toggled_excluded
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v == preset_id));
+        ensure!(
+            has_preset_after != had_preset,
+            "clicking quick privacy preset chip on Smart Context did not toggle excluded_bundle_ids"
+        );
+        // Restore original excluded state.
+        this.click(preset_btn)?;
+        this.settle()?;
+        ensure!(
+            saved_value(this, "dictionary_learning.excluded_bundle_ids")? == initial_excluded,
+            "toggling quick privacy preset chip twice did not restore excluded_bundle_ids"
+        );
+
+        // Expand prediction disclosure and verify fine-tuning controls render cleanly.
+        this.scroll_to("disclosure-smart-context-prediction")?;
+        this.click("disclosure-smart-context-prediction")?;
+        for key in [
             "smart_context.prediction_enabled",
             "smart_context.dynamic_hotwords_enabled",
             "smart_context.boundary_adjustment_enabled",
@@ -2560,22 +3005,11 @@ mod macos {
             "smart_context.context_detail must render as a native select"
         );
 
-        // Non-vision model shows the gentle model-paused banner on Smart Context page.
+        // Single flagship vision model: enabling screen context never shows the retired model-paused banner.
         this.ensure_toggle("screen_context_enabled", true)?;
-        let snapshot = this.call("snapshot", json!({}))?;
-        let non_vision_idx = snapshot["asr_models"]
-            .as_array()
-            .context("missing asr_models")?
-            .iter()
-            .position(|m| m["id"].is_string() && m["supports_screen_context"] != true)
-            .context("catalog missing non-vision ASR model")?;
-        this.click("recognition")?;
-        this.select_index("asr.model", non_vision_idx)?;
-        this.click("smart-context")?;
-        this.scroll_to("screen-context-model-paused")?;
         ensure!(
-            this.find("screen-context-model-paused")?.visible(),
-            "non-vision model with screen_context_enabled must show model-paused banner"
+            this.window(|window, _| window.try_find("screen-context-model-paused").is_none())?,
+            "retired screen-context-model-paused banner must not render"
         );
 
         // Verify sanitized diagnostics card updates live, clears cleanly via real backend RPC,
@@ -2610,6 +3044,10 @@ mod macos {
             }),
         );
         this.pump()?;
+        this.scroll_to("disclosure-smart-context-diagnostics")?;
+        if this.window(|window, _| window.try_find("smart-context-diagnostics-card").is_none())? {
+            this.click("disclosure-smart-context-diagnostics")?;
+        }
         this.scroll_to("smart-context-diagnostics-card")?;
         ensure!(this.find("smart-context-diagnostics-card")?.visible());
         this.scroll_to("clear-smart-context-diagnostics")?;
@@ -2779,8 +3217,10 @@ mod macos {
         this.scroll_to("semantic-memory-meta")?;
         ensure!(this.find("semantic-memory-meta")?.visible());
         ensure!(this.find("refresh-semantic-memory")?.visible());
-        this.scroll_to("semantic_memory.model")?;
-        ensure!(this.find("semantic_memory.model")?.role() == Some(gpui_kit::Role::ComboBox));
+        ensure!(
+            this.window(|window, _| window.try_find("semantic_memory.model").is_none())?,
+            "retired semantic_memory.model control must not render in memory panel"
+        );
         this.shot("smart-context-memory-panel-zh-light")?;
 
         // Check zero horizontal overflow at minimum 640x480 width too.
@@ -2799,6 +3239,196 @@ mod macos {
         );
 
         // Restore neutral defaults for subsequent test cases.
+        if previous_advanced {
+            this.click("general")?;
+            this.ensure_toggle("ui.advanced_settings", true)?;
+        }
+        this.set("ui.language", json!("en"))?;
+        this.set("ui.color_scheme", json!("light"))?;
+        Ok(())
+    }
+
+    fn icloud_sync_card(this: &mut Harness) -> Result<()> {
+        this.set("ui.language", json!("zh"))?;
+        this.set("ui.color_scheme", json!("light"))?;
+        this.click("general")?;
+        this.settle()?;
+
+        // Toggle icloud_sync.enabled on and confirm persistence on disk.
+        this.ensure_toggle("icloud_sync.enabled", true)?;
+        ensure!(
+            saved_value(this, "icloud_sync.enabled")? == true,
+            "icloud_sync.enabled toggle did not persist to disk"
+        );
+        ensure!(
+            this.window(|window, _| window
+                .try_find("setting-row-icon-icloud_sync.enabled")
+                .is_some())?,
+            "icloud_sync.enabled must render its Cloud icon anchor"
+        );
+
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(1_760_000_000.0);
+
+        // 1. Synced state at 890x687 and 640x480 with zero horizontal overflow.
+        this.sink.emit(
+            "icloud_sync_changed",
+            json!({
+                "enabled": true,
+                "available": true,
+                "status": "synced",
+                "device_count": 2,
+                "last_synced_at": now_ts,
+                "pending_downloads": 0,
+                "last_error": null
+            }),
+        );
+        this.pump()?;
+        this.scroll_to("icloud-sync-status")?;
+        ensure!(this.find("icloud-sync-status")?.visible());
+        let sync_now = this.find("icloud-sync-now")?;
+        ensure!(sync_now.visible() && sync_now.disabled() != Some(true));
+        ensure!(
+            this.window(|window, _| window.try_find("icloud-open-files-settings").is_none())?,
+            "icloud-open-files-settings must not appear in synced state"
+        );
+        this.shot("icloud-sync-synced-zh-light")?;
+
+        // Clicking Sync now emits sync_icloud_now.
+        let sync_mark = this.intents.len();
+        this.click("icloud-sync-now")?;
+        this.settle()?;
+        ensure!(
+            this.intents[sync_mark..]
+                .iter()
+                .any(|(method, _)| method == "sync_icloud_now"),
+            "icloud-sync-now click did not emit sync_icloud_now"
+        );
+
+        // 2. Syncing state disables Sync now button.
+        this.sink.emit(
+            "icloud_sync_changed",
+            json!({
+                "enabled": true,
+                "available": true,
+                "status": "syncing",
+                "device_count": 2,
+                "last_synced_at": now_ts,
+                "pending_downloads": 0,
+                "last_error": null
+            }),
+        );
+        this.pump()?;
+        this.scroll_to("icloud-sync-now")?;
+        ensure!(
+            this.find("icloud-sync-now")?.disabled() == Some(true),
+            "icloud-sync-now must be disabled while syncing"
+        );
+
+        // 3. Narrow 640x480 checks across downloading, permission_denied, error, and unavailable.
+        this.resize(640., 480.)?;
+        this.sink.emit(
+            "icloud_sync_changed",
+            json!({
+                "enabled": true,
+                "available": true,
+                "status": "downloading",
+                "device_count": 2,
+                "last_synced_at": now_ts,
+                "pending_downloads": 1,
+                "last_error": null
+            }),
+        );
+        this.pump()?;
+        this.scroll_to("icloud-sync-status")?;
+        ensure!(this.find("icloud-sync-status")?.visible());
+        this.shot("minimum-icloud-sync-downloading-zh-light")?;
+
+        this.sink.emit(
+            "icloud_sync_changed",
+            json!({
+                "enabled": true,
+                "available": false,
+                "status": "permission_denied",
+                "device_count": 0,
+                "last_synced_at": null,
+                "pending_downloads": 0,
+                "last_error": null
+            }),
+        );
+        this.pump()?;
+        this.scroll_to("icloud-open-files-settings")?;
+        ensure!(this.find("icloud-open-files-settings")?.visible());
+        this.shot("minimum-icloud-sync-permission-denied-zh-light")?;
+
+        let files_mark = this.intents.len();
+        this.click("icloud-open-files-settings")?;
+        this.settle()?;
+        ensure!(
+            this.intents[files_mark..]
+                .iter()
+                .any(|(method, _)| method == "open_files_and_folders_settings"),
+            "icloud-open-files-settings click did not emit open_files_and_folders_settings"
+        );
+
+        this.sink.emit(
+            "icloud_sync_changed",
+            json!({
+                "enabled": true,
+                "available": true,
+                "status": "error",
+                "device_count": 1,
+                "last_synced_at": now_ts,
+                "pending_downloads": 0,
+                "last_error": "无法读取 iCloud 云盘同步目录"
+            }),
+        );
+        this.pump()?;
+        this.scroll_to("icloud-sync-status")?;
+        ensure!(this.find("icloud-sync-status")?.visible());
+        this.shot("minimum-icloud-sync-error-zh-light")?;
+
+        // Toggle off and verify unavailable state still surfaces cleanly with Sync now disabled.
+        this.ensure_toggle("icloud_sync.enabled", false)?;
+        ensure!(
+            saved_value(this, "icloud_sync.enabled")? == false,
+            "icloud_sync.enabled toggle off did not persist to disk"
+        );
+        this.sink.emit(
+            "icloud_sync_changed",
+            json!({
+                "enabled": false,
+                "available": false,
+                "status": "unavailable",
+                "device_count": 0,
+                "last_synced_at": null,
+                "pending_downloads": 0,
+                "last_error": null
+            }),
+        );
+        this.pump()?;
+        this.scroll_to("icloud-sync-status")?;
+        ensure!(this.find("icloud-sync-status")?.visible());
+        ensure!(this.find("icloud-sync-now")?.disabled() == Some(true));
+        this.shot("minimum-icloud-sync-unavailable-zh-light")?;
+
+        // Restore neutral defaults for subsequent test cases.
+        this.sink.emit(
+            "icloud_sync_changed",
+            json!({
+                "enabled": false,
+                "available": true,
+                "status": "disabled",
+                "device_count": 0,
+                "last_synced_at": null,
+                "pending_downloads": 0,
+                "last_error": null
+            }),
+        );
+        this.pump()?;
+        this.resize(890., 687.)?;
         this.set("ui.language", json!("en"))?;
         this.set("ui.color_scheme", json!("light"))?;
         Ok(())
@@ -2816,6 +3446,7 @@ mod macos {
                 "scenes",
                 "dictionary",
                 "smart-context",
+                "icloud-sync",
                 "drafts",
                 "mic-timer",
                 "calibration",
@@ -2857,6 +3488,12 @@ mod macos {
             smart_context_and_memory_panel(&mut this)?;
             println!(
                 "Native Smart Context card, memory panel, model-paused banner, and unified privacy link passed"
+            );
+        }
+        if case == "all" || case == "icloud-sync" {
+            icloud_sync_card(&mut this)?;
+            println!(
+                "Native iCloud Sync card: toggle persistence, synced/syncing/downloading/permission_denied/error/unavailable states at 640x480 passed"
             );
         }
         if case == "all" || case == "drafts" {

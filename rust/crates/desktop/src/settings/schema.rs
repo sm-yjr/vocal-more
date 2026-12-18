@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The editable surface is explicit, independent from its visual arrangement.
 //! Backend validation remains authoritative; this schema adds early UI feedback.
+use gpui_kit::assets::IconName;
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +70,6 @@ pub enum Kind {
     Secret,
     List,
     Choice(&'static [(&'static str, &'static str, &'static str)]),
-    Model,
     Device,
     Slider {
         min: f32,
@@ -196,8 +196,8 @@ pub const FIELDS: &[Field] = &[
         "Network proxy",
         true,
         Kind::Text,
-        "留空为直连，支持 http://host:port 和 socks5://host:port。",
-        "Leave blank for a direct connection. Supports http://host:port and socks5://host:port."
+        "留空直连，支持 http:// 或 socks5:// 代理。",
+        "Blank for direct access; supports http:// or socks5://."
     ),
     field!(
         "ui.capsule_position",
@@ -211,7 +211,7 @@ pub const FIELDS: &[Field] = &[
             ("custom", "记住拖拽位置", "Remember dragged")
         ]),
         "免提录音时可直接拖动胶囊调整位置。",
-        "Drag the capsule during hands-free recording to move it."
+        "Drag the capsule during hands-free recording to reposition."
     ),
     field!(
         "ui.language",
@@ -220,18 +220,8 @@ pub const FIELDS: &[Field] = &[
         "Interface language",
         false,
         Kind::Choice(&[("zh", "简体中文", "简体中文"), ("en", "English", "English")]),
-        "切换菜单栏、悬浮胶囊和设置窗口的语言。",
-        "Switch the language for the menu bar, capsule, and settings window."
-    ),
-    field!(
-        "update_channel",
-        General,
-        "更新通道",
-        "Update channel",
-        false,
-        Kind::Choice(&[("stable", "稳定版", "Stable"), ("beta", "Beta", "Beta")]),
-        "选择接收稳定版或 Beta 更新。",
-        "Receive stable or Beta updates."
+        "设置菜单栏、胶囊与设置窗口语言。",
+        "Language for the menu bar, capsule, and settings."
     ),
     field!(
         "ui.advanced_settings",
@@ -240,31 +230,45 @@ pub const FIELDS: &[Field] = &[
         "Expand advanced sections",
         false,
         Kind::Toggle,
-        "打开设置页时默认展开高级参数和诊断信息。",
-        "Keep advanced controls and diagnostics expanded by default."
+        "默认展开各页的高级参数与诊断。",
+        "Keep advanced controls and diagnostics expanded."
+    ),
+    field!(
+        "icloud_sync.enabled",
+        General,
+        "iCloud 多设备同步",
+        "iCloud sync",
+        false,
+        Kind::Toggle,
+        "跨 Mac 合并词典、隐私排除应用与语义记忆，不同步 API Key。",
+        "Merge dictionary, privacy exclusions, and semantic memory across Macs. API key stays local."
     ),
     field!(
         "default_mode",
-        General,
-        "默认模式",
-        "Default recording mode",
+        Audio,
+        "触发方式",
+        "Trigger mode",
         false,
         Kind::Choice(&[
-            ("walkie_talkie", "按住说话", "Push to talk"),
-            ("realtime_long", "免提长录音", "Hands-free")
+            (
+                "realtime_long",
+                "轻按进免提，按住说话",
+                "Tap for hands-free, hold to talk"
+            ),
+            ("walkie_talkie", "仅按住说话，松开结束", "Push to talk only")
         ]),
-        "短按切换免提，按住说话、松开结束。",
-        "Tap to toggle hands-free. Hold to speak and release to finish."
+        "设置轻按进免提，或仅按住说话。",
+        "Tap to toggle hands-free, or hold-to-talk only."
     ),
     field!(
         "auto_paste",
-        General,
+        Audio,
         "自动粘贴",
         "Automatically paste results",
         false,
         Kind::Toggle,
-        "识别完成后自动粘贴到当前输入位置。",
-        "Paste the result into the active app when dictation finishes."
+        "停麦后直接粘贴到当前光标处。",
+        "Paste directly at the cursor when dictation finishes."
     ),
     field!(
         "restore_clipboard",
@@ -274,7 +278,7 @@ pub const FIELDS: &[Field] = &[
         true,
         Kind::Toggle,
         "粘贴后恢复原来的剪贴板内容。",
-        "Restore the previous clipboard contents after pasting."
+        "Restore your previous clipboard after pasting."
     ),
     field!(
         "audio.input_device",
@@ -283,8 +287,8 @@ pub const FIELDS: &[Field] = &[
         "Input device",
         false,
         Kind::Device,
-        "使用系统默认设备或指定麦克风。",
-        "Use the system default or pick a microphone."
+        "跟随系统默认，或指定麦克风。",
+        "Follow system default or pick a microphone."
     ),
     field!(
         "audio.capture_backend",
@@ -304,8 +308,8 @@ pub const FIELDS: &[Field] = &[
                 "Apple Voice Processing"
             )
         ]),
-        "实际运行模式和回退原因见下方音频采集诊断。",
-        "See Capture diagnostics below for the active mode and any fallback."
+        "运行模式与回退原因见下方采集诊断。",
+        "See Capture diagnostics below for active mode and fallback."
     ),
     field!(
         "audio.instant_capture",
@@ -314,8 +318,8 @@ pub const FIELDS: &[Field] = &[
         "Instant capture standby",
         true,
         Kind::Toggle,
-        "听写后保留 90 秒内存预录，连续说话不漏首字。超时、锁屏或休眠后自动释放。",
-        "Keep a 90-second memory buffer after dictation so consecutive phrases do not clip. Releases on idle, lock, or sleep."
+        "停麦后保留 90 秒预录防漏首字，空闲或锁屏自动释放。",
+        "Keep a 90s buffer after dictation to avoid clipping; releases on idle or lock."
     ),
     field!(
         "audio.gain_mode",
@@ -327,8 +331,8 @@ pub const FIELDS: &[Field] = &[
             ("automatic", "自动增益", "Automatic gain"),
             ("manual", "手动软件增益", "Manual software gain")
         ]),
-        "低声输入建议用手动增益配合高通滤波。",
-        "Use manual gain with a high-pass filter for low-voice input."
+        "低声说话建议配合手动增益与高通滤波。",
+        "Use manual gain with a high-pass filter for whispering."
     ),
     field!(
         "audio.gain",
@@ -343,8 +347,8 @@ pub const FIELDS: &[Field] = &[
             unit: "dB",
             gain_db: true
         },
-        "放大低声人声，注意避免带入过多环境噪声。",
-        "Boost quiet speech without raising room noise too far."
+        "放大轻声人声，避免过高引入底噪。",
+        "Boost quiet speech without pulling in room noise."
     ),
     field!(
         "audio.waveform_ceiling_dbfs",
@@ -360,7 +364,7 @@ pub const FIELDS: &[Field] = &[
             gain_db: false
         },
         "仅调整胶囊波形的满幅刻度。",
-        "Sets the full-scale level for the capsule waveform."
+        "Adjusts only the capsule waveform ceiling."
     ),
     field!(
         "audio.highpass_filter",
@@ -369,8 +373,8 @@ pub const FIELDS: &[Field] = &[
         "High-pass filter",
         true,
         Kind::Toggle,
-        "滤除风扇、空调和桌面振动等低频噪声。",
-        "Cut low-frequency rumble from fans, AC, and desk vibration."
+        "滤除风扇、空调与桌面低频嗡声。",
+        "Cut low-frequency rumble from fans, AC, and desks."
     ),
     field!(
         "audio.highpass_freq",
@@ -395,7 +399,7 @@ pub const FIELDS: &[Field] = &[
         "Dynamics and soft limiter",
         true,
         Kind::Toggle,
-        "高增益下压限峰值，减少破音和削波。",
+        "高增益下压限峰值，防止破音削波。",
         "Limit loud peaks at high gain to prevent clipping."
     ),
     field!(
@@ -405,8 +409,8 @@ pub const FIELDS: &[Field] = &[
         "Noise gate",
         true,
         Kind::Toggle,
-        "停顿时压低底噪、键盘和风扇声，不截断说话。适合心形桌面麦。",
-        "Lower room, keyboard, and fan noise between phrases without cutting speech. Useful for cardioid desktop mics."
+        "停顿时压低底噪与键盘声，适合心形麦。",
+        "Quiet room and keyboard noise between phrases; ideal for cardioid mics."
     ),
     field!(
         "audio.noise_gate_threshold_db",
@@ -421,8 +425,8 @@ pub const FIELDS: &[Field] = &[
             unit: "dBFS",
             gain_db: false
         },
-        "低于该电平的背景声会被压低，心形麦常用 -38 dBFS。",
-        "Sounds below this level are reduced. Cardioid mics usually work well around -38 dBFS."
+        "低于该电平时压低背景声（心形麦常用 -38 dBFS）。",
+        "Quiets sounds below this level (cardioid mics typically -38 dBFS)."
     ),
     field!(
         "audio.tail_padding_ms",
@@ -437,32 +441,8 @@ pub const FIELDS: &[Field] = &[
             unit: "ms",
             gain_db: false
         },
-        "松开快捷键后多录一小段，避免漏掉句尾字。",
-        "Keep recording briefly after key release so final syllables are not cut off."
-    ),
-    field!(
-        "asr.model",
-        Recognition,
-        "识别模型",
-        "Recognition model",
-        false,
-        Kind::Model,
-        "选择用于语音转文字的识别模型。",
-        "Choose the speech recognition model."
-    ),
-    field!(
-        "asr.language",
-        Recognition,
-        "识别语言",
-        "Recognition language",
-        false,
-        Kind::Choice(&[
-            ("auto", "自动识别", "Automatic"),
-            ("zh", "中文", "Chinese"),
-            ("en", "英语", "English")
-        ]),
-        "自动识别支持中英双语混说。",
-        "Automatic handles mixed Chinese and English dictation."
+        "松键后多录一小段，避免截断尾音。",
+        "Record briefly after key release so final words aren't clipped."
     ),
     field!(
         "cursor_context_enabled",
@@ -471,8 +451,8 @@ pub const FIELDS: &[Field] = &[
         "Read cursor context",
         false,
         Kind::Toggle,
-        "开始听写时读取光标附近文本、选中内容和窗口标题，提高术语准确率。",
-        "Read text near the cursor, the selection, and the window title to improve term accuracy."
+        "读取光标附近文本与选区，提升术语准确率。",
+        "Read nearby text and selection to improve term accuracy."
     ),
     field!(
         "screen_context_enabled",
@@ -481,8 +461,8 @@ pub const FIELDS: &[Field] = &[
         "Active window context",
         false,
         Kind::Toggle,
-        "听写时读取当前窗口画面，帮助识别界面术语、代码和人名。需支持视觉的模型和屏幕录制权限。",
-        "Read the active window during dictation to recognize visible terms, code, and names. Requires a vision model and Screen Recording permission."
+        "结合当前窗口画面识别术语与代码，需屏幕录制权限。",
+        "Read the active window for terms and code; needs Screen Recording permission."
     ),
     field!(
         "semantic_memory.enabled",
@@ -491,55 +471,45 @@ pub const FIELDS: &[Field] = &[
         "Personal semantic memory",
         false,
         Kind::Toggle,
-        "按应用记录常用术语和上下文，并在后台整理通用偏好，不拖慢上屏。",
-        "Save per-app terms and context in the background without delaying paste."
-    ),
-    field!(
-        "semantic_memory.model",
-        SmartContext,
-        "记忆整理模型",
-        "Memory model",
-        true,
-        Kind::Model,
-        "后台整理记忆使用的模型，默认 Qwen 4 Max，也可改用 Flash 模型降低费用。",
-        "Model used to organize memory in the background. Defaults to Qwen 4 Max, or switch to Flash to lower cost."
+        "按应用后台积累常用术语与偏好，不拖慢上屏。",
+        "Learn per-app terms and preferences in the background without delaying paste."
     ),
     field!(
         "smart_context.prediction_enabled",
         SmartContext,
         "智能输入预测",
         "Speech input prediction",
-        false,
+        true,
         Kind::Toggle,
-        "结合当前应用、光标位置和选区，本地预测领域、语言、格式和候选术语，不增加额外请求。",
-        "Predict domain, language, format, and candidate terms locally from the active app and cursor without extra network requests."
+        "本地预测当前领域、格式与候选术语，无额外请求。",
+        "Predict domain, format, and terms locally with no extra requests."
     ),
     field!(
         "smart_context.dynamic_hotwords_enabled",
         SmartContext,
         "动态热词增强",
         "Dynamic hotword boost",
-        false,
+        true,
         Kind::Toggle,
-        "提取光标附近的代码标识符与中英文专有名词，并与词典融合加权。",
-        "Extract nearby code identifiers and bilingual proper nouns and rank them alongside your dictionary."
+        "提取光标附近的标识符与专有名词，融入热词加权。",
+        "Boost nearby code identifiers and proper nouns alongside your dictionary."
     ),
     field!(
         "smart_context.boundary_adjustment_enabled",
         SmartContext,
         "智能光标衔接",
         "Smart cursor alignment",
-        false,
+        true,
         Kind::Toggle,
-        "句中插入或列表续写时自动清理重复空格、标点和列表符号，位置不确定时保持原文。",
-        "Clean duplicate spaces, punctuation, and list markers during mid-sentence or list insertion; leaves text unchanged when uncertain."
+        "句中插入时自动清理重复空格与标点，不确定则保持原样。",
+        "Clean duplicate spaces and punctuation on mid-sentence paste; stays untouched when unsure."
     ),
     field!(
         "smart_context.context_detail",
         SmartContext,
         "上下文详细程度",
         "Context detail",
-        false,
+        true,
         Kind::Choice(&[
             (
                 "minimal",
@@ -553,8 +523,8 @@ pub const FIELDS: &[Field] = &[
                 "Extended (more surrounding text)"
             )
         ]),
-        "控制发送给模型的上下文范围；精简模式仅传领域与术语，不传光标正文和近期听写。",
-        "Control how much context is sent to models. Minimal sends only domain and terms without cursor text or recent turns."
+        "控制发给模型的上下文范围；精简模式不传正文。",
+        "Control context sent to models; Minimal omits cursor text and recent turns."
     ),
     field!(
         "asr.realtime_url",
@@ -563,8 +533,8 @@ pub const FIELDS: &[Field] = &[
         "Workspace realtime endpoint",
         true,
         Kind::Text,
-        "留空使用公共端点。自定义端点须符合 wss://…maas.aliyuncs.com/api-ws/v1/realtime。",
-        "Leave blank for the public endpoint. Custom URLs must match wss://…maas.aliyuncs.com/api-ws/v1/realtime."
+        "留空用公共端点；自定义须为 wss://…maas.aliyuncs.com/api-ws/v1/realtime。",
+        "Blank uses public endpoint; custom URLs must match wss://…maas.aliyuncs.com/api-ws/v1/realtime."
     ),
     field!(
         "enable_polish",
@@ -573,8 +543,8 @@ pub const FIELDS: &[Field] = &[
         "Enable polish",
         false,
         Kind::Toggle,
-        "清理口语词并按所选风格整理文本。3.1 模型在原话轻修下直接一步输出。",
-        "Remove filler words and format output. The 3.1 model handles Light clean in a single pass."
+        "去除口语词并整理排版，由实时模型一步输出。",
+        "Clean filler words and refine output directly in realtime."
     ),
     field!(
         "llm.polish_mode",
@@ -587,7 +557,7 @@ pub const FIELDS: &[Field] = &[
             ("prompt", "提示词", "Prompt")
         ]),
         "选择常规听写或 AI 提示词格式。",
-        "Choose standard dictation or AI prompt formatting."
+        "Choose standard dictation or AI prompt format."
     ),
     field!(
         "llm.output_language",
@@ -600,8 +570,8 @@ pub const FIELDS: &[Field] = &[
             ("zh", "中文", "Chinese"),
             ("en", "英语", "English")
         ]),
-        "保留原语言，或统一输出为中文或英文。",
-        "Keep the spoken language or output in Chinese or English."
+        "保留口述语言，或统一译为中/英文。",
+        "Keep spoken language or output in Chinese or English."
     ),
     field!(
         "llm.level",
@@ -615,7 +585,7 @@ pub const FIELDS: &[Field] = &[
             ("strong", "深度", "Strong")
         ]),
         "控制去口语词和改写句式的幅度。",
-        "How much to remove filler words and tighten phrasing."
+        "Control how strongly phrasing is cleaned up."
     ),
     field!(
         "llm.structured",
@@ -625,7 +595,7 @@ pub const FIELDS: &[Field] = &[
         true,
         Kind::Toggle,
         "按内容自动分段或列点。",
-        "Break long speech into paragraphs and lists."
+        "Split long speech into paragraphs and bullets."
     ),
     field!(
         "llm.tone",
@@ -639,7 +609,7 @@ pub const FIELDS: &[Field] = &[
             ("direct", "直接", "Direct")
         ]),
         "调整输出文本的语气。",
-        "Set the tone of polished text."
+        "Set the tone of polished output."
     ),
     field!(
         "llm.persona",
@@ -655,43 +625,7 @@ pub const FIELDS: &[Field] = &[
             ("chat", "聊天", "Chat")
         ]),
         "匹配技术文档、工作沟通或日常聊天。",
-        "Match technical writing, work messages, or casual chat."
-    ),
-    field!(
-        "llm.model",
-        Recognition,
-        "润色模型",
-        "Polish model",
-        true,
-        Kind::Model,
-        "第二阶段文本润色使用的模型。",
-        "Model used for second-stage polishing."
-    ),
-    field!(
-        "llm.temperature",
-        Recognition,
-        "生成温度",
-        "Temperature",
-        true,
-        Kind::Slider {
-            min: 0.,
-            max: 1.,
-            step: 0.1,
-            unit: "",
-            gain_db: false
-        },
-        "数值越低越贴近原话，越高表达变化越多。",
-        "Lower values stay closer to your words. Higher values vary phrasing more."
-    ),
-    field!(
-        "llm.enable_thinking",
-        Recognition,
-        "深度思考",
-        "Thinking",
-        true,
-        Kind::Toggle,
-        "仅对支持深度思考的模型生效。",
-        "Available only on models that support thinking."
+        "Match technical docs, work messages, or casual chat."
     ),
     field!(
         "dictionary_learning.enabled",
@@ -700,8 +634,8 @@ pub const FIELDS: &[Field] = &[
         "Automatic dictionary learning",
         false,
         Kind::Toggle,
-        "在本机观察粘贴后的手动修改，自动排除敏感应用。",
-        "Watch post-paste edits locally and skip excluded apps."
+        "本地观察粘贴后修改，云端分类候选纠错，跳过密码框与排除应用。",
+        "Watches edits locally, classifies candidate corrections in the cloud, skips password fields and excluded apps."
     ),
     field!(
         "dictionary_learning.excluded_bundle_ids",
@@ -710,10 +644,52 @@ pub const FIELDS: &[Field] = &[
         "Privacy excluded apps",
         true,
         Kind::List,
-        "名单中的应用会跳过窗口截屏、光标读取、语义记忆和自动词典学习。",
-        "Skip window screenshots, cursor context, semantic memory, and dictionary learning in these apps."
+        "跳过名单应用的窗口截屏、光标读取、语义记忆与词典学习。",
+        "Skip window screenshots, cursor reads, semantic memory, and dictionary learning."
     ),
 ];
+
+/// Semantic Lucide icon anchors for primary (`!advanced`) setting rows.
+/// Recessed advanced-drawer controls intentionally omit row icons to preserve visual hierarchy.
+pub fn field_icon(key: &str) -> Option<IconName> {
+    match key {
+        "api_key" => Some(IconName::KeyRound),
+        "default_mode" => Some(IconName::Keyboard),
+        "auto_paste" => Some(IconName::ClipboardPaste),
+        "audio.input_device" => Some(IconName::Mic),
+        "enable_polish" => Some(IconName::WandSparkles),
+        "llm.output_language" => Some(IconName::Globe),
+        "llm.level" => Some(IconName::Gauge),
+        "cursor_context_enabled" => Some(IconName::TextCursorInput),
+        "screen_context_enabled" => Some(IconName::ScanEye),
+        "semantic_memory.enabled" => Some(IconName::Brain),
+        "dictionary_learning.enabled" => Some(IconName::BookOpenCheck),
+        "ui.language" => Some(IconName::Globe),
+        "ui.app_icon" => Some(IconName::Palette),
+        "ui.icon_visibility" => Some(IconName::Dock),
+        "ui.color_scheme" => Some(IconName::SunMoon),
+        "ui.interface_material" => Some(IconName::Layers),
+        "ui.reduce_motion" => Some(IconName::Wind),
+        "ui.capsule_position" => Some(IconName::PanelBottom),
+        "ui.advanced_settings" => Some(IconName::SlidersHorizontal),
+        "icloud_sync.enabled" => Some(IconName::Cloud),
+        _ => None,
+    }
+}
+
+/// Core everyday capabilities highlighted with a calm primary-tinted icon anchor.
+pub fn field_featured(key: &str) -> bool {
+    matches!(
+        key,
+        "auto_paste"
+            | "enable_polish"
+            | "screen_context_enabled"
+            | "cursor_context_enabled"
+            | "semantic_memory.enabled"
+            | "dictionary_learning.enabled"
+            | "icloud_sync.enabled"
+    )
+}
 
 /// Visual grouping for fields inside each tab; every field belongs to exactly one section.
 pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
@@ -722,13 +698,6 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
         "DashScope 连接",
         "DashScope connection",
         &["api_key"],
-    ),
-    (Tab::General, "更新", "Updates", &["update_channel"]),
-    (
-        Tab::General,
-        "听写与输入",
-        "Dictation and input",
-        &["default_mode", "auto_paste"],
     ),
     (
         Tab::General,
@@ -754,6 +723,12 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
     ),
     (
         Tab::General,
+        "iCloud 同步",
+        "iCloud Sync",
+        &["icloud_sync.enabled"],
+    ),
+    (
+        Tab::General,
         "粘贴、网络与维护",
         "Paste, network, and maintenance",
         &[
@@ -761,6 +736,12 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
             "network.proxy_url",
             "ui.advanced_settings",
         ],
+    ),
+    (
+        Tab::Audio,
+        "快捷键与触发",
+        "Shortcuts and trigger",
+        &["default_mode", "auto_paste"],
     ),
     (
         Tab::Audio,
@@ -787,12 +768,6 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
         ],
     ),
     (
-        Tab::Recognition,
-        "语音识别",
-        "Speech recognition",
-        &["asr.model", "asr.language"],
-    ),
-    (
         Tab::SmartContext,
         "上下文来源",
         "Context sources",
@@ -800,7 +775,6 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
             "screen_context_enabled",
             "cursor_context_enabled",
             "semantic_memory.enabled",
-            "semantic_memory.model",
         ],
     ),
     (
@@ -816,8 +790,8 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
     ),
     (
         Tab::Recognition,
-        "端点与模型规格",
-        "Endpoint and model specs",
+        "空间实时端点",
+        "Workspace realtime endpoint",
         &["asr.realtime_url"],
     ),
     (
@@ -836,12 +810,6 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
             "llm.tone",
             "llm.persona",
         ],
-    ),
-    (
-        Tab::Recognition,
-        "润色模型与自定义提示词",
-        "Polish model and custom prompts",
-        &["llm.model", "llm.temperature", "llm.enable_thinking"],
     ),
     (
         Tab::Dictionary,
@@ -870,6 +838,13 @@ pub const RETIRED_UI_KEYS: &[&str] = &[
     "hotkey.double_tap_threshold",
     "streaming_paste",
     "native_fast_paste",
+    "asr.model",
+    "asr.language",
+    "llm.model",
+    "llm.temperature",
+    "llm.enable_thinking",
+    "semantic_memory.model",
+    "update_channel",
 ];
 pub const PROMPT_CATEGORIES: &[(&str, &str, &str)] = &[
     ("output_type", "输出类型", "Output type"),
@@ -921,126 +896,18 @@ pub const ACTIONS: &[&str] = &[
     "refreshSemanticMemory",
     "getSmartContextDiagnostics",
     "clearSmartContextDiagnostics",
+    "syncIcloudNow",
+    "openFilesAndFoldersSettings",
 ];
 
 pub fn get<'a>(config: &'a Value, key: &str) -> &'a Value {
     key.split('.').fold(config, |value, part| &value[part])
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct AudioPresetSpec {
-    pub id: &'static str,
-    pub gain: f64,
-    pub gain_tolerance: f64,
-    pub highpass_freq: i64,
-    pub noise_gate: bool,
-    pub noise_gate_threshold_db: Option<f64>,
-    pub capture_backend: Option<&'static str>,
-}
-
-pub const AUDIO_PRESETS: &[AudioPresetSpec] = &[
-    AudioPresetSpec {
-        id: "whisper",
-        gain: 8.0,
-        gain_tolerance: 0.25,
-        highpass_freq: 220,
-        noise_gate: false,
-        noise_gate_threshold_db: None,
-        capture_backend: None,
-    },
-    AudioPresetSpec {
-        id: "normal",
-        gain: 4.0,
-        gain_tolerance: 0.25,
-        highpass_freq: 200,
-        noise_gate: false,
-        noise_gate_threshold_db: None,
-        capture_backend: None,
-    },
-    AudioPresetSpec {
-        id: "noisy",
-        gain: 6.0,
-        gain_tolerance: 0.25,
-        highpass_freq: 280,
-        noise_gate: false,
-        noise_gate_threshold_db: None,
-        capture_backend: None,
-    },
-    AudioPresetSpec {
-        id: "cardioid",
-        gain: 1.41,
-        gain_tolerance: 0.2,
-        highpass_freq: 120,
-        noise_gate: true,
-        noise_gate_threshold_db: Some(-38.0),
-        capture_backend: Some("low_latency"),
-    },
-];
-
-fn resolve_audio_preset(name: &str) -> &'static AudioPresetSpec {
-    AUDIO_PRESETS
-        .iter()
-        .find(|spec| spec.id == name)
-        .unwrap_or(&AUDIO_PRESETS[1])
-}
-
-pub fn audio_preset_updates(name: &str) -> serde_json::Map<String, Value> {
-    let spec = resolve_audio_preset(name);
-    let mut updates = serde_json::Map::new();
-    updates.insert("audio.gain_mode".into(), json!("manual"));
-    updates.insert("audio.gain".into(), json!(spec.gain));
-    updates.insert("audio.highpass_filter".into(), json!(true));
-    updates.insert("audio.highpass_freq".into(), json!(spec.highpass_freq));
-    updates.insert("audio.soft_limiter".into(), json!(true));
-    updates.insert("audio.noise_gate".into(), json!(spec.noise_gate));
-    if let Some(threshold) = spec.noise_gate_threshold_db {
-        updates.insert("audio.noise_gate_threshold_db".into(), json!(threshold));
-    }
-    if let Some(backend) = spec.capture_backend {
-        updates.insert("audio.capture_backend".into(), json!(backend));
-    }
-    updates
-}
-
-pub fn audio_preset_form_patch(name: &str) -> Value {
-    let spec = resolve_audio_preset(name);
-    let mut audio = serde_json::Map::new();
-    audio.insert("gain_mode".into(), json!("manual"));
-    audio.insert("gain".into(), json!(spec.gain));
-    audio.insert("highpass_filter".into(), json!(true));
-    audio.insert("highpass_freq".into(), json!(spec.highpass_freq));
-    audio.insert("soft_limiter".into(), json!(true));
-    audio.insert("noise_gate".into(), json!(spec.noise_gate));
-    if let Some(threshold) = spec.noise_gate_threshold_db {
-        audio.insert("noise_gate_threshold_db".into(), json!(threshold));
-    }
-    if let Some(backend) = spec.capture_backend {
-        audio.insert("capture_backend".into(), json!(backend));
-    }
-    json!({ "audio": Value::Object(audio) })
-}
-
-pub fn active_audio_preset(config: &Value) -> Option<&'static str> {
-    if get(config, "audio.gain_mode") != "manual"
-        || get(config, "audio.highpass_filter") != true
-        || get(config, "audio.soft_limiter") != true
-    {
-        return None;
-    }
-    let gain = get(config, "audio.gain").as_f64()?;
-    let freq = get(config, "audio.highpass_freq").as_f64()?;
-    let noise_gate = get(config, "audio.noise_gate") == true;
-    let capture_backend = get(config, "audio.capture_backend").as_str();
-    AUDIO_PRESETS.iter().find_map(|spec| {
-        (spec.noise_gate == noise_gate
-            && spec
-                .capture_backend
-                .is_none_or(|backend| capture_backend == Some(backend))
-            && (gain - spec.gain).abs() < spec.gain_tolerance
-            && (freq - spec.highpass_freq as f64).abs() < 5.0)
-            .then_some(spec.id)
-    })
-}
+pub use vocal_more_backend::audio_profile::{
+    AUDIO_PRESETS, AudioPresetSpec, active_audio_preset, audio_preset_form_patch,
+    audio_preset_updates,
+};
 pub fn put(config: &mut Value, key: &str, value: Value) {
     let mut target = config;
     let mut parts = key.split('.').peekable();
@@ -1303,76 +1170,6 @@ pub fn format_last_session(last: &Value, native_backend: &Value, english: bool) 
         t("暂无最近录音诊断", "No recent session diagnostics").into()
     } else {
         parts.join(" · ")
-    }
-}
-
-pub fn format_model_spec_value(key: &str, value: &Value, english: bool) -> String {
-    let t = |zh: &'static str, en: &'static str| if english { en } else { zh };
-    if value.is_null() {
-        return "—".into();
-    }
-    match key {
-        "transport" => match value.as_str() {
-            Some("realtime_ws") => t("实时 WebSocket", "Realtime WebSocket").into(),
-            Some("short_file") => t("短音频文件识别", "Short-audio file transcription").into(),
-            Some("omni_offline") => {
-                t("多模态离线文件识别", "Multimodal offline transcription").into()
-            }
-            Some("file" | "http" | "rest") => t("文件转写", "File transcription").into(),
-            _ => t("自定义传输", "Custom transport").into(),
-        },
-        "pipeline" => match value.as_str() {
-            Some("hybrid_asr") => t("混合模式", "Hybrid").into(),
-            Some("native_asr") => t("直接输出", "Direct").into(),
-            Some("cascade" | "two_stage" | "asr_llm") => {
-                t("识别 + 二阶段润色", "ASR + second-stage polish").into()
-            }
-            Some("inline_generation") => t("多模态模型内润色", "Inline multimodal polish").into(),
-            _ => t("标准识别", "Standard ASR").into(),
-        },
-        "supports_super_hotwords"
-        | "supports_native_disfluency_removal"
-        | "supports_screen_context"
-        | "handles_inline_polish"
-        | "supports_instant_hotwords" => match value.as_bool() {
-            Some(true) => t("支持", "Supported").into(),
-            Some(false) => t("不支持", "Not supported").into(),
-            None => "—".into(),
-        },
-        "language_count" | "chinese_dialect_count" => value
-            .as_u64()
-            .map(|count| {
-                if english {
-                    count.to_string()
-                } else {
-                    format!("{count} 种")
-                }
-            })
-            .unwrap_or_else(|| "—".into()),
-        "max_input_tokens" => value
-            .as_u64()
-            .map(|tokens| format!("{} tokens", format_thousands(tokens)))
-            .unwrap_or_else(|| "—".into()),
-        "max_audio_seconds" | "rollover_audio_seconds" => value
-            .as_u64()
-            .map(|secs| {
-                if english {
-                    format!("{secs} s")
-                } else {
-                    format!("{secs} 秒")
-                }
-            })
-            .unwrap_or_else(|| "—".into()),
-        _ => match value {
-            Value::Bool(flag) => t(
-                if *flag { "支持" } else { "不支持" },
-                if *flag { "Supported" } else { "Not supported" },
-            )
-            .into(),
-            Value::Number(num) => num.to_string(),
-            Value::String(text) if !text.trim().is_empty() => text.clone(),
-            _ => "—".into(),
-        },
     }
 }
 
@@ -1685,48 +1482,6 @@ mod tests {
             "No recent session diagnostics"
         );
 
-        // Model specs: no raw transport/pipeline/boolean strings across all shipped catalog values
-        assert_eq!(
-            format_model_spec_value("transport", &json!("realtime_ws"), false),
-            "实时 WebSocket"
-        );
-        assert_eq!(
-            format_model_spec_value("transport", &json!("short_file"), true),
-            "Short-audio file transcription"
-        );
-        assert_eq!(
-            format_model_spec_value("transport", &json!("omni_offline"), false),
-            "多模态离线文件识别"
-        );
-        assert_eq!(
-            format_model_spec_value("pipeline", &json!("hybrid_asr"), false),
-            "混合模式"
-        );
-        assert_eq!(
-            format_model_spec_value("pipeline", &json!("cascade"), true),
-            "ASR + second-stage polish"
-        );
-        assert_eq!(
-            format_model_spec_value("pipeline", &json!("inline_generation"), false),
-            "多模态模型内润色"
-        );
-        assert_eq!(
-            format_model_spec_value("supports_super_hotwords", &json!(true), false),
-            "支持"
-        );
-        assert_eq!(
-            format_model_spec_value("supports_super_hotwords", &json!(false), true),
-            "Not supported"
-        );
-        assert_eq!(
-            format_model_spec_value("max_input_tokens", &json!(12000), true),
-            "12,000 tokens"
-        );
-        assert_eq!(
-            format_model_spec_value("rollover_audio_seconds", &json!(60), false),
-            "60 秒"
-        );
-
         // Calibration values: human units instead of raw JSON primitives
         assert_eq!(
             format_calibration_value("audio.gain_mode", &json!("manual"), false),
@@ -2008,7 +1763,6 @@ mod tests {
                 "screen_context_enabled",
                 "cursor_context_enabled",
                 "semantic_memory.enabled",
-                "semantic_memory.model",
             ]
         );
         let prediction_section = SECTIONS
@@ -2036,21 +1790,52 @@ mod tests {
         assert!(!enabled.advanced);
         assert!(matches!(enabled.kind, Kind::Toggle));
 
-        let model = FIELDS
-            .iter()
-            .find(|field| field.key == "semantic_memory.model")
-            .expect("semantic_memory.model field");
-        assert_eq!(model.tab, Tab::SmartContext);
-        assert!(model.advanced);
-        assert!(matches!(model.kind, Kind::Model));
-        assert!(model.hint_zh.contains("Qwen 4 Max"));
-        assert!(model.hint_en.contains("Qwen 4 Max"));
+        for retired in [
+            "asr.model",
+            "asr.language",
+            "llm.model",
+            "llm.temperature",
+            "llm.enable_thinking",
+            "semantic_memory.model",
+            "update_channel",
+        ] {
+            assert!(
+                RETIRED_UI_KEYS.contains(&retired),
+                "{retired} must be listed in RETIRED_UI_KEYS"
+            );
+            assert!(
+                !FIELDS.iter().any(|field| field.key == retired),
+                "retired field {retired} must not exist in FIELDS"
+            );
+            assert!(
+                field_icon(retired).is_none(),
+                "retired field {retired} must not carry a row icon"
+            );
+        }
+
+        for key in [
+            "smart_context.prediction_enabled",
+            "smart_context.dynamic_hotwords_enabled",
+            "smart_context.boundary_adjustment_enabled",
+            "smart_context.context_detail",
+        ] {
+            let field = FIELDS
+                .iter()
+                .find(|field| field.key == key)
+                .unwrap_or_else(|| panic!("{key} field missing"));
+            assert_eq!(field.tab, Tab::SmartContext);
+            assert!(
+                field.advanced,
+                "{key} must live under progressive disclosure"
+            );
+        }
 
         let detail = FIELDS
             .iter()
             .find(|field| field.key == "smart_context.context_detail")
             .expect("smart_context.context_detail field");
         assert_eq!(detail.tab, Tab::SmartContext);
+        assert!(detail.advanced);
         assert!(matches!(detail.kind, Kind::Choice(_)));
 
         let excluded = FIELDS
@@ -2061,5 +1846,62 @@ mod tests {
         assert!(excluded.hint_zh.contains("语义记忆"));
         assert!(excluded.hint_en.contains("window screenshots"));
         assert!(excluded.hint_en.contains("semantic memory"));
+
+        let learning = FIELDS
+            .iter()
+            .find(|field| field.key == "dictionary_learning.enabled")
+            .expect("dictionary_learning.enabled field");
+        assert!(learning.hint_zh.contains("云端"));
+        assert!(learning.hint_en.contains("cloud"));
+    }
+
+    #[test]
+    fn every_field_icon_and_home_icon_embeds_non_empty_svg_assets() {
+        use crate::assets::Assets;
+        use gpui_kit::AssetSource;
+
+        for field in FIELDS {
+            if field.advanced {
+                assert!(
+                    field_icon(field.key).is_none(),
+                    "advanced field {} must not carry a row icon anchor",
+                    field.key
+                );
+                assert!(
+                    !field_featured(field.key),
+                    "advanced field {} must not be featured",
+                    field.key
+                );
+            } else {
+                let icon = field_icon(field.key)
+                    .unwrap_or_else(|| panic!("primary field {} is missing a row icon", field.key));
+                let path = icon.path();
+                let bytes = Assets
+                    .load(path.as_ref())
+                    .unwrap_or_else(|err| panic!("failed to load icon {} for {}: {err}", path, field.key))
+                    .unwrap_or_else(|| panic!("blank/missing icon asset {} for {} — add it to SettingsIcons in assets.rs", path, field.key));
+                assert!(
+                    !bytes.is_empty(),
+                    "icon asset {} for {} loaded empty bytes",
+                    path,
+                    field.key
+                );
+            }
+        }
+
+        for home_icon in [
+            IconName::Mic,
+            IconName::Info,
+            IconName::Keyboard,
+            IconName::AudioLines,
+            IconName::WandSparkles,
+        ] {
+            let path = home_icon.path();
+            let bytes = Assets
+                .load(path.as_ref())
+                .unwrap_or_else(|err| panic!("failed to load home icon {path}: {err}"))
+                .unwrap_or_else(|| panic!("missing home icon asset {path} in SettingsIcons"));
+            assert!(!bytes.is_empty(), "home icon {path} loaded empty bytes");
+        }
     }
 }

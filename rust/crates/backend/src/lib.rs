@@ -20,6 +20,7 @@ pub mod provider;
 pub mod scenes;
 pub mod semantic_memory;
 pub mod smart_context;
+pub mod sync;
 pub mod text;
 pub mod wave;
 pub mod workflow;

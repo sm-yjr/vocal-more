@@ -7,6 +7,7 @@ use crate::{
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex},
 };
@@ -141,10 +142,11 @@ impl Config {
         }
         let _ = config.apply_form_inner(value, true);
         if value.as_object().is_some_and(|m| !m.is_empty()) {
-            for field in ["onboarding_completed", "advanced_settings"] {
-                if value["ui"].get(field).is_none() {
-                    config.0["ui"][field] = json!(true);
-                }
+            if value["ui"].get("onboarding_completed").is_none() {
+                config.0["ui"]["onboarding_completed"] = json!(true);
+            }
+            if value["audio"].get("auto_preset_applied").is_none() {
+                config.0["audio"]["auto_preset_applied"] = json!(true);
             }
             if value["audio"].get("gain_mode").is_none() {
                 config.0["audio"]["gain_mode"] = json!("manual");
@@ -159,11 +161,11 @@ impl Config {
                         || persisted_asr_model.and_then(Value::as_str)
                             == Some("qwen-audio-3.1-asr-flash-message"))
                 {
-                    config.0["asr"]["model"] = json!("qwen3.8-omni-flash-realtime");
-                    config.0["asr"]["backend"] = json!("realtime_ws");
                     config.0["screen_context_enabled"] = json!(true);
                 }
             }
+            config.0["asr"]["model"] = json!("qwen3.8-omni-flash-realtime");
+            config.0["asr"]["backend"] = json!("realtime_ws");
         }
         if value["audio"].get("capture_channels").is_none()
             && value["audio"].get("channels").is_some()
@@ -209,6 +211,7 @@ impl Config {
             "network",
             "semantic_memory",
             "smart_context",
+            "icloud_sync",
         ] {
             let Some(fields) = value[section].as_object() else {
                 continue;
@@ -275,6 +278,7 @@ impl Config {
             | "audio.highpass_filter"
             | "audio.soft_limiter"
             | "audio.noise_gate"
+            | "audio.auto_preset_applied"
             | "asr.use_dictionary_corpus"
             | "llm.enable_thinking"
             | "llm.structured"
@@ -286,7 +290,8 @@ impl Config {
             | "smart_context.prediction_enabled"
             | "smart_context.dynamic_hotwords_enabled"
             | "smart_context.boundary_adjustment_enabled"
-            | "semantic_memory.enabled" => {
+            | "semantic_memory.enabled"
+            | "icloud_sync.enabled" => {
                 json!(boolean(value, current.as_bool().unwrap_or(false)))
             }
             "smart_context.context_detail" => {
@@ -510,13 +515,14 @@ impl Config {
             }
             "dictionary_learning.excluded_bundle_ids" => {
                 let mut result = Vec::new();
+                let mut seen = HashSet::new();
                 if let Some(items) = value.as_array() {
                     for item in items.iter().filter_map(Value::as_str) {
                         let s: String = item.trim().chars().take(255).collect();
-                        if !s.is_empty() && !result.contains(&s) {
+                        if !s.is_empty() && seen.insert(s.to_ascii_lowercase()) {
                             result.push(s);
                         }
-                        if result.len() == 100 {
+                        if result.len() == 256 {
                             break;
                         }
                     }
@@ -821,5 +827,52 @@ impl ConfigWriter {
                 .map_err(|error| anyhow::anyhow!("{error}"))
         });
         (progress.durability_uncertain_writes, result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excluded_bundle_ids_dedupes_case_insensitively_and_caps_at_256() {
+        let mut config = Config::default();
+        let mut input: Vec<Value> = vec![
+            json!(" com.Example.Vault "),
+            json!("com.example.vault"),
+            json!("COM.EXAMPLE.VAULT"),
+            json!(""),
+        ];
+        for i in 0..300 {
+            input.push(json!(format!("com.vendor.App{i}")));
+        }
+        config
+            .apply_update("dictionary_learning.excluded_bundle_ids", &json!(input))
+            .unwrap();
+        let items = config
+            .get("dictionary_learning.excluded_bundle_ids")
+            .as_array()
+            .unwrap();
+        assert_eq!(items.len(), 256);
+        assert_eq!(items[0], json!("com.Example.Vault"));
+        assert_eq!(items[1], json!("com.vendor.App0"));
+        assert_eq!(items[255], json!("com.vendor.App254"));
+    }
+
+    #[test]
+    fn icloud_sync_is_opt_in_and_round_trips_persisted_state() {
+        let fresh = Config::default();
+        assert_eq!(fresh.get("icloud_sync.enabled"), &json!(false));
+
+        let legacy = Config::from_persisted(&json!({"api_key": "k"}));
+        assert_eq!(legacy.get("icloud_sync.enabled"), &json!(false));
+
+        let mut enabled = Config::default();
+        enabled
+            .apply_form(&json!({"icloud_sync": {"enabled": true}}))
+            .unwrap();
+        assert_eq!(enabled.get("icloud_sync.enabled"), &json!(true));
+        let reloaded = Config::from_persisted(&enabled.0);
+        assert_eq!(reloaded.get("icloud_sync.enabled"), &json!(true));
     }
 }

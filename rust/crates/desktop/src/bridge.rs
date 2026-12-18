@@ -13,7 +13,10 @@ use tokio::{
     sync::{Notify, oneshot},
     task::JoinSet,
 };
-use vocal_more_backend::application::{Application, CloseFailure, Options};
+use vocal_more_backend::{
+    application::{Application, CloseFailure, Options},
+    audio_profile,
+};
 use vocal_more_core::diagnostics;
 
 pub const UI_QUEUE_CAPACITY: usize = 1024;
@@ -73,6 +76,12 @@ pub(crate) fn preserve_snapshot_config(cached: &Value, incoming: &mut Value) {
     for key in ["config", "api_key_set", "config_revision"] {
         incoming[key] = cached[key].clone();
     }
+    if cached.get("effective_excluded_bundle_ids").is_some() {
+        incoming["effective_excluded_bundle_ids"] = cached["effective_excluded_bundle_ids"].clone();
+    }
+    if cached.get("effective_excluded_rev").is_some() {
+        incoming["effective_excluded_rev"] = cached["effective_excluded_rev"].clone();
+    }
 }
 
 pub(crate) fn canonicalize_command(method: &str, params: Value) -> (&str, Value) {
@@ -81,7 +90,7 @@ pub(crate) fn canonicalize_command(method: &str, params: Value) -> (&str, Value)
             let preset = params["preset"].as_str().unwrap_or("normal");
             (
                 "set_config_batch",
-                json!({"updates": crate::settings::schema::audio_preset_updates(preset)}),
+                json!({"updates": audio_profile::audio_preset_updates(preset)}),
             )
         }
         "rejectAllDictionaryLearning" => ("reject_all_dictionary_learning", params),

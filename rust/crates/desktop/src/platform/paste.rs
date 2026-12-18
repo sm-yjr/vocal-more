@@ -15,6 +15,10 @@ use objc2_foundation::{NSArray, NSData, NSString};
 use std::rc::Rc;
 use std::{
     ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -35,6 +39,20 @@ const BAD_PASTEBOARD_FLAVOR_ERR: i32 = -25133;
 
 pub(crate) type PasteTarget = TargetBinding<ffi::Owned>;
 
+pub(crate) struct PasteResult {
+    pub pasted: bool,
+    pub target_identity: Option<accessibility::AxIdentity>,
+}
+
+impl PasteResult {
+    pub(crate) fn skipped() -> Self {
+        Self {
+            pasted: false,
+            target_identity: None,
+        }
+    }
+}
+
 fn foreground_app() -> Option<Retained<AnyObject>> {
     let workspace: Retained<AnyObject> =
         unsafe { msg_send![class(c"NSWorkspace"), sharedWorkspace] };
@@ -46,7 +64,7 @@ fn foreground_pid() -> Option<i32> {
     Some(unsafe { msg_send![&*app, processIdentifier] })
 }
 
-fn current_target() -> TargetBinding<ffi::Owned> {
+fn current_target(own_sandbox_focused: bool) -> TargetBinding<ffi::Owned> {
     let Some(pid) = foreground_pid() else {
         return TargetBinding::Blocked("Could not verify the foreground application");
     };
@@ -54,6 +72,7 @@ fn current_target() -> TargetBinding<ffi::Owned> {
         pid,
         || screen::front_window_id(pid),
         Instant::now() + TARGET_BUDGET,
+        own_sandbox_focused,
     );
     if foreground_pid() != Some(pid) {
         return TargetBinding::Blocked("Paste target changed");
@@ -61,8 +80,8 @@ fn current_target() -> TargetBinding<ffi::Owned> {
     target
 }
 
-pub(crate) fn capture_target() -> PasteTarget {
-    current_target()
+pub(crate) fn capture_target_with_sandbox(own_sandbox_focused: bool) -> PasteTarget {
+    current_target(own_sandbox_focused)
 }
 
 fn use_global_transport(pid: i32) -> bool {
@@ -96,6 +115,7 @@ pub struct Clipboard {
     failed: bool,
     pending: Option<PendingPaste>,
     wake: Option<async_channel::Sender<()>>,
+    sandbox_focused: Arc<AtomicBool>,
     #[cfg(any(test, feature = "ui-test"))]
     fixture_read: Option<Rc<dyn Fn(String)>>,
     #[cfg(feature = "ui-test")]
@@ -528,6 +548,10 @@ impl Clipboard {
         self.wake = Some(wake);
     }
 
+    pub fn set_sandbox_focused(&mut self, sandbox_focused: Arc<AtomicBool>) {
+        self.sandbox_focused = sandbox_focused;
+    }
+
     fn wake(&self) {
         if let Some(wake) = &self.wake {
             let _ = wake.try_send(());
@@ -569,7 +593,7 @@ impl Clipboard {
             .min()
     }
 
-    pub fn paste(
+    pub(crate) fn paste(
         &mut self,
         commands: &CommandSink,
         text: &str,
@@ -577,9 +601,9 @@ impl Clipboard {
         native_fast: bool,
         session: (u64, u64),
         target: PasteTarget,
-    ) -> Result<bool> {
+    ) -> Result<PasteResult> {
         if !commands.can_paste(session.0, session.1) {
-            return Ok(false);
+            return Ok(PasteResult::skipped());
         }
         self.paste_on(
             &mut self.delivery_board()?,
@@ -600,7 +624,7 @@ impl Clipboard {
         commands: &CommandSink,
         text: &str,
         options: PasteOptions,
-    ) -> Result<bool> {
+    ) -> Result<PasteResult> {
         let PasteOptions {
             restore,
             native_fast,
@@ -614,7 +638,7 @@ impl Clipboard {
             "Previous paste is still posting to the target application"
         );
         if !allowed() {
-            return Ok(false);
+            return Ok(PasteResult::skipped());
         }
         // Fast-reject an already-blocked target before touching the clipboard.
         #[cfg(any(test, feature = "ui-test"))]
@@ -636,7 +660,7 @@ impl Clipboard {
         let post = self.make_post(native_fast)?;
         let Some(write) = self.begin_with_carried(board, text, restore, carried_count, allowed)?
         else {
-            return Ok(false);
+            return Ok(PasteResult::skipped());
         };
         let admitted = Instant::now();
         let entry = PendingPaste {
@@ -653,7 +677,10 @@ impl Clipboard {
         } else {
             self.pending = Some(entry);
             self.wake();
-            Ok(true)
+            Ok(PasteResult {
+                pasted: true,
+                target_identity: None,
+            })
         }
     }
 
@@ -665,29 +692,49 @@ impl Clipboard {
         PasteEvents::new(native_fast).map(PastePost::Quartz)
     }
 
-    fn transport(&self, target: &PasteTarget) -> Result<PasteTransport> {
+    fn transport(
+        &self,
+        target: &PasteTarget,
+    ) -> Result<(PasteTransport, Option<accessibility::AxIdentity>)> {
         #[cfg(any(test, feature = "ui-test"))]
         if self.fixture_read.is_some() {
-            return Ok(PasteTransport::Directed(0));
+            return Ok((PasteTransport::Directed(0), None));
         }
         ensure!(
             unsafe { ffi::CGPreflightPostEventAccess() },
             "Permission to post paste events is unavailable"
         );
-        target
+        let own_sandbox_focused = self.sandbox_focused.load(Ordering::Acquire);
+        let mut actual_identity = None;
+        let transport = target
             .transport(
-                current_target,
+                || {
+                    let live = current_target(own_sandbox_focused);
+                    if let TargetBinding::AxTextElement { element_ref, .. } = &live {
+                        actual_identity = Some(accessibility::AxIdentity::new(element_ref));
+                    }
+                    live
+                },
                 accessibility::same_element,
                 use_global_transport,
             )
-            .map_err(anyhow::Error::msg)
+            .map_err(anyhow::Error::msg)?;
+        Ok((transport, actual_identity))
     }
 
-    fn post_pending(&mut self, board: &mut impl Pasteboard, entry: PendingPaste) -> Result<bool> {
+    fn post_pending(
+        &mut self,
+        board: &mut impl Pasteboard,
+        entry: PendingPaste,
+    ) -> Result<PasteResult> {
         self.post_verified(board, entry)
     }
 
-    fn post_verified(&mut self, board: &mut impl Pasteboard, entry: PendingPaste) -> Result<bool> {
+    fn post_verified(
+        &mut self,
+        board: &mut impl Pasteboard,
+        entry: PendingPaste,
+    ) -> Result<PasteResult> {
         let allowed = || entry.commands.can_paste(entry.session.0, entry.session.1);
         if !allowed() || !board.owns(entry.write.count, Some(&entry.write.text)) {
             self.rollback(
@@ -696,7 +743,7 @@ impl Clipboard {
                 entry.write.count,
                 Some(entry.write.text),
             )?;
-            return Ok(false);
+            return Ok(PasteResult::skipped());
         }
         if !allowed() || board.change_count() != entry.write.count {
             self.rollback(
@@ -705,12 +752,12 @@ impl Clipboard {
                 entry.write.count,
                 Some(entry.write.text),
             )?;
-            return Ok(false);
+            return Ok(PasteResult::skipped());
         }
         // Perform the single live foreground-PID and explicit-password check immediately
         // before posting Cmd+V so focus cannot shift during clipboard ownership checks.
-        let transport = match self.transport(&entry.target) {
-            Ok(transport) => transport,
+        let (transport, target_identity) = match self.transport(&entry.target) {
+            Ok(resolved) => resolved,
             Err(error) => {
                 self.rollback(
                     board,
@@ -740,7 +787,10 @@ impl Clipboard {
             }
         }
         self.posted(entry.write, Instant::now());
-        Ok(true)
+        Ok(PasteResult {
+            pasted: true,
+            target_identity,
+        })
     }
 
     fn posted(&mut self, write: PendingWrite, now: Instant) {
@@ -762,7 +812,7 @@ impl Clipboard {
         self.pending.is_some()
     }
 
-    pub fn poll_delivery(&mut self) -> Result<Option<bool>> {
+    pub(crate) fn poll_delivery(&mut self) -> Result<Option<PasteResult>> {
         if self.pending.as_ref().is_none_or(|entry| {
             entry.at > Instant::now() && entry.commands.can_paste(entry.session.0, entry.session.1)
         }) {
@@ -1203,17 +1253,21 @@ mod tests {
             clipboard.set_wake(wake);
             clipboard.fixture_read = Some(Rc::new(|_| panic!("cancelled keyboard post")));
             commands.request("cancel", serde_json::json!({}));
-            assert!(!clipboard.paste_on(
-                &mut board,
-                &commands,
-                "unposted",
-                PasteOptions {
-                    restore: true,
-                    native_fast: false,
-                    session: (0, 0),
-                    target: TargetBinding::Blocked("keyboard post substituted by fixture"),
-                }
-            )?);
+            assert!(
+                !clipboard
+                    .paste_on(
+                        &mut board,
+                        &commands,
+                        "unposted",
+                        PasteOptions {
+                            restore: true,
+                            native_fast: false,
+                            session: (0, 0),
+                            target: TargetBinding::Blocked("keyboard post substituted by fixture"),
+                        }
+                    )?
+                    .pasted
+            );
             assert!(!clipboard.is_delivering());
             assert_eq!(board.read_text().as_deref(), Some("original"));
             Ok(())
@@ -1233,30 +1287,42 @@ mod tests {
             let mut clipboard = Clipboard::default();
             clipboard.set_wake(wake);
             clipboard.fixture_read = Some(Rc::new(|_| {}));
-            assert!(clipboard.paste_on(
-                &mut board,
-                &commands,
-                "first utterance",
-                PasteOptions {
-                    restore: true,
-                    native_fast: true,
-                    session: (0, 0),
-                    target: TargetBinding::PidAndWindow(crate::delivery::Foreground::cg(10, 1)),
-                }
-            )?);
+            assert!(
+                clipboard
+                    .paste_on(
+                        &mut board,
+                        &commands,
+                        "first utterance",
+                        PasteOptions {
+                            restore: true,
+                            native_fast: true,
+                            session: (0, 0),
+                            target: TargetBinding::PidAndWindow(crate::delivery::Foreground::cg(
+                                10, 1
+                            )),
+                        }
+                    )?
+                    .pasted
+            );
             assert!(clipboard.is_pending());
             // Immediately trigger a second dictation paste while the first grace timer is active.
-            assert!(clipboard.paste_on(
-                &mut board,
-                &commands,
-                "second utterance",
-                PasteOptions {
-                    restore: true,
-                    native_fast: true,
-                    session: (0, 0),
-                    target: TargetBinding::PidAndWindow(crate::delivery::Foreground::cg(10, 1)),
-                }
-            )?);
+            assert!(
+                clipboard
+                    .paste_on(
+                        &mut board,
+                        &commands,
+                        "second utterance",
+                        PasteOptions {
+                            restore: true,
+                            native_fast: true,
+                            session: (0, 0),
+                            target: TargetBinding::PidAndWindow(crate::delivery::Foreground::cg(
+                                10, 1
+                            )),
+                        }
+                    )?
+                    .pasted
+            );
             assert_eq!(board.read_text().as_deref(), Some("second utterance"));
             // When the second paste's grace timer expires, the user's TRUE original
             // clipboard ("original") is restored rather than "first utterance".
@@ -1318,17 +1384,21 @@ mod tests {
             }));
             let target = TargetBinding::Blocked("keyboard post substituted by fixture");
             let mut board = MemoryBoard::default();
-            assert!(clipboard.paste_on(
-                &mut board,
-                &commands,
-                "fixture",
-                PasteOptions {
-                    restore: true,
-                    native_fast: true,
-                    session: (0, 0),
-                    target,
-                }
-            )?);
+            assert!(
+                clipboard
+                    .paste_on(
+                        &mut board,
+                        &commands,
+                        "fixture",
+                        PasteOptions {
+                            restore: true,
+                            native_fast: true,
+                            session: (0, 0),
+                            target,
+                        }
+                    )?
+                    .pasted
+            );
             assert!(called.get());
             assert_eq!(scheduler.try_recv(), Ok(()));
             assert!(clipboard.is_pending());

@@ -11,6 +11,10 @@ pub const MAX_HEIGHT: f64 = 200.0;
 pub const BAR_COUNT: usize = 80;
 pub const COMPACT_BAR_COUNT: usize = 10;
 pub const SILENCE_THRESHOLD: f64 = 0.005;
+pub const DEAD_SILENCE_RMS: f64 = 0.00015;
+pub const SPEECH_RMS: f64 = SILENCE_THRESHOLD;
+pub const NO_AUDIO_DELAY_SECS: f64 = 2.5;
+pub const WEAK_AUDIO_DELAY_SECS: f64 = 4.0;
 pub const HIDE_DELAY: f64 = 0.25;
 pub const FAILURE_DURATION: f64 = 4.0;
 pub const WARNING_DURATION: f64 = 5.0;
@@ -188,6 +192,8 @@ pub fn translation<'a>(language: &str, key: &'a str) -> &'a str {
         ("zh", "generating") => "生成中",
         ("zh", "failure") => "听写失败",
         ("zh", "polish_warning") => "润色未完成 · 保留原文",
+        ("zh", "no_audio_hint") => "未检测到声音 · 请检查静音或麦克风",
+        ("zh", "weak_audio_hint") => "声音很轻 · 请靠近麦克风或检查设备",
         (_, "prompt") => "Prompt",
         (_, "starting") => "Starting…",
         (_, "transcribing") => "Transcribing",
@@ -197,6 +203,8 @@ pub fn translation<'a>(language: &str, key: &'a str) -> &'a str {
         (_, "generating") => "Generating",
         (_, "failure") => "Dictation failed",
         (_, "polish_warning") => "Polish failed · Original kept",
+        (_, "no_audio_hint") => "No audio · Check mic mute or device",
+        (_, "weak_audio_hint") => "Very quiet · Move closer or check mic",
         _ => key,
     }
 }
@@ -418,6 +426,93 @@ impl Animation {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputAdvisory {
+    None,
+    NoAudio,
+    WeakAudio,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct InputLevelMonitor {
+    peak_rms: f64,
+    saw_any_signal: bool,
+    speech_detected: bool,
+}
+
+impl InputLevelMonitor {
+    pub fn reset(&mut self) {
+        self.peak_rms = 0.0;
+        self.saw_any_signal = false;
+        self.speech_detected = false;
+    }
+
+    pub fn observe_level(&mut self, rms: f64) {
+        if !rms.is_finite() || rms <= 0.0 {
+            return;
+        }
+        if rms > self.peak_rms {
+            self.peak_rms = rms;
+        }
+        if rms >= DEAD_SILENCE_RMS {
+            self.saw_any_signal = true;
+        }
+        if rms >= SPEECH_RMS {
+            self.speech_detected = true;
+        }
+    }
+
+    pub fn observe_streaming_text(&mut self, text: &str) {
+        if !text.trim().is_empty() {
+            self.speech_detected = true;
+        }
+    }
+
+    pub fn advisory(&self, recording_elapsed_secs: f64) -> InputAdvisory {
+        if self.speech_detected || !recording_elapsed_secs.is_finite() {
+            return InputAdvisory::None;
+        }
+        if !self.saw_any_signal && recording_elapsed_secs >= NO_AUDIO_DELAY_SECS {
+            InputAdvisory::NoAudio
+        } else if self.saw_any_signal && recording_elapsed_secs >= WEAK_AUDIO_DELAY_SECS {
+            InputAdvisory::WeakAudio
+        } else {
+            InputAdvisory::None
+        }
+    }
+
+    pub fn next_advisory_secs(&self, active: InputAdvisory) -> Option<f64> {
+        if self.speech_detected {
+            return None;
+        }
+        if !self.saw_any_signal {
+            (active != InputAdvisory::NoAudio).then_some(NO_AUDIO_DELAY_SECS)
+        } else {
+            (active != InputAdvisory::WeakAudio).then_some(WEAK_AUDIO_DELAY_SECS)
+        }
+    }
+
+    pub fn post_stop_diagnostic(&self, raw_error: &str, language: &str) -> Option<&'static str> {
+        if self.speech_detected {
+            return None;
+        }
+        let lower = raw_error.to_ascii_lowercase();
+        if !lower.contains("empty transcription") && !lower.contains("no clear speech detected") {
+            return None;
+        }
+        let zh = language
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"zh"));
+        Some(match (self.saw_any_signal, zh) {
+            (false, true) => "未检测到声音 · 请检查麦克风静音或输入设备",
+            (false, false) => "No audio detected · Check mic mute or input device",
+            (true, true) => "声音过弱 · 请靠近麦克风或检查输入设备",
+            (true, false) => "Audio too quiet · Move closer or check input device",
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,5 +677,123 @@ mod tests {
         assert!(v.ends_with("LATEST END"));
         assert_eq!(preferred_height(13.3, 14.0), 92.0);
         assert_eq!(preferred_height(9999.0, 14.0), 200.0);
+    }
+
+    #[test]
+    fn dead_silence_triggers_no_audio_after_threshold_only() {
+        let mut monitor = InputLevelMonitor::default();
+        monitor.observe_level(0.0);
+        monitor.observe_level(DEAD_SILENCE_RMS * 0.5);
+        monitor.observe_level(f64::NAN);
+        monitor.observe_level(-0.1);
+        assert_eq!(monitor.advisory(0.0), InputAdvisory::None);
+        assert_eq!(monitor.advisory(2.49), InputAdvisory::None);
+        assert_eq!(monitor.advisory(2.5), InputAdvisory::NoAudio);
+        assert_eq!(monitor.advisory(5.0), InputAdvisory::NoAudio);
+        assert_eq!(
+            translation("zh", "no_audio_hint"),
+            "未检测到声音 · 请检查静音或麦克风"
+        );
+        assert_eq!(
+            translation("en", "no_audio_hint"),
+            "No audio · Check mic mute or device"
+        );
+    }
+
+    #[test]
+    fn faint_room_noise_triggers_weak_audio_after_four_seconds() {
+        for faint_rms in [0.001, 0.002] {
+            let mut monitor = InputLevelMonitor::default();
+            monitor.observe_level(faint_rms);
+            assert_eq!(monitor.advisory(2.5), InputAdvisory::None);
+            assert_eq!(monitor.advisory(3.99), InputAdvisory::None);
+            assert_eq!(monitor.advisory(4.0), InputAdvisory::WeakAudio);
+        }
+        assert_eq!(
+            translation("zh", "weak_audio_hint"),
+            "声音很轻 · 请靠近麦克风或检查设备"
+        );
+        assert_eq!(
+            translation("en", "weak_audio_hint"),
+            "Very quiet · Move closer or check mic"
+        );
+    }
+
+    #[test]
+    fn whisper_speech_clears_advisory_permanently_for_session() {
+        let mut no_audio = InputLevelMonitor::default();
+        assert_eq!(no_audio.advisory(3.0), InputAdvisory::NoAudio);
+        no_audio.observe_level(0.015);
+        assert_eq!(no_audio.advisory(3.0), InputAdvisory::None);
+        no_audio.observe_level(0.0);
+        assert_eq!(no_audio.advisory(13.0), InputAdvisory::None);
+        assert_eq!(no_audio.next_advisory_secs(InputAdvisory::None), None);
+
+        let mut weak = InputLevelMonitor::default();
+        weak.observe_level(0.001);
+        assert_eq!(weak.advisory(4.5), InputAdvisory::WeakAudio);
+        weak.observe_level(0.015);
+        assert_eq!(weak.advisory(4.5), InputAdvisory::None);
+        weak.observe_level(0.0);
+        assert_eq!(weak.advisory(14.5), InputAdvisory::None);
+
+        weak.reset();
+        assert_eq!(weak.advisory(2.5), InputAdvisory::NoAudio);
+    }
+
+    #[test]
+    fn streaming_text_clears_active_advisory_immediately() {
+        let mut monitor = InputLevelMonitor::default();
+        assert_eq!(monitor.advisory(3.0), InputAdvisory::NoAudio);
+        monitor.observe_streaming_text("   ");
+        assert_eq!(monitor.advisory(3.0), InputAdvisory::NoAudio);
+        monitor.observe_streaming_text("低声测试");
+        assert_eq!(monitor.advisory(3.0), InputAdvisory::None);
+        assert_eq!(monitor.advisory(15.0), InputAdvisory::None);
+    }
+
+    #[test]
+    fn post_stop_diagnostic_only_upgrades_empty_or_no_speech_when_silent() {
+        let silent = InputLevelMonitor::default();
+        assert_eq!(
+            silent.post_stop_diagnostic("Empty transcription", "zh"),
+            Some("未检测到声音 · 请检查麦克风静音或输入设备")
+        );
+        assert_eq!(
+            silent.post_stop_diagnostic("EMPTY TRANSCRIPTION for missing recording audio", "en"),
+            Some("No audio detected · Check mic mute or input device")
+        );
+        assert_eq!(
+            silent.post_stop_diagnostic("No clear speech detected", "en"),
+            Some("No audio detected · Check mic mute or input device")
+        );
+        assert_eq!(silent.post_stop_diagnostic("识别服务返回 403", "zh"), None);
+        assert_eq!(
+            silent.post_stop_diagnostic("Connection timed out", "en"),
+            None
+        );
+
+        let mut faint = InputLevelMonitor::default();
+        faint.observe_level(0.001);
+        assert_eq!(
+            faint.post_stop_diagnostic("no clear speech detected", "zh"),
+            Some("声音过弱 · 请靠近麦克风或检查输入设备")
+        );
+        assert_eq!(
+            faint.post_stop_diagnostic("Empty transcription", "en"),
+            Some("Audio too quiet · Move closer or check input device")
+        );
+        assert_eq!(faint.post_stop_diagnostic("API key invalid", "en"), None);
+
+        let mut spoken = InputLevelMonitor::default();
+        spoken.observe_level(0.015);
+        assert_eq!(
+            spoken.post_stop_diagnostic("Empty transcription", "en"),
+            None
+        );
+        assert_eq!(
+            spoken.post_stop_diagnostic("No clear speech detected", "zh"),
+            None
+        );
     }
 }

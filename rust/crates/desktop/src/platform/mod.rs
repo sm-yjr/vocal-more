@@ -2,6 +2,7 @@
 //! macOS services for the Rust desktop host. AppKit objects never cross threads.
 mod accessibility;
 pub use accessibility::AX_CAPTURE_BUDGET;
+pub(crate) use accessibility::AxIdentity;
 // Keep the raw ABI declarations in ffi.rs, including the unused display-crop
 // declarations, outside the scope of changes to the capture implementation.
 #[allow(dead_code)]
@@ -14,7 +15,7 @@ pub use hotkeys::HotkeyReplay;
 pub(crate) use hotkeys::QuartzReplay;
 mod menu;
 mod paste;
-pub(crate) use paste::{PasteTarget, capture_target};
+pub(crate) use paste::{PasteResult, PasteTarget, capture_target_with_sandbox};
 mod playback;
 pub mod screen;
 mod termination;
@@ -351,6 +352,20 @@ pub(crate) fn excluded_bundle_ids(config: &Value) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn effective_excluded_bundle_ids(snapshot: &Value) -> Vec<String> {
+    if let Some(ids) = snapshot
+        .get("effective_excluded_bundle_ids")
+        .and_then(Value::as_array)
+    {
+        return ids
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+    }
+    excluded_bundle_ids(&snapshot["config"])
+}
+
 fn hotkey_config_changed(previous: &Value, config: &Value) -> bool {
     [
         "active_hotkeys",
@@ -395,6 +410,7 @@ pub struct Platform {
     _main_thread: MainThreadMarker,
     commands: CommandSink,
     diagnostics_panel_open: Arc<AtomicBool>,
+    sandbox_focused: Arc<AtomicBool>,
     hotkeys: Option<Arc<Mutex<hotkeys::Hotkeys>>>,
     accessibility: Option<accessibility::AccessibilityWorker>,
     excluded_bundles: Vec<String>,
@@ -451,6 +467,7 @@ impl Platform {
             _main_thread: mtm,
             commands,
             diagnostics_panel_open: Arc::default(),
+            sandbox_focused: Arc::default(),
             hotkeys: Some(hotkeys),
             accessibility: None,
             excluded_bundles: excluded_bundle_ids(config),
@@ -523,14 +540,16 @@ impl Platform {
         }
         self.applied_icon_visibility = Some(visibility.into());
     }
-    pub fn update_config(&mut self, config: &Value) {
-        let excluded = excluded_bundle_ids(config);
+    pub fn update_excluded_bundles(&mut self, excluded: Vec<String>) {
         if excluded != self.excluded_bundles {
             if let Some(worker) = &self.accessibility {
                 worker.set_excluded_bundle_ids(excluded.clone());
             }
             self.excluded_bundles = excluded;
         }
+    }
+    pub fn update_config(&mut self, config: &Value, excluded: Vec<String>) {
+        self.update_excluded_bundles(excluded);
         let hotkeys_changed = hotkey_config_changed(&self.config, config);
         let channel_changed = self.config["update_channel"] != config["update_channel"];
         if hotkeys_changed && let Some(hotkeys) = &mut self.hotkeys {
@@ -562,6 +581,10 @@ impl Platform {
         self.clipboard.set_wake(wake.clone());
         self.playback.set_wake(wake);
     }
+    pub(crate) fn set_sandbox_focused(&mut self, flag: Arc<AtomicBool>) {
+        self.sandbox_focused = flag.clone();
+        self.clipboard.set_sandbox_focused(flag);
+    }
     pub fn paste_is_delivering(&self) -> bool {
         self.clipboard.is_delivering()
     }
@@ -569,6 +592,10 @@ impl Platform {
         self.clipboard.is_pending() || self.clipboard.is_delivering()
     }
     pub fn poll_paste(&mut self) -> Option<Result<bool>> {
+        self.poll_paste_bound()
+            .map(|result| result.map(|paste| paste.pasted))
+    }
+    pub(crate) fn poll_paste_bound(&mut self) -> Option<Result<PasteResult>> {
         self.clipboard.tick();
         match self.clipboard.poll_delivery() {
             Ok(value) => value.map(Ok),
@@ -648,24 +675,18 @@ impl Platform {
     pub fn capture_focused(&mut self, request_id: Value) -> Result<()> {
         self.ax()?.capture(request_id, None)
     }
-    pub(crate) fn capture_paste_field(
-        &mut self,
-        request_id: Value,
-        target: &PasteTarget,
-    ) -> Result<()> {
-        let crate::delivery::TargetBinding::AxTextElement { element_ref, .. } = target else {
-            bail!("No bound editable text control");
-        };
-        self.ax()?.capture(
-            request_id,
-            Some(accessibility::AxIdentity::new(element_ref)),
-        )
-    }
     pub fn capture_context(&mut self, request_id: Value) -> Result<()> {
         self.ax()?.capture_context(request_id)
     }
     pub fn retain_observation(&mut self, id: &str, snapshot: &Value) -> Result<()> {
         self.ax()?.retain(id, snapshot)
+    }
+    pub(crate) fn retain_observation_identity(
+        &mut self,
+        id: &str,
+        identity: AxIdentity,
+    ) -> Result<()> {
+        self.ax()?.retain_identity(id, identity)
     }
     pub fn observe(&mut self, id: &str) -> Result<()> {
         self.observe_seq(id, None)
@@ -705,9 +726,9 @@ impl Platform {
         native_fast: bool,
         session: (u64, u64),
         target: PasteTarget,
-    ) -> Result<bool> {
+    ) -> Result<PasteResult> {
         if self.closed {
-            return Ok(false);
+            return Ok(PasteResult::skipped());
         }
         self.clipboard
             .paste(&self.commands, text, restore, native_fast, session, target)
@@ -728,8 +749,9 @@ impl Platform {
             restore,
             native_fast,
             (epoch, generation),
-            capture_target(),
+            capture_target_with_sandbox(self.sandbox_focused.load(Ordering::Acquire)),
         )
+        .map(|result| result.pasted)
     }
     pub fn paste(&mut self, text: &str, restore: bool, native_fast: bool) -> Result<()> {
         self.paste_guarded(
@@ -1271,5 +1293,37 @@ mod tests {
         assert!(poll.recovery_due(start + interval));
         poll.active_permission_poll = true;
         assert_eq!(poll.interval(), ACTIVE_PERMISSION_POLL_INTERVAL);
+    }
+
+    #[test]
+    fn effective_excluded_bundle_ids_prefers_uncapped_snapshot_union_over_config() {
+        let capped: Vec<String> = (0..256).map(|i| format!("com.example.app{i:03}")).collect();
+        let uncapped: Vec<String> = (0..300).map(|i| format!("com.example.app{i:03}")).collect();
+        let snapshot = json!({
+            "config": {
+                "dictionary_learning": {
+                    "excluded_bundle_ids": capped
+                }
+            },
+            "effective_excluded_bundle_ids": uncapped
+        });
+        let effective = effective_excluded_bundle_ids(&snapshot);
+        assert_eq!(effective.len(), 300);
+        assert!(accessibility::is_excluded_bundle(
+            "com.example.app280",
+            &effective
+        ));
+
+        let fallback_snapshot = json!({
+            "config": {
+                "dictionary_learning": {
+                    "excluded_bundle_ids": ["com.1password.1password"]
+                }
+            }
+        });
+        assert_eq!(
+            effective_excluded_bundle_ids(&fallback_snapshot),
+            vec!["com.1password.1password".to_owned()]
+        );
     }
 }

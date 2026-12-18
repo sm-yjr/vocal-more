@@ -7,12 +7,13 @@ use super::{
     components::{
         Tone, badge, card, money, readable_unix_timestamp, readout, row_divider, status_dot,
     },
+    dictionary::PRIVACY_PRESETS,
     pages::{note, titled},
     schema::get,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, Sizable,
+    ActiveTheme, Disableable, Selectable, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     input::Input,
@@ -100,20 +101,73 @@ fn injection_label(value: &str, english: bool) -> (&'static str, Tone) {
 
 impl Settings {
     pub(super) fn smart_context_page(&self, cx: &mut Context<Self>) -> Div {
-        let selected_model = self
-            .array("asr_models")
-            .iter()
-            .find(|model| &model["id"] == get(self.config(), "asr.model"));
+        let english = self.english();
 
-        let sources_card = self.smart_context_sources_card(selected_model, cx);
-        let prediction_card = card(cx)
-            .gap_1()
-            .child(self.field_row("smart_context.prediction_enabled", true, cx))
-            .child(self.field_row("smart_context.dynamic_hotwords_enabled", true, cx))
-            .child(self.field_row("smart_context.boundary_adjustment_enabled", true, cx))
-            .child(self.field_row("smart_context.context_detail", false, cx));
-        let diagnostics_card = self.smart_context_diagnostics_card(cx);
+        let sources_card = self.smart_context_sources_card(cx);
         let privacy_card = self.smart_context_privacy_card(cx);
+
+        let enabled_prediction_count = [
+            "smart_context.prediction_enabled",
+            "smart_context.dynamic_hotwords_enabled",
+            "smart_context.boundary_adjustment_enabled",
+        ]
+        .into_iter()
+        .filter(|key| get(self.config(), key) == true)
+        .count();
+        let detail_summary = match get(self.config(), "smart_context.context_detail")
+            .as_str()
+            .unwrap_or("balanced")
+        {
+            "minimal" => self.text("精简", "Minimal"),
+            "extended" => self.text("丰富", "Extended"),
+            _ => self.text("平衡", "Balanced"),
+        };
+        let prediction_summary = if english {
+            format!("{enabled_prediction_count}/3 enabled · {detail_summary}")
+        } else {
+            format!("已启用 {enabled_prediction_count}/3 · {detail_summary}")
+        };
+        let prediction_disclosure = self.disclosure(
+            "smart-context-prediction",
+            self.text("语音输入预测", "Speech input prediction"),
+            prediction_summary,
+            |this, cx| {
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1()
+                    .child(this.field_row("smart_context.prediction_enabled", true, cx))
+                    .child(this.field_row("smart_context.dynamic_hotwords_enabled", true, cx))
+                    .child(this.field_row("smart_context.boundary_adjustment_enabled", true, cx))
+                    .child(this.field_row("smart_context.context_detail", false, cx))
+            },
+            cx,
+        );
+
+        let diag = &self.snapshot["smart_context"];
+        let diag_empty = !diag.is_object() || diag["empty"] == true || diag["generation"].is_null();
+        let diagnostics_summary = if diag_empty {
+            self.text("尚无记录", "No record yet").to_owned()
+        } else if diag["access"].as_str() == Some("revoked") {
+            self.text("已跳过（隐私保护）", "Skipped (privacy guard)")
+                .to_owned()
+        } else {
+            let domain = domain_label(diag["domain"].as_str().unwrap_or("general"), english);
+            let intent = intent_label(diag["intent"].as_str().unwrap_or("general"), english);
+            let app_name = diag["app_name"].as_str().unwrap_or("").trim();
+            if app_name.is_empty() {
+                format!("{domain} · {intent}")
+            } else {
+                format!("{app_name} · {domain} · {intent}")
+            }
+        };
+        let diagnostics_disclosure = self.disclosure(
+            "smart-context-diagnostics",
+            self.text("最近一次上下文与预测", "Latest context and prediction"),
+            diagnostics_summary,
+            |this, cx| this.smart_context_diagnostics_card(cx),
+            cx,
+        );
 
         v_flex()
             .w_full()
@@ -124,29 +178,24 @@ impl Settings {
                 sources_card,
                 cx,
             ))
-            .child(titled(
-                self.text("语音输入预测", "Speech input prediction"),
-                prediction_card,
-                cx,
-            ))
             .child(self.dictation_scenes(cx))
-            .child(titled(
-                self.text("最近一次上下文与预测", "Latest context and prediction"),
-                diagnostics_card,
-                cx,
-            ))
             .child(titled(
                 self.text("权限与隐私边界", "Permissions and privacy"),
                 privacy_card,
                 cx,
             ))
+            .child(self.advanced_divider(cx))
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2p5()
+                    .child(prediction_disclosure)
+                    .child(diagnostics_disclosure),
+            )
     }
 
-    fn smart_context_sources_card(
-        &self,
-        selected_model: Option<&Value>,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn smart_context_sources_card(&self, cx: &mut Context<Self>) -> Div {
         let english = self.english();
         let screen_enabled = get(self.config(), "screen_context_enabled") == true;
         let cursor_enabled = get(self.config(), "cursor_context_enabled") == true;
@@ -181,42 +230,6 @@ impl Settings {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.action("openScreenRecordingSettings", json!({}), cx);
                             })),
-                    ),
-            );
-        }
-
-        if screen_enabled && selected_model.is_some_and(|m| m["supports_screen_context"] != true) {
-            smart_card = smart_card.child(
-                h_flex()
-                    .id("screen-context-model-paused")
-                    .test_support()
-                    .w_full()
-                    .min_w_0()
-                    .items_start()
-                    .gap_2()
-                    .px_3()
-                    .py_2p5()
-                    .rounded(cx.theme().radius)
-                    .bg(cx.theme().secondary.opacity(0.55))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .pt_0p5()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(Icon::new(IconName::Info).small()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .whitespace_normal()
-                            .text_color(cx.theme().foreground)
-                            .child(self.text(
-                                "当前模型不支持读屏幕，切回 Qwen3.8 Omni Flash Realtime 可恢复。",
-                                "This model does not support screen vision. Switch to Qwen3.8 Omni Flash Realtime to resume.",
-                            )),
                     ),
             );
         }
@@ -508,122 +521,162 @@ impl Settings {
         let english = self.english();
         let ax_ok = self.accessibility_ready();
         let screen_ok = self.readiness("screen_recording");
-        let excluded_count = get(self.config(), "dictionary_learning.excluded_bundle_ids")
-            .as_array()
-            .map_or(0, Vec::len);
+        let excluded = self.current_excluded_ids(cx);
+        let excluded_count = excluded.len();
         let excluded_label = if english {
             format!("{excluded_count} excluded app(s)")
         } else {
             format!("已排除 {excluded_count} 个应用")
         };
+        let anchor = self.scroll_anchor("smart-context-privacy-card", cx);
+        let presets_row =
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1p5()
+                .flex_wrap()
+                .children(PRIVACY_PRESETS.iter().map(|(bundle_id, zh, en)| {
+                    let selected = excluded.iter().any(|item| item == bundle_id);
+                    let target = *bundle_id;
+                    Button::new(SharedString::from(format!(
+                        "smart-context-privacy-preset-{bundle_id}"
+                    )))
+                    .xsmall()
+                    .selected(selected)
+                    .when(selected, |button| button.icon(IconName::Check))
+                    .label(self.text(zh, en))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toggle_excluded_bundle_id(target, window, cx);
+                    }))
+                }));
 
-        card(cx)
-            .gap_2()
+        div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .when_some(anchor, |el, anchor| el.child(anchor))
             .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .justify_between()
-                    .items_center()
+                card(cx)
+                    .id("smart-context-privacy-card")
+                    .test_support()
                     .gap_2()
-                    .flex_wrap()
                     .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .justify_between()
                             .items_center()
                             .gap_2()
-                            .child(status_dot(
-                                if ax_ok { Tone::Success } else { Tone::Warning },
-                                cx,
-                            ))
+                            .flex_wrap()
                             .child(
-                                div()
-                                    .text_sm()
-                                    .child(self.text("辅助功能（光标上下文）", "Accessibility (cursor context)")),
-                            ),
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(status_dot(
+                                        if ax_ok { Tone::Success } else { Tone::Warning },
+                                        cx,
+                                    ))
+                                    .child(div().text_sm().child(self.text(
+                                        "辅助功能（光标上下文）",
+                                        "Accessibility (cursor context)",
+                                    ))),
+                            )
+                            .child(if ax_ok {
+                                badge(self.text("已授权", "Granted"), Tone::Success, cx)
+                                    .into_any_element()
+                            } else {
+                                Button::new("smart-context-fix-ax")
+                                    .xsmall()
+                                    .label(self.text("授权辅助功能", "Grant Accessibility"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.action("openAccessibilitySettings", json!({}), cx);
+                                    }))
+                                    .into_any_element()
+                            }),
                     )
-                    .child(if ax_ok {
-                        badge(self.text("已授权", "Granted"), Tone::Success, cx).into_any_element()
-                    } else {
-                        Button::new("smart-context-fix-ax")
-                            .xsmall()
-                            .label(self.text("授权辅助功能", "Grant Accessibility"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.action("openAccessibilitySettings", json!({}), cx);
-                            }))
-                            .into_any_element()
-                    }),
-            )
-            .child(row_divider(cx))
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .flex_wrap()
+                    .child(row_divider(cx))
                     .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .justify_between()
                             .items_center()
                             .gap_2()
-                            .child(status_dot(
-                                if screen_ok { Tone::Success } else { Tone::Neutral },
-                                cx,
-                            ))
+                            .flex_wrap()
                             .child(
-                                div()
-                                    .text_sm()
-                                    .child(self.text("屏幕录制（看当前窗口）", "Screen Recording (active window)")),
-                            ),
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(status_dot(
+                                        if screen_ok {
+                                            Tone::Success
+                                        } else {
+                                            Tone::Neutral
+                                        },
+                                        cx,
+                                    ))
+                                    .child(div().text_sm().child(self.text(
+                                        "屏幕录制（看当前窗口）",
+                                        "Screen Recording (active window)",
+                                    ))),
+                            )
+                            .child(if screen_ok {
+                                badge(self.text("已授权", "Granted"), Tone::Success, cx)
+                                    .into_any_element()
+                            } else {
+                                Button::new("smart-context-fix-screen")
+                                    .xsmall()
+                                    .label(self.text("授权屏幕录制", "Grant Screen Recording"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.action("openScreenRecordingSettings", json!({}), cx);
+                                    }))
+                                    .into_any_element()
+                            }),
                     )
-                    .child(if screen_ok {
-                        badge(self.text("已授权", "Granted"), Tone::Success, cx).into_any_element()
-                    } else {
-                        Button::new("smart-context-fix-screen")
-                            .xsmall()
-                            .label(self.text("授权屏幕录制", "Grant Screen Recording"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.action("openScreenRecordingSettings", json!({}), cx);
-                            }))
-                            .into_any_element()
-                    }),
-            )
-            .child(row_divider(cx))
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .flex_wrap()
+                    .child(row_divider(cx))
                     .child(
                         v_flex()
-                            .flex_1()
+                            .w_full()
                             .min_w_0()
-                            .gap_0p5()
+                            .gap_2()
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(excluded_label),
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(excluded_label),
+                                            )
+                                            .child(note(
+                                                self.text(
+                                                    "名单中的应用与系统密码框会自动跳过窗口截屏、光标读取、输入预测与语义记忆。",
+                                                    "Excluded apps and system password fields automatically skip screenshots, cursor reads, prediction, and semantic memory.",
+                                                ),
+                                                cx,
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("smart-context-privacy-link")
+                                            .xsmall()
+                                            .ghost()
+                                            .label(self.text("管理排除应用", "Manage excluded apps"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_privacy_excluded_apps(window, cx);
+                                            })),
+                                    ),
                             )
-                            .child(note(
-                                self.text(
-                                    "名单中的应用与系统密码框会自动跳过窗口截屏、光标读取、输入预测与语义记忆。",
-                                    "Excluded apps and system password fields automatically skip screenshots, cursor reads, prediction, and semantic memory.",
-                                ),
-                                cx,
-                            )),
-                    )
-                    .child(
-                        Button::new("smart-context-privacy-link")
-                            .xsmall()
-                            .ghost()
-                            .label(self.text("管理排除应用", "Manage excluded apps"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_privacy_excluded_apps(window, cx);
-                            })),
+                            .child(presets_row),
                     ),
             )
     }
@@ -1147,8 +1200,7 @@ impl Settings {
                         .text_color(cx.theme().red)
                         .child(err.to_owned()),
                 )
-            })
-            .child(self.field_row("semantic_memory.model", false, cx));
+            });
 
         v_flex()
             .id("semantic-memory-panel")

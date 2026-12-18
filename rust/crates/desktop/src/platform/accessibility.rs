@@ -553,13 +553,26 @@ pub(crate) fn frontmost_is_secure(pid: i32) -> bool {
     Field::classify(element.as_ptr(), deadline).is_secure()
 }
 
+fn should_fast_path_own_sandbox(
+    pid: i32,
+    self_pid: i32,
+    ax_trusted: bool,
+    own_sandbox_focused: bool,
+) -> bool {
+    ax_trusted && own_sandbox_focused && pid > 0 && pid == self_pid
+}
+
 pub(super) fn classify_target(
     pid: i32,
     fallback_window: impl FnOnce() -> Option<u32>,
     deadline: Instant,
+    own_sandbox_focused: bool,
 ) -> TargetBinding<ffi::Owned> {
     if !unsafe { ffi::AXIsProcessTrusted() } {
         return TargetBinding::Blocked("Accessibility permission is required");
+    }
+    if should_fast_path_own_sandbox(pid, std::process::id() as i32, true, own_sandbox_focused) {
+        return TargetBinding::PidAndWindow(Foreground::cg(pid, fallback_window().unwrap_or(0)));
     }
     let Some(app) = (unsafe { ffi::Owned::from_create(ffi::AXUIElementCreateApplication(pid)) })
     else {
@@ -714,14 +727,19 @@ fn snapshot(
 }
 // The worker only compares this retained proxy with CFEqual. AX messaging
 // and timeout changes use its own newly fetched proxy.
-pub(super) struct AxIdentity(ffi::Owned);
+#[derive(Clone)]
+pub(crate) struct AxIdentity(ffi::Owned);
 // SAFETY: Retain/release and identity comparison of a Core Foundation proxy
 // can cross threads. This wrapper exposes no AX messaging or mutation.
 unsafe impl Send for AxIdentity {}
 
 impl AxIdentity {
-    pub(super) fn new(element: &ffi::Owned) -> Self {
+    pub(crate) fn new(element: &ffi::Owned) -> Self {
         Self(element.clone())
+    }
+
+    pub(crate) fn same_identity(&self, other: &Self) -> bool {
+        same_element(&self.0, &other.0)
     }
 }
 
@@ -1410,10 +1428,16 @@ impl<T> Leases<T> {
 // inside the same capacity budget as the retained observations.
 const PENDING_SNAPSHOT: &str = "";
 
+enum LeasedTarget {
+    Snapshot(Snapshot),
+    IdentityOnly(AxIdentity),
+}
+
 enum Command {
     Capture(Value, Instant, Option<AxIdentity>),
     CaptureContext(Value, Instant),
     Retain(String, Value),
+    RetainIdentity(String, AxIdentity),
     Poll(String, Option<u64>),
     End(String),
     Invalidate,
@@ -1529,6 +1553,10 @@ impl AccessibilityWorker {
         self.submit(Command::Retain(id.into(), snapshot.clone()))
     }
 
+    pub fn retain_identity(&self, id: &str, identity: AxIdentity) -> Result<()> {
+        self.submit(Command::RetainIdentity(id.into(), identity))
+    }
+
     pub fn observe(&self, id: &str, poll_seq: Option<u64>) -> Result<()> {
         self.submit(Command::Poll(id.into(), poll_seq))
     }
@@ -1551,7 +1579,7 @@ impl AccessibilityWorker {
 
 fn handle_ax_command(
     commands: &CommandSink,
-    leases: &mut Leases<Snapshot>,
+    leases: &mut Leases<LeasedTarget>,
     command: Command,
     excluded: &[String],
     current_epoch: impl Fn() -> bool,
@@ -1571,7 +1599,7 @@ fn handle_ax_command(
                 if let Some(captured) = captured {
                     leases.insert(
                         PENDING_SNAPSHOT.into(),
-                        captured,
+                        LeasedTarget::Snapshot(captured),
                         Instant::now() + AX_SNAPSHOT_LEASE,
                     );
                 }
@@ -1586,35 +1614,76 @@ fn handle_ax_command(
             }
         }
         Command::Retain(id, value) => {
-            if let Some(snapshot) = leases.take(PENDING_SNAPSHOT)
+            if let Some(LeasedTarget::Snapshot(snapshot)) = leases.take(PENDING_SNAPSHOT)
                 && snapshot.value == value
             {
-                leases.insert(id, snapshot, Instant::now() + AX_OBSERVATION_LEASE);
+                leases.insert(
+                    id,
+                    LeasedTarget::Snapshot(snapshot),
+                    Instant::now() + AX_OBSERVATION_LEASE,
+                );
             }
+        }
+        Command::RetainIdentity(id, identity) => {
+            leases.insert(
+                id,
+                LeasedTarget::IdentityOnly(identity),
+                Instant::now() + AX_OBSERVATION_LEASE,
+            );
         }
         Command::Poll(id, poll_seq) => {
             let deadline = Instant::now() + AX_CAPTURE_BUDGET;
-            let (focused, retained) = if let Some(original) = leases.get(&id) {
-                let current = focused(deadline, None, excluded);
-                let same = current
-                    .as_ref()
-                    .is_some_and(|now| same_element(&now.element, &original.element));
-                let final_read = if same {
-                    None
-                } else {
-                    snapshot(
-                        original.element.clone(),
-                        Some(&original.value),
-                        deadline,
-                        excluded,
-                    )
-                };
-                (current.map(|s| s.value), final_read.map(|s| s.value))
-            } else {
-                (None, None)
+            let (focused_val, retained_val, focused_matches_target) = match leases.get(&id) {
+                Some(LeasedTarget::IdentityOnly(expected)) => {
+                    let expected = expected.clone();
+                    let current = focused(deadline, None, excluded);
+                    let matched = current.as_ref().is_some_and(|now| {
+                        same_element(&now.element, &expected.0) && now.value["is_secure"] != true
+                    });
+                    if matched {
+                        let current = current.unwrap();
+                        let value = current.value.clone();
+                        leases.insert(
+                            id.clone(),
+                            LeasedTarget::Snapshot(current),
+                            Instant::now() + AX_OBSERVATION_LEASE,
+                        );
+                        (Some(value), None, true)
+                    } else {
+                        leases.take(&id);
+                        (current.map(|s| s.value), None, false)
+                    }
+                }
+                Some(LeasedTarget::Snapshot(original)) => {
+                    let current = focused(deadline, None, excluded);
+                    let same = current
+                        .as_ref()
+                        .is_some_and(|now| same_element(&now.element, &original.element));
+                    let final_read = if same {
+                        None
+                    } else {
+                        snapshot(
+                            original.element.clone(),
+                            Some(&original.value),
+                            deadline,
+                            excluded,
+                        )
+                    };
+                    (current.map(|s| s.value), final_read.map(|s| s.value), same)
+                }
+                None => (None, None, false),
             };
             if current_epoch() {
-                commands.request("poll_observation", json!({"observation_id":id,"poll_seq":poll_seq,"focused":focused,"retained":retained}));
+                commands.request(
+                    "poll_observation",
+                    json!({
+                        "observation_id": id,
+                        "poll_seq": poll_seq,
+                        "focused": focused_val,
+                        "retained": retained_val,
+                        "focused_matches_target": focused_matches_target,
+                    }),
+                );
             }
         }
         Command::End(id) => {
@@ -2170,5 +2239,19 @@ mod tests {
                 selected: "large selection".into(),
             })
         );
+    }
+
+    #[test]
+    fn own_sandbox_fast_path_requires_trust_own_pid_and_focused_flag() {
+        let self_pid = 4242;
+        assert!(should_fast_path_own_sandbox(self_pid, self_pid, true, true));
+        assert!(!should_fast_path_own_sandbox(
+            self_pid, self_pid, false, true
+        ));
+        assert!(!should_fast_path_own_sandbox(
+            self_pid, self_pid, true, false
+        ));
+        assert!(!should_fast_path_own_sandbox(9999, self_pid, true, true));
+        assert!(!should_fast_path_own_sandbox(0, 0, true, true));
     }
 }

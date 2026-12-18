@@ -5,10 +5,10 @@ use crate::{
     catalog::CONTRACT,
     config::{
         Config, ConfigMutation, ConfigRepository, ConfigWriteHook, ConfigWriteProgress,
-        ConfigWriter,
+        ConfigWriteResult, ConfigWriter,
     },
     context,
-    dictionary::Dictionary,
+    dictionary::{Dictionary, DictionarySyncDelta, apply_dictionary_sync_deltas},
     history::{CommitJournal, History, PublishFailure, SaveFailure, delivered_transcript},
     http::Completion,
     learning::{self, Decision},
@@ -23,16 +23,22 @@ use crate::{
         self, ContextAccess, ContextDiagnostics, ContextInput, InjectionStatus, PreparedContext,
         SmartContextEngine,
     },
+    sync::{
+        DeviceFileTransport, DictionaryCrdt, LocalSyncLedger, OwnDeviceWriteOutcome,
+        RemoteScanResult, SIDECAR_FILE_NAME, SYNC_SCHEMA_VERSION, SyncDocument, document_sha256,
+    },
     workflow::{self, Outcome},
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -51,6 +57,8 @@ use vocal_more_core::{
     },
 };
 
+type EmbeddingSyncHook = Arc<dyn Fn(&[String]) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Options {
     pub data_dir: PathBuf,
@@ -59,10 +67,16 @@ pub struct Options {
     pub environment_key: Option<String>,
     pub allow_test_sources: bool,
     pub import_from: Option<PathBuf>,
+    pub icloud_sync_dir: Option<PathBuf>,
+    icloud_cloud_root: Option<PathBuf>,
+    icloud_stage1_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    icloud_stage3_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    icloud_stage5_before_write_hook: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     config_write_hook: Option<ConfigWriteHook>,
     config_sync_hook: Option<crate::persistence::DirectorySyncHook>,
     observation_write_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     history_write_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    embedding_sync_hook: Option<EmbeddingSyncHook>,
     archive_stall: Option<(u32, CancellationToken)>,
     #[cfg(feature = "perf-test")]
     observation_projection_hook: Option<crate::observation::ProjectionHook>,
@@ -80,10 +94,16 @@ impl Options {
             environment_key: None,
             allow_test_sources: false,
             import_from: None,
+            icloud_sync_dir: None,
+            icloud_cloud_root: None,
+            icloud_stage1_hook: None,
+            icloud_stage3_hook: None,
+            icloud_stage5_before_write_hook: None,
             config_write_hook: None,
             config_sync_hook: None,
             observation_write_hook: None,
             history_write_hook: None,
+            embedding_sync_hook: None,
             archive_stall: None,
             #[cfg(feature = "perf-test")]
             observation_projection_hook: None,
@@ -119,6 +139,43 @@ impl Options {
     pub fn set_history_write_hook_for_test(&mut self, hook: impl Fn() + Send + Sync + 'static) {
         assert!(self.allow_test_sources);
         self.history_write_hook = Some(Arc::new(hook));
+    }
+
+    #[doc(hidden)]
+    pub fn set_embedding_sync_hook_for_test(
+        &mut self,
+        hook: impl Fn(&[String]) + Send + Sync + 'static,
+    ) {
+        assert!(self.allow_test_sources);
+        self.embedding_sync_hook = Some(Arc::new(hook));
+    }
+
+    #[doc(hidden)]
+    pub fn set_icloud_cloud_and_sync_root_for_test(
+        &mut self,
+        cloud_root: PathBuf,
+        sync_root: PathBuf,
+    ) {
+        self.icloud_cloud_root = Some(cloud_root);
+        self.icloud_sync_dir = Some(sync_root);
+    }
+
+    #[doc(hidden)]
+    pub fn set_icloud_stage1_hook_for_test(&mut self, hook: impl Fn() + Send + Sync + 'static) {
+        self.icloud_stage1_hook = Some(Arc::new(hook));
+    }
+
+    #[doc(hidden)]
+    pub fn set_icloud_stage3_hook_for_test(&mut self, hook: impl Fn() + Send + Sync + 'static) {
+        self.icloud_stage3_hook = Some(Arc::new(hook));
+    }
+
+    #[doc(hidden)]
+    pub fn set_icloud_stage5_before_write_hook_for_test(
+        &mut self,
+        hook: impl Fn(u64) + Send + Sync + 'static,
+    ) {
+        self.icloud_stage5_before_write_hook = Some(Arc::new(hook));
     }
 
     #[doc(hidden)]
@@ -183,6 +240,7 @@ struct ObservationTarget {
     target_id: String,
     bundle_id: String,
     deadline: f64,
+    has_baseline: bool,
     projection: Arc<Mutex<ObservationProjection>>,
 }
 
@@ -198,7 +256,13 @@ enum ObservationProjection {
 }
 
 enum ProjectedObservation {
-    Pending { delay: Duration, deadline: f64 },
+    Pending {
+        delay: Duration,
+        deadline: f64,
+        has_baseline: bool,
+        target_id: String,
+        bundle_id: String,
+    },
     Finished(Option<ObservedCorrection>),
 }
 
@@ -207,8 +271,10 @@ enum ObservationRead {
         focused: Value,
         retained: Value,
         finishing: bool,
+        focused_matches_target: bool,
     },
     Deadline,
+    Flush,
 }
 
 enum ObservationCompletion {
@@ -231,6 +297,63 @@ impl ObservationCompletion {
 struct MicroCompactionOutcome {
     meta: AppCompactionMeta,
     result: Option<Result<AppCompactionOutput>>,
+}
+
+const ICLOUD_SYNC_DEBOUNCE: Duration = Duration::from_secs(2);
+const ICLOUD_SYNC_ACTIVATE_INTERVAL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ICloudSyncStatus {
+    available: bool,
+    status: &'static str,
+    device_count: usize,
+    last_synced_at: Option<u64>,
+    pending_downloads: usize,
+    last_error: Option<String>,
+}
+
+impl Default for ICloudSyncStatus {
+    fn default() -> Self {
+        Self {
+            available: true,
+            status: "disabled",
+            device_count: 0,
+            last_synced_at: None,
+            pending_downloads: 0,
+            last_error: None,
+        }
+    }
+}
+
+struct ActiveICloudSyncRun {
+    epoch: u64,
+    excluded_epoch: u64,
+    ledger: LocalSyncLedger,
+    transport: DeviceFileTransport,
+    is_bootstrap: bool,
+    excluded_config_changed: bool,
+    remote_docs: Vec<SyncDocument>,
+    pending_downloads: usize,
+    total_remote_valid: usize,
+    now_ms: u64,
+    now_secs: u64,
+}
+
+enum ICloudPushOutcome {
+    Synced,
+    AbortedForExclusionChange,
+    PermissionDenied,
+    Error(String),
+}
+
+struct ICloudPushFinishedPayload {
+    epoch: u64,
+    expected_excluded_epoch: u64,
+    push_ledger_rev: u64,
+    ledger: Box<LocalSyncLedger>,
+    pending_downloads: usize,
+    total_remote_valid: usize,
+    outcome: ICloudPushOutcome,
 }
 
 enum Internal {
@@ -272,6 +395,19 @@ enum Internal {
         completion: ObservationCompletion,
         progress: ProjectedObservation,
     },
+    WakeICloudSync(u64),
+    ICloudScanFinished {
+        epoch: u64,
+        result: std::result::Result<
+            (Box<LocalSyncLedger>, DeviceFileTransport, RemoteScanResult),
+            String,
+        >,
+    },
+    ICloudConfigSaved {
+        epoch: u64,
+        result: std::result::Result<(), String>,
+    },
+    ICloudPushFinished(ICloudPushFinishedPayload),
     BackgroundError(anyhow::Error),
 }
 
@@ -353,6 +489,7 @@ enum StandbyLifecycle {
 
 struct State {
     cached_devices: Value,
+    user_customized_audio_dsp: bool,
     options: Options,
     config: ConfigRepository,
     config_writer: ConfigWriter,
@@ -427,8 +564,29 @@ struct State {
     embedding_sync_inflight: bool,
     embedding_cancel: Option<CancellationToken>,
     last_excluded_bundle_ids: HashSet<String>,
+    effective_excluded_rev: u64,
+    excluded_sync_epoch: Arc<AtomicU64>,
     last_semantic_memory_enabled: bool,
     last_semantic_memory_model: String,
+    last_icloud_sync_enabled: bool,
+    last_semantic_memory_sync_revision: u64,
+    icloud_sync_ledger: Option<LocalSyncLedger>,
+    icloud_ledger_dirty: bool,
+    icloud_write_lock: Arc<Mutex<()>>,
+    icloud_sync_epoch_atomic: Arc<AtomicU64>,
+    icloud_ledger_rev: Arc<AtomicU64>,
+    icloud_applied_dict_delta_seq: u64,
+    icloud_acked_dict_delta_seq: Arc<AtomicU64>,
+    icloud_sync_status: ICloudSyncStatus,
+    icloud_sync_in_flight: bool,
+    icloud_sync_pending: bool,
+    icloud_sync_epoch: u64,
+    icloud_sync_debounce_scheduled: bool,
+    icloud_sync_debounce_token: u64,
+    icloud_sync_debounce_timer: Option<AbortHandle>,
+    icloud_last_completed_at: Option<Instant>,
+    icloud_sync_active_run: Option<ActiveICloudSyncRun>,
+    icloud_applying_config_sync: bool,
     smart_context_diagnostics: Option<ContextDiagnostics>,
     smart_context_view_rev: u64,
     started_at: Instant,
@@ -465,6 +623,13 @@ fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
 }
 fn extract_snapshot_app(snapshot: &Value) -> Option<(String, String)> {
     let bundle_id = snapshot
@@ -507,6 +672,8 @@ fn rpc_method<'a>(method: &'a str, params: &Value) -> Result<&'a str> {
             "addSemanticMemoryNote" => "add_semantic_memory_note",
             "clearSemanticMemory" => "clear_semantic_memory",
             "refreshSemanticMemory" => "refresh_semantic_memory",
+            "syncIcloudNow" => "sync_icloud_now",
+            "openFilesAndFoldersSettings" => "open_files_and_folders_settings",
             _ => method,
         })
     }
@@ -527,6 +694,99 @@ fn is_config_edit(method: &str) -> bool {
             | "select_dictation_scene"
             | "delete_dictation_scene"
     )
+}
+
+const MANUAL_AUDIO_DSP_KEYS: &[&str] = &[
+    "audio.gain_mode",
+    "audio.gain",
+    "audio.highpass_filter",
+    "audio.highpass_freq",
+    "audio.soft_limiter",
+    "audio.noise_gate",
+    "audio.noise_gate_threshold_db",
+    "audio.capture_backend",
+];
+
+fn is_manual_audio_dsp_key(key: &str) -> bool {
+    MANUAL_AUDIO_DSP_KEYS.contains(&key)
+}
+
+fn select_input_device<'a>(devices: &'a Value, selected: &Value) -> Option<&'a Value> {
+    let list = devices.as_array()?;
+    if selected.is_null() {
+        list.iter().find(|d| d["is_default"] == true)
+    } else {
+        list.iter()
+            .find(|d| d["name"] == *selected || d["uid"] == *selected)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ConfigEditIntent {
+    touches_manual_audio_dsp: bool,
+    touches_input_device: bool,
+    touches_onboarding_completed: bool,
+    explicit_auto_preset_applied: bool,
+}
+
+impl ConfigEditIntent {
+    fn record_key(&mut self, key: &str) {
+        if is_manual_audio_dsp_key(key) {
+            self.touches_manual_audio_dsp = true;
+        }
+        if key == "audio.input_device" {
+            self.touches_input_device = true;
+        }
+        if key == "ui.onboarding_completed" {
+            self.touches_onboarding_completed = true;
+        }
+        if key == "audio.auto_preset_applied" {
+            self.explicit_auto_preset_applied = true;
+        }
+    }
+
+    fn from_edit(method: &str, params: &Value) -> Self {
+        let mut intent = Self::default();
+        match method {
+            "set_config" => {
+                if let Some(key) = params["key"].as_str() {
+                    intent.record_key(key);
+                }
+            }
+            "set_device" => intent.record_key("audio.input_device"),
+            "set_config_batch" => match &params["updates"] {
+                Value::Object(updates) => {
+                    for key in updates.keys() {
+                        intent.record_key(key);
+                    }
+                }
+                Value::Array(updates) => {
+                    for update in updates {
+                        if let Some(key) = update["key"].as_str() {
+                            intent.record_key(key);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            "sync_form_state" => {
+                if let Some(form) = params.get("state").or_else(|| params.get("payload")) {
+                    if let Some(audio) = form.get("audio").and_then(Value::as_object) {
+                        for field in audio.keys() {
+                            intent.record_key(&format!("audio.{field}"));
+                        }
+                    }
+                    if let Some(ui) = form.get("ui").and_then(Value::as_object)
+                        && ui.contains_key("onboarding_completed")
+                    {
+                        intent.record_key("ui.onboarding_completed");
+                    }
+                }
+            }
+            _ => {}
+        }
+        intent
+    }
 }
 
 fn is_dictionary_edit(method: &str) -> bool {
@@ -685,9 +945,30 @@ impl Application {
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
+        let last_icloud_sync_enabled = config.config.get("icloud_sync.enabled") == true;
+        let sidecar_exists = options
+            .data_dir
+            .join(SIDECAR_FILE_NAME)
+            .try_exists()
+            .unwrap_or(false);
+        let icloud_sync_ledger = if sidecar_exists || last_icloud_sync_enabled {
+            LocalSyncLedger::load_or_init(&options.data_dir).ok()
+        } else {
+            None
+        };
+        let mut startup_effective_excluded: HashSet<String> = startup_excluded
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Some(ledger) = &icloud_sync_ledger {
+            startup_effective_excluded.extend(ledger.state.excluded.all_active_bundle_ids_lower());
+        }
+        let startup_effective_excluded_vec: Vec<String> =
+            startup_effective_excluded.into_iter().collect();
         let mut semantic_memory = SemanticMemoryState::load(&semantic_memory_path, semantic_now);
         let startup_purged = !semantic_memory.read_only_future_schema
-            && semantic_memory.purge_excluded(&startup_excluded);
+            && semantic_memory.purge_excluded(&startup_effective_excluded_vec);
         let last_semantic_memory_enabled = config.config.get("semantic_memory.enabled") == true;
         let last_semantic_memory_model = config
             .config
@@ -697,6 +978,7 @@ impl Application {
             .filter(|s| !s.is_empty())
             .unwrap_or(semantic_memory::DEFAULT_SEMANTIC_MEMORY_MODEL)
             .to_owned();
+        let last_semantic_memory_sync_revision = semantic_memory.sync_revision();
         let (learning, dictionary) = LearningWorker::open(options.data_dir.clone(), now()).await?;
         crate::history::PreviewDirectory::cleanup_legacy_microphone_previews(&options.data_dir)?;
         let previews = options.data_dir.join(".previews");
@@ -727,6 +1009,7 @@ impl Application {
         }
         let mut state = State {
             cached_devices: json!([]),
+            user_customized_audio_dsp: config.config.get("audio.auto_preset_applied") == true,
             host,
             preview: Host::new(preview_store, options.native.clone(), None),
             mode: config.config.get("default_mode").as_str().unwrap().into(),
@@ -805,8 +1088,29 @@ impl Application {
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty())
                 .collect(),
+            effective_excluded_rev: 0,
+            excluded_sync_epoch: Arc::new(AtomicU64::new(0)),
             last_semantic_memory_enabled,
             last_semantic_memory_model,
+            last_icloud_sync_enabled,
+            last_semantic_memory_sync_revision,
+            icloud_sync_ledger,
+            icloud_ledger_dirty: false,
+            icloud_write_lock: Arc::new(Mutex::new(())),
+            icloud_sync_epoch_atomic: Arc::new(AtomicU64::new(0)),
+            icloud_ledger_rev: Arc::new(AtomicU64::new(0)),
+            icloud_applied_dict_delta_seq: 0,
+            icloud_acked_dict_delta_seq: Arc::new(AtomicU64::new(0)),
+            icloud_sync_status: ICloudSyncStatus::default(),
+            icloud_sync_in_flight: false,
+            icloud_sync_pending: false,
+            icloud_sync_epoch: 0,
+            icloud_sync_debounce_scheduled: false,
+            icloud_sync_debounce_token: 0,
+            icloud_sync_debounce_timer: None,
+            icloud_last_completed_at: None,
+            icloud_sync_active_run: None,
+            icloud_applying_config_sync: false,
             smart_context_diagnostics: None,
             smart_context_view_rev: 0,
             started_at: Instant::now(),
@@ -815,6 +1119,7 @@ impl Application {
         if startup_purged {
             state.persist_semantic_memory();
             state.invalidate_embeddings();
+            state.flush_semantic_memory_sync_ops_to_ledger();
         }
         if !state.options.endpoints.fixture {
             state.schedule_embedding_sync(Vec::new());
@@ -826,6 +1131,9 @@ impl Application {
             && state.semantic_memory.should_schedule_digest(semantic_now)
         {
             state.schedule_semantic_memory_digest();
+        }
+        if state.icloud_sync_enabled() {
+            state.start_icloud_sync();
         }
         let mut core_commits = state.host.subscribe_commits();
         let mut preview_commits = state.preview.subscribe_commits();
@@ -877,6 +1185,14 @@ impl Application {
                 if let Err(error) = completed(&mut state) {
                     state.emit("error", json!({"message":error.to_string()}));
                 }
+            }
+            state.flush_semantic_memory_sync_ops_to_ledger();
+            if state.icloud_ledger_dirty
+                && let Err(err) = state.save_local_icloud_ledger()
+            {
+                eprintln!(
+                    "Failed to persist dirty local iCloud sync ledger during shutdown: {err}"
+                );
             }
             while let Ok(commit) = core_commits.try_recv() {
                 state.commit_outcome(false, commit);
@@ -1013,87 +1329,73 @@ impl State {
                 .unwrap()
                 .into();
         }
-        self.emit(
-            "config_changed",
-            json!({"config":self.public_config(),"api_key_set":self.key_present(),
-                "config_revision":self.config_revision}),
-        );
-        self.emit("audio_input_status", self.input_status());
-        self.prepare_audio(false);
         let excluded = self.excluded_bundle_ids();
         let excluded_set: HashSet<String> = excluded
             .iter()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
+            .filter_map(|s| semantic_memory::normalize_bundle_id(s))
             .collect();
-        let added_exclusion = excluded_set
-            .iter()
-            .any(|b| !self.last_excluded_bundle_ids.contains(b));
+        let excluded_changed = excluded_set != self.last_excluded_bundle_ids;
+        let added_ids: BTreeSet<String> = excluded_set
+            .difference(&self.last_excluded_bundle_ids)
+            .cloned()
+            .collect();
+        let removed_ids: BTreeSet<String> = self
+            .last_excluded_bundle_ids
+            .difference(&excluded_set)
+            .cloned()
+            .collect();
+        let added_exclusion = !added_ids.is_empty();
         self.last_excluded_bundle_ids = excluded_set;
-        let mut memory_view_changed = false;
-        let purged_excluded = self.semantic_memory.purge_excluded(&excluded);
-        if purged_excluded || added_exclusion {
-            self.invalidate_embeddings();
-        }
-        if purged_excluded {
-            if let Some(cancel) = &self.semantic_memory_cancel {
-                cancel.cancel();
+        let mut excluded_ledger_changed = false;
+        if !self.icloud_applying_config_sync && excluded_changed {
+            self.bump_excluded_sync_epoch();
+            let now_ms = unix_now_ms();
+            if let Some(ledger) = self.icloud_sync_ledger.as_mut() {
+                for id in &added_ids {
+                    let stamp = ledger.clock.tick(now_ms);
+                    excluded_ledger_changed |= ledger.state.excluded.record_add(id, stamp);
+                }
+                for id in &removed_ids {
+                    let stamp = ledger.clock.tick(now_ms);
+                    excluded_ledger_changed |= ledger.state.excluded.record_remove(id, stamp);
+                }
+                if !added_ids.is_empty() {
+                    excluded_ledger_changed |= ledger
+                        .state
+                        .semantic_memory
+                        .purge_excluded_deterministic(&ledger.state.excluded);
+                }
             }
-            self.persist_semantic_memory();
-            memory_view_changed = true;
         }
-        let sm_enabled = self.semantic_memory_config_enabled();
-        let active_newly_excluded = self.active.as_ref().is_some_and(|active| {
-            !active.microphone_test
-                && matches!(
-                    &active.context_origin,
-                    ContextOrigin::Allowed { bundle_id, .. }
-                        if context::bundle_id_is_excluded(bundle_id, &excluded)
-                )
-        });
-        if active_newly_excluded {
-            let (core_generation, revoked_prepared, revoked_provider, generation) = {
-                let active = self.active.as_mut().unwrap();
-                active.context_origin = ContextOrigin::Excluded;
-                active.screen_context = false;
-                let provider = Arc::make_mut(&mut active.provider);
-                provider.revoke_smart_context();
-                (
-                    active.core_generation,
-                    provider.resolve_prepared_context(),
-                    active.provider.clone(),
-                    active.generation,
-                )
-            };
-            let _ = self.active_host().update_context(
-                core_generation,
-                json!({
-                    "resolved": true,
-                    "excluded": true,
-                    "cursor": null,
-                    "recent_turns": [],
-                    "semantic_memory_block": ""
-                }),
-            );
-            self.publish_smart_context_diagnostics(
-                &revoked_prepared,
-                &revoked_provider,
-                generation,
-                InjectionStatus::Skipped,
-                false,
-            );
-        } else {
-            let diag_excluded = self
-                .smart_context_diagnostics
-                .as_ref()
-                .is_some_and(|d| d.matches_excluded(&excluded));
-            if diag_excluded
-                || (purged_excluded
-                    && self.active.is_none()
-                    && self.smart_context_diagnostics.is_some())
+        if excluded_changed {
+            self.effective_excluded_rev += 1;
+        }
+        let effective_excluded = self.effective_excluded_bundle_ids_sorted();
+        self.emit(
+            "config_changed",
+            json!({"config":self.public_config(),"api_key_set":self.key_present(),
+                "config_revision":self.config_revision,
+                "effective_excluded_bundle_ids":effective_excluded,
+                "effective_excluded_rev":self.effective_excluded_rev}),
+        );
+        self.emit("audio_input_status", self.input_status());
+        self.prepare_audio(false);
+        if excluded_ledger_changed {
+            self.icloud_ledger_rev.fetch_add(1, Ordering::AcqRel);
+            if self.icloud_ledger_persistable()
+                && let Err(err) = self.save_local_icloud_ledger()
             {
-                self.clear_smart_context_diagnostics();
+                self.record_icloud_ledger_save_error(&err);
             }
+        }
+        let (purged_excluded, active_newly_excluded) = self.enforce_excluded_privacy_cleanup(
+            &effective_excluded,
+            added_exclusion,
+            self.icloud_applying_config_sync,
+        );
+        let mut memory_view_changed = purged_excluded;
+        let sm_enabled = self.semantic_memory_config_enabled();
+        if !active_newly_excluded {
             let live_policy = smart_context::ContextPolicy::from_config(&self.config.config);
             let active_context_patch = self.active.as_ref().and_then(|active| {
                 if active.microphone_test
@@ -1258,6 +1560,116 @@ impl State {
         {
             self.end_observation(None);
         }
+        if self.icloud_applying_config_sync {
+            self.last_semantic_memory_sync_revision = self.semantic_memory.sync_revision();
+        }
+        let icloud_enabled = self.icloud_sync_enabled();
+        if icloud_enabled != self.last_icloud_sync_enabled {
+            self.last_icloud_sync_enabled = icloud_enabled;
+            if icloud_enabled {
+                self.start_icloud_sync();
+            } else {
+                self.bump_icloud_sync_epoch();
+                self.abort_icloud_sync_debounce();
+                self.icloud_sync_in_flight = false;
+                self.icloud_sync_pending = false;
+                self.icloud_sync_active_run = None;
+                if !self.icloud_ledger_ready_for_edit_recording()
+                    && !self
+                        .icloud_sync_ledger
+                        .as_ref()
+                        .is_some_and(|l| !l.state.excluded.entries.is_empty())
+                {
+                    self.icloud_sync_ledger = None;
+                }
+                self.icloud_sync_status = ICloudSyncStatus::default();
+                self.emit_icloud_sync_changed();
+            }
+        } else if !self.icloud_applying_config_sync && excluded_changed && icloud_enabled {
+            self.schedule_icloud_sync_debounced();
+        }
+    }
+    fn enforce_excluded_privacy_cleanup(
+        &mut self,
+        effective_excluded: &[String],
+        added_exclusion: bool,
+        suppress_sync_ops: bool,
+    ) -> (bool, bool) {
+        let purged_excluded = self.semantic_memory.purge_excluded(effective_excluded);
+        if purged_excluded || added_exclusion {
+            self.invalidate_embeddings();
+        }
+        if purged_excluded {
+            if let Some(cancel) = &self.semantic_memory_cancel {
+                cancel.cancel();
+            }
+            self.persist_semantic_memory();
+            if suppress_sync_ops {
+                let _ = self.semantic_memory.drain_sync_ops();
+            } else {
+                self.flush_semantic_memory_sync_ops_to_ledger();
+            }
+        }
+        let active_newly_excluded = self.active.as_ref().is_some_and(|active| {
+            !active.microphone_test
+                && matches!(
+                    &active.context_origin,
+                    ContextOrigin::Allowed { bundle_id, .. }
+                        if context::bundle_id_is_excluded(bundle_id, effective_excluded)
+                )
+        });
+        if active_newly_excluded {
+            let (core_generation, revoked_prepared, revoked_provider, generation) = {
+                let active = self.active.as_mut().unwrap();
+                active.context_origin = ContextOrigin::Excluded;
+                active.screen_context = false;
+                let provider = Arc::make_mut(&mut active.provider);
+                provider.revoke_smart_context();
+                (
+                    active.core_generation,
+                    provider.resolve_prepared_context(),
+                    active.provider.clone(),
+                    active.generation,
+                )
+            };
+            let _ = self.active_host().update_context(
+                core_generation,
+                json!({
+                    "resolved": true,
+                    "excluded": true,
+                    "cursor": null,
+                    "recent_turns": [],
+                    "semantic_memory_block": ""
+                }),
+            );
+            self.publish_smart_context_diagnostics(
+                &revoked_prepared,
+                &revoked_provider,
+                generation,
+                InjectionStatus::Skipped,
+                false,
+            );
+        } else {
+            let diag_excluded = self
+                .smart_context_diagnostics
+                .as_ref()
+                .is_some_and(|d| d.matches_excluded(effective_excluded));
+            if diag_excluded
+                || (purged_excluded
+                    && self.active.is_none()
+                    && self.smart_context_diagnostics.is_some())
+            {
+                self.clear_smart_context_diagnostics();
+            }
+        }
+        if self
+            .observation
+            .as_ref()
+            .is_some_and(|o| !self.observation_allowed(&json!({"app_bundle_id": o.bundle_id})))
+        {
+            self.end_observation(None);
+        }
+        (purged_excluded, active_newly_excluded)
     }
     fn key_present(&self) -> bool {
         self.options.endpoints.fixture
@@ -1316,15 +1728,7 @@ impl State {
             .unwrap_or(&self.config.config);
         let devices = self.devices().unwrap_or(json!([]));
         let selected = cfg.get("audio.input_device");
-        let device = devices.as_array().and_then(|list| {
-            list.iter().find(|d| {
-                if selected.is_null() {
-                    d["is_default"] == true
-                } else {
-                    d["name"] == *selected || d["uid"] == *selected
-                }
-            })
-        });
+        let device = select_input_device(&devices, selected);
         let native = self
             .options
             .native
@@ -1503,6 +1907,8 @@ impl State {
             json!({"version":crate::PRODUCT_VERSION,"runtime":"rust","state":self.state,"current_mode":self.mode,"generation":self.generation,
             "latched":self.latched,"microphone_test":self.active.as_ref().is_some_and(|active|active.microphone_test),
             "config":self.public_config(),"api_key_set":self.key_present(),"config_revision":self.config_revision,
+            "effective_excluded_bundle_ids":self.effective_excluded_bundle_ids_sorted(),
+            "effective_excluded_rev":self.effective_excluded_rev,
             "asr_models":CONTRACT["asr_models"],"llm_models":CONTRACT["llm_models"],
             "polish_prompt_presets":CONTRACT["prompt_presets"],"devices":self.devices()?,
             "dictionary_path":self.dictionary_path,
@@ -1511,6 +1917,7 @@ impl State {
             "pending_pastes":pending_pastes,"last_result":self.last_result,
             "semantic_memory":self.semantic_memory_public_view(),
             "smart_context":self.smart_context_public_view(),
+            "icloud_sync":self.icloud_sync_public_view(),
             "devices_revision":self.device_applied}),
         )
     }
@@ -1629,7 +2036,7 @@ impl State {
         if !microphone_test {
             let now_secs = unix_now();
             if let Some(snapshot) = params.get("cursor_context").filter(|v| !v.is_null()) {
-                let excluded = self.excluded_bundle_ids();
+                let excluded = self.effective_excluded_bundle_ids_vec();
                 if context::snapshot_is_excluded(snapshot, &excluded) {
                     context_origin = ContextOrigin::Excluded;
                     provider.revoke_smart_context();
@@ -1782,6 +2189,9 @@ impl State {
         self.claimed_paste = None;
         self.paste_blocked = false;
         self.preview_path = None;
+        if !microphone_test {
+            self.flush_and_end_observation();
+        }
         self.generation += 1;
         self.paste_seq = 0;
         let generation = self.generation;
@@ -1893,6 +2303,26 @@ impl State {
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect()
+    }
+    fn effective_excluded_bundle_ids(&self) -> HashSet<String> {
+        let mut set: HashSet<String> = self
+            .excluded_bundle_ids()
+            .into_iter()
+            .map(|id| id.trim().to_ascii_lowercase())
+            .filter(|id| !id.is_empty())
+            .collect();
+        if let Some(ledger) = &self.icloud_sync_ledger {
+            set.extend(ledger.state.excluded.all_active_bundle_ids_lower());
+        }
+        set
+    }
+    fn effective_excluded_bundle_ids_vec(&self) -> Vec<String> {
+        self.effective_excluded_bundle_ids().into_iter().collect()
+    }
+    fn effective_excluded_bundle_ids_sorted(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.effective_excluded_bundle_ids().into_iter().collect();
+        ids.sort();
+        ids
     }
     fn finish(&mut self) -> Result<Value> {
         let Some(active) = &mut self.active else {
@@ -2182,6 +2612,9 @@ impl State {
                             focused: params["focused"].clone(),
                             retained: params["retained"].clone(),
                             finishing,
+                            focused_matches_target: params["focused_matches_target"]
+                                .as_bool()
+                                .unwrap_or(false),
                         },
                         ObservationCompletion::Rpc(reply),
                     );
@@ -2225,6 +2658,7 @@ impl State {
         };
         let method = method.to_owned();
         let renamed_terms = self.learning_renamed_terms.clone();
+        let acked_seq = self.icloud_acked_dict_delta_seq.clone();
         if let Err(error) = self.queue_learning(
             move |store, dictionary| {
                 let mut change = None;
@@ -2256,13 +2690,24 @@ impl State {
                             .map(|value| (value, false)),
                         }
                     });
-                Ok((DictionarySnapshot::from(&*dictionary), change, result))
+                let acked = acked_seq.load(Ordering::Acquire);
+                dictionary.prune_sync_deltas_through(acked);
+                let sync_deltas = dictionary.pending_sync_deltas_after(acked);
+                Ok((
+                    DictionarySnapshot::from(&*dictionary),
+                    sync_deltas,
+                    change,
+                    result,
+                ))
             },
             move |state, receipt| {
                 let _permit = permit;
-                let result = receipt.and_then(|(dictionary, change, result)| {
+                let result = receipt.and_then(|(dictionary, sync_deltas, change, result)| {
+                    let prev_entries = state.dictionary.entries.clone();
                     state.dictionary = dictionary;
+                    state.record_dictionary_deltas_to_ledger(&sync_deltas);
                     let (response, dictionary_edit) = result?;
+                    let entries_changed = !Arc::ptr_eq(&prev_entries, &state.dictionary.entries);
                     if dictionary_edit {
                         state.learning_snapshot_revision += 1;
                         state.emit(
@@ -2275,6 +2720,9 @@ impl State {
                             state.schedule_learning(Duration::ZERO);
                         }
                         state.learning_changed(change);
+                    }
+                    if dictionary_edit || entries_changed {
+                        state.schedule_icloud_sync_debounced();
                     }
                     Ok(response)
                 });
@@ -2566,33 +3014,124 @@ impl State {
         Ok(next)
     }
 
+    fn enqueue_config_mutation(
+        &mut self,
+        mutation: ConfigMutation,
+    ) -> Result<oneshot::Receiver<ConfigWriteResult>> {
+        let next = mutation(&self.config.config)?;
+        let yaml =
+            serde_saphyr::to_string(&next.0).context("cannot serialize settings document")?;
+        ensure!(
+            yaml.len() as u64 <= crate::persistence::MAX_DOCUMENT_BYTES,
+            "document exceeds size limit"
+        );
+        let (revision, receipt) = self.config_writer.enqueue(mutation.clone())?;
+        self.pending_config.push_back((revision, mutation));
+        self.config.config = next;
+        Ok(receipt)
+    }
+
+    fn maybe_apply_auto_audio_preset(&mut self) -> bool {
+        if self.user_customized_audio_dsp
+            || self.config.config.get("audio.auto_preset_applied") == true
+            || self.config.config.get("ui.onboarding_completed") == true
+        {
+            return false;
+        }
+        let Some(device) = select_input_device(
+            &self.cached_devices,
+            self.config.config.get("audio.input_device"),
+        ) else {
+            return false;
+        };
+        let profile = crate::audio_profile::classify_device(Some(device));
+        let preset = crate::audio_profile::recommended_preset(profile);
+        let mut updates = crate::audio_profile::audio_preset_updates(preset);
+        updates.insert("audio.auto_preset_applied".into(), json!(true));
+        let mutation: ConfigMutation = Arc::new(move |base| {
+            let mut next = base.clone();
+            for (key, value) in &updates {
+                next.apply_update(key, value)?;
+            }
+            Ok(next)
+        });
+        if self.enqueue_config_mutation(mutation).is_ok() {
+            self.config_changed();
+            true
+        } else {
+            false
+        }
+    }
+
     fn save_config(&mut self, method: &str, params: &Value, reply: Reply) {
-        let admitted = (|| {
-            let edit_method = method.to_owned();
-            let edit_params = params.clone();
-            let new_scene_id = (method == "save_dictation_scene").then(Uuid::new_v4);
-            let mutation: ConfigMutation = Arc::new(move |base| {
-                Self::config_edit(base, &edit_method, &edit_params, new_scene_id)
-            });
-            let next = mutation(&self.config.config)?;
-            let yaml =
-                serde_saphyr::to_string(&next.0).context("cannot serialize settings document")?;
-            ensure!(
-                yaml.len() as u64 <= crate::persistence::MAX_DOCUMENT_BYTES,
-                "document exceeds size limit"
-            );
-            let (revision, receipt) = self.config_writer.enqueue(mutation.clone())?;
-            self.pending_config.push_back((revision, mutation));
-            self.config.config = next;
-            Ok(receipt)
-        })();
-        let receipt = match admitted {
+        let intent = ConfigEditIntent::from_edit(method, params);
+        let user_customized_audio_dsp = self.user_customized_audio_dsp;
+        let devices_snapshot = (intent.touches_input_device
+            && (method == "sync_form_state" || !intent.touches_manual_audio_dsp)
+            && !user_customized_audio_dsp)
+            .then(|| self.cached_devices.clone());
+        let edit_method = method.to_owned();
+        let edit_params = params.clone();
+        let new_scene_id = (method == "save_dictation_scene").then(Uuid::new_v4);
+        let locks_audio_dsp = Arc::new(AtomicBool::new(false));
+        let locks_audio_dsp_in_mutation = Arc::clone(&locks_audio_dsp);
+        let mutation: ConfigMutation = Arc::new(move |base| {
+            let mut next = Self::config_edit(base, &edit_method, &edit_params, new_scene_id)?;
+            let manual_dsp_edited = if edit_method == "sync_form_state" {
+                MANUAL_AUDIO_DSP_KEYS
+                    .iter()
+                    .any(|key| next.get(key) != base.get(key))
+            } else {
+                intent.touches_manual_audio_dsp
+            };
+            let input_device_edited = if edit_method == "sync_form_state" {
+                next.get("audio.input_device") != base.get("audio.input_device")
+            } else {
+                intent.touches_input_device
+            };
+            let completes_onboarding =
+                intent.touches_onboarding_completed && next.get("ui.onboarding_completed") == true;
+            if let Some(devices) = devices_snapshot.as_ref()
+                && input_device_edited
+                && !manual_dsp_edited
+                && !completes_onboarding
+                && next.get("ui.onboarding_completed") != true
+                && let Some(device) = select_input_device(devices, next.get("audio.input_device"))
+            {
+                let profile = crate::audio_profile::classify_device(Some(device));
+                let preset = crate::audio_profile::recommended_preset(profile);
+                for (key, value) in crate::audio_profile::audio_preset_updates(preset) {
+                    next.apply_update(&key, &value)?;
+                }
+                if !intent.explicit_auto_preset_applied || edit_method == "sync_form_state" {
+                    next.apply_update("audio.auto_preset_applied", &json!(true))?;
+                }
+            }
+            if manual_dsp_edited || completes_onboarding {
+                next.apply_update("audio.auto_preset_applied", &json!(true))?;
+                locks_audio_dsp_in_mutation.store(true, Ordering::Relaxed);
+            } else if edit_method == "sync_form_state"
+                && base.get("audio.auto_preset_applied") == true
+            {
+                next.apply_update("audio.auto_preset_applied", &json!(true))?;
+            }
+            Ok(next)
+        });
+        let receipt = match self.enqueue_config_mutation(mutation) {
             Ok(receipt) => receipt,
             Err(error) => {
                 let _ = reply.send(Err(error));
                 return;
             }
         };
+        if locks_audio_dsp.load(Ordering::Relaxed) {
+            self.user_customized_audio_dsp = true;
+        } else if intent.explicit_auto_preset_applied
+            && method != "sync_form_state"
+            && self.config.config.get("audio.auto_preset_applied") != true
+        {
+            self.user_customized_audio_dsp = false;
+        }
         let outcome = match method {
             "set_config" if params["key"].as_str().unwrap().starts_with("audio.") => self
                 .preview_setting(params["key"].as_str().unwrap(), &params["value"])
@@ -2641,7 +3180,9 @@ impl State {
         }
         if self.config.config.0 != live.0 || completed.result.is_err() {
             self.config.config = live;
+            let prev = std::mem::replace(&mut self.icloud_applying_config_sync, true);
             self.config_changed();
+            self.icloud_applying_config_sync = prev;
         }
         if matches!(
             completed.result,
@@ -2805,6 +3346,14 @@ impl State {
                 if matches!(active.context_origin, ContextOrigin::Excluded) {
                     return Ok(json!({"accepted":false}));
                 }
+                if let Some(bundle_id) = params["bundle_id"].as_str()
+                    && context::bundle_id_is_excluded(
+                        bundle_id,
+                        &self.effective_excluded_bundle_ids_vec(),
+                    )
+                {
+                    return Ok(json!({"accepted":false}));
+                }
                 ensure!(active.screen_context, "screen context is not active");
                 let jpeg = appended_screen_image(&params)?;
                 let generation = active.core_generation;
@@ -2812,7 +3361,7 @@ impl State {
                 Ok(json!({"accepted":true}))
             }
             "update_session_context" => {
-                let excluded = self.excluded_bundle_ids();
+                let excluded = self.effective_excluded_bundle_ids_vec();
                 let cursor_enabled = self.config.config.get("cursor_context_enabled") == true;
                 let sm_enabled = self.semantic_memory_config_enabled();
                 let context_config_patch = self.smart_context_config_patch();
@@ -3046,45 +3595,69 @@ impl State {
                 if paste["observe_correction"] != true {
                     return Ok(json!({"cancelled":false,"observation_id":null}));
                 }
+                let post_paste = params["post_paste"] == true && params["snapshot"].is_null();
                 if self.observation.is_some() {
-                    let result = self.queue_observation(
-                        ObservationRead::Snapshot {
-                            focused: params["snapshot"].clone(),
-                            retained: Value::Null,
-                            finishing: true,
-                        },
-                        ObservationCompletion::PreviousPaste,
-                    );
-                    self.end_observation(None);
-                    if let Err(error) = result {
-                        self.emit("error", json!({"message":error.to_string()}));
+                    if post_paste {
+                        self.flush_and_end_observation();
+                    } else {
+                        let result = self.queue_observation(
+                            ObservationRead::Snapshot {
+                                focused: params["snapshot"].clone(),
+                                retained: Value::Null,
+                                finishing: true,
+                                focused_matches_target: false,
+                            },
+                            ObservationCompletion::PreviousPaste,
+                        );
+                        self.end_observation(None);
+                        if let Err(error) = result {
+                            self.emit("error", json!({"message":error.to_string()}));
+                        }
                     }
                 }
-                if params["snapshot"].is_null() || !self.observation_allowed(&params["snapshot"]) {
-                    return Ok(json!({"observation_id":null}));
-                }
-                let id = Uuid::new_v4().to_string();
-                self.observation = Observation::prepare(
-                    id.clone(),
-                    params["snapshot"].clone(),
-                    &paste,
-                    self.started_at.elapsed().as_secs_f64(),
-                )
-                .map(|observation| {
+                let prepared = if post_paste {
+                    if !self.observation_allowed(&json!({})) {
+                        None
+                    } else {
+                        let id = Uuid::new_v4().to_string();
+                        Observation::prepare_post_paste(
+                            id.clone(),
+                            &paste,
+                            self.started_at.elapsed().as_secs_f64(),
+                        )
+                        .map(|observation| (id, observation))
+                    }
+                } else if params["snapshot"].is_null()
+                    || !self.observation_allowed(&params["snapshot"])
+                {
+                    None
+                } else {
+                    let id = Uuid::new_v4().to_string();
+                    Observation::prepare(
+                        id.clone(),
+                        params["snapshot"].clone(),
+                        &paste,
+                        self.started_at.elapsed().as_secs_f64(),
+                    )
+                    .map(|observation| (id, observation))
+                };
+                self.observation = prepared.map(|(id, observation)| {
                     #[cfg(feature = "perf-test")]
                     let observation = observation
                         .with_projection_hook(self.options.observation_projection_hook.clone());
                     ObservationTarget {
-                        id: id.clone(),
+                        id,
                         target_id: observation.target_id().into(),
                         bundle_id: observation.app_bundle_id().into(),
                         deadline: observation.deadline_at(),
+                        has_baseline: observation.has_baseline(),
                         projection: Arc::new(Mutex::new(ObservationProjection::Active(Box::new(
                             observation,
                         )))),
                     }
                 });
-                if self.observation.is_some() {
+                if let Some(observation) = &self.observation {
+                    let id = observation.id.clone();
                     self.observation_poll_inflight = false;
                     self.schedule_observation(id.clone());
                     Ok(json!({"observation_id":id}))
@@ -3093,7 +3666,20 @@ impl State {
                 }
             }
             "cancel_observation" => {
-                self.end_observation(None);
+                match params.get("observation_id").and_then(Value::as_str) {
+                    Some(expected_id) => {
+                        if self
+                            .observation
+                            .as_ref()
+                            .is_some_and(|obs| obs.id == expected_id)
+                        {
+                            self.end_observation(Some(expected_id.to_owned()));
+                        }
+                    }
+                    None => {
+                        self.end_observation(None);
+                    }
+                }
                 Ok(json!({"ok":true}))
             }
             "get_dictionary" => Ok(json!(self.dictionary.entries.as_ref())),
@@ -3111,6 +3697,7 @@ impl State {
                     self.semantic_memory = previous;
                     return Err(error);
                 }
+                self.note_semantic_memory_local_change();
                 let view = self.emit_semantic_memory_changed();
                 Ok(json!({"ok":true,"item":item,"semantic_memory":view}))
             }
@@ -3125,6 +3712,7 @@ impl State {
                         self.semantic_memory = previous;
                         return Err(error);
                     }
+                    self.note_semantic_memory_local_change();
                     let view = self.emit_semantic_memory_changed();
                     return Ok(json!({"ok":true,"deleted":true,"semantic_memory":view}));
                 }
@@ -3157,6 +3745,7 @@ impl State {
                     cancel.cancel();
                 }
                 self.invalidate_embeddings();
+                self.note_semantic_memory_local_change();
                 let view = self.emit_semantic_memory_changed();
                 Ok(json!({"ok":true,"scope":scope,"semantic_memory":view}))
             }
@@ -3252,6 +3841,21 @@ impl State {
                 let data = json!({"path":path});
                 self.emit("open_file", data.clone());
                 Ok(data)
+            }
+            "sync_icloud_now" => {
+                let reason = params
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("manual");
+                let started = self.trigger_icloud_sync_rpc(reason);
+                Ok(json!({"started": started, "status": self.icloud_sync_public_view()}))
+            }
+            "open_files_and_folders_settings" => {
+                self.emit(
+                    "open_url",
+                    json!({"url":"x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"}),
+                );
+                Ok(json!({"ok":true}))
             }
             "open_accessibility_settings" => {
                 self.emit("open_url",json!({"url":"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"}));
@@ -3459,32 +4063,35 @@ impl State {
         let cancel = self.shutdown.child_token();
         let internal = self.internal.clone();
         self.tasks.spawn(async move {
-            let models = CONTRACT["asr_models"]
+            let model = "qwen3.8-omni-flash-realtime".to_string();
+            let display_name = CONTRACT["asr_models"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|model| ("asr".to_string(), model["id"].as_str().unwrap().to_string(), model["display_name"].as_str().unwrap().to_string()))
-                .chain(
-                    CONTRACT["llm_models"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|model| ("llm".to_string(), model["id"].as_str().unwrap().to_string(), model["display_name"].as_str().unwrap().to_string())),
-                )
-                .collect::<Vec<_>>();
-            let results = stream::iter(models).map(|(family, model, display_name)| {let provider=provider.clone();let cancel=cancel.clone();async move {
-                let start=Instant::now();
-                let result=tokio::time::timeout(Duration::from_secs(12), async {
-                    if family == "asr" {
-                        provider.probe_realtime_model(&model, &cancel).await
-                    } else {
-                        provider.probe_model(&model, &cancel).await
-                    }
-                }).await;
-                let error=match result{Ok(Ok(_))=>String::new(),Ok(Err(e))=>e.to_string(),Err(_)=>"Model check timed out".into()};
-                json!({"family":family,"model":model,"display_name":display_name,"status":if error.is_empty(){"ok"}else{"error"},"latency_ms":start.elapsed().as_millis(),"error":error})
-            }}).buffered(4).collect::<Vec<_>>().await;
-            let _=internal.send(Internal::Models(json!(results))).await;
+                .find(|entry| entry["id"].as_str() == Some(model.as_str()))
+                .and_then(|entry| entry["display_name"].as_str())
+                .unwrap_or("Qwen3.8 Omni Flash Realtime")
+                .to_string();
+            let start = Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(12),
+                provider.probe_realtime_model(&model, &cancel),
+            )
+            .await;
+            let error = match result {
+                Ok(Ok(_)) => String::new(),
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "Model check timed out".into(),
+            };
+            let results = vec![json!({
+                "family": "asr",
+                "model": model,
+                "display_name": display_name,
+                "status": if error.is_empty() { "ok" } else { "error" },
+                "latency_ms": start.elapsed().as_millis(),
+                "error": error
+            })];
+            let _ = internal.send(Internal::Models(json!(results))).await;
         });
     }
     fn schedule_learning(&mut self, delay: Duration) {
@@ -3779,7 +4386,7 @@ impl State {
             candidates.extend(self.semantic_memory.embeddable_texts(now_secs));
         }
         let use_dict_corpus = self.config.config.get("asr.use_dictionary_corpus") == true;
-        if learning_enabled || (use_dict_corpus && self.dictionary.entries.len() > 35) {
+        if (learning_enabled || use_dict_corpus) && self.dictionary.entries.len() > 35 {
             candidates.extend(
                 self.dictionary
                     .entries
@@ -3797,6 +4404,9 @@ impl State {
                     .missing_texts(crate::embedding::DASHSCOPE_SPACE, &candidates, 30);
             if missing.is_empty() {
                 return;
+            }
+            if let Some(hook) = &self.options.embedding_sync_hook {
+                hook(&missing);
             }
             let provider = self.provider("");
             let internal = self.internal.clone();
@@ -4001,7 +4611,7 @@ impl State {
         true
     }
     fn bundle_is_excluded(&self, evidence: &Value) -> bool {
-        context::snapshot_is_excluded(evidence, &self.excluded_bundle_ids())
+        context::snapshot_is_excluded(evidence, &self.effective_excluded_bundle_ids_vec())
     }
     fn observation_allowed(&self, evidence: &Value) -> bool {
         self.learning_allowed(evidence)
@@ -4035,10 +4645,14 @@ impl State {
         }
         let enabled =
             self.config.config.get("dictionary_learning.enabled") == true && self.key_present();
+        let acked_seq = self.icloud_acked_dict_delta_seq.clone();
         self.queue_learning(
             move |store, dictionary| {
                 store.recover_dictionary(dictionary, now())?;
                 let snapshot = DictionarySnapshot::from(&*dictionary);
+                let acked = acked_seq.load(Ordering::Acquire);
+                dictionary.prune_sync_deltas_through(acked);
+                let sync_deltas = dictionary.pending_sync_deltas_after(acked);
                 let job = if enabled { store.claim(now())? } else { None };
                 let due = if enabled && job.is_none() {
                     store.next_due()?
@@ -4049,7 +4663,7 @@ impl State {
                     .as_ref()
                     .filter(|job| job.result.is_none() && job.apply_origin != "review")
                     .and_then(|job| learning::prefilter_indexed(&job.evidence, &dictionary.folded));
-                Ok((job, due, prefiltered, snapshot))
+                Ok((job, due, prefiltered, snapshot, sync_deltas))
             },
             |state, result| {
                 state.learning_busy = false;
@@ -4061,10 +4675,14 @@ impl State {
                 {
                     state.schedule_learning(Duration::from_secs(1));
                 }
-                let (job, due, prefiltered, dictionary) = result?;
+                let (job, due, prefiltered, dictionary, sync_deltas) = result?;
                 if !Arc::ptr_eq(&dictionary.entries, &state.dictionary.entries) {
                     state.dictionary = dictionary;
+                    state.record_dictionary_deltas_to_ledger(&sync_deltas);
                     state.learning_changed(json!({"source":"recovery"}));
+                    state.schedule_icloud_sync_debounced();
+                } else if !sync_deltas.is_empty() {
+                    state.record_dictionary_deltas_to_ledger(&sync_deltas);
                 }
                 if let Some(job) = job {
                     state.learning_snapshot_revision += 1;
@@ -4201,7 +4819,7 @@ impl State {
                     start.elapsed(),
                 );
             }
-            let excluded = self.excluded_bundle_ids();
+            let excluded = self.effective_excluded_bundle_ids_vec();
             self.last_result = json!({
                 "text":result.final_text,"raw_text":result.raw_text,"recording_id":id,
                 "billing":result.billing,"generation":generation,
@@ -4450,7 +5068,9 @@ impl State {
                 {
                     self.device_applied = seq;
                     self.cached_devices = devices.clone();
-                    self.prepare_audio(false);
+                    if !self.maybe_apply_auto_audio_preset() {
+                        self.prepare_audio(false);
+                    }
                     self.emit("devices_changed",json!({"devices":devices,"selected_device":self.config.config.get("audio.input_device"),
                         "audio_input_status":self.input_status(),"devices_revision":self.device_applied}));
                     self.emit("environment_changed", self.environment());
@@ -4470,17 +5090,38 @@ impl State {
             } => {
                 let current = self.observation.as_mut().filter(|o| o.id == id);
                 let result = match progress {
-                    ProjectedObservation::Pending { delay, deadline } => {
-                        if let Some(observation) = current
-                            && seq == self.observation_poll_seq
-                        {
-                            observation.deadline = deadline;
-                            let remaining =
-                                (deadline - self.started_at.elapsed().as_secs_f64()).max(0.0);
-                            self.schedule_observation_after(
-                                id,
-                                delay.min(Duration::from_secs_f64(remaining)),
-                            );
+                    ProjectedObservation::Pending {
+                        delay,
+                        deadline,
+                        has_baseline,
+                        target_id,
+                        bundle_id,
+                    } => {
+                        if let Some(observation) = current {
+                            if !target_id.is_empty() {
+                                observation.target_id = target_id;
+                            }
+                            if !bundle_id.is_empty() {
+                                observation.bundle_id = bundle_id;
+                            }
+                            observation.has_baseline = has_baseline;
+                            let allowed_bundle = observation.bundle_id.clone();
+                            if !self.observation_allowed(&json!({"app_bundle_id": allowed_bundle}))
+                            {
+                                self.end_observation(Some(id));
+                            } else if seq == self.observation_poll_seq {
+                                if let Some(observation) =
+                                    self.observation.as_mut().filter(|o| o.id == id)
+                                {
+                                    observation.deadline = deadline;
+                                }
+                                let remaining =
+                                    (deadline - self.started_at.elapsed().as_secs_f64()).max(0.0);
+                                self.schedule_observation_after(
+                                    id,
+                                    delay.min(Duration::from_secs_f64(remaining)),
+                                );
+                            }
                         }
                         Ok(())
                     }
@@ -4580,7 +5221,7 @@ impl State {
                 if billed_recorded {
                     self.semantic_memory.record_digest_cost(billed_cost_cny);
                 }
-                let excluded = self.excluded_bundle_ids();
+                let excluded = self.effective_excluded_bundle_ids_vec();
                 if self.shutdown.is_cancelled() {
                     self.semantic_memory_cancel = None;
                     self.semantic_memory_busy = false;
@@ -4637,6 +5278,7 @@ impl State {
                 if let Some(message) = error_message {
                     self.semantic_memory.last_error = Some(message);
                 }
+                self.note_semantic_memory_local_change();
 
                 // Seamlessly advance to Stage 2 (Deep Dreaming) if eligible, keeping digesting=true.
                 if !was_cancelled
@@ -4705,7 +5347,7 @@ impl State {
                 if !was_cancelled {
                     match result {
                         Ok(output) => {
-                            let excluded = self.excluded_bundle_ids();
+                            let excluded = self.effective_excluded_bundle_ids_vec();
                             self.semantic_memory
                                 .apply_deep_dream(&meta, output, &excluded, 0.0, now);
                         }
@@ -4715,6 +5357,7 @@ impl State {
                     }
                 }
                 self.persist_semantic_memory();
+                self.note_semantic_memory_local_change();
                 self.emit_semantic_memory_changed();
                 self.schedule_embedding_sync(Vec::new());
                 if !self.drain_deferred_semantic_memory_digest()
@@ -4766,6 +5409,7 @@ impl State {
                 let allowed = self.learning_allowed(&job.evidence);
                 let id = job.id.clone();
                 let observation_id = job.observation_id.clone();
+                let acked_seq = self.icloud_acked_dict_delta_seq.clone();
                 self.queue_learning(
                     move |store, dictionary| {
                         (|| -> Result<()> {
@@ -4872,8 +5516,12 @@ impl State {
                         })()?;
                         let change = Self::learning_data(store, Some(&id), "automatic");
                         let notification = store.claim_notification(&observation_id);
+                        let acked = acked_seq.load(Ordering::Acquire);
+                        dictionary.prune_sync_deltas_through(acked);
+                        let sync_deltas = dictionary.pending_sync_deltas_after(acked);
                         Ok((
                             DictionarySnapshot::from(&*dictionary),
+                            sync_deltas,
                             change,
                             observation_id,
                             notification,
@@ -4888,9 +5536,16 @@ impl State {
                                 Duration::ZERO
                             });
                         }
-                        let (dictionary, change, observation_id, notification) = result?;
+                        let (dictionary, sync_deltas, change, observation_id, notification) =
+                            result?;
+                        let entries_changed =
+                            !Arc::ptr_eq(&state.dictionary.entries, &dictionary.entries);
                         state.dictionary = dictionary;
+                        state.record_dictionary_deltas_to_ledger(&sync_deltas);
                         state.learning_changed(change);
+                        if entries_changed {
+                            state.schedule_icloud_sync_debounced();
+                        }
                         if let Some(terms) = notification?
                             && !terms.is_empty()
                         {
@@ -4902,6 +5557,24 @@ impl State {
                         Ok(())
                     },
                 )?;
+            }
+            Internal::WakeICloudSync(token) => {
+                if token == self.icloud_sync_debounce_token {
+                    self.icloud_sync_debounce_scheduled = false;
+                    self.icloud_sync_debounce_timer = None;
+                    if self.icloud_sync_enabled() && !self.shutdown.is_cancelled() {
+                        self.start_icloud_sync();
+                    }
+                }
+            }
+            Internal::ICloudScanFinished { epoch, result } => {
+                self.handle_icloud_scan_finished(epoch, result);
+            }
+            Internal::ICloudConfigSaved { epoch, result } => {
+                self.handle_icloud_config_saved(epoch, result);
+            }
+            Internal::ICloudPushFinished(payload) => {
+                self.handle_icloud_push_finished(payload);
             }
         }
         Ok(())
@@ -5159,6 +5832,11 @@ impl State {
         if let Some(cancel) = self.semantic_memory_cancel.take() {
             cancel.cancel();
         }
+        self.abort_icloud_sync_debounce();
+        self.bump_icloud_sync_epoch();
+        self.icloud_sync_in_flight = false;
+        self.icloud_sync_pending = false;
+        self.icloud_sync_active_run = None;
         if let Some(cancel) = self.embedding_cancel.take() {
             cancel.cancel();
         }
@@ -5204,6 +5882,11 @@ impl State {
             crate::history::PreviewDirectory::cleanup(&self.options.data_dir.join(".previews"));
         let history = self.history.close().await;
         let learning = self.learning.close().await;
+        if self.icloud_ledger_dirty
+            && let Err(err) = self.save_local_icloud_ledger()
+        {
+            eprintln!("Failed to persist dirty local iCloud sync ledger on close: {err}");
+        }
         let semantic_memory_persist = self
             .semantic_memory_persist_error
             .lock()
@@ -5259,6 +5942,16 @@ impl State {
             let _ = internal.send(Internal::ObservationPoll(id, seq)).await;
         }));
     }
+    fn flush_and_end_observation(&mut self) {
+        let Some(observation) = &self.observation else {
+            return;
+        };
+        if observation.has_baseline {
+            let _ = self
+                .queue_observation(ObservationRead::Flush, ObservationCompletion::PreviousPaste);
+        }
+        self.end_observation(None);
+    }
     fn end_observation(&mut self, id: Option<String>) {
         self.abort_observation_timer();
         let id = id.or_else(|| self.observation.as_ref().map(|o| o.id.clone()));
@@ -5297,13 +5990,24 @@ impl State {
                             focused,
                             retained,
                             finishing,
-                        } => observation.poll(&focused, &retained, now, finishing),
+                            focused_matches_target,
+                        } => observation.poll(
+                            &focused,
+                            &retained,
+                            now,
+                            finishing,
+                            focused_matches_target,
+                        ),
                         ObservationRead::Deadline => observation.deadline(now),
+                        ObservationRead::Flush => observation.flush(now),
                     };
                     match progress {
                         Progress::Pending => ProjectedObservation::Pending {
                             delay: observation.next_poll_delay(now),
                             deadline: observation.deadline_at(),
+                            has_baseline: observation.has_baseline(),
+                            target_id: observation.target_id().into(),
+                            bundle_id: observation.app_bundle_id().into(),
                         },
                         Progress::Finished(evidence) => {
                             let correction = evidence.map(|evidence| ObservedCorrection {
@@ -5410,6 +6114,1124 @@ impl State {
         self.observation_writes += 1;
         Ok(())
     }
+
+    fn icloud_sync_enabled(&self) -> bool {
+        self.config.config.get("icloud_sync.enabled") == true
+    }
+
+    fn icloud_sync_public_view(&self) -> Value {
+        if !self.icloud_sync_enabled() {
+            return json!({
+                "enabled": false,
+                "available": true,
+                "status": "disabled",
+                "device_count": 0,
+                "last_synced_at": null,
+                "pending_downloads": 0,
+                "last_error": self.icloud_sync_status.last_error
+            });
+        }
+        json!({
+            "enabled": true,
+            "available": self.icloud_sync_status.available,
+            "status": self.icloud_sync_status.status,
+            "device_count": self.icloud_sync_status.device_count,
+            "last_synced_at": self.icloud_sync_status.last_synced_at,
+            "pending_downloads": self.icloud_sync_status.pending_downloads,
+            "last_error": self.icloud_sync_status.last_error
+        })
+    }
+
+    fn emit_icloud_sync_changed(&self) {
+        self.emit("icloud_sync_changed", self.icloud_sync_public_view());
+    }
+
+    fn bump_icloud_sync_epoch(&mut self) -> u64 {
+        let _guard = self.icloud_write_lock.lock().unwrap();
+        self.icloud_sync_epoch = self.icloud_sync_epoch.wrapping_add(1);
+        self.icloud_sync_epoch_atomic
+            .store(self.icloud_sync_epoch, Ordering::Release);
+        self.icloud_sync_epoch
+    }
+
+    fn current_excluded_sync_epoch(&self) -> u64 {
+        self.excluded_sync_epoch.load(Ordering::Acquire)
+    }
+
+    fn bump_excluded_sync_epoch(&self) -> u64 {
+        let _guard = self.icloud_write_lock.lock().unwrap();
+        self.excluded_sync_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    fn icloud_ledger_ready_for_edit_recording(&self) -> bool {
+        self.icloud_sync_ledger
+            .as_ref()
+            .is_some_and(|l| l.bootstrapped && !l.recovery_mode)
+    }
+
+    fn icloud_ledger_persistable(&self) -> bool {
+        self.icloud_sync_ledger.as_ref().is_some_and(|l| {
+            !l.recovery_mode && (l.bootstrapped || !l.state.excluded.entries.is_empty())
+        })
+    }
+
+    fn save_local_icloud_ledger(&mut self) -> Result<()> {
+        let Some(ledger) = self.icloud_sync_ledger.as_ref().filter(|l| {
+            !l.recovery_mode && (l.bootstrapped || !l.state.excluded.entries.is_empty())
+        }) else {
+            return Ok(());
+        };
+        let _guard = self.icloud_write_lock.lock().unwrap();
+        ledger.save(&self.options.data_dir)?;
+        self.icloud_ledger_dirty = false;
+        Ok(())
+    }
+
+    fn record_icloud_ledger_save_error(&mut self, err: &anyhow::Error) {
+        self.icloud_ledger_dirty = true;
+        let message = format!("Failed to persist local iCloud sync ledger: {err}");
+        eprintln!("{message}");
+        self.icloud_sync_status.last_error = Some(message);
+        self.emit_icloud_sync_changed();
+    }
+
+    fn advance_hlc_clock(target: &mut crate::sync::HlcClock, other: &crate::sync::HlcClock) {
+        if (other.ms, other.counter) > (target.ms, target.counter) {
+            target.ms = other.ms;
+            target.counter = other.counter;
+        }
+    }
+
+    fn record_dictionary_deltas_to_ledger(&mut self, deltas: &[(u64, DictionarySyncDelta)]) {
+        if !self.icloud_ledger_ready_for_edit_recording() || deltas.is_empty() {
+            return;
+        }
+        let mut max_seq = self.icloud_applied_dict_delta_seq;
+        let mut unapplied = Vec::new();
+        for (seq, delta) in deltas {
+            if *seq > self.icloud_applied_dict_delta_seq {
+                max_seq = max_seq.max(*seq);
+                unapplied.push(delta.clone());
+            }
+        }
+        if unapplied.is_empty() {
+            return;
+        }
+        let now_ms = unix_now_ms();
+        let changed = if let Some(ledger) = self.icloud_sync_ledger.as_mut() {
+            apply_dictionary_sync_deltas(
+                &mut ledger.state.dictionary,
+                &unapplied,
+                &self.dictionary.entries,
+                &mut ledger.clock,
+                now_ms,
+            )
+        } else {
+            false
+        };
+        if changed || self.icloud_ledger_dirty {
+            if changed {
+                self.icloud_ledger_rev.fetch_add(1, Ordering::AcqRel);
+            }
+            match self.save_local_icloud_ledger() {
+                Ok(()) => {
+                    self.icloud_applied_dict_delta_seq = max_seq;
+                    self.icloud_acked_dict_delta_seq
+                        .store(max_seq, Ordering::Release);
+                }
+                Err(err) => {
+                    self.record_icloud_ledger_save_error(&err);
+                }
+            }
+        } else {
+            self.icloud_applied_dict_delta_seq = max_seq;
+            self.icloud_acked_dict_delta_seq
+                .store(max_seq, Ordering::Release);
+        }
+    }
+
+    fn flush_semantic_memory_sync_ops_to_ledger(&mut self) {
+        if !self.icloud_ledger_ready_for_edit_recording() {
+            return;
+        }
+        let ops = self.semantic_memory.drain_sync_ops();
+        if ops.is_empty() {
+            return;
+        }
+        let now_ms = unix_now_ms();
+        let changed = if let Some(ledger) = self.icloud_sync_ledger.as_mut() {
+            SemanticMemoryState::apply_ops_to_crdt(
+                &ops,
+                &mut ledger.state.semantic_memory,
+                &mut ledger.clock,
+                now_ms,
+            )
+        } else {
+            false
+        };
+        if changed || self.icloud_ledger_dirty {
+            if changed {
+                self.icloud_ledger_rev.fetch_add(1, Ordering::AcqRel);
+            }
+            if let Err(err) = self.save_local_icloud_ledger() {
+                self.record_icloud_ledger_save_error(&err);
+            }
+        }
+    }
+
+    fn abort_stale_icloud_sync_for_exclusion_change(&mut self) {
+        self.icloud_sync_in_flight = false;
+        self.icloud_sync_active_run = None;
+        self.icloud_sync_pending = true;
+        if self.icloud_sync_enabled() && !self.shutdown.is_cancelled() {
+            self.icloud_sync_pending = false;
+            self.start_icloud_sync();
+        }
+    }
+
+    fn abort_icloud_sync_debounce(&mut self) {
+        self.icloud_sync_debounce_token = self.icloud_sync_debounce_token.wrapping_add(1);
+        self.icloud_sync_debounce_scheduled = false;
+        if let Some(timer) = self.icloud_sync_debounce_timer.take() {
+            timer.abort();
+        }
+    }
+
+    fn schedule_icloud_sync_debounced(&mut self) {
+        if !self.icloud_sync_enabled() || self.shutdown.is_cancelled() {
+            return;
+        }
+        if self.icloud_sync_in_flight {
+            self.icloud_sync_pending = true;
+            return;
+        }
+        if self.icloud_sync_debounce_scheduled {
+            return;
+        }
+        self.icloud_sync_debounce_scheduled = true;
+        self.icloud_sync_debounce_token = self.icloud_sync_debounce_token.wrapping_add(1);
+        let token = self.icloud_sync_debounce_token;
+        let internal = self.internal.clone();
+        let shutdown = self.shutdown.child_token();
+        self.icloud_sync_debounce_timer = Some(self.tasks.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {},
+                _ = tokio::time::sleep(ICLOUD_SYNC_DEBOUNCE) => {
+                    let _ = internal.send(Internal::WakeICloudSync(token)).await;
+                }
+            }
+        }));
+    }
+
+    fn note_semantic_memory_local_change(&mut self) {
+        self.flush_semantic_memory_sync_ops_to_ledger();
+        let rev = self.semantic_memory.sync_revision();
+        if rev != self.last_semantic_memory_sync_revision {
+            self.last_semantic_memory_sync_revision = rev;
+            self.schedule_icloud_sync_debounced();
+        }
+    }
+
+    fn trigger_icloud_sync_rpc(&mut self, reason: &str) -> bool {
+        if !self.icloud_sync_enabled() || self.shutdown.is_cancelled() {
+            return false;
+        }
+        if reason == "activate" {
+            if self.icloud_sync_in_flight
+                || self
+                    .icloud_last_completed_at
+                    .is_some_and(|at| at.elapsed() < ICLOUD_SYNC_ACTIVATE_INTERVAL)
+            {
+                return false;
+            }
+            return self.start_icloud_sync();
+        }
+        if self.icloud_sync_in_flight {
+            self.icloud_sync_pending = true;
+            return false;
+        }
+        self.start_icloud_sync()
+    }
+
+    fn start_icloud_sync(&mut self) -> bool {
+        if !self.icloud_sync_enabled() || self.shutdown.is_cancelled() {
+            return false;
+        }
+        if self.icloud_sync_in_flight {
+            self.icloud_sync_pending = true;
+            return false;
+        }
+        self.abort_icloud_sync_debounce();
+        // Eagerly initialize the local sidecar ledger (pure local I/O, never
+        // touches iCloud Drive) so exclusion add/remove barriers recorded while
+        // Stage 1 is scanning remote devices are never lost.
+        if self.icloud_sync_ledger.is_none() {
+            match LocalSyncLedger::load_or_init(&self.options.data_dir) {
+                Ok(ledger) => {
+                    self.icloud_sync_ledger = Some(ledger);
+                }
+                Err(err) => {
+                    self.fail_icloud_sync(err.to_string());
+                    return true;
+                }
+            }
+        }
+        self.icloud_sync_in_flight = true;
+        self.icloud_sync_status.status = "syncing";
+        self.icloud_sync_status.last_error = None;
+        self.emit_icloud_sync_changed();
+
+        let epoch = self.icloud_sync_epoch;
+        let data_dir = self.options.data_dir.clone();
+        let cloud_root_override = self.options.icloud_cloud_root.clone();
+        let sync_dir_override = self.options.icloud_sync_dir.clone();
+        let existing_ledger = self.icloud_sync_ledger.clone();
+        let stage1_hook = self.options.icloud_stage1_hook.clone();
+        let internal = self.internal.clone();
+        let cancel = self.shutdown.child_token();
+        let blocking_jobs = self.blocking_jobs.clone();
+        self.tasks.spawn(async move {
+            let scan_cancel = cancel.clone();
+            let result = blocking_jobs
+                .spawn_blocking(move || {
+                    if scan_cancel.is_cancelled() {
+                        return None;
+                    }
+                    if let Some(hook) = stage1_hook {
+                        hook();
+                    }
+                    if scan_cancel.is_cancelled() {
+                        return None;
+                    }
+                    let ledger = match existing_ledger {
+                        Some(ledger) => ledger,
+                        None => match LocalSyncLedger::load_or_init(&data_dir) {
+                            Ok(ledger) => ledger,
+                            Err(err) => return Some(Err(err.to_string())),
+                        },
+                    };
+                    let transport = match (cloud_root_override, sync_dir_override) {
+                        (Some(cloud_root), Some(sync_root)) => {
+                            DeviceFileTransport::with_cloud_and_sync_root(cloud_root, sync_root)
+                        }
+                        (_, Some(dir)) => DeviceFileTransport::with_root(dir),
+                        (Some(cloud_root), None) => {
+                            let sync_root = cloud_root.join("Vocal More").join("sync");
+                            DeviceFileTransport::with_cloud_and_sync_root(cloud_root, sync_root)
+                        }
+                        (None, None) => DeviceFileTransport::default_icloud(),
+                    };
+                    let scan = transport.read_remote_devices(&ledger.device_id);
+                    Some(Ok((Box::new(ledger), transport, scan)))
+                })
+                .await
+                .unwrap_or_else(|err| Some(Err(err.to_string())));
+            let Some(result) = result else {
+                return;
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {},
+                _ = internal.send(Internal::ICloudScanFinished { epoch, result }) => {},
+            }
+        });
+        true
+    }
+
+    fn fail_icloud_sync(&mut self, message: String) {
+        self.icloud_sync_in_flight = false;
+        self.icloud_sync_pending = false;
+        self.icloud_sync_active_run = None;
+        self.icloud_sync_status.status = "error";
+        self.icloud_sync_status.last_error = Some(message);
+        self.emit_icloud_sync_changed();
+    }
+
+    fn handle_icloud_scan_finished(
+        &mut self,
+        epoch: u64,
+        result: std::result::Result<
+            (Box<LocalSyncLedger>, DeviceFileTransport, RemoteScanResult),
+            String,
+        >,
+    ) {
+        if epoch != self.icloud_sync_epoch
+            || !self.icloud_sync_enabled()
+            || self.shutdown.is_cancelled()
+        {
+            return;
+        }
+        let (ledger_box, transport, scan) = match result {
+            Ok(tuple) => tuple,
+            Err(message) => {
+                self.fail_icloud_sync(message);
+                return;
+            }
+        };
+        let mut ledger = match self.icloud_sync_ledger.clone() {
+            Some(current) => current,
+            None => {
+                let loaded = *ledger_box;
+                self.icloud_sync_ledger = Some(loaded.clone());
+                loaded
+            }
+        };
+
+        let (remote_docs, pending_downloads, total_remote_valid) = match scan {
+            RemoteScanResult::Unavailable => {
+                self.icloud_sync_in_flight = false;
+                self.icloud_sync_pending = false;
+                self.icloud_sync_active_run = None;
+                self.icloud_sync_status.available = false;
+                self.icloud_sync_status.status = "unavailable";
+                self.icloud_sync_status.device_count = 0;
+                self.icloud_sync_status.pending_downloads = 0;
+                self.icloud_sync_status.last_error = None;
+                self.emit_icloud_sync_changed();
+                return;
+            }
+            RemoteScanResult::PermissionDenied => {
+                self.icloud_sync_in_flight = false;
+                self.icloud_sync_pending = false;
+                self.icloud_sync_active_run = None;
+                self.icloud_sync_status.available = false;
+                self.icloud_sync_status.status = "permission_denied";
+                self.icloud_sync_status.device_count = 0;
+                self.icloud_sync_status.pending_downloads = 0;
+                self.icloud_sync_status.last_error = None;
+                self.emit_icloud_sync_changed();
+                return;
+            }
+            RemoteScanResult::Ok {
+                documents,
+                pending_downloads,
+                skipped_malformed: _,
+                total_device_files: _,
+            } => {
+                let total_remote_valid = documents.len();
+                (documents, pending_downloads, total_remote_valid)
+            }
+        };
+
+        self.icloud_sync_status.available = true;
+
+        // Stage 2: Actor-side privacy exclusion-first rebase.
+        let now_ms = unix_now_ms();
+        let now_secs = now_ms / 1000;
+        let excluded_epoch = self.current_excluded_sync_epoch();
+        let is_bootstrap = !ledger.bootstrapped || ledger.recovery_mode;
+        let local_excluded = self.excluded_bundle_ids();
+
+        for remote in &remote_docs {
+            if let Some(stamp) = remote.excluded.max_stamp() {
+                ledger.clock.observe(stamp, now_ms);
+            }
+            ledger.state.excluded.merge(&remote.excluded);
+        }
+        if is_bootstrap {
+            ledger.state.excluded.reconcile_local_bundle_ids(
+                &local_excluded,
+                true,
+                &mut ledger.clock,
+                now_ms,
+            );
+        }
+
+        let merged_excluded = ledger.state.excluded.active_bundle_ids();
+        let current_excluded_normalized: Vec<String> = local_excluded
+            .iter()
+            .filter_map(|id| semantic_memory::normalize_bundle_id(id))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        let excluded_config_changed = current_excluded_normalized != merged_excluded;
+        let run = ActiveICloudSyncRun {
+            epoch,
+            excluded_epoch,
+            ledger,
+            transport,
+            is_bootstrap,
+            excluded_config_changed,
+            remote_docs,
+            pending_downloads,
+            total_remote_valid,
+            now_ms,
+            now_secs,
+        };
+
+        if excluded_config_changed {
+            let merged_value = json!(merged_excluded);
+            let mutation: ConfigMutation = Arc::new(move |base| {
+                let mut next = base.clone();
+                next.apply_update("dictionary_learning.excluded_bundle_ids", &merged_value)?;
+                Ok(next)
+            });
+            let receipt = match self.enqueue_config_mutation(mutation) {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    self.fail_icloud_sync(format!("failed to apply synced excluded apps: {error}"));
+                    return;
+                }
+            };
+            self.icloud_sync_active_run = Some(run);
+            self.icloud_applying_config_sync = true;
+            self.config_changed();
+            self.icloud_applying_config_sync = false;
+
+            let internal = self.internal.clone();
+            let cancel = self.shutdown.child_token();
+            self.tasks.spawn(async move {
+                let persisted = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    res = receipt => match res {
+                        Ok(Ok(_durability)) => Ok(()),
+                        Ok(Err(error)) => Err(error.to_string()),
+                        Err(_) => Err("configuration writer stopped".into()),
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {},
+                    _ = internal.send(Internal::ICloudConfigSaved { epoch, result: persisted }) => {},
+                }
+            });
+            return;
+        }
+
+        let mut effective_excluded_updated = false;
+        if let Some(saved) = self.icloud_sync_ledger.as_mut() {
+            let merged = saved.state.excluded.merge(&run.ledger.state.excluded);
+            if merged {
+                effective_excluded_updated = true;
+                if saved.bootstrapped && !saved.recovery_mode {
+                    self.icloud_ledger_dirty = true;
+                }
+            }
+            Self::advance_hlc_clock(&mut saved.clock, &run.ledger.clock);
+        }
+        if effective_excluded_updated {
+            self.apply_merged_effective_exclusions();
+        }
+        self.run_icloud_stage3_dictionary(run);
+    }
+
+    fn apply_merged_effective_exclusions(&mut self) {
+        self.effective_excluded_rev += 1;
+        let effective_excluded = self.effective_excluded_bundle_ids_sorted();
+        self.emit(
+            "effective_excluded_changed",
+            json!({
+                "bundle_ids": effective_excluded,
+                "effective_excluded_rev": self.effective_excluded_rev,
+            }),
+        );
+        let (purged_excluded, _) =
+            self.enforce_excluded_privacy_cleanup(&effective_excluded, true, true);
+        if purged_excluded {
+            self.last_semantic_memory_sync_revision = self.semantic_memory.sync_revision();
+            self.emit_semantic_memory_changed();
+        }
+    }
+
+    fn handle_icloud_config_saved(&mut self, epoch: u64, result: std::result::Result<(), String>) {
+        if epoch != self.icloud_sync_epoch
+            || !self.icloud_sync_enabled()
+            || self.shutdown.is_cancelled()
+        {
+            return;
+        }
+        let Some(run) = self.icloud_sync_active_run.take() else {
+            return;
+        };
+        if run.epoch != epoch {
+            return;
+        }
+        if let Err(error) = result {
+            self.fail_icloud_sync(format!("failed to persist synced excluded apps: {error}"));
+            return;
+        }
+        if run.excluded_epoch != self.current_excluded_sync_epoch() {
+            self.abort_stale_icloud_sync_for_exclusion_change();
+            return;
+        }
+        let mut effective_excluded_updated = false;
+        if let Some(saved) = self.icloud_sync_ledger.as_mut() {
+            let merged = saved.state.excluded.merge(&run.ledger.state.excluded);
+            if merged {
+                effective_excluded_updated = true;
+                if saved.bootstrapped && !saved.recovery_mode {
+                    self.icloud_ledger_dirty = true;
+                }
+            }
+            Self::advance_hlc_clock(&mut saved.clock, &run.ledger.clock);
+        }
+        if effective_excluded_updated {
+            self.apply_merged_effective_exclusions();
+        }
+        self.run_icloud_stage3_dictionary(run);
+    }
+
+    fn run_icloud_stage3_dictionary(&mut self, run: ActiveICloudSyncRun) {
+        if run.excluded_epoch != self.current_excluded_sync_epoch() {
+            self.abort_stale_icloud_sync_for_exclusion_change();
+            return;
+        }
+        let mut remote_dict = DictionaryCrdt::default();
+        for doc in &run.remote_docs {
+            remote_dict.merge(&doc.dictionary);
+        }
+        let local_crdt = self
+            .icloud_sync_ledger
+            .as_ref()
+            .map(|l| l.state.dictionary.clone())
+            .unwrap_or_else(|| run.ledger.state.dictionary.clone());
+        let clock = self
+            .icloud_sync_ledger
+            .as_ref()
+            .map(|l| l.clock.clone())
+            .unwrap_or_else(|| run.ledger.clock.clone());
+        let is_bootstrap = run.is_bootstrap;
+        let discard_pending_deltas = is_bootstrap;
+        let applied_delta_seq = self.icloud_applied_dict_delta_seq;
+        let now_ms = run.now_ms;
+        let epoch = run.epoch;
+        let stage3_hook = self.options.icloud_stage3_hook.clone();
+
+        self.icloud_sync_active_run = Some(run);
+        if let Err(error) = self.queue_learning(
+            move |store, dictionary| {
+                if let Some(hook) = stage3_hook {
+                    hook();
+                }
+                learning_store::reconcile_dictionary_sync(
+                    store,
+                    dictionary,
+                    local_crdt,
+                    remote_dict,
+                    is_bootstrap,
+                    discard_pending_deltas,
+                    applied_delta_seq,
+                    clock,
+                    now_ms,
+                )
+            },
+            move |state, result| {
+                state.handle_icloud_dict_reconciled(epoch, result);
+                Ok(())
+            },
+        ) {
+            self.fail_icloud_sync(format!("dictionary sync worker unavailable: {error}"));
+        }
+    }
+
+    fn handle_icloud_dict_reconciled(
+        &mut self,
+        epoch: u64,
+        result: Result<learning_store::DictionarySyncOutcome>,
+    ) {
+        let stale = epoch != self.icloud_sync_epoch
+            || !self.icloud_sync_enabled()
+            || self.shutdown.is_cancelled();
+        if stale {
+            if let Ok(outcome) = result {
+                if self.icloud_ledger_ready_for_edit_recording()
+                    && (outcome.crdt_changed || self.icloud_ledger_dirty)
+                    && let Some(saved) = self.icloud_sync_ledger.as_mut()
+                {
+                    saved.state.dictionary.merge(&outcome.crdt);
+                    Self::advance_hlc_clock(&mut saved.clock, &outcome.clock);
+                    if outcome.crdt_changed {
+                        self.icloud_ledger_rev.fetch_add(1, Ordering::AcqRel);
+                    }
+                    match self.save_local_icloud_ledger() {
+                        Ok(()) => {
+                            self.icloud_applied_dict_delta_seq = self
+                                .icloud_applied_dict_delta_seq
+                                .max(outcome.applied_through_seq);
+                            self.icloud_acked_dict_delta_seq
+                                .store(self.icloud_applied_dict_delta_seq, Ordering::Release);
+                        }
+                        Err(err) => {
+                            self.record_icloud_ledger_save_error(&err);
+                        }
+                    }
+                } else if !self.icloud_ledger_dirty {
+                    self.icloud_applied_dict_delta_seq = self
+                        .icloud_applied_dict_delta_seq
+                        .max(outcome.applied_through_seq);
+                    self.icloud_acked_dict_delta_seq
+                        .store(self.icloud_applied_dict_delta_seq, Ordering::Release);
+                }
+                if outcome.local_changed {
+                    self.dictionary = outcome.snapshot;
+                    self.learning_snapshot_revision += 1;
+                    self.emit(
+                        "dictionary_changed",
+                        json!(self.dictionary.entries.as_ref()),
+                    );
+                }
+            }
+            return;
+        }
+
+        let Some(mut run) = self.icloud_sync_active_run.take() else {
+            return;
+        };
+        if run.epoch != epoch {
+            return;
+        }
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.fail_icloud_sync(format!("dictionary sync failed: {error}"));
+                return;
+            }
+        };
+
+        let mut dict_crdt_changed = outcome.crdt_changed;
+        let is_bootstrapped_ledger = self
+            .icloud_sync_ledger
+            .as_ref()
+            .is_some_and(|l| l.bootstrapped && !l.recovery_mode);
+        if let Some(saved) = self.icloud_sync_ledger.as_mut() {
+            dict_crdt_changed |= saved.state.dictionary.merge(&outcome.crdt);
+            Self::advance_hlc_clock(&mut saved.clock, &outcome.clock);
+            run.ledger.state.dictionary = saved.state.dictionary.clone();
+            run.ledger.clock = saved.clock.clone();
+        } else {
+            run.ledger.state.dictionary = outcome.crdt;
+            run.ledger.clock = outcome.clock;
+        }
+        if outcome.local_changed {
+            self.dictionary = outcome.snapshot;
+            self.learning_snapshot_revision += 1;
+            self.emit(
+                "dictionary_changed",
+                json!(self.dictionary.entries.as_ref()),
+            );
+            if !self.options.endpoints.fixture {
+                self.schedule_embedding_sync(Vec::new());
+            }
+        }
+        if is_bootstrapped_ledger {
+            if dict_crdt_changed {
+                self.icloud_ledger_dirty = true;
+                self.icloud_ledger_rev.fetch_add(1, Ordering::AcqRel);
+            }
+            if self.icloud_ledger_dirty
+                || outcome.applied_through_seq > self.icloud_applied_dict_delta_seq
+            {
+                match self.save_local_icloud_ledger() {
+                    Ok(()) => {
+                        self.icloud_applied_dict_delta_seq = self
+                            .icloud_applied_dict_delta_seq
+                            .max(outcome.applied_through_seq);
+                        self.icloud_acked_dict_delta_seq
+                            .store(self.icloud_applied_dict_delta_seq, Ordering::Release);
+                    }
+                    Err(err) => {
+                        self.record_icloud_ledger_save_error(&err);
+                        self.fail_icloud_sync(format!(
+                            "Failed to persist local iCloud sync ledger: {err}"
+                        ));
+                        return;
+                    }
+                }
+            }
+        } else {
+            self.icloud_applied_dict_delta_seq = self
+                .icloud_applied_dict_delta_seq
+                .max(outcome.applied_through_seq);
+            self.icloud_acked_dict_delta_seq
+                .store(self.icloud_applied_dict_delta_seq, Ordering::Release);
+        }
+
+        if run.excluded_epoch != self.current_excluded_sync_epoch() {
+            self.abort_stale_icloud_sync_for_exclusion_change();
+            return;
+        }
+
+        self.run_icloud_stage4_semantic_memory(run);
+    }
+
+    fn run_icloud_stage4_semantic_memory(&mut self, mut run: ActiveICloudSyncRun) {
+        if run.excluded_epoch != self.current_excluded_sync_epoch() {
+            self.abort_stale_icloud_sync_for_exclusion_change();
+            return;
+        }
+
+        if let Some(saved) = self.icloud_sync_ledger.as_ref() {
+            run.ledger.state.excluded.merge(&saved.state.excluded);
+            run.ledger.state.dictionary.merge(&saved.state.dictionary);
+            run.ledger
+                .state
+                .semantic_memory
+                .merge(&saved.state.semantic_memory);
+            Self::advance_hlc_clock(&mut run.ledger.clock, &saved.clock);
+        }
+
+        if self.semantic_memory.is_read_only_future_schema() {
+            for remote in &run.remote_docs {
+                if let Some(stamp) = remote.semantic_memory.max_stamp() {
+                    run.ledger.clock.observe(stamp, run.now_ms);
+                }
+                run.ledger
+                    .state
+                    .semantic_memory
+                    .merge_with_excluded(&remote.semantic_memory, Some(&run.ledger.state.excluded));
+            }
+            run.ledger
+                .state
+                .semantic_memory
+                .purge_excluded_deterministic(&run.ledger.state.excluded);
+            if let Some(saved) = self.icloud_sync_ledger.as_mut() {
+                saved.state.semantic_memory = run.ledger.state.semantic_memory.clone();
+                Self::advance_hlc_clock(&mut saved.clock, &run.ledger.clock);
+                saved.bootstrapped = true;
+                saved.recovery_mode = false;
+                self.icloud_ledger_dirty = true;
+            }
+            self.icloud_ledger_rev.fetch_add(1, Ordering::AcqRel);
+            self.run_icloud_stage5_push(run);
+            return;
+        }
+
+        let previous_sm = self.semantic_memory.clone();
+        let ops = self.semantic_memory.drain_sync_ops();
+        if !run.is_bootstrap {
+            SemanticMemoryState::apply_ops_to_crdt(
+                &ops,
+                &mut run.ledger.state.semantic_memory,
+                &mut run.ledger.clock,
+                run.now_ms,
+            );
+        }
+        for remote in &run.remote_docs {
+            if let Some(stamp) = remote.semantic_memory.max_stamp() {
+                run.ledger.clock.observe(stamp, run.now_ms);
+            }
+            run.ledger
+                .state
+                .semantic_memory
+                .merge_with_excluded(&remote.semantic_memory, Some(&run.ledger.state.excluded));
+        }
+        if run.is_bootstrap {
+            self.semantic_memory.seed_crdt_bootstrap(
+                &mut run.ledger.state.semantic_memory,
+                &mut run.ledger.clock,
+                run.now_ms,
+            );
+        }
+        run.ledger
+            .state
+            .semantic_memory
+            .purge_excluded_deterministic(&run.ledger.state.excluded);
+
+        let projected = run
+            .ledger
+            .state
+            .semantic_memory
+            .project_semantic_memory(&run.ledger.state.excluded);
+        let excluded_lower = run.ledger.state.excluded.all_active_bundle_ids_lower();
+        let sm_changed =
+            self.semantic_memory
+                .apply_synced_projection(&projected, &excluded_lower, run.now_secs);
+
+        if (sm_changed || run.excluded_config_changed)
+            && let Err(error) = self.save_semantic_memory_sync()
+        {
+            self.semantic_memory = previous_sm;
+            self.fail_icloud_sync(format!("semantic memory save failed: {error}"));
+            return;
+        }
+        if sm_changed {
+            if let Some(cancel) = &self.semantic_memory_cancel {
+                cancel.cancel();
+            }
+            let shrunk = self.semantic_memory.long_term.len() < previous_sm.long_term.len()
+                || self.semantic_memory.apps.len() < previous_sm.apps.len();
+            if shrunk {
+                self.invalidate_embeddings();
+            }
+            if !self.options.endpoints.fixture {
+                self.schedule_embedding_sync(Vec::new());
+            }
+            self.emit_semantic_memory_changed();
+        }
+        self.last_semantic_memory_sync_revision = self.semantic_memory.sync_revision();
+
+        if let Some(saved) = self.icloud_sync_ledger.as_mut() {
+            saved.state.excluded = run.ledger.state.excluded.clone();
+            saved.state.dictionary = run.ledger.state.dictionary.clone();
+            saved.state.semantic_memory = run.ledger.state.semantic_memory.clone();
+            Self::advance_hlc_clock(&mut saved.clock, &run.ledger.clock);
+            saved.bootstrapped = true;
+            saved.recovery_mode = false;
+            saved.state.schema_version = SYNC_SCHEMA_VERSION;
+            saved.state.device_id = saved.device_id.clone();
+            self.icloud_ledger_dirty = true;
+        }
+        self.icloud_ledger_rev.fetch_add(1, Ordering::AcqRel);
+
+        self.run_icloud_stage5_push(run);
+    }
+
+    fn run_icloud_stage5_push(&mut self, mut run: ActiveICloudSyncRun) {
+        if run.excluded_epoch != self.current_excluded_sync_epoch() {
+            self.abort_stale_icloud_sync_for_exclusion_change();
+            return;
+        }
+
+        run.ledger.bootstrapped = true;
+        run.ledger.recovery_mode = false;
+        run.ledger.state.schema_version = SYNC_SCHEMA_VERSION;
+        run.ledger.state.device_id = run.ledger.device_id.clone();
+
+        let epoch = run.epoch;
+        let expected_excluded_epoch = run.excluded_epoch;
+        let push_ledger_rev = self.icloud_ledger_rev.load(Ordering::Acquire);
+        let mut ledger = self.icloud_sync_ledger.clone().unwrap_or(run.ledger);
+        ledger.bootstrapped = true;
+        ledger.recovery_mode = false;
+        ledger.state.schema_version = SYNC_SCHEMA_VERSION;
+        ledger.state.device_id = ledger.device_id.clone();
+
+        let transport = run.transport;
+        let data_dir = self.options.data_dir.clone();
+        let now_secs = run.now_secs;
+        let pending_downloads = run.pending_downloads;
+        let total_remote_valid = run.total_remote_valid;
+        let internal = self.internal.clone();
+        let cancel = self.shutdown.child_token();
+        let blocking_jobs = self.blocking_jobs.clone();
+        let write_lock = self.icloud_write_lock.clone();
+        let epoch_atomic = self.icloud_sync_epoch_atomic.clone();
+        let excluded_epoch_atomic = self.excluded_sync_epoch.clone();
+        let ledger_rev = self.icloud_ledger_rev.clone();
+        let stage5_hook = self.options.icloud_stage5_before_write_hook.clone();
+
+        self.tasks.spawn(async move {
+            let push_cancel = cancel.clone();
+            let result = blocking_jobs
+                .spawn_blocking(move || {
+                    if push_cancel.is_cancelled() || epoch_atomic.load(Ordering::Acquire) != epoch {
+                        return None;
+                    }
+                    if excluded_epoch_atomic.load(Ordering::Acquire) != expected_excluded_epoch {
+                        return Some((
+                            Box::new(ledger),
+                            ICloudPushOutcome::AbortedForExclusionChange,
+                        ));
+                    }
+                    if let Some(hook) = stage5_hook {
+                        hook(epoch);
+                    }
+                    if push_cancel.is_cancelled() || epoch_atomic.load(Ordering::Acquire) != epoch {
+                        return None;
+                    }
+                    if excluded_epoch_atomic.load(Ordering::Acquire) != expected_excluded_epoch {
+                        return Some((
+                            Box::new(ledger),
+                            ICloudPushOutcome::AbortedForExclusionChange,
+                        ));
+                    }
+                    let can_commit = || {
+                        !push_cancel.is_cancelled()
+                            && epoch_atomic.load(Ordering::Acquire) == epoch
+                            && excluded_epoch_atomic.load(Ordering::Acquire)
+                                == expected_excluded_epoch
+                    };
+                    let write_result = (|| -> Result<OwnDeviceWriteOutcome> {
+                        let sanitized = ledger.state.sanitize_for_upload();
+                        let (_, pre_hash) = document_sha256(&sanitized)?;
+                        if ledger.last_published_hash.as_deref() == Some(pre_hash.as_str()) {
+                            return transport.write_own_device_checked(
+                                &ledger.state,
+                                ledger.last_published_hash.as_deref(),
+                                &write_lock,
+                                can_commit,
+                            );
+                        }
+                        let mut doc_to_write = ledger.state.clone();
+                        doc_to_write.updated_at = now_secs.max(doc_to_write.updated_at);
+                        let outcome = transport.write_own_device_checked(
+                            &doc_to_write,
+                            ledger.last_published_hash.as_deref(),
+                            &write_lock,
+                            can_commit,
+                        )?;
+                        if let OwnDeviceWriteOutcome::Written(new_hash) = &outcome {
+                            ledger.state.updated_at = doc_to_write.updated_at;
+                            ledger.last_published_hash = Some(new_hash.clone());
+                        }
+                        Ok(outcome)
+                    })();
+
+                    if push_cancel.is_cancelled() || epoch_atomic.load(Ordering::Acquire) != epoch {
+                        return None;
+                    }
+
+                    let outcome = match write_result {
+                        Ok(OwnDeviceWriteOutcome::Aborted) => {
+                            ICloudPushOutcome::AbortedForExclusionChange
+                        }
+                        Ok(
+                            OwnDeviceWriteOutcome::Written(_) | OwnDeviceWriteOutcome::Unchanged,
+                        ) => {
+                            ledger.last_synced_at = Some(now_secs);
+                            let _save_guard = write_lock.lock().unwrap();
+                            if ledger_rev.load(Ordering::Acquire) == push_ledger_rev {
+                                match ledger.save(&data_dir) {
+                                    Ok(()) => ICloudPushOutcome::Synced,
+                                    Err(err) => ICloudPushOutcome::Error(err.to_string()),
+                                }
+                            } else {
+                                ICloudPushOutcome::Synced
+                            }
+                        }
+                        Err(err) => {
+                            let is_perm_denied =
+                                err.downcast_ref::<std::io::Error>().is_some_and(|io_err| {
+                                    io_err.kind() == std::io::ErrorKind::PermissionDenied
+                                });
+                            // Persist already-reconciled CRDT baseline without advancing
+                            // last_published_hash so drained local ops are not lost.
+                            let _save_guard = write_lock.lock().unwrap();
+                            if ledger_rev.load(Ordering::Acquire) == push_ledger_rev {
+                                let _ = ledger.save(&data_dir);
+                            }
+                            if is_perm_denied {
+                                ICloudPushOutcome::PermissionDenied
+                            } else {
+                                ICloudPushOutcome::Error(err.to_string())
+                            }
+                        }
+                    };
+                    Some((Box::new(ledger), outcome))
+                })
+                .await
+                .ok()
+                .flatten();
+
+            let Some((ledger, outcome)) = result else {
+                return;
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {},
+                _ = internal.send(Internal::ICloudPushFinished(ICloudPushFinishedPayload {
+                    epoch,
+                    expected_excluded_epoch,
+                    push_ledger_rev,
+                    ledger,
+                    pending_downloads,
+                    total_remote_valid,
+                    outcome,
+                })) => {},
+            }
+        });
+    }
+
+    fn handle_icloud_push_finished(&mut self, payload: ICloudPushFinishedPayload) {
+        let ICloudPushFinishedPayload {
+            epoch,
+            expected_excluded_epoch,
+            push_ledger_rev,
+            ledger,
+            pending_downloads,
+            total_remote_valid,
+            outcome,
+        } = payload;
+        let ledger = *ledger;
+        if epoch != self.icloud_sync_epoch
+            || !self.icloud_sync_enabled()
+            || self.shutdown.is_cancelled()
+        {
+            return;
+        }
+        if matches!(outcome, ICloudPushOutcome::AbortedForExclusionChange) {
+            self.abort_stale_icloud_sync_for_exclusion_change();
+            return;
+        }
+        let newer_local_edits = self.icloud_ledger_rev.load(Ordering::Acquire) != push_ledger_rev;
+        let excluded_changed_during_push =
+            self.current_excluded_sync_epoch() != expected_excluded_epoch;
+        let mut local_save_error: Option<String> = None;
+        if let Some(current) = self.icloud_sync_ledger.as_mut() {
+            current.bootstrapped = true;
+            current.recovery_mode = false;
+            current.last_published_hash = ledger.last_published_hash;
+            current.last_synced_at = ledger.last_synced_at;
+            current.state.updated_at = current.state.updated_at.max(ledger.state.updated_at);
+            if newer_local_edits || self.icloud_ledger_dirty {
+                if let Err(err) = self.save_local_icloud_ledger() {
+                    self.icloud_ledger_dirty = true;
+                    let msg = format!("Failed to persist local iCloud sync ledger: {err}");
+                    eprintln!("{msg}");
+                    local_save_error = Some(msg);
+                }
+                if newer_local_edits {
+                    self.icloud_sync_pending = true;
+                }
+            } else if matches!(outcome, ICloudPushOutcome::Synced) {
+                self.icloud_ledger_dirty = false;
+            }
+        } else {
+            self.icloud_sync_ledger = Some(ledger);
+            if matches!(outcome, ICloudPushOutcome::Synced) {
+                self.icloud_ledger_dirty = false;
+            }
+        }
+        if excluded_changed_during_push {
+            self.icloud_sync_pending = true;
+        }
+        self.icloud_sync_in_flight = false;
+
+        match outcome {
+            ICloudPushOutcome::Synced => {
+                self.icloud_last_completed_at = Some(Instant::now());
+                self.icloud_sync_status.available = true;
+                self.icloud_sync_status.device_count = total_remote_valid + 1;
+                self.icloud_sync_status.last_synced_at = self
+                    .icloud_sync_ledger
+                    .as_ref()
+                    .and_then(|l| l.last_synced_at);
+                self.icloud_sync_status.pending_downloads = pending_downloads;
+                self.icloud_sync_status.last_error = local_save_error;
+                if std::mem::take(&mut self.icloud_sync_pending) {
+                    self.start_icloud_sync();
+                } else {
+                    self.icloud_sync_status.status = if pending_downloads > 0 {
+                        "downloading"
+                    } else {
+                        "synced"
+                    };
+                    self.emit_icloud_sync_changed();
+                }
+            }
+            ICloudPushOutcome::AbortedForExclusionChange => unreachable!(),
+            ICloudPushOutcome::PermissionDenied => {
+                self.icloud_sync_status.available = false;
+                self.icloud_sync_status.status = "permission_denied";
+                self.icloud_sync_status.pending_downloads = 0;
+                self.icloud_sync_status.last_error = local_save_error;
+                self.icloud_sync_pending = false;
+                self.emit_icloud_sync_changed();
+            }
+            ICloudPushOutcome::Error(message) => {
+                self.icloud_ledger_dirty = true;
+                self.icloud_sync_status.status = "error";
+                self.icloud_sync_status.last_error = Some(message);
+                self.icloud_sync_pending = false;
+                self.emit_icloud_sync_changed();
+            }
+        }
+    }
 }
 
 fn ui_method(action: &str) -> Result<&'static str> {
@@ -5439,6 +7261,8 @@ fn ui_method(action: &str) -> Result<&'static str> {
         "addSemanticMemoryNote" => "add_semantic_memory_note",
         "clearSemanticMemory" => "clear_semantic_memory",
         "refreshSemanticMemory" => "refresh_semantic_memory",
+        "syncIcloudNow" => "sync_icloud_now",
+        "openFilesAndFoldersSettings" => "open_files_and_folders_settings",
         "getSmartContextDiagnostics" => "get_smart_context_diagnostics",
         "clearSmartContextDiagnostics" => "clear_smart_context_diagnostics",
         "refreshDevices" => "refresh_devices",
@@ -5717,6 +7541,81 @@ mod tests {
         assert_eq!(sleep_status["standby_state"], "suspended");
 
         app.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sidecar_save_failure_does_not_advance_dict_delta_ack_seq() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sync_dir = dir.path().join("icloud-sync");
+        let data_dir = dir.path().join("mac-a");
+        std::fs::create_dir_all(&data_dir)?;
+
+        // Pre-seed a bootstrapped sidecar so edit-time delta recording is active immediately.
+        let mut ledger = LocalSyncLedger::load_or_init(&data_dir)?;
+        ledger.bootstrapped = true;
+        ledger.save(&data_dir)?;
+
+        // Replace sidecar with a directory so save_local_icloud_ledger() fails with EISDIR!
+        let sidecar = data_dir.join(SIDECAR_FILE_NAME);
+        std::fs::remove_file(&sidecar)?;
+        std::fs::create_dir(&sidecar)?;
+
+        let mut options = Options::new(data_dir.clone());
+        options.endpoints = Endpoints::loopback("http://127.0.0.1:1", "ws://127.0.0.1:1")?;
+        options.icloud_sync_dir = Some(sync_dir);
+        options.before_close_drain = Some(|state| {
+            // Manually install the bootstrapped ledger into state? Already loaded on startup!
+            // Actually because sidecar was a dir at open(), load_or_init returned Err -> None.
+            // So test directly via record_dictionary_deltas_to_ledger after setting ledger!
+            assert_eq!(state.icloud_applied_dict_delta_seq, 0);
+            assert_eq!(state.icloud_acked_dict_delta_seq.load(Ordering::Acquire), 0);
+            let mut l = LocalSyncLedger::load_or_init_with_fingerprint(
+                &state.options.data_dir.join("fresh"),
+                Some("hw-test".into()),
+            )?;
+            l.bootstrapped = true;
+            state.icloud_sync_ledger = Some(l);
+
+            let delta = (
+                1u64,
+                DictionarySyncDelta::Upsert {
+                    term: "FailSaveTerm".into(),
+                    aliases: vec!["failsave".into()],
+                },
+            );
+            state.record_dictionary_deltas_to_ledger(std::slice::from_ref(&delta));
+            assert!(
+                state.icloud_ledger_dirty,
+                "failed sidecar save must mark ledger dirty"
+            );
+            assert_eq!(
+                state.icloud_applied_dict_delta_seq, 0,
+                "failed sidecar save must NOT advance icloud_applied_dict_delta_seq"
+            );
+            assert_eq!(
+                state.icloud_acked_dict_delta_seq.load(Ordering::Acquire),
+                0,
+                "failed sidecar save must NOT advance icloud_acked_dict_delta_seq"
+            );
+            assert!(
+                state.icloud_sync_status.last_error.is_some(),
+                "failed sidecar save must record last_error"
+            );
+
+            // Clear the blocking directory and retry the same delta -> now save succeeds & seq advances!
+            std::fs::remove_dir(state.options.data_dir.join(SIDECAR_FILE_NAME))?;
+            state.record_dictionary_deltas_to_ledger(&[delta]);
+            assert!(!state.icloud_ledger_dirty);
+            assert_eq!(state.icloud_applied_dict_delta_seq, 1);
+            assert_eq!(state.icloud_acked_dict_delta_seq.load(Ordering::Acquire), 1);
+            Ok(())
+        });
+
+        let app = Application::open(options).await?;
+        app.close().await?;
+        let saved = LocalSyncLedger::load_or_init(&data_dir)?;
+        assert!(saved.state.dictionary.terms.contains_key("failsaveterm"));
         Ok(())
     }
 }

@@ -31,7 +31,7 @@ use std::{
     time::Duration,
 };
 
-const PRIVACY_PRESETS: &[(&str, &str, &str)] = &[
+pub(super) const PRIVACY_PRESETS: &[(&str, &str, &str)] = &[
     ("com.1password.1password", "1Password", "1Password"),
     ("com.bitwarden.desktop", "Bitwarden", "Bitwarden"),
     ("com.apple.keychainaccess", "钥匙串访问", "Keychain Access"),
@@ -793,7 +793,7 @@ impl Settings {
         }
     }
 
-    fn toggle_excluded_bundle_id(
+    pub(super) fn toggle_excluded_bundle_id(
         &mut self,
         bundle_id: &str,
         window: &mut Window,
@@ -821,7 +821,7 @@ impl Settings {
         );
     }
 
-    fn current_excluded_ids(&self, cx: &Context<Self>) -> Vec<String> {
+    pub(super) fn current_excluded_ids(&self, cx: &Context<Self>) -> Vec<String> {
         let raw = match self.controls.get("dictionary_learning.excluded_bundle_ids") {
             Some(Control::Input(input)) => input.read(cx).value().to_string(),
             _ => schema::display_value(get(
@@ -1011,8 +1011,8 @@ impl Settings {
             (
                 Tone::Neutral,
                 self.text(
-                    "在本机观察粘贴后的手动修改，跳过密码框和排除应用。",
-                    "Watches post-paste edits locally and skips password fields and excluded apps.",
+                    "在本机观察粘贴后的修改，候选纠错由云端模型分类，自动跳过密码框和排除应用。",
+                    "Watches post-paste edits locally and classifies reusable terms via cloud model. Skips password fields and excluded apps.",
                 )
                 .to_owned(),
                 false,
@@ -1056,8 +1056,8 @@ impl Settings {
                 }
             } else {
                 self.text(
-                    "运行中 · 在本机观察粘贴后的修改，同音和格式纠错会自动加入。",
-                    "Active · Watches post-paste edits locally. Clear phonetic and formatting fixes apply automatically.",
+                    "运行中 · 在本机观察粘贴后的修改，候选纠错由云端模型分类，同音和格式纠错会自动加入。",
+                    "Active · Watches post-paste edits locally and classifies reusable terms via cloud model. Clear phonetic and formatting fixes apply automatically.",
                 )
                 .to_owned()
             };

@@ -29,6 +29,7 @@ pub struct CapturedFrame {
     pub jpeg: Vec<u8>,
     pub jpeg_base64: String,
     pub fingerprint: Option<[u8; FINGERPRINT_LEN]>,
+    pub bundle_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +91,7 @@ fn capture_frame(
         }
         let target_pid = target.as_ref().map(|w| w.pid);
         let target_bounds = target.as_ref().map(|w| w.bounds);
+        let target_bundle_id = target.as_ref().and_then(|w| w.bundle_id.clone());
         let Some((image, source)) = capture_focused(
             target,
             || frontmost_window(excluded_bundle_ids),
@@ -134,6 +136,7 @@ fn capture_frame(
                 jpeg: jpeg_vec,
                 jpeg_base64,
                 fingerprint,
+                bundle_id: target_bundle_id,
             },
             source,
         )))
@@ -476,11 +479,12 @@ fn capture_window(id: u32) -> Option<ffi::Owned> {
     unsafe { ffi::Owned::retain(CFRetained::as_ptr(&image).as_ptr().cast()) }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct FocusedWindow {
     id: u32,
     pid: i32,
     bounds: ffi::Rect,
+    bundle_id: Option<String>,
 }
 
 fn should_skip_window_capture(
@@ -584,6 +588,7 @@ fn frontmost_window(excluded_bundle_ids: &[String]) -> Option<FocusedWindow> {
                 id,
                 pid: front_pid,
                 bounds: rect,
+                bundle_id: bundle_id.clone(),
             });
         }
     }
@@ -600,14 +605,17 @@ fn focused_window(
     let front_id = front_id?;
     // CG supplies the ID. AX bounds can resolve focus when several normal
     // windows are present and the window list shows no ambiguous panel.
-    let front = *normal_windows.iter().find(|window| window.id == front_id)?;
+    let front = normal_windows
+        .iter()
+        .find(|window| window.id == front_id)?
+        .clone();
     if normal_windows.len() > 1
         && let Some(bounds) = focused_bounds()
         && let Some(focused) = normal_windows
             .iter()
             .find(|window| matching_bounds(window.bounds, bounds))
     {
-        return Some(*focused);
+        return Some(focused.clone());
     }
     Some(front)
 }
@@ -883,6 +891,7 @@ mod tests {
             id: 42,
             pid: 99,
             bounds,
+            bundle_id: None,
         };
         assert!(valid_window_bounds(bounds));
         assert_eq!(
@@ -891,7 +900,7 @@ mod tests {
         );
         assert_eq!(window_capture_dimensions(0.0, 80.0, 2.0), None);
         assert_eq!(
-            capture_focused(Some(target), || Some(target), Some),
+            capture_focused(Some(target.clone()), || Some(target.clone()), Some),
             Some((42, ScreenSource::Window(42)))
         );
     }
@@ -902,11 +911,12 @@ mod tests {
             id: 42,
             pid: 99,
             bounds: rect(0.0, 0.0, 120.0, 80.0),
+            bundle_id: None,
         };
         assert_eq!(
             capture_focused(
-                Some(target),
-                || Some(target),
+                Some(target.clone()),
+                || Some(target.clone()),
                 |id| {
                     assert_eq!(id, target.id);
                     None::<()>
@@ -925,6 +935,7 @@ mod tests {
                         id: 42,
                         pid: 99,
                         bounds: rect(0.0, 0.0, 120.0, 80.0),
+                        bundle_id: None,
                     }),
                     || panic!("no initial target needs no focus recheck"),
                     |_| panic!("no external target may reach window capture"),
@@ -940,9 +951,19 @@ mod tests {
             id: 42,
             pid: 99,
             bounds: rect(0.0, 0.0, 120.0, 80.0),
+            bundle_id: None,
         };
-        for focused in [None, Some(FocusedWindow { id: 43, ..target })] {
-            assert_eq!(capture_focused(Some(target), || focused, Some), None);
+        for focused in [
+            None,
+            Some(FocusedWindow {
+                id: 43,
+                ..target.clone()
+            }),
+        ] {
+            assert_eq!(
+                capture_focused(Some(target.clone()), || focused.clone(), Some),
+                None
+            );
         }
     }
 
@@ -952,6 +973,7 @@ mod tests {
             id: 42,
             pid: 99,
             bounds: rect(0.0, 0.0, 120.0, 80.0),
+            bundle_id: None,
         };
         let excluded = vec!["com.1password.1password".to_owned()];
         for (bundle_after, secure_after) in [
@@ -961,7 +983,7 @@ mod tests {
             let captured = std::cell::Cell::new(false);
             let revalidated = std::cell::Cell::new(false);
             let result = capture_focused(
-                Some(target),
+                Some(target.clone()),
                 || {
                     assert!(
                         captured.get(),
@@ -969,7 +991,7 @@ mod tests {
                     );
                     revalidated.set(true);
                     (!should_skip_window_capture(bundle_after, &excluded, secure_after))
-                        .then_some(target)
+                        .then_some(target.clone())
                 },
                 |id| {
                     assert_eq!(id, target.id);
@@ -989,12 +1011,13 @@ mod tests {
             id: 42,
             pid: 99,
             bounds: rect(0.0, 0.0, 120.0, 80.0),
+            bundle_id: None,
         };
         let front_id = unambiguous_front_window([(Some(43), Some(3)), (Some(42), Some(0))], &[]);
         assert_eq!(front_id, Some(42));
         let target = focused_window(front_id, &[normal], || None);
         assert_eq!(
-            capture_focused(target, || target, Some),
+            capture_focused(target.clone(), || target.clone(), Some),
             Some((42, ScreenSource::Window(42))),
         );
     }

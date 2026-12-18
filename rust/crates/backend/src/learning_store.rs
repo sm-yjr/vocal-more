@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Compatible SQLite queue. Call on the owned blocking application lane;
 //! network classification occurs outside its lock and outside transactions.
+pub use crate::dictionary::{DictionarySyncDelta, apply_dictionary_sync_deltas};
 use crate::{
-    dictionary::{Dictionary, DictionaryEdit, InvalidDictionaryEdit, Mutation, UndoIdentity},
+    dictionary::{
+        Dictionary, DictionaryEdit, Entry, InvalidDictionaryEdit, Mutation, UndoIdentity,
+    },
     learning::{self, Decision, LEARNING_MODEL, LEARNING_PROMPT_VERSION},
+    sync::crdt::{DictionaryCrdt, HlcClock},
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -912,7 +916,7 @@ impl LearningStore {
         self.recover_undos(dictionary, now)
     }
 
-    pub(crate) fn update_dictionary(
+    pub fn update_dictionary(
         &mut self,
         dictionary: &mut Dictionary,
         old_term: &str,
@@ -1297,7 +1301,8 @@ pub(crate) async fn classify(
     }
 }
 
-pub(crate) struct DictionarySnapshot {
+#[derive(Clone)]
+pub struct DictionarySnapshot {
     pub entries: std::sync::Arc<[crate::dictionary::Entry]>,
     pub compiled: std::sync::Arc<crate::dictionary::CompiledDictionary>,
 }
@@ -1311,11 +1316,121 @@ impl From<&Dictionary> for DictionarySnapshot {
     }
 }
 
+pub struct DictionarySyncOutcome {
+    pub snapshot: DictionarySnapshot,
+    pub crdt: DictionaryCrdt,
+    pub clock: HlcClock,
+    pub local_changed: bool,
+    pub crdt_changed: bool,
+    pub applied_through_seq: u64,
+}
+
+fn entries_semantically_equal(current: &[Entry], projected: &[Entry]) -> bool {
+    if current.len() != projected.len() {
+        return false;
+    }
+    let proj_by_term: HashMap<&str, &Entry> = projected
+        .iter()
+        .map(|entry| (entry.term.as_str(), entry))
+        .collect();
+    if proj_by_term.len() != projected.len() {
+        return false;
+    }
+    let mut seen_terms = HashSet::with_capacity(current.len());
+    for entry in current {
+        if !seen_terms.insert(entry.term.as_str()) {
+            return false;
+        }
+        let Some(proj) = proj_by_term.get(entry.term.as_str()) else {
+            return false;
+        };
+        if entry.aliases.len() != proj.aliases.len() {
+            return false;
+        }
+        let cur_aliases: HashSet<&str> = entry.aliases.iter().map(String::as_str).collect();
+        if cur_aliases.len() != entry.aliases.len() {
+            return false;
+        }
+        if !proj
+            .aliases
+            .iter()
+            .all(|alias| cur_aliases.contains(alias.as_str()))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_dictionary_sync(
+    store: &mut LearningStore,
+    dictionary: &mut Dictionary,
+    mut local_crdt: DictionaryCrdt,
+    remote: DictionaryCrdt,
+    is_bootstrap: bool,
+    discard_pending_deltas: bool,
+    applied_delta_seq: u64,
+    mut clock: HlcClock,
+    now_ms: u64,
+) -> Result<DictionarySyncOutcome> {
+    store.recover_dictionary(dictionary, now_ms as f64 / 1000.0)?;
+    let applied_through_seq = dictionary.sync_revision();
+
+    let mut crdt_changed = false;
+    if !discard_pending_deltas && !is_bootstrap {
+        let deltas: Vec<DictionarySyncDelta> = dictionary
+            .pending_sync_deltas_after(applied_delta_seq)
+            .into_iter()
+            .map(|(_, delta)| delta)
+            .collect();
+        if !deltas.is_empty() {
+            crdt_changed |= apply_dictionary_sync_deltas(
+                &mut local_crdt,
+                &deltas,
+                &dictionary.entries,
+                &mut clock,
+                now_ms,
+            );
+        }
+    }
+
+    crdt_changed |= local_crdt.merge(&remote);
+    if let Some(max_remote) = remote.max_stamp() {
+        clock.observe(max_remote, now_ms);
+    }
+    if is_bootstrap {
+        crdt_changed |=
+            local_crdt.reconcile_local_entries(&dictionary.entries, true, &mut clock, now_ms);
+    }
+
+    let projected = local_crdt.project_entries();
+    let local_changed = !entries_semantically_equal(&dictionary.entries, &projected);
+    if local_changed {
+        dictionary.replace(projected)?;
+    }
+
+    if discard_pending_deltas || is_bootstrap {
+        dictionary.clear_pending_sync_deltas();
+    } else {
+        dictionary.prune_sync_deltas_through(applied_delta_seq);
+    }
+
+    Ok(DictionarySyncOutcome {
+        snapshot: DictionarySnapshot::from(&*dictionary),
+        crdt: local_crdt,
+        clock,
+        local_changed,
+        crdt_changed,
+        applied_through_seq,
+    })
+}
+
 type Operation = Box<dyn FnOnce(&mut LearningStore, &mut Dictionary) + Send>;
 
 /// SQLite and dictionary.yaml share a FIFO owner. Reply receivers can be
 /// dropped without cancelling an admitted operation or its journal sequence.
-pub(crate) struct LearningWorker {
+pub struct LearningWorker {
     sender: Option<std::sync::mpsc::Sender<Operation>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -1374,8 +1489,7 @@ impl LearningWorker {
         Ok((worker, opened.await??))
     }
 
-    #[cfg(test)]
-    fn submit<T: Send + 'static>(
+    pub fn submit<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut LearningStore, &mut Dictionary) -> T + Send + 'static,
     ) -> Result<tokio::sync::oneshot::Receiver<T>> {
@@ -1384,6 +1498,35 @@ impl LearningWorker {
             let _ = reply.send(operation(store, dictionary));
         })?;
         Ok(receipt)
+    }
+
+    pub fn reconcile_sync(
+        &self,
+        local_crdt: DictionaryCrdt,
+        remote: DictionaryCrdt,
+        is_bootstrap: bool,
+        clock: HlcClock,
+        now_ms: u64,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<DictionarySyncOutcome>>> {
+        self.submit(move |store, dictionary| {
+            reconcile_dictionary_sync(
+                store,
+                dictionary,
+                local_crdt,
+                remote,
+                is_bootstrap,
+                is_bootstrap,
+                0,
+                clock,
+                now_ms,
+            )
+        })
+    }
+
+    pub fn drain_pending_sync_deltas(
+        &self,
+    ) -> Result<tokio::sync::oneshot::Receiver<Vec<DictionarySyncDelta>>> {
+        self.submit(|_store, dictionary| dictionary.take_pending_sync_deltas())
     }
 
     pub fn enqueue(

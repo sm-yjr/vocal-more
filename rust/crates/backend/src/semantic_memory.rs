@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Per-app semantic memory ledgers, global profile, and two-tier compaction/dreaming.
+use crate::sync::crdt::{HlcClock, ProjectedSemanticMemory, SemanticMemoryCrdt};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -297,6 +298,45 @@ pub struct DailyBudget {
     pub dream_runs: u16,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SemanticMemorySyncOp {
+    UpsertLongTerm(LongTermItem),
+    DeleteLongTerm {
+        id: String,
+    },
+    UpsertAppItem {
+        app_bundle_id: String,
+        app_name: String,
+        is_focus: bool,
+        item: AppMemoryItem,
+    },
+    DeleteAppItem {
+        app_bundle_id: String,
+        is_focus: bool,
+        id: String,
+    },
+    ClearAll,
+    ClearLongTerm,
+    ClearApps,
+    ClearApp {
+        app_bundle_id: String,
+    },
+}
+
+impl SemanticMemorySyncOp {
+    fn is_destructive(&self) -> bool {
+        matches!(
+            self,
+            Self::DeleteLongTerm { .. }
+                | Self::DeleteAppItem { .. }
+                | Self::ClearAll
+                | Self::ClearLongTerm
+                | Self::ClearApps
+                | Self::ClearApp { .. }
+        )
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct SemanticMemoryState {
@@ -315,6 +355,12 @@ pub struct SemanticMemoryState {
     pub daily_budget: DailyBudget,
     #[serde(skip)]
     pub read_only_future_schema: bool,
+    #[serde(skip)]
+    loaded_from_corrupt: bool,
+    #[serde(skip)]
+    sync_revision: u64,
+    #[serde(skip)]
+    pending_sync_ops: Vec<SemanticMemorySyncOp>,
 }
 
 impl Default for SemanticMemoryState {
@@ -333,6 +379,9 @@ impl Default for SemanticMemoryState {
             total_digest_runs: 0,
             daily_budget: DailyBudget::default(),
             read_only_future_schema: false,
+            loaded_from_corrupt: false,
+            sync_revision: 0,
+            pending_sync_ops: Vec::new(),
         }
     }
 }
@@ -877,8 +926,15 @@ fn parse_v1_long_term_kind(raw: &str, manual: bool) -> LongTermKind {
 
 impl SemanticMemoryState {
     pub fn load(path: &Path, now: u64) -> Self {
-        let Ok(meta) = fs::metadata(path) else {
-            return Self::default();
+        let meta = match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(_) => {
+                return Self {
+                    loaded_from_corrupt: true,
+                    ..Self::default()
+                };
+            }
         };
         if meta.len() > crate::persistence::MAX_DOCUMENT_BYTES {
             return Self {
@@ -891,13 +947,22 @@ impl SemanticMemoryState {
             };
         }
         let Ok(text) = fs::read_to_string(path) else {
-            return Self::default();
+            return Self {
+                loaded_from_corrupt: true,
+                ..Self::default()
+            };
         };
         let Ok(raw_value) = serde_json::from_str::<Value>(&text) else {
-            return Self::default();
+            return Self {
+                loaded_from_corrupt: true,
+                ..Self::default()
+            };
         };
         let Some(obj) = raw_value.as_object() else {
-            return Self::default();
+            return Self {
+                loaded_from_corrupt: true,
+                ..Self::default()
+            };
         };
 
         let version = obj
@@ -917,9 +982,13 @@ impl SemanticMemoryState {
 
         let mut state = if version <= 1 {
             let Ok(v1) = serde_json::from_value::<V1SemanticMemoryState>(raw_value) else {
-                return Self::default();
+                return Self {
+                    loaded_from_corrupt: true,
+                    ..Self::default()
+                };
             };
-            let mut long_term = Vec::new();
+            let mut manual_lt = Vec::new();
+            let mut auto_lt = Vec::new();
             let mut seen = HashSet::new();
             for item in v1.long_term {
                 let cleaned = clean_inline(&item.text, MAX_MANUAL_NOTE_CHARS);
@@ -934,18 +1003,23 @@ impl SemanticMemoryState {
                 } else {
                     item.id.trim().to_string()
                 };
-                long_term.push(LongTermItem {
+                let migrated = LongTermItem {
                     id,
                     kind: parse_v1_long_term_kind(&item.kind, item.manual),
                     text: cleaned,
                     updated_at: item.updated_at,
                     manual: item.manual,
                     source_apps: Vec::new(),
-                });
-                if long_term.len() >= MAX_LONG_TERM_ITEMS {
-                    break;
+                };
+                if migrated.manual {
+                    manual_lt.push(migrated);
+                } else {
+                    auto_lt.push(migrated);
                 }
             }
+            let auto_cap = MAX_LONG_TERM_ITEMS.saturating_sub(manual_lt.len());
+            let mut long_term = manual_lt;
+            long_term.extend(auto_lt.into_iter().take(auto_cap));
             Self {
                 schema_version: SEMANTIC_MEMORY_SCHEMA_VERSION,
                 long_term,
@@ -956,10 +1030,14 @@ impl SemanticMemoryState {
             }
         } else {
             let Ok(mut parsed) = serde_json::from_value::<Self>(raw_value) else {
-                return Self::default();
+                return Self {
+                    loaded_from_corrupt: true,
+                    ..Self::default()
+                };
             };
             parsed.schema_version = SEMANTIC_MEMORY_SCHEMA_VERSION;
             parsed.read_only_future_schema = false;
+            parsed.loaded_from_corrupt = false;
             parsed.total_digest_cost_cny = sanitize_cost(parsed.total_digest_cost_cny);
 
             // Canonicalize bundle keys and enforce per-ledger invariants on load.
@@ -1083,6 +1161,216 @@ impl SemanticMemoryState {
             "semantic memory document exceeds size limit"
         );
         crate::persistence::atomic_write(path, &bytes)
+    }
+
+    pub fn sync_revision(&self) -> u64 {
+        self.sync_revision
+    }
+
+    pub fn is_read_only_future_schema(&self) -> bool {
+        self.read_only_future_schema
+    }
+
+    pub fn was_recovered_from_corrupt(&self) -> bool {
+        self.loaded_from_corrupt
+    }
+
+    pub fn drain_sync_ops(&mut self) -> Vec<SemanticMemorySyncOp> {
+        std::mem::take(&mut self.pending_sync_ops)
+    }
+
+    pub fn apply_ops_to_crdt(
+        ops: &[SemanticMemorySyncOp],
+        crdt: &mut SemanticMemoryCrdt,
+        clock: &mut HlcClock,
+        now_ms: u64,
+    ) -> bool {
+        apply_ops_to_crdt(ops, crdt, clock, now_ms)
+    }
+
+    pub fn seed_crdt_bootstrap(
+        &self,
+        crdt: &mut SemanticMemoryCrdt,
+        clock: &mut HlcClock,
+        _now_ms: u64,
+    ) -> bool {
+        if self.read_only_future_schema || self.loaded_from_corrupt {
+            return false;
+        }
+        let apps: BTreeMap<String, (String, Vec<AppMemoryItem>, Vec<AppMemoryItem>)> = self
+            .apps
+            .iter()
+            .map(|(bundle_id, ledger)| {
+                (
+                    bundle_id.clone(),
+                    (
+                        ledger.app_name.clone(),
+                        ledger.focus.clone(),
+                        ledger.durable.clone(),
+                    ),
+                )
+            })
+            .collect();
+        crdt.bootstrap_from_local(&self.long_term, &apps, &clock.device)
+    }
+
+    fn push_sync_op(&mut self, op: SemanticMemorySyncOp) -> bool {
+        if self.read_only_future_schema {
+            return false;
+        }
+        if self.loaded_from_corrupt && op.is_destructive() {
+            return false;
+        }
+        self.pending_sync_ops.push(op);
+        true
+    }
+
+    fn bump_sync_revision(&mut self) {
+        self.sync_revision = self.sync_revision.wrapping_add(1);
+    }
+
+    pub fn apply_synced_projection(
+        &mut self,
+        projected: &ProjectedSemanticMemory,
+        excluded_lower: &HashSet<String>,
+        now_secs: u64,
+    ) -> bool {
+        if self.read_only_future_schema {
+            return false;
+        }
+        let excluded: HashSet<String> = excluded_lower
+            .iter()
+            .filter_map(|raw| normalize_bundle_id(raw))
+            .collect();
+
+        let mut next_long_term = Vec::with_capacity(projected.long_term.len());
+        for item in &projected.long_term {
+            if item.manual || item.source_apps.is_empty() {
+                next_long_term.push(item.clone());
+                continue;
+            }
+            let filtered_sources: Vec<String> = item
+                .source_apps
+                .iter()
+                .filter_map(|raw| normalize_bundle_id(raw))
+                .filter(|b| !excluded.contains(b))
+                .collect();
+            if filtered_sources.is_empty() {
+                continue;
+            }
+            let mut cloned = item.clone();
+            cloned.source_apps = filtered_sources;
+            next_long_term.push(cloned);
+        }
+
+        let mut filtered_apps: BTreeMap<String, (&str, Vec<AppMemoryItem>, Vec<AppMemoryItem>)> =
+            BTreeMap::new();
+        for (raw_key, proj_app) in &projected.apps {
+            let candidate = if !proj_app.app_bundle_id.is_empty() {
+                proj_app.app_bundle_id.as_str()
+            } else {
+                raw_key.as_str()
+            };
+            let Some(bundle_key) = normalize_bundle_id(candidate) else {
+                continue;
+            };
+            if excluded.contains(&bundle_key) {
+                continue;
+            }
+            let mut focus = proj_app.focus.clone();
+            focus.truncate(MAX_APP_FOCUS_ITEMS);
+            let mut durable = proj_app.durable.clone();
+            durable.truncate(MAX_APP_DURABLE_ITEMS);
+            if focus.is_empty() && durable.is_empty() {
+                continue;
+            }
+            filtered_apps.insert(bundle_key, (proj_app.app_name.as_str(), focus, durable));
+        }
+
+        let mut durable_changed = false;
+
+        // First pass: clear durable/focus on ledgers absent from the projection,
+        // and remove them ONLY when all device-local queues are empty.
+        let obsolete_keys: Vec<String> = self
+            .apps
+            .keys()
+            .filter(|k| !filtered_apps.contains_key(*k))
+            .cloned()
+            .collect();
+        for key in obsolete_keys {
+            let remove_entry = if let Some(ledger) = self.apps.get_mut(&key) {
+                if !ledger.focus.is_empty() || !ledger.durable.is_empty() {
+                    ledger.focus.clear();
+                    ledger.durable.clear();
+                    ledger.revision = ledger.revision.wrapping_add(1);
+                    durable_changed = true;
+                }
+                ledger.recent_turns.is_empty()
+                    && ledger.pending_signals.is_empty()
+                    && ledger.in_flight_signals.is_empty()
+            } else {
+                false
+            };
+            if remove_entry {
+                self.apps.remove(&key);
+            }
+        }
+
+        // Second pass: apply projected focus/durable onto existing or new ledgers.
+        for (bundle_key, (raw_name, next_focus, next_durable)) in &filtered_apps {
+            let cleaned_name = clean_inline(raw_name, MAX_APP_NAME_CHARS);
+            if let Some(ledger) = self.apps.get_mut(bundle_key) {
+                if !cleaned_name.is_empty() && ledger.app_name != cleaned_name {
+                    ledger.app_name = cleaned_name;
+                }
+                if ledger.focus != *next_focus || ledger.durable != *next_durable {
+                    ledger.focus = next_focus.clone();
+                    ledger.durable = next_durable.clone();
+                    ledger.revision = ledger.revision.wrapping_add(1);
+                    durable_changed = true;
+                }
+                continue;
+            }
+
+            if self.apps.len() >= MAX_APP_LEDGERS {
+                let victim = self
+                    .apps
+                    .iter()
+                    .filter(|(k, l)| {
+                        !filtered_apps.contains_key(*k)
+                            && l.durable.is_empty()
+                            && l.focus.is_empty()
+                            && l.pending_signals.is_empty()
+                            && l.in_flight_signals.is_empty()
+                    })
+                    .min_by_key(|(k, l)| (l.last_used_at, k.as_str()))
+                    .map(|(k, _)| k.clone());
+                if let Some(victim_key) = victim {
+                    self.apps.remove(&victim_key);
+                } else {
+                    continue;
+                }
+            }
+
+            let mut ledger = AppLedger::new(bundle_key.clone(), cleaned_name, now_secs);
+            ledger.focus = next_focus.clone();
+            ledger.durable = next_durable.clone();
+            self.apps.insert(bundle_key.clone(), ledger);
+            durable_changed = true;
+        }
+
+        if self.long_term != next_long_term {
+            self.long_term = next_long_term;
+            durable_changed = true;
+        }
+
+        if durable_changed {
+            self.profile_revision = self.profile_revision.wrapping_add(1);
+            self.bump_sync_revision();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn record_digest_cost(&mut self, cost_cny: f64) {
@@ -1333,8 +1621,13 @@ impl SemanticMemoryState {
             .unwrap_or_default()
     }
 
-    fn retract_long_term_sources(&mut self, mut is_removed: impl FnMut(&str) -> bool) -> bool {
+    fn retract_long_term_sources(
+        &mut self,
+        mut is_removed: impl FnMut(&str) -> bool,
+    ) -> (bool, Vec<String>, Vec<LongTermItem>) {
         let mut changed = false;
+        let mut deleted_ids = Vec::new();
+        let mut updated_items = Vec::new();
         self.long_term.retain_mut(|item| {
             if item.manual || item.source_apps.is_empty() {
                 return true;
@@ -1343,10 +1636,15 @@ impl SemanticMemoryState {
             item.source_apps.retain(|bundle| !is_removed(bundle));
             if item.source_apps.len() != before {
                 changed = true;
+                if item.source_apps.is_empty() {
+                    deleted_ids.push(item.id.clone());
+                    return false;
+                }
+                updated_items.push(item.clone());
             }
             !item.source_apps.is_empty()
         });
-        changed
+        (changed, deleted_ids, updated_items)
     }
 
     pub fn purge_excluded(&mut self, excluded_bundle_ids: &[String]) -> bool {
@@ -1379,11 +1677,17 @@ impl SemanticMemoryState {
             !crate::context::bundle_id_is_excluded(&entry.app_bundle_id, excluded_bundle_ids)
         });
         let thread_changed = self.working_thread.len() != before_thread;
-        let retracted = self.retract_long_term_sources(|bundle| {
+        let (retracted, _, _) = self.retract_long_term_sources(|bundle| {
             crate::context::bundle_id_is_excluded(bundle, excluded_bundle_ids)
         });
         if apps_changed || signals_changed || thread_changed || retracted {
             self.profile_revision = self.profile_revision.wrapping_add(1);
+            if (apps_changed || retracted)
+                && !self.read_only_future_schema
+                && !self.loaded_from_corrupt
+            {
+                self.bump_sync_revision();
+            }
             true
         } else {
             false
@@ -1609,6 +1913,9 @@ impl SemanticMemoryState {
             .retain(|s| !consumed.contains(s.id.as_str()));
 
         // Merge focus items with ID-preserving lookup and item-level Evidence Gate.
+        let app_bundle_id = ledger.app_bundle_id.clone();
+        let app_name = ledger.app_name.clone();
+        let prev_focus_raw = ledger.focus.clone();
         let prev_focus_items: Vec<AppMemoryItem> = ledger
             .focus
             .drain(..)
@@ -1691,7 +1998,31 @@ impl SemanticMemoryState {
                 scope_hint,
             });
         }
+        let uncapped_focus_ids: HashSet<String> =
+            next_focus.iter().map(|item| item.id.clone()).collect();
         cap_app_items(&mut next_focus, MAX_APP_FOCUS_ITEMS);
+
+        let mut emitted_ops: Vec<SemanticMemorySyncOp> = Vec::new();
+        for prev in &prev_focus_items {
+            if !uncapped_focus_ids.contains(&prev.id) {
+                emitted_ops.push(SemanticMemorySyncOp::DeleteAppItem {
+                    app_bundle_id: app_bundle_id.clone(),
+                    is_focus: true,
+                    id: prev.id.clone(),
+                });
+            }
+        }
+        for item in &next_focus {
+            if prev_focus_by_id.get(&item.id).copied() != Some(item) {
+                emitted_ops.push(SemanticMemorySyncOp::UpsertAppItem {
+                    app_bundle_id: app_bundle_id.clone(),
+                    app_name: app_name.clone(),
+                    is_focus: true,
+                    item: item.clone(),
+                });
+            }
+        }
+        let focus_changed = prev_focus_raw != next_focus;
         ledger.focus = next_focus;
 
         // Merge durable items with ID-preserving lookup and item-level Evidence Gate.
@@ -1778,10 +2109,43 @@ impl SemanticMemoryState {
                 scope_hint,
             });
         }
+        let uncapped_durable_ids: HashSet<String> =
+            next_durable.iter().map(|item| item.id.clone()).collect();
         cap_app_items(&mut next_durable, MAX_APP_DURABLE_ITEMS);
+
+        for prev in &prev_durable_items {
+            if !uncapped_durable_ids.contains(&prev.id) {
+                emitted_ops.push(SemanticMemorySyncOp::DeleteAppItem {
+                    app_bundle_id: app_bundle_id.clone(),
+                    is_focus: false,
+                    id: prev.id.clone(),
+                });
+            }
+        }
+        for item in &next_durable {
+            if prev_durable_by_id.get(&item.id).copied() != Some(item) {
+                emitted_ops.push(SemanticMemorySyncOp::UpsertAppItem {
+                    app_bundle_id: app_bundle_id.clone(),
+                    app_name: app_name.clone(),
+                    is_focus: false,
+                    item: item.clone(),
+                });
+            }
+        }
+        let durable_changed = prev_durable_items != next_durable;
         ledger.durable = next_durable;
+        if focus_changed || durable_changed {
+            ledger.revision = ledger.revision.wrapping_add(1);
+        }
 
         ledger.last_compacted_at = Some(now);
+        let mut recorded_any_sync_op = false;
+        for op in emitted_ops {
+            recorded_any_sync_op |= self.push_sync_op(op);
+        }
+        if recorded_any_sync_op {
+            self.bump_sync_revision();
+        }
         self.last_compacted_at = Some(now);
         self.compacted_since_dream = self
             .compacted_since_dream
@@ -1902,14 +2266,20 @@ impl SemanticMemoryState {
             .collect();
 
         let mut manual_items = Vec::new();
+        let mut prev_auto_items: Vec<LongTermItem> = Vec::new();
         let mut existing_auto: HashMap<String, LongTermItem> = HashMap::new();
         for item in self.long_term.drain(..) {
             if item.manual {
                 manual_items.push(item);
             } else {
+                prev_auto_items.push(item.clone());
                 existing_auto.insert(normalize_key(&item.text), item);
             }
         }
+        let existing_auto_by_id: HashMap<&str, &LongTermItem> = prev_auto_items
+            .iter()
+            .map(|item| (item.id.as_str(), item))
+            .collect();
 
         let mut seen: HashSet<String> = manual_items
             .iter()
@@ -1920,10 +2290,8 @@ impl SemanticMemoryState {
             .saturating_sub(manual_items.len())
             .min(MAX_AUTO_LONG_TERM_ITEMS);
         let mut auto_items = Vec::new();
+        let mut llm_kept_auto_ids: HashSet<String> = HashSet::new();
         for candidate in output.global_profile {
-            if auto_items.len() >= auto_cap {
-                break;
-            }
             let text = clean_inline(&candidate.text, MAX_DIGEST_ITEM_CHARS);
             if text.is_empty() {
                 continue;
@@ -1962,6 +2330,12 @@ impl SemanticMemoryState {
                 continue;
             }
             seen.insert(key);
+            if let Some(p) = prev {
+                llm_kept_auto_ids.insert(p.id.clone());
+            }
+            if auto_items.len() >= auto_cap {
+                continue;
+            }
             let id = prev
                 .map(|p| p.id.clone())
                 .unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -1975,9 +2349,24 @@ impl SemanticMemoryState {
             });
         }
 
+        let mut emitted_ops: Vec<SemanticMemorySyncOp> = Vec::new();
+        for prev in &prev_auto_items {
+            if !llm_kept_auto_ids.contains(&prev.id) {
+                emitted_ops.push(SemanticMemorySyncOp::DeleteLongTerm {
+                    id: prev.id.clone(),
+                });
+            }
+        }
+        for item in &auto_items {
+            if existing_auto_by_id.get(item.id.as_str()).copied() != Some(item) {
+                emitted_ops.push(SemanticMemorySyncOp::UpsertLongTerm(item.clone()));
+            }
+        }
+
         manual_items.extend(auto_items);
         self.long_term = manual_items;
 
+        let mut retired_bundles: HashSet<String> = HashSet::new();
         for retire in output.retire_focus {
             let Some(bundle_id) = normalize_bundle_id(&retire.app_bundle_id) else {
                 continue;
@@ -1989,8 +2378,30 @@ impl SemanticMemoryState {
                 && ledger.incarnation == inc
                 && ledger.revision == rev
             {
+                let before = ledger.focus.len();
                 ledger.focus.retain(|item| item.id != retire.id);
+                if ledger.focus.len() != before {
+                    retired_bundles.insert(bundle_id.clone());
+                    emitted_ops.push(SemanticMemorySyncOp::DeleteAppItem {
+                        app_bundle_id: bundle_id,
+                        is_focus: true,
+                        id: retire.id,
+                    });
+                }
             }
+        }
+        for bundle_id in retired_bundles {
+            if let Some(ledger) = self.apps.get_mut(&bundle_id) {
+                ledger.revision = ledger.revision.wrapping_add(1);
+            }
+        }
+
+        let mut recorded_any_sync_op = false;
+        for op in emitted_ops {
+            recorded_any_sync_op |= self.push_sync_op(op);
+        }
+        if recorded_any_sync_op {
+            self.bump_sync_revision();
         }
 
         self.compacted_since_dream = 0;
@@ -2017,8 +2428,12 @@ impl SemanticMemoryState {
             existing.manual = true;
             existing.updated_at = now;
             existing.source_apps.clear();
+            let updated = existing.clone();
             self.profile_revision = self.profile_revision.wrapping_add(1);
-            return Ok(existing.clone());
+            if self.push_sync_op(SemanticMemorySyncOp::UpsertLongTerm(updated.clone())) {
+                self.bump_sync_revision();
+            }
+            return Ok(updated);
         }
         if self.long_term.len() >= MAX_LONG_TERM_ITEMS {
             let oldest_auto = self
@@ -2044,6 +2459,9 @@ impl SemanticMemoryState {
         };
         self.long_term.push(item.clone());
         self.profile_revision = self.profile_revision.wrapping_add(1);
+        if self.push_sync_op(SemanticMemorySyncOp::UpsertLongTerm(item.clone())) {
+            self.bump_sync_revision();
+        }
         Ok(item)
     }
 
@@ -2054,6 +2472,10 @@ impl SemanticMemoryState {
                 self.long_term.retain(|item| item.id != id);
                 if self.long_term.len() != before {
                     self.profile_revision = self.profile_revision.wrapping_add(1);
+                    if self.push_sync_op(SemanticMemorySyncOp::DeleteLongTerm { id: id.to_owned() })
+                    {
+                        self.bump_sync_revision();
+                    }
                     true
                 } else {
                     false
@@ -2070,6 +2492,13 @@ impl SemanticMemoryState {
                 ledger.focus.retain(|item| item.id != id);
                 if ledger.focus.len() != before {
                     ledger.revision = ledger.revision.wrapping_add(1);
+                    if self.push_sync_op(SemanticMemorySyncOp::DeleteAppItem {
+                        app_bundle_id: bundle,
+                        is_focus: true,
+                        id: id.to_owned(),
+                    }) {
+                        self.bump_sync_revision();
+                    }
                     true
                 } else {
                     false
@@ -2086,6 +2515,13 @@ impl SemanticMemoryState {
                 ledger.durable.retain(|item| item.id != id);
                 if ledger.durable.len() != before {
                     ledger.revision = ledger.revision.wrapping_add(1);
+                    if self.push_sync_op(SemanticMemorySyncOp::DeleteAppItem {
+                        app_bundle_id: bundle,
+                        is_focus: false,
+                        id: id.to_owned(),
+                    }) {
+                        self.bump_sync_revision();
+                    }
                     true
                 } else {
                     false
@@ -2096,6 +2532,7 @@ impl SemanticMemoryState {
     }
 
     pub fn clear(&mut self, scope: &str, app_bundle_id: Option<&str>) -> Result<()> {
+        let was_read_only = self.read_only_future_schema;
         match scope {
             "all" => {
                 self.long_term.clear();
@@ -2105,12 +2542,18 @@ impl SemanticMemoryState {
                 self.last_error = None;
                 self.read_only_future_schema = false;
                 self.profile_revision = self.profile_revision.wrapping_add(1);
+                if !was_read_only && self.push_sync_op(SemanticMemorySyncOp::ClearAll) {
+                    self.bump_sync_revision();
+                }
                 Ok(())
             }
             "long_term" | "global_profile" => {
                 self.long_term.clear();
                 self.compacted_since_dream = 0;
                 self.profile_revision = self.profile_revision.wrapping_add(1);
+                if !was_read_only && self.push_sync_op(SemanticMemorySyncOp::ClearLongTerm) {
+                    self.bump_sync_revision();
+                }
                 Ok(())
             }
             "app" => {
@@ -2122,17 +2565,41 @@ impl SemanticMemoryState {
                 self.working_thread
                     .retain(|entry| entry.app_bundle_id != bundle);
                 let thread_removed = self.working_thread.len() != before_thread;
-                let retracted = self.retract_long_term_sources(|b| b == bundle);
+                let (retracted, deleted_ids, updated_items) =
+                    self.retract_long_term_sources(|b| b == bundle);
                 if removed || thread_removed || retracted {
                     self.profile_revision = self.profile_revision.wrapping_add(1);
+                }
+                if !was_read_only {
+                    let mut recorded = self.push_sync_op(SemanticMemorySyncOp::ClearApp {
+                        app_bundle_id: bundle,
+                    });
+                    for id in deleted_ids {
+                        recorded |= self.push_sync_op(SemanticMemorySyncOp::DeleteLongTerm { id });
+                    }
+                    for item in updated_items {
+                        recorded |= self.push_sync_op(SemanticMemorySyncOp::UpsertLongTerm(item));
+                    }
+                    if recorded {
+                        self.bump_sync_revision();
+                    }
                 }
                 Ok(())
             }
             "apps" => {
                 self.apps.clear();
                 self.working_thread.clear();
-                self.retract_long_term_sources(|_| true);
+                let (_, deleted_ids, _) = self.retract_long_term_sources(|_| true);
                 self.profile_revision = self.profile_revision.wrapping_add(1);
+                if !was_read_only {
+                    let mut recorded = self.push_sync_op(SemanticMemorySyncOp::ClearApps);
+                    for id in deleted_ids {
+                        recorded |= self.push_sync_op(SemanticMemorySyncOp::DeleteLongTerm { id });
+                    }
+                    if recorded {
+                        self.bump_sync_revision();
+                    }
+                }
                 Ok(())
             }
             _ => bail!("invalid semantic memory scope"),
@@ -2540,6 +3007,55 @@ impl SemanticMemoryState {
         };
         serde_json::to_value(view).unwrap_or_else(|_| json!({}))
     }
+}
+
+pub fn apply_ops_to_crdt(
+    ops: &[SemanticMemorySyncOp],
+    crdt: &mut SemanticMemoryCrdt,
+    clock: &mut HlcClock,
+    now_ms: u64,
+) -> bool {
+    let mut changed = false;
+    for op in ops {
+        let stamp = clock.tick(now_ms);
+        match op {
+            SemanticMemorySyncOp::UpsertLongTerm(item) => {
+                changed |= crdt.record_upsert_long_term(item, stamp);
+            }
+            SemanticMemorySyncOp::DeleteLongTerm { id } => {
+                changed |= crdt.record_delete_long_term(id, stamp);
+            }
+            SemanticMemorySyncOp::UpsertAppItem {
+                app_bundle_id,
+                app_name,
+                is_focus,
+                item,
+            } => {
+                changed |=
+                    crdt.record_upsert_app_item(app_bundle_id, app_name, *is_focus, item, stamp);
+            }
+            SemanticMemorySyncOp::DeleteAppItem {
+                app_bundle_id,
+                is_focus,
+                id,
+            } => {
+                changed |= crdt.record_delete_app_item(app_bundle_id, *is_focus, id, stamp);
+            }
+            SemanticMemorySyncOp::ClearAll => {
+                changed |= crdt.record_clear_all(stamp);
+            }
+            SemanticMemorySyncOp::ClearLongTerm => {
+                changed |= crdt.record_clear_long_term(stamp);
+            }
+            SemanticMemorySyncOp::ClearApps => {
+                changed |= crdt.record_clear_apps(stamp);
+            }
+            SemanticMemorySyncOp::ClearApp { app_bundle_id } => {
+                changed |= crdt.record_clear_app(app_bundle_id, stamp);
+            }
+        }
+    }
+    changed
 }
 
 fn embed_text_for_app_item(item: &AppMemoryItem) -> String {
@@ -4373,5 +4889,643 @@ mod tests {
         // Excluding Cursor purges its cross-app working thread entries too.
         assert!(state.purge_excluded(&[cursor_bundle.into()]));
         assert!(state.working_thread.is_empty());
+    }
+
+    #[test]
+    fn sync_revision_tracks_all_durable_mutations_and_explicit_ops_feed_crdt() {
+        let mut state = SemanticMemoryState::default();
+        assert_eq!(state.sync_revision(), 0);
+
+        // 1. Local runtime dictation / correction must NOT bump sync_revision or emit sync ops.
+        let bundle = "com.apple.notes";
+        assert!(state.record_dictation(
+            make_signal(
+                "s1",
+                bundle,
+                SignalKind::Dictation,
+                "整理项目计划",
+                "整理项目计划",
+            ),
+            1_000,
+        ));
+        assert_eq!(state.sync_revision(), 0);
+        assert!(state.drain_sync_ops().is_empty());
+
+        // 2. Manual note bumps sync_revision and emits UpsertLongTerm.
+        let note = state
+            .add_manual_note("产品名写作 Vocal More", 1_010)
+            .unwrap();
+        assert_eq!(state.sync_revision(), 1);
+        assert_eq!(
+            state.drain_sync_ops(),
+            vec![SemanticMemorySyncOp::UpsertLongTerm(note.clone())]
+        );
+
+        // 3. App compaction bumps ledger.revision AND sync_revision and emits UpsertAppItem / DeleteAppItem.
+        let rev_before_comp = state.apps[bundle].revision;
+        let snaps = state.prepare_micro_compaction(vec![], 1_020, true);
+        assert!(state.apply_app_compaction(
+            &snaps[0].meta,
+            AppCompactionOutput {
+                focus: vec![FocusDigestItem {
+                    source_id: None,
+                    scope_hint: None,
+                    text: "项目计划".into(),
+                    confidence: Confidence::High,
+                    anchor: Some(AnchorKind::WindowTitle),
+                    evidence_signal_ids: vec!["s1".into()],
+                }],
+                durable: vec![DurableDigestItem {
+                    source_id: None,
+                    scope_hint: None,
+                    kind: AppMemoryKind::Term,
+                    text: "SemanticMemoryState".into(),
+                    confidence: Confidence::High,
+                    anchor: Some(AnchorKind::CursorSnippet),
+                    evidence_signal_ids: vec!["s1".into()],
+                }],
+            },
+            0.01,
+            1_030,
+        ));
+        assert_eq!(state.apps[bundle].revision, rev_before_comp + 1);
+        assert_eq!(state.sync_revision(), 2);
+        let focus_id = state.apps[bundle].focus[0].id.clone();
+        let durable_id = state.apps[bundle].durable[0].id.clone();
+        let comp_ops = state.drain_sync_ops();
+        assert_eq!(comp_ops.len(), 2);
+        assert!(matches!(
+            &comp_ops[0],
+            SemanticMemorySyncOp::UpsertAppItem {
+                is_focus: true,
+                item,
+                ..
+            } if item.id == focus_id
+        ));
+        assert!(matches!(
+            &comp_ops[1],
+            SemanticMemorySyncOp::UpsertAppItem {
+                is_focus: false,
+                item,
+                ..
+            } if item.id == durable_id
+        ));
+
+        // Second compaction dropping focus item emits DeleteAppItem for it while preserving durable.
+        assert!(state.record_dictation(
+            make_signal(
+                "s2",
+                bundle,
+                SignalKind::Dictation,
+                "切换其他任务",
+                "切换其他任务",
+            ),
+            1_040,
+        ));
+        let snaps2 = state.prepare_micro_compaction(vec![], 1_050, true);
+        assert!(state.apply_app_compaction(
+            &snaps2[0].meta,
+            AppCompactionOutput {
+                focus: vec![],
+                durable: vec![DurableDigestItem {
+                    source_id: Some(durable_id.clone()),
+                    scope_hint: None,
+                    kind: AppMemoryKind::Term,
+                    text: "SemanticMemoryState".into(),
+                    confidence: Confidence::High,
+                    anchor: Some(AnchorKind::CursorSnippet),
+                    evidence_signal_ids: vec!["s2".into()],
+                }],
+            },
+            0.01,
+            1_060,
+        ));
+        assert_eq!(state.sync_revision(), 3);
+        let comp_ops2 = state.drain_sync_ops();
+        assert!(comp_ops2.contains(&SemanticMemorySyncOp::DeleteAppItem {
+            app_bundle_id: bundle.into(),
+            is_focus: true,
+            id: focus_id,
+        }));
+
+        // 4. Deep dream bumps sync_revision, promotes auto long_term, and emits DeleteLongTerm when dropped.
+        let dream1 = state.prepare_deep_dream(vec![], 1_070, true).unwrap();
+        assert!(state.apply_deep_dream(
+            &dream1.meta,
+            DeepDreamOutput {
+                global_profile: vec![GlobalProfileDigestItem {
+                    kind: LongTermKind::Term,
+                    text: "Rust 后端".into(),
+                    source_apps: vec![bundle.into()],
+                }],
+                retire_focus: vec![],
+            },
+            &[],
+            0.02,
+            1_080,
+        ));
+        assert_eq!(state.sync_revision(), 4);
+        let auto_id = state
+            .long_term
+            .iter()
+            .find(|i| !i.manual)
+            .unwrap()
+            .id
+            .clone();
+        let dream_ops1 = state.drain_sync_ops();
+        assert!(dream_ops1.iter().any(|op| matches!(
+            op,
+            SemanticMemorySyncOp::UpsertLongTerm(item) if item.id == auto_id
+        )));
+
+        // Second deep dream drops auto item while never dropping manual note.
+        let dream2 = state.prepare_deep_dream(vec![], 1_090, true).unwrap();
+        assert!(state.apply_deep_dream(
+            &dream2.meta,
+            DeepDreamOutput {
+                global_profile: vec![],
+                retire_focus: vec![],
+            },
+            &[],
+            0.02,
+            1_100,
+        ));
+        assert_eq!(state.sync_revision(), 5);
+        assert!(state.long_term.iter().any(|i| i.id == note.id && i.manual));
+        assert_eq!(
+            state.drain_sync_ops(),
+            vec![SemanticMemorySyncOp::DeleteLongTerm { id: auto_id }]
+        );
+
+        // 5. Delete item bumps sync_revision and emits explicit Delete ops.
+        assert!(state.delete_item("durable", &durable_id, Some(bundle)));
+        assert_eq!(state.sync_revision(), 6);
+        assert_eq!(
+            state.drain_sync_ops(),
+            vec![SemanticMemorySyncOp::DeleteAppItem {
+                app_bundle_id: bundle.into(),
+                is_focus: false,
+                id: durable_id,
+            }]
+        );
+
+        assert!(state.delete_item("long_term", &note.id, None));
+        assert_eq!(state.sync_revision(), 7);
+        assert_eq!(
+            state.drain_sync_ops(),
+            vec![SemanticMemorySyncOp::DeleteLongTerm { id: note.id }]
+        );
+
+        // 6. purge_excluded bumps sync_revision when an app ledger is removed.
+        assert!(state.purge_excluded(&[bundle.into()]));
+        assert_eq!(state.sync_revision(), 8);
+
+        // 7. Seed bootstrap and apply_ops_to_crdt converge cleanly in CRDT.
+        let note2 = state.add_manual_note("持久同步备注", 1_200).unwrap();
+        let _ = state.drain_sync_ops();
+        let mut crdt = SemanticMemoryCrdt::default();
+        let mut clock = HlcClock::new("dev-a");
+        assert!(state.seed_crdt_bootstrap(&mut crdt, &mut clock, 1_200_000));
+        assert!(crdt.long_term.contains_key(&note2.id));
+
+        assert!(state.delete_item("long_term", &note2.id, None));
+        let ops = state.drain_sync_ops();
+        assert!(SemanticMemoryState::apply_ops_to_crdt(
+            &ops, &mut crdt, &mut clock, 1_201_000
+        ));
+        let excluded = crate::sync::crdt::ExcludedAppsCrdt::default();
+        assert!(crdt.project_semantic_memory(&excluded).long_term.is_empty());
+    }
+
+    #[test]
+    fn clear_empty_app_still_emits_clear_app_sync_op_and_suppresses_remote_items() {
+        let mut state = SemanticMemoryState::default();
+        assert!(!state.apps.contains_key("com.empty.app"));
+        assert_eq!(state.sync_revision(), 0);
+
+        state.clear("app", Some("COM.EMPTY.APP")).unwrap();
+        assert_eq!(state.sync_revision(), 1);
+        let ops = state.drain_sync_ops();
+        assert_eq!(
+            ops,
+            vec![SemanticMemorySyncOp::ClearApp {
+                app_bundle_id: "com.empty.app".into(),
+            }]
+        );
+
+        // Applying that ClearApp op suppresses an older unseen remote item for com.empty.app.
+        let mut crdt = SemanticMemoryCrdt::default();
+        let mut remote_clock = HlcClock::new("dev-remote");
+        let old_stamp = remote_clock.tick(10_000);
+        crdt.record_upsert_app_item(
+            "com.empty.app",
+            "EmptyApp",
+            false,
+            &AppMemoryItem {
+                id: "remote-d1".into(),
+                kind: AppMemoryKind::Term,
+                text: "RemoteSecret".into(),
+                confidence: Confidence::High,
+                updated_at: 10,
+                mentions: 2,
+                scope_hint: None,
+            },
+            old_stamp,
+        );
+        let mut local_clock = HlcClock::new("dev-local");
+        assert!(apply_ops_to_crdt(&ops, &mut crdt, &mut local_clock, 20_000));
+        let excluded = crate::sync::crdt::ExcludedAppsCrdt::default();
+        let projected = crdt.project_semantic_memory(&excluded);
+        assert!(!projected.apps.contains_key("com.empty.app"));
+    }
+
+    #[test]
+    fn apply_synced_projection_preserves_local_runtime_state_and_rejects_stale_cas() {
+        let mut state = SemanticMemoryState::default();
+        let shared_bundle = "com.apple.notes";
+        let obsolete_busy_bundle = "com.local.busy";
+        let obsolete_empty_bundle = "com.local.empty";
+        let new_remote_bundle = "com.remote.fresh";
+        let excluded_bundle = "com.secret.excluded";
+
+        // Populate local runtime state and in-flight snapshots.
+        assert!(state.record_dictation(
+            make_signal(
+                "s-shared-1",
+                shared_bundle,
+                SignalKind::Dictation,
+                "第一句本地语音",
+                "第一句本地语音",
+            ),
+            1_000,
+        ));
+        assert!(state.record_dictation(
+            make_signal(
+                "s-shared-2",
+                shared_bundle,
+                SignalKind::Dictation,
+                "第二句本地语音",
+                "第二句本地语音",
+            ),
+            1_001,
+        ));
+        assert!(state.record_dictation(
+            make_signal(
+                "s-busy-1",
+                obsolete_busy_bundle,
+                SignalKind::Dictation,
+                "本地排队信号",
+                "本地排队信号",
+            ),
+            1_002,
+        ));
+        state
+            .apps
+            .get_mut(obsolete_busy_bundle)
+            .unwrap()
+            .durable
+            .push(AppMemoryItem {
+                id: "old-busy-d1".into(),
+                kind: AppMemoryKind::Term,
+                text: "旧耐久词".into(),
+                confidence: Confidence::High,
+                updated_at: 900,
+                mentions: 2,
+                scope_hint: None,
+            });
+
+        let mut empty_ledger = AppLedger::new(obsolete_empty_bundle.into(), "OldEmpty".into(), 500);
+        empty_ledger.durable.push(AppMemoryItem {
+            id: "old-empty-d1".into(),
+            kind: AppMemoryKind::Term,
+            text: "将被清空移除".into(),
+            confidence: Confidence::High,
+            updated_at: 500,
+            mentions: 1,
+            scope_hint: None,
+        });
+        state
+            .apps
+            .insert(obsolete_empty_bundle.into(), empty_ledger);
+
+        // Give shared_bundle a high-confidence item so deep dream can snapshot it too.
+        state
+            .apps
+            .get_mut(shared_bundle)
+            .unwrap()
+            .durable
+            .push(AppMemoryItem {
+                id: "local-d1".into(),
+                kind: AppMemoryKind::Term,
+                text: "本地已有词".into(),
+                confidence: Confidence::High,
+                updated_at: 1_000,
+                mentions: 2,
+                scope_hint: None,
+            });
+        state.apps.get_mut(shared_bundle).unwrap().last_compacted_at = Some(999);
+        state.compacted_since_dream = 7;
+        state.total_digest_cost_cny = 1.25;
+        state.total_digest_runs = 9;
+        state.last_error = Some("transient network error".into());
+        state.daily_budget = DailyBudget {
+            utc_day: 42,
+            micro_runs: 5,
+            dream_runs: 1,
+        };
+
+        let saved_incarnation = state.apps[shared_bundle].incarnation.clone();
+        let saved_last_used_at = state.apps[shared_bundle].last_used_at;
+        let saved_working_thread = state.working_thread.clone();
+
+        // Snapshot both an in-flight micro-compaction and an in-flight deep dream BEFORE sync projection.
+        let comp_snaps = state.prepare_micro_compaction(vec![], 1_010, true);
+        let shared_comp_snap = comp_snaps
+            .iter()
+            .find(|s| s.meta.app_bundle_id == shared_bundle)
+            .unwrap()
+            .clone();
+        let dream_snap = state.prepare_deep_dream(vec![], 1_011, true).unwrap();
+        let saved_daily_budget = state.daily_budget.clone();
+
+        // Now apply remote synced projection.
+        let mut projected_apps = BTreeMap::new();
+        projected_apps.insert(
+            shared_bundle.to_string(),
+            crate::sync::crdt::ProjectedAppMemory {
+                app_bundle_id: shared_bundle.into(),
+                app_name: "Notes Synced".into(),
+                focus: vec![AppMemoryItem {
+                    id: "sync-f1".into(),
+                    kind: AppMemoryKind::Focus,
+                    text: "远端同步焦点".into(),
+                    confidence: Confidence::High,
+                    updated_at: 2_000,
+                    mentions: 3,
+                    scope_hint: None,
+                }],
+                durable: vec![AppMemoryItem {
+                    id: "sync-d1".into(),
+                    kind: AppMemoryKind::Term,
+                    text: "远端同步术语".into(),
+                    confidence: Confidence::High,
+                    updated_at: 2_000,
+                    mentions: 4,
+                    scope_hint: None,
+                }],
+            },
+        );
+        projected_apps.insert(
+            new_remote_bundle.to_string(),
+            crate::sync::crdt::ProjectedAppMemory {
+                app_bundle_id: new_remote_bundle.into(),
+                app_name: "RemoteApp".into(),
+                focus: vec![],
+                durable: vec![AppMemoryItem {
+                    id: "remote-d1".into(),
+                    kind: AppMemoryKind::Entity,
+                    text: "新设备实体".into(),
+                    confidence: Confidence::High,
+                    updated_at: 2_000,
+                    mentions: 2,
+                    scope_hint: None,
+                }],
+            },
+        );
+        projected_apps.insert(
+            excluded_bundle.to_string(),
+            crate::sync::crdt::ProjectedAppMemory {
+                app_bundle_id: excluded_bundle.into(),
+                app_name: "ExcludedApp".into(),
+                focus: vec![],
+                durable: vec![AppMemoryItem {
+                    id: "ex-d1".into(),
+                    kind: AppMemoryKind::Term,
+                    text: "不应落盘".into(),
+                    confidence: Confidence::High,
+                    updated_at: 2_000,
+                    mentions: 2,
+                    scope_hint: None,
+                }],
+            },
+        );
+        let projected = ProjectedSemanticMemory {
+            long_term: vec![LongTermItem {
+                id: "sync-lt-1".into(),
+                kind: LongTermKind::UserNote,
+                text: "远端手工备注".into(),
+                updated_at: 2_000,
+                manual: true,
+                source_apps: vec![],
+            }],
+            apps: projected_apps,
+        };
+        let excluded_lower: HashSet<String> = [excluded_bundle.to_string()].into_iter().collect();
+
+        let sync_rev_before = state.sync_revision();
+        let profile_rev_before = state.profile_revision;
+        assert!(state.apply_synced_projection(&projected, &excluded_lower, 2_500));
+        assert_eq!(state.sync_revision(), sync_rev_before + 1);
+        assert_eq!(state.profile_revision, profile_rev_before + 1);
+        // Applying a remote projection must NOT echo sync ops back into pending_sync_ops.
+        assert!(state.drain_sync_ops().is_empty());
+
+        // Verify durable state updated + excluded defensively filtered.
+        assert_eq!(state.long_term, projected.long_term);
+        assert!(state.apps.contains_key(new_remote_bundle));
+        assert_eq!(state.apps[new_remote_bundle].last_used_at, 2_500);
+        assert!(!state.apps.contains_key(excluded_bundle));
+        assert!(!state.apps.contains_key(obsolete_empty_bundle));
+
+        // Existing busy obsolete app cleared focus/durable but preserved its ledger + local queues!
+        let busy = state.apps.get(obsolete_busy_bundle).unwrap();
+        assert!(busy.focus.is_empty());
+        assert!(busy.durable.is_empty());
+        assert!(!busy.recent_turns.is_empty());
+        assert!(!busy.in_flight_signals.is_empty() || !busy.pending_signals.is_empty());
+
+        // Existing shared app preserved incarnation, local queues, last_used_at, last_compacted_at.
+        let shared = state.apps.get(shared_bundle).unwrap();
+        assert_eq!(shared.incarnation, saved_incarnation);
+        assert_eq!(shared.app_name, "Notes Synced");
+        assert_eq!(shared.last_used_at, saved_last_used_at);
+        assert_eq!(shared.last_compacted_at, Some(999));
+        assert_eq!(shared.recent_turns.len(), 2);
+        assert!(!shared.in_flight_signals.is_empty());
+        assert_eq!(shared.focus[0].id, "sync-f1");
+        assert_eq!(shared.durable[0].id, "sync-d1");
+
+        // Device-local runtime fields are strictly untouched.
+        assert_eq!(state.working_thread, saved_working_thread);
+        assert_eq!(state.daily_budget, saved_daily_budget);
+        assert_eq!(state.compacted_since_dream, 7);
+        assert!((state.total_digest_cost_cny - 1.25).abs() < 1e-9);
+        assert_eq!(state.total_digest_runs, 9);
+        assert_eq!(state.last_error.as_deref(), Some("transient network error"));
+
+        // Re-applying identical projection is idempotent (no-op).
+        assert!(!state.apply_synced_projection(&projected, &excluded_lower, 2_600));
+        assert_eq!(state.sync_revision(), sync_rev_before + 1);
+
+        // Stale in-flight compaction & deep dream snapshots MUST fail CAS cleanly!
+        assert!(!state.apply_app_compaction(
+            &shared_comp_snap.meta,
+            AppCompactionOutput {
+                focus: vec![],
+                durable: vec![],
+            },
+            0.01,
+            2_700,
+        ));
+        assert_eq!(state.apps[shared_bundle].durable[0].id, "sync-d1");
+
+        assert!(!state.apply_deep_dream(
+            &dream_snap.meta,
+            DeepDreamOutput {
+                global_profile: vec![],
+                retire_focus: vec![],
+            },
+            &[],
+            0.02,
+            2_701,
+        ));
+        assert_eq!(state.long_term[0].id, "sync-lt-1");
+    }
+
+    #[test]
+    fn future_schema_and_corrupt_load_never_emit_deletions_and_skip_bootstrap() {
+        let dir = TempDir::new().unwrap();
+        let mut crdt = SemanticMemoryCrdt::default();
+        let mut clock = HlcClock::new("dev-a");
+
+        // 1. Future schema file: read-only, skips bootstrap, apply_synced_projection is no-op, never emits deletions.
+        let future_path = dir.path().join("future.json");
+        fs::write(&future_path, r#"{"schema_version":99,"future":true}"#).unwrap();
+        let mut future_state = SemanticMemoryState::load(&future_path, 10_000);
+        assert!(future_state.is_read_only_future_schema());
+        assert!(!future_state.was_recovered_from_corrupt());
+        assert!(!future_state.seed_crdt_bootstrap(&mut crdt, &mut clock, 10_000_000));
+
+        let projected = ProjectedSemanticMemory {
+            long_term: vec![LongTermItem {
+                id: "remote-lt-1".into(),
+                kind: LongTermKind::UserNote,
+                text: "远端条目".into(),
+                updated_at: 9_000,
+                manual: true,
+                source_apps: vec![],
+            }],
+            apps: BTreeMap::new(),
+        };
+        assert!(!future_state.apply_synced_projection(&projected, &HashSet::new(), 10_001));
+        assert!(future_state.long_term.is_empty());
+        assert_eq!(future_state.sync_revision(), 0);
+
+        future_state.clear("long_term", None).unwrap();
+        future_state.clear("app", Some("com.apple.notes")).unwrap();
+        future_state.clear("all", None).unwrap();
+        assert!(future_state.drain_sync_ops().is_empty());
+        assert_eq!(future_state.sync_revision(), 0);
+
+        // 2. Corrupt JSON file: flagged as corrupt recovery, skips bootstrap, never emits deletions,
+        //    while still allowing remote projection recovery.
+        let corrupt_path = dir.path().join("corrupt.json");
+        fs::write(&corrupt_path, "{corrupt json").unwrap();
+        let mut corrupt_state = SemanticMemoryState::load(&corrupt_path, 10_000);
+        assert!(!corrupt_state.is_read_only_future_schema());
+        assert!(corrupt_state.was_recovered_from_corrupt());
+        assert!(!corrupt_state.seed_crdt_bootstrap(&mut crdt, &mut clock, 10_000_000));
+
+        corrupt_state.clear("all", None).unwrap();
+        corrupt_state.clear("long_term", None).unwrap();
+        corrupt_state.clear("apps", None).unwrap();
+        corrupt_state.clear("app", Some("com.apple.notes")).unwrap();
+        assert!(corrupt_state.drain_sync_ops().is_empty());
+        assert_eq!(corrupt_state.sync_revision(), 0);
+
+        assert!(corrupt_state.apply_synced_projection(&projected, &HashSet::new(), 10_002));
+        assert_eq!(corrupt_state.long_term, projected.long_term);
+        assert!(corrupt_state.drain_sync_ops().is_empty());
+    }
+
+    #[test]
+    fn merged_manual_notes_exceeding_20_are_all_preserved_visible_and_deletable() {
+        use crate::sync::crdt::SyncState;
+
+        let mut mac_a = SyncState::new("mac-a");
+        let mut mac_b = SyncState::new("mac-b");
+
+        for i in 0..15u64 {
+            let st = mac_a.clock.tick(10_000 + i);
+            mac_a.document.semantic_memory.record_upsert_long_term(
+                &LongTermItem {
+                    id: format!("man-a-{i:02}"),
+                    kind: LongTermKind::UserNote,
+                    text: format!("Mac A manual note {i:02}"),
+                    updated_at: 100 + i,
+                    manual: true,
+                    source_apps: Vec::new(),
+                },
+                st,
+            );
+        }
+        for i in 0..15u64 {
+            let st = mac_b.clock.tick(20_000 + i);
+            mac_b.document.semantic_memory.record_upsert_long_term(
+                &LongTermItem {
+                    id: format!("man-b-{i:02}"),
+                    kind: LongTermKind::UserNote,
+                    text: format!("Mac B manual note {i:02}"),
+                    updated_at: 200 + i,
+                    manual: true,
+                    source_apps: Vec::new(),
+                },
+                st,
+            );
+        }
+        // Also add auto notes that should yield to manual overflow (0 auto slots left).
+        for i in 0..5u64 {
+            let st = mac_b.clock.tick(30_000 + i);
+            mac_b.document.semantic_memory.record_upsert_long_term(
+                &LongTermItem {
+                    id: format!("auto-{i:02}"),
+                    kind: LongTermKind::Term,
+                    text: format!("Auto term {i:02}"),
+                    updated_at: 500 + i,
+                    manual: false,
+                    source_apps: vec!["com.zed.dev".into()],
+                },
+                st,
+            );
+        }
+
+        mac_a.merge_remote(&mac_b.document, 40_000);
+        let projected = mac_a
+            .document
+            .semantic_memory
+            .project_semantic_memory(&mac_a.document.excluded);
+        assert_eq!(projected.long_term.len(), 30);
+        assert!(projected.long_term.iter().all(|item| item.manual));
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("semantic_memory.json");
+        let mut state = SemanticMemoryState::default();
+        assert!(state.apply_synced_projection(&projected, &HashSet::new(), 50_000));
+        assert_eq!(state.long_term.len(), 30);
+
+        // Persisting and reloading MUST NOT truncate any manual notes.
+        state.save(&path).unwrap();
+        let mut reloaded = SemanticMemoryState::load(&path, 50_010);
+        assert_eq!(reloaded.long_term.len(), 30);
+
+        // Public UI view exposes ALL 30 manual notes.
+        let view = reloaded.public_view(true, DEFAULT_SEMANTIC_MEMORY_MODEL, false, 1, 50_010);
+        assert_eq!(view["long_term"].as_array().unwrap().len(), 30);
+
+        // Local guard still prevents adding a 31st manual note when over limit,
+        // while existing synced manual notes remain deletable.
+        assert!(reloaded.add_manual_note("Extra note 31", 50_020).is_err());
+        assert!(reloaded.delete_item("long_term", "man-a-00", None));
+        assert_eq!(reloaded.long_term.len(), 29);
     }
 }

@@ -19,7 +19,8 @@
         "noise_gate": false,
         "noise_gate_threshold_db": -38.0,
         "waveform_ceiling_dbfs": -6.0,
-        "tail_padding_ms": 100
+        "tail_padding_ms": 100,
+        "auto_preset_applied": false
       },
       "asr": {
         "backend": "realtime_ws",
@@ -60,7 +61,7 @@
         "advanced_settings": false
       },
       "dictionary_learning": {
-        "enabled": false,
+        "enabled": true,
         "excluded_bundle_ids": []
       },
       "network": {
@@ -75,6 +76,9 @@
       "semantic_memory": {
         "enabled": true,
         "model": "qwen4-max"
+      },
+      "icloud_sync": {
+        "enabled": false
       },
       "enable_polish": true,
       "auto_paste": true,
@@ -109,7 +113,8 @@
         "noise_gate": false,
         "noise_gate_threshold_db": -38.0,
         "waveform_ceiling_dbfs": -6.0,
-        "tail_padding_ms": 100
+        "tail_padding_ms": 100,
+        "auto_preset_applied": true
       },
       "asr": {
         "backend": "realtime_ws",
@@ -147,10 +152,10 @@
         "language": "zh",
         "onboarding_completed": true,
         "onboarding_skipped": false,
-        "advanced_settings": true
+        "advanced_settings": false
       },
       "dictionary_learning": {
-        "enabled": false,
+        "enabled": true,
         "excluded_bundle_ids": []
       },
       "network": {
@@ -165,6 +170,9 @@
       "semantic_memory": {
         "enabled": true,
         "model": "qwen4-max"
+      },
+      "icloud_sync": {
+        "enabled": false
       },
       "enable_polish": true,
       "auto_paste": true,
@@ -202,7 +210,8 @@
         "noise_gate": false,
         "noise_gate_threshold_db": -38.0,
         "waveform_ceiling_dbfs": -6.0,
-        "tail_padding_ms": 100
+        "tail_padding_ms": 100,
+        "auto_preset_applied": true
       },
       "asr": {
         "backend": "realtime_ws",
@@ -240,10 +249,10 @@
         "language": "zh",
         "onboarding_completed": true,
         "onboarding_skipped": false,
-        "advanced_settings": true
+        "advanced_settings": false
       },
       "dictionary_learning": {
-        "enabled": false,
+        "enabled": true,
         "excluded_bundle_ids": []
       },
       "network": {
@@ -258,6 +267,9 @@
       "semantic_memory": {
         "enabled": true,
         "model": "qwen4-max"
+      },
+      "icloud_sync": {
+        "enabled": false
       },
       "enable_polish": true,
       "auto_paste": true,
@@ -295,11 +307,12 @@
         "noise_gate": false,
         "noise_gate_threshold_db": -38.0,
         "waveform_ceiling_dbfs": -6.0,
-        "tail_padding_ms": 100
+        "tail_padding_ms": 100,
+        "auto_preset_applied": true
       },
       "asr": {
         "backend": "realtime_ws",
-        "model": "fun-asr-realtime",
+        "model": "qwen3.8-omni-flash-realtime",
         "language": "auto",
         "batch_mode": "manual",
         "realtime_url": "",
@@ -333,10 +346,10 @@
         "language": "zh",
         "onboarding_completed": true,
         "onboarding_skipped": false,
-        "advanced_settings": true
+        "advanced_settings": false
       },
       "dictionary_learning": {
-        "enabled": false,
+        "enabled": true,
         "excluded_bundle_ids": []
       },
       "network": {
@@ -351,6 +364,9 @@
       "semantic_memory": {
         "enabled": true,
         "model": "qwen4-max"
+      },
+      "icloud_sync": {
+        "enabled": false
       },
       "enable_polish": true,
       "auto_paste": true,
@@ -387,7 +403,8 @@
         "noise_gate": false,
         "noise_gate_threshold_db": -38.0,
         "waveform_ceiling_dbfs": -6.0,
-        "tail_padding_ms": 100
+        "tail_padding_ms": 100,
+        "auto_preset_applied": true
       },
       "asr": {
         "backend": "realtime_ws",
@@ -425,10 +442,10 @@
         "language": "zh",
         "onboarding_completed": false,
         "onboarding_skipped": false,
-        "advanced_settings": true
+        "advanced_settings": false
       },
       "dictionary_learning": {
-        "enabled": false,
+        "enabled": true,
         "excluded_bundle_ids": []
       },
       "network": {
@@ -443,6 +460,9 @@
       "semantic_memory": {
         "enabled": true,
         "model": "qwen4-max"
+      },
+      "icloud_sync": {
+        "enabled": false
       },
       "enable_polish": true,
       "auto_paste": true,
@@ -477,7 +497,8 @@
         "noise_gate": false,
         "noise_gate_threshold_db": -38.0,
         "waveform_ceiling_dbfs": -6.0,
-        "tail_padding_ms": 100
+        "tail_padding_ms": 100,
+        "auto_preset_applied": true
       },
       "asr": {
         "backend": "realtime_ws",
@@ -515,10 +536,10 @@
         "language": "zh",
         "onboarding_completed": true,
         "onboarding_skipped": false,
-        "advanced_settings": true
+        "advanced_settings": false
       },
       "dictionary_learning": {
-        "enabled": false,
+        "enabled": true,
         "excluded_bundle_ids": []
       },
       "network": {
@@ -533,6 +554,9 @@
       "semantic_memory": {
         "enabled": true,
         "model": "qwen4-max"
+      },
+      "icloud_sync": {
+        "enabled": false
       },
       "enable_polish": true,
       "auto_paste": true,
@@ -571,7 +595,8 @@
         "noise_gate": false,
         "noise_gate_threshold_db": -38.0,
         "waveform_ceiling_dbfs": -6.0,
-        "tail_padding_ms": 100
+        "tail_padding_ms": 100,
+        "auto_preset_applied": true
       },
       "asr": {
         "backend": "realtime_ws",
@@ -609,10 +634,10 @@
         "language": "zh",
         "onboarding_completed": true,
         "onboarding_skipped": false,
-        "advanced_settings": true
+        "advanced_settings": false
       },
       "dictionary_learning": {
-        "enabled": false,
+        "enabled": true,
         "excluded_bundle_ids": []
       },
       "network": {
@@ -627,6 +652,9 @@
       "semantic_memory": {
         "enabled": true,
         "model": "qwen4-max"
+      },
+      "icloud_sync": {
+        "enabled": false
       },
       "enable_polish": true,
       "auto_paste": true,
@@ -669,7 +697,8 @@
         "noise_gate": false,
         "noise_gate_threshold_db": -38.0,
         "waveform_ceiling_dbfs": -6.0,
-        "tail_padding_ms": 100
+        "tail_padding_ms": 100,
+        "auto_preset_applied": true
       },
       "asr": {
         "backend": "realtime_ws",
@@ -707,10 +736,10 @@
         "language": "zh",
         "onboarding_completed": true,
         "onboarding_skipped": false,
-        "advanced_settings": true
+        "advanced_settings": false
       },
       "dictionary_learning": {
-        "enabled": false,
+        "enabled": true,
         "excluded_bundle_ids": []
       },
       "network": {
@@ -725,6 +754,9 @@
       "semantic_memory": {
         "enabled": true,
         "model": "qwen4-max"
+      },
+      "icloud_sync": {
+        "enabled": false
       },
       "enable_polish": true,
       "auto_paste": true,
@@ -763,7 +795,8 @@
         "noise_gate": false,
         "noise_gate_threshold_db": -38.0,
         "waveform_ceiling_dbfs": -6.0,
-        "tail_padding_ms": 100
+        "tail_padding_ms": 100,
+        "auto_preset_applied": true
       },
       "asr": {
         "backend": "realtime_ws",
@@ -801,10 +834,10 @@
         "language": "zh",
         "onboarding_completed": true,
         "onboarding_skipped": false,
-        "advanced_settings": true
+        "advanced_settings": false
       },
       "dictionary_learning": {
-        "enabled": false,
+        "enabled": true,
         "excluded_bundle_ids": []
       },
       "network": {
@@ -819,6 +852,9 @@
       "semantic_memory": {
         "enabled": true,
         "model": "qwen4-max"
+      },
+      "icloud_sync": {
+        "enabled": false
       },
       "enable_polish": true,
       "auto_paste": true,
@@ -857,11 +893,12 @@
         "noise_gate": false,
         "noise_gate_threshold_db": -38.0,
         "waveform_ceiling_dbfs": -6.0,
-        "tail_padding_ms": 100
+        "tail_padding_ms": 100,
+        "auto_preset_applied": true
       },
       "asr": {
         "backend": "realtime_ws",
-        "model": "qwen-audio-3.1-asr-flash-streaming",
+        "model": "qwen3.8-omni-flash-realtime",
         "language": "auto",
         "batch_mode": "manual",
         "realtime_url": "",
@@ -895,10 +932,10 @@
         "language": "zh",
         "onboarding_completed": true,
         "onboarding_skipped": false,
-        "advanced_settings": true
+        "advanced_settings": false
       },
       "dictionary_learning": {
-        "enabled": false,
+        "enabled": true,
         "excluded_bundle_ids": []
       },
       "network": {
@@ -913,6 +950,9 @@
       "semantic_memory": {
         "enabled": true,
         "model": "qwen4-max"
+      },
+      "icloud_sync": {
+        "enabled": false
       },
       "enable_polish": true,
       "auto_paste": true,
@@ -955,11 +995,12 @@
         "noise_gate": false,
         "noise_gate_threshold_db": -38.0,
         "waveform_ceiling_dbfs": -6.0,
-        "tail_padding_ms": 100
+        "tail_padding_ms": 100,
+        "auto_preset_applied": true
       },
       "asr": {
         "backend": "realtime_ws",
-        "model": "qwen-audio-3.1-asr-flash-message",
+        "model": "qwen3.8-omni-flash-realtime",
         "language": "auto",
         "batch_mode": "manual",
         "realtime_url": "",
@@ -993,10 +1034,10 @@
         "language": "zh",
         "onboarding_completed": true,
         "onboarding_skipped": false,
-        "advanced_settings": true
+        "advanced_settings": false
       },
       "dictionary_learning": {
-        "enabled": false,
+        "enabled": true,
         "excluded_bundle_ids": []
       },
       "network": {
@@ -1012,12 +1053,111 @@
         "enabled": true,
         "model": "qwen3.8-max"
       },
+      "icloud_sync": {
+        "enabled": false
+      },
       "enable_polish": true,
       "auto_paste": true,
       "streaming_paste": false,
       "native_fast_paste": true,
       "restore_clipboard": true,
       "screen_context_enabled": false,
+      "cursor_context_enabled": true,
+      "default_mode": "realtime_long",
+      "update_channel": null
+    }
+  },
+  {
+    "input": {
+      "icloud_sync": {
+        "enabled": true
+      }
+    },
+    "expected": {
+      "api_key": "",
+      "audio": {
+        "sample_rate": 16000,
+        "channels": 1,
+        "capture_channels": 1,
+        "blocksize": 1280,
+        "input_device": null,
+        "capture_backend": "low_latency",
+        "instant_capture": true,
+        "gain_mode": "manual",
+        "gain": 2.0,
+        "highpass_filter": true,
+        "highpass_freq": 200,
+        "soft_limiter": true,
+        "noise_gate": false,
+        "noise_gate_threshold_db": -38.0,
+        "waveform_ceiling_dbfs": -6.0,
+        "tail_padding_ms": 100,
+        "auto_preset_applied": true
+      },
+      "asr": {
+        "backend": "realtime_ws",
+        "model": "qwen3.8-omni-flash-realtime",
+        "language": "auto",
+        "batch_mode": "manual",
+        "realtime_url": "",
+        "use_dictionary_corpus": true,
+        "extra_corpus_terms": []
+      },
+      "llm": {
+        "model": "qwen3.8-flash",
+        "temperature": 0.0,
+        "enable_thinking": false,
+        "max_tokens": 1024,
+        "polish_mode": "dictation",
+        "level": "minimal",
+        "structured": false,
+        "tone": "neutral",
+        "persona": "default",
+        "output_language": "auto",
+        "prompt_overrides": {}
+      },
+      "hotkey": {
+        "primary_key": "fn",
+        "fallback_key": "fn",
+        "double_tap_threshold": 0.3,
+        "active_hotkeys": [
+          "fn"
+        ],
+        "custom_key": null,
+        "custom_keys": []
+      },
+      "ui": {
+        "language": "zh",
+        "onboarding_completed": true,
+        "onboarding_skipped": false,
+        "advanced_settings": false
+      },
+      "dictionary_learning": {
+        "enabled": true,
+        "excluded_bundle_ids": []
+      },
+      "network": {
+        "proxy_url": ""
+      },
+      "smart_context": {
+        "prediction_enabled": true,
+        "dynamic_hotwords_enabled": true,
+        "boundary_adjustment_enabled": true,
+        "context_detail": "balanced"
+      },
+      "semantic_memory": {
+        "enabled": true,
+        "model": "qwen4-max"
+      },
+      "icloud_sync": {
+        "enabled": true
+      },
+      "enable_polish": true,
+      "auto_paste": true,
+      "streaming_paste": false,
+      "native_fast_paste": true,
+      "restore_clipboard": true,
+      "screen_context_enabled": true,
       "cursor_context_enabled": true,
       "default_mode": "realtime_long",
       "update_channel": null

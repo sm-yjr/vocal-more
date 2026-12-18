@@ -182,6 +182,7 @@ struct Renderer {
     timer_text: String,
     connection_title: String,
     notice_tone: NoticeTone,
+    streaming_advisory: InputAdvisory,
     expanded: bool,
     user_reduce_motion: bool,
     reduce_motion: bool,
@@ -345,6 +346,7 @@ impl Renderer {
             timer_text: String::new(),
             connection_title: String::new(),
             notice_tone: NoticeTone::Default,
+            streaming_advisory: InputAdvisory::None,
             expanded: false,
             user_reduce_motion: false,
             reduce_motion: Self::read_reduce_motion(),
@@ -403,6 +405,7 @@ impl Renderer {
         self.surface
             .setAlphaValue(if state == State::Hidden { 0.0 } else { 1.0 });
         if state != State::ConnectionError {
+            self.set_streaming_advisory(InputAdvisory::None);
             self.set_text("");
             self.expanded = false;
             self.animation.progress = 0.0;
@@ -442,6 +445,22 @@ impl Renderer {
             };
             layer.setBorderColor(Some(&color));
         }
+    }
+    fn set_streaming_advisory(&mut self, advisory: InputAdvisory) {
+        if self.streaming_advisory == advisory {
+            return;
+        }
+        self.streaming_advisory = advisory;
+        let color = match advisory {
+            InputAdvisory::None => NSColor::colorWithWhite_alpha(1.0, 0.72),
+            InputAdvisory::NoAudio => {
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.76, 0.34, 0.88)
+            }
+            InputAdvisory::WeakAudio => {
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.88, 0.64, 0.82)
+            }
+        };
+        self.streaming_label.setTextColor(Some(&color));
     }
     fn relayout(&mut self) {
         let _transaction = NoLayerActions::begin();
@@ -743,6 +762,8 @@ pub struct Capsule {
     latest_transcript: String,
     prompt_hint: String,
     latest_audio_level: f64,
+    input_monitor: InputLevelMonitor,
+    active_input_advisory: InputAdvisory,
     display_frames: DisplayFrames,
     pending_text: Option<PendingText>,
     last_animation_tick: Instant,
@@ -804,6 +825,8 @@ impl Capsule {
             latest_transcript: String::new(),
             prompt_hint: String::new(),
             latest_audio_level: 0.0,
+            input_monitor: InputLevelMonitor::default(),
+            active_input_advisory: InputAdvisory::None,
             display_frames: DisplayFrames::default(),
             pending_text: None,
             last_animation_tick: Instant::now(),
@@ -905,8 +928,11 @@ impl Capsule {
         self.state = state;
         self.renderer.mode = display_mode(mode, prompt_mode);
         self.renderer.set_notice_tone(NoticeTone::Default);
+        self.renderer.set_streaming_advisory(InputAdvisory::None);
         self.renderer.set_timer("");
-        self.recording_started = None;
+        self.input_monitor.reset();
+        self.active_input_advisory = InputAdvisory::None;
+        self.recording_started = (state == State::Recording).then(Instant::now);
         self.last_timer_second = 0;
         self.resize(false, "");
         let interactive = state == State::Recording && !is_push_to_talk(&self.renderer.mode);
@@ -961,6 +987,10 @@ impl Capsule {
             return;
         }
         self.renderer.mode = display_mode("handsFree", prompt_mode);
+        if is_prompt(&self.renderer.mode) && self.active_input_advisory != InputAdvisory::None {
+            self.active_input_advisory = InputAdvisory::None;
+            self.renderer.set_streaming_advisory(InputAdvisory::None);
+        }
         self.restart_frames();
         self.panel.setIgnoresMouseEvents(false);
         self.panel.setMovableByWindowBackground(true);
@@ -976,12 +1006,14 @@ impl Capsule {
         self.connection_notice = None;
         self.recording_started = None;
         self.last_timer_second = 0;
+        self.active_input_advisory = InputAdvisory::None;
         self.progress_active = false;
         self.state = State::Hidden;
         self.display_frames.deadline = None;
         self.pending_text = None;
         self.renderer.set_timer("");
         self.renderer.set_notice_tone(NoticeTone::Default);
+        self.renderer.set_streaming_advisory(InputAdvisory::None);
         self.renderer.set_state(State::Hidden);
         self.panel.setIgnoresMouseEvents(true);
         self.panel.setMovableByWindowBackground(false);
@@ -997,6 +1029,8 @@ impl Capsule {
         self.expected_frame = None;
         self.recording_started = None;
         self.last_timer_second = 0;
+        self.input_monitor.reset();
+        self.active_input_advisory = InputAdvisory::None;
         self.progress_active = false;
         self.latest_audio_level = 0.0;
         self.pending_cancel.set(false);
@@ -1005,6 +1039,7 @@ impl Capsule {
         self.pending_text = None;
         self.renderer.set_timer("");
         self.renderer.set_notice_tone(NoticeTone::Default);
+        self.renderer.set_streaming_advisory(InputAdvisory::None);
         self.renderer.set_state(State::Hidden);
         self.panel.setIgnoresMouseEvents(true);
         self.panel.setMovableByWindowBackground(false);
@@ -1017,6 +1052,12 @@ impl Capsule {
             "hidden" => State::Hidden,
             _ => return,
         };
+        if next == State::Recording && self.state != State::Recording && self.state != State::Hidden
+        {
+            self.input_monitor.reset();
+            self.active_input_advisory = InputAdvisory::None;
+            self.renderer.set_streaming_advisory(InputAdvisory::None);
+        }
         if next == State::Recording && self.recording_started.is_none() {
             self.recording_started = Some(Instant::now());
             self.last_timer_second = 0;
@@ -1037,6 +1078,8 @@ impl Capsule {
         if next == State::Processing {
             self.persist_drag_if_moved();
             self.recording_started = None;
+            self.active_input_advisory = InputAdvisory::None;
+            self.renderer.set_streaming_advisory(InputAdvisory::None);
             self.renderer.set_timer("");
         }
         let was_starting = self.state == State::Starting;
@@ -1072,6 +1115,10 @@ impl Capsule {
         } else if self.state == State::Recording && is_prompt(&self.renderer.mode) {
             let hint = local_prompt_hint(&self.latest_transcript, &self.renderer.language);
             self.update_prompt_hint(&hint);
+        } else if let Some(key) = advisory_hint_key(self.active_input_advisory) {
+            let hint = translation(&self.renderer.language, key);
+            self.resize(true, hint);
+            self.renderer.set_text(hint);
         }
     }
     pub fn set_processing_stage(&mut self, stage: &str) {
@@ -1099,21 +1146,47 @@ impl Capsule {
         self.queue_audio_level(level);
     }
 
+    pub fn update_audio_level_with_rms(&mut self, level: f64, rms: Option<f64>) {
+        self.queue_audio_level_with_rms(level, rms);
+    }
+
     pub(crate) fn queue_audio_level(&mut self, level: f64) -> bool {
-        let level = if level.is_finite() && level > SILENCE_THRESHOLD {
-            level.min(1.0)
-        } else {
-            0.0
-        };
-        let previous = std::mem::replace(&mut self.latest_audio_level, level);
-        self.state == State::Recording
+        self.queue_audio_level_with_rms(level, Some(level))
+    }
+
+    pub(crate) fn queue_audio_level_with_rms(&mut self, level: f64, rms: Option<f64>) -> bool {
+        let (visual_level, linear_rms) = resolve_audio_level_sample(level, rms);
+        let mut advisory_changed = false;
+        if self.state == State::Recording
             && self.connection_notice.is_none()
             && self.failure_deadline.is_none()
-            && (previous != level || level > SILENCE_THRESHOLD)
-            && self.restart_frames()
+        {
+            self.input_monitor.observe_level(linear_rms);
+            if self.active_input_advisory != InputAdvisory::None {
+                let next = self.current_input_advisory(Instant::now());
+                if next != self.active_input_advisory {
+                    self.apply_input_advisory(next);
+                    advisory_changed = true;
+                }
+            }
+        }
+        let previous = std::mem::replace(&mut self.latest_audio_level, visual_level);
+        let frames = self.state == State::Recording
+            && self.connection_notice.is_none()
+            && self.failure_deadline.is_none()
+            && (previous != visual_level || visual_level > SILENCE_THRESHOLD)
+            && self.restart_frames();
+        advisory_changed || frames
     }
 
     pub(crate) fn queue_streaming_text(&mut self, text: &str) -> bool {
+        if self.state == State::Recording {
+            self.input_monitor.observe_streaming_text(text);
+            if !text.trim().is_empty() && self.active_input_advisory != InputAdvisory::None {
+                self.active_input_advisory = InputAdvisory::None;
+                self.renderer.set_streaming_advisory(InputAdvisory::None);
+            }
+        }
         if self.latest_transcript == text {
             return false;
         }
@@ -1161,6 +1234,7 @@ impl Capsule {
         let append_at_cap = self.renderer.width == width
             && self.renderer.height == MAX_HEIGHT
             && appended_text(&self.renderer.streaming_text, &visible).is_some();
+        self.renderer.set_streaming_advisory(InputAdvisory::None);
         if let Some(scroll_x) = self.renderer.replace_text(&visible) {
             let height = if !expanded {
                 COMPACT_HEIGHT
@@ -1189,6 +1263,13 @@ impl Capsule {
     }
     pub fn update_streaming_text(&mut self, text: &str) {
         self.pending_text = None;
+        if self.state == State::Recording {
+            self.input_monitor.observe_streaming_text(text);
+            if !text.trim().is_empty() && self.active_input_advisory != InputAdvisory::None {
+                self.active_input_advisory = InputAdvisory::None;
+                self.renderer.set_streaming_advisory(InputAdvisory::None);
+            }
+        }
         let appended =
             !self.latest_transcript.is_empty() && text.starts_with(&self.latest_transcript);
         if self.latest_transcript != text {
@@ -1216,6 +1297,8 @@ impl Capsule {
         self.hide_deadline = None;
         self.progress_active = false;
         self.recording_started = None;
+        self.active_input_advisory = InputAdvisory::None;
+        self.renderer.set_streaming_advisory(InputAdvisory::None);
         self.renderer.set_timer("");
         self.failure_deadline =
             Some(Instant::now() + std::time::Duration::from_secs_f64(FAILURE_DURATION));
@@ -1223,8 +1306,12 @@ impl Capsule {
         self.renderer.set_notice_tone(NoticeTone::Danger);
         self.renderer.set_copy_result(false);
         self.renderer.connection_title = translation(&self.renderer.language, "failure").into();
-        let visible = visible_text(message);
-        self.resize(!message.trim().is_empty(), &visible);
+        let display_message = self
+            .input_monitor
+            .post_stop_diagnostic(message, &self.renderer.language)
+            .unwrap_or(message);
+        let visible = visible_text(display_message);
+        self.resize(!display_message.trim().is_empty(), &visible);
         self.renderer.set_state(State::ConnectionError);
         self.renderer.update_labels();
         self.renderer.set_text(&visible);
@@ -1252,6 +1339,8 @@ impl Capsule {
         self.hide_deadline = None;
         self.progress_active = false;
         self.recording_started = None;
+        self.active_input_advisory = InputAdvisory::None;
+        self.renderer.set_streaming_advisory(InputAdvisory::None);
         self.renderer.set_timer("");
         self.failure_deadline =
             Some(Instant::now() + std::time::Duration::from_secs_f64(WARNING_DURATION));
@@ -1304,6 +1393,8 @@ impl Capsule {
             return;
         }
         self.connection_notice = Some(status.clone());
+        self.active_input_advisory = InputAdvisory::None;
+        self.renderer.set_streaming_advisory(InputAdvisory::None);
         self.progress_active = false;
         self.present_connection(status);
     }
@@ -1419,6 +1510,7 @@ impl Capsule {
             self.last_timer_second = secs;
             self.renderer.set_timer(&format_elapsed(secs));
         }
+        self.sync_input_advisory(now);
         if !self.display_frames.take_due(now) {
             return;
         }
@@ -1446,6 +1538,65 @@ impl Capsule {
             }
         }
     }
+    fn current_input_advisory(&self, now: Instant) -> InputAdvisory {
+        if self.state != State::Recording
+            || self.connection_notice.is_some()
+            || self.failure_deadline.is_some()
+            || is_prompt(&self.renderer.mode)
+            || !self.latest_transcript.trim().is_empty()
+        {
+            return InputAdvisory::None;
+        }
+        let Some(started) = self.recording_started else {
+            return InputAdvisory::None;
+        };
+        self.input_monitor
+            .advisory(now.saturating_duration_since(started).as_secs_f64())
+    }
+
+    fn apply_input_advisory(&mut self, advisory: InputAdvisory) {
+        if self.active_input_advisory == advisory {
+            return;
+        }
+        self.active_input_advisory = advisory;
+        self.renderer.set_streaming_advisory(advisory);
+        if self.state != State::Recording
+            || self.connection_notice.is_some()
+            || self.failure_deadline.is_some()
+            || is_prompt(&self.renderer.mode)
+            || !self.latest_transcript.trim().is_empty()
+        {
+            return;
+        }
+        match advisory_hint_key(advisory) {
+            Some(key) => {
+                let hint = translation(&self.renderer.language, key);
+                self.resize(true, hint);
+                self.renderer.set_text(hint);
+            }
+            None => {
+                self.resize(false, "");
+                self.renderer.set_text("");
+            }
+        }
+    }
+
+    fn sync_input_advisory(&mut self, now: Instant) {
+        let next = self.current_input_advisory(now);
+        self.apply_input_advisory(next);
+    }
+
+    fn advisory_deadline(&self) -> Option<Instant> {
+        advisory_deadline_for(
+            self.state == State::Recording,
+            is_prompt(&self.renderer.mode),
+            !self.latest_transcript.trim().is_empty(),
+            self.recording_started,
+            &self.input_monitor,
+            self.active_input_advisory,
+        )
+    }
+
     fn elapsed_label_deadline(&self) -> Option<Instant> {
         (self.state == State::Recording
             && matches!(self.renderer.mode.as_str(), "handsFree" | "prompt"))
@@ -1466,6 +1617,7 @@ impl Capsule {
                 self.hide_deadline,
                 live.then_some(self.display_frames.deadline).flatten(),
                 live.then(|| self.elapsed_label_deadline()).flatten(),
+                live.then(|| self.advisory_deadline()).flatten(),
             ],
         )
     }
@@ -1934,6 +2086,48 @@ fn timer_width_changed(previous: &str, next: &str) -> bool {
     previous.len() != next.len()
 }
 
+fn sanitize_audio_level(level: f64) -> f64 {
+    if level.is_finite() {
+        level.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn resolve_audio_level_sample(level: f64, rms: Option<f64>) -> (f64, f64) {
+    let raw_level = sanitize_audio_level(level);
+    let visual_level = if raw_level > SILENCE_THRESHOLD {
+        raw_level.min(1.0)
+    } else {
+        0.0
+    };
+    let linear_rms = sanitize_audio_level(rms.unwrap_or(level));
+    (visual_level, linear_rms)
+}
+
+fn advisory_hint_key(advisory: InputAdvisory) -> Option<&'static str> {
+    match advisory {
+        InputAdvisory::None => None,
+        InputAdvisory::NoAudio => Some("no_audio_hint"),
+        InputAdvisory::WeakAudio => Some("weak_audio_hint"),
+    }
+}
+
+fn advisory_deadline_for(
+    recording: bool,
+    prompt_mode: bool,
+    has_transcript: bool,
+    started: Option<Instant>,
+    monitor: &InputLevelMonitor,
+    active: InputAdvisory,
+) -> Option<Instant> {
+    if !recording || prompt_mode || has_transcript {
+        return None;
+    }
+    let delay = monitor.next_advisory_secs(active)?;
+    Some(started? + Duration::from_secs_f64(delay))
+}
+
 fn connection_text(status: &Value, language: &str) -> (String, String) {
     if let (Some(title), Some(detail)) = (status["title"].as_str(), status["detail"].as_str()) {
         return (title.into(), detail.into());
@@ -2117,5 +2311,186 @@ mod tests {
             "en",
         );
         assert_eq!(title, "Microphone retry available");
+    }
+
+    #[test]
+    fn advisory_schedule_wakes_once_per_threshold_and_stops_after_speech_or_text() {
+        let started = Instant::now();
+        let mut monitor = InputLevelMonitor::default();
+
+        // Dead silence schedules a single wakeup at 2.5s, then stops once NoAudio is shown.
+        assert_eq!(
+            advisory_deadline_for(
+                true,
+                false,
+                false,
+                Some(started),
+                &monitor,
+                InputAdvisory::None
+            ),
+            Some(started + Duration::from_secs_f64(NO_AUDIO_DELAY_SECS))
+        );
+        assert_eq!(
+            advisory_deadline_for(
+                true,
+                false,
+                false,
+                Some(started),
+                &monitor,
+                InputAdvisory::NoAudio
+            ),
+            None
+        );
+
+        // Faint room noise moves the single wakeup to 4.0s and stops once WeakAudio is shown.
+        monitor.observe_level(0.001);
+        assert_eq!(
+            advisory_deadline_for(
+                true,
+                false,
+                false,
+                Some(started),
+                &monitor,
+                InputAdvisory::None
+            ),
+            Some(started + Duration::from_secs_f64(WEAK_AUDIO_DELAY_SECS))
+        );
+        assert_eq!(
+            advisory_deadline_for(
+                true,
+                false,
+                false,
+                Some(started),
+                &monitor,
+                InputAdvisory::WeakAudio
+            ),
+            None
+        );
+
+        // Prompt mode or existing streaming text never schedules an advisory.
+        assert_eq!(
+            advisory_deadline_for(
+                true,
+                true,
+                false,
+                Some(started),
+                &monitor,
+                InputAdvisory::None
+            ),
+            None
+        );
+        assert_eq!(
+            advisory_deadline_for(
+                true,
+                false,
+                true,
+                Some(started),
+                &monitor,
+                InputAdvisory::None
+            ),
+            None
+        );
+        assert_eq!(
+            advisory_deadline_for(
+                false,
+                false,
+                false,
+                Some(started),
+                &monitor,
+                InputAdvisory::None
+            ),
+            None
+        );
+
+        // Whisper speech permanently disables advisory wakeups for the session.
+        monitor.observe_level(0.015);
+        assert_eq!(
+            advisory_deadline_for(
+                true,
+                false,
+                false,
+                Some(started),
+                &monitor,
+                InputAdvisory::None
+            ),
+            None
+        );
+        assert_eq!(sanitize_audio_level(f64::NAN), 0.0);
+        assert_eq!(sanitize_audio_level(-0.2), 0.0);
+        assert_eq!(sanitize_audio_level(0.001), 0.001);
+        assert_eq!(advisory_hint_key(InputAdvisory::None), None);
+        assert_eq!(
+            advisory_hint_key(InputAdvisory::NoAudio),
+            Some("no_audio_hint")
+        );
+        assert_eq!(
+            advisory_hint_key(InputAdvisory::WeakAudio),
+            Some("weak_audio_hint")
+        );
+    }
+
+    #[test]
+    fn advisory_monitor_uses_linear_rms_independently_of_logarithmic_waveform_level() {
+        let started = Instant::now();
+
+        // rms=0.001 (-60 dBFS) maps to waveform_level=0.0, but must trigger WeakAudio at 4.0s
+        // instead of NoAudio at 2.5s.
+        let level_001 = vocal_more_backend::coach::waveform(0.001, -20.0);
+        assert_eq!(level_001, 0.0);
+        let (visual, rms) = resolve_audio_level_sample(level_001, Some(0.001));
+        assert_eq!(visual, 0.0);
+        assert_eq!(rms, 0.001);
+        let mut monitor = InputLevelMonitor::default();
+        monitor.observe_level(rms);
+        assert_eq!(monitor.advisory(2.5), InputAdvisory::None);
+        assert_eq!(monitor.advisory(4.0), InputAdvisory::WeakAudio);
+        assert_eq!(
+            advisory_deadline_for(
+                true,
+                false,
+                false,
+                Some(started),
+                &monitor,
+                InputAdvisory::None
+            ),
+            Some(started + Duration::from_secs_f64(WEAK_AUDIO_DELAY_SECS))
+        );
+
+        // rms=0.002 (-54 dBFS) maps to logarithmic waveform_level ~0.15 (>= SPEECH_RMS),
+        // so feeding waveform_level would falsely mark speech_detected and disable WeakAudio.
+        let level_002 = vocal_more_backend::coach::waveform(0.002, -20.0);
+        assert!((level_002 - 0.15).abs() < 0.01);
+        let (visual, rms) = resolve_audio_level_sample(level_002, Some(0.002));
+        assert_eq!(visual, level_002);
+        assert_eq!(rms, 0.002);
+        let mut monitor = InputLevelMonitor::default();
+        monitor.observe_level(rms);
+        assert_eq!(monitor.advisory(2.5), InputAdvisory::None);
+        assert_eq!(monitor.advisory(4.0), InputAdvisory::WeakAudio);
+        assert!(
+            monitor
+                .post_stop_diagnostic("Empty transcription", "en")
+                .is_some()
+        );
+
+        // True dead silence (level=0.0, rms=0.0) still triggers NoAudio at 2.5s.
+        let (visual, rms) = resolve_audio_level_sample(0.0, Some(0.0));
+        assert_eq!((visual, rms), (0.0, 0.0));
+        let mut dead = InputLevelMonitor::default();
+        dead.observe_level(rms);
+        assert_eq!(dead.advisory(2.5), InputAdvisory::NoAudio);
+
+        // Quiet whisper (level=0.35, rms=0.015) immediately clears any active advisory.
+        let (visual, rms) = resolve_audio_level_sample(0.35, Some(0.015));
+        assert_eq!((visual, rms), (0.35, 0.015));
+        monitor.observe_level(rms);
+        assert_eq!(monitor.advisory(4.0), InputAdvisory::None);
+        assert_eq!(
+            monitor.post_stop_diagnostic("Empty transcription", "en"),
+            None
+        );
+
+        // Backward-compatible fallback when rms is omitted uses the supplied level.
+        assert_eq!(resolve_audio_level_sample(0.001, None), (0.0, 0.001));
     }
 }

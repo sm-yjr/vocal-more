@@ -18,7 +18,8 @@
       "noise_gate": false,
       "noise_gate_threshold_db": -38.0,
       "waveform_ceiling_dbfs": -6.0,
-      "tail_padding_ms": 100
+      "tail_padding_ms": 100,
+      "auto_preset_applied": false
     },
     "asr": {
       "backend": "realtime_ws",
@@ -59,7 +60,7 @@
       "advanced_settings": false
     },
     "dictionary_learning": {
-      "enabled": false,
+      "enabled": true,
       "excluded_bundle_ids": []
     },
     "network": {
@@ -74,6 +75,9 @@
     "semantic_memory": {
       "enabled": true,
       "model": "qwen4-max"
+    },
+    "icloud_sync": {
+      "enabled": false
     },
     "enable_polish": true,
     "auto_paste": true,

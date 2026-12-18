@@ -67,12 +67,14 @@ pub fn summary_strip<const N: usize>(items: [(&str, String); N], large: bool, cx
                         .child(
                             div()
                                 .text_size(px(11.5))
+                                .whitespace_normal()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(SharedString::from(label.to_owned())),
                         )
                         .child(
                             div()
                                 .text_size(px(if large { 22. } else { 13. }))
+                                .whitespace_normal()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(value),
                         )
@@ -291,6 +293,24 @@ pub fn brand_mark() -> Div {
                 .rounded_full()
                 .bg(rgba(0xffffffd8)),
         )
+}
+
+/// Calm 24×24 icon anchor tile for primary setting rows.
+pub fn row_icon_anchor(icon: IconName, featured: bool, cx: &App) -> Div {
+    let (bg, fg) = if featured {
+        (cx.theme().primary.opacity(0.10), cx.theme().primary)
+    } else {
+        (cx.theme().secondary, cx.theme().muted_foreground)
+    };
+    h_flex()
+        .size(px(24.))
+        .flex_shrink_0()
+        .rounded(px(6.))
+        .items_center()
+        .justify_center()
+        .bg(bg)
+        .text_color(fg)
+        .child(Icon::new(icon).small())
 }
 
 /// Subtle visual separator dividing primary everyday settings from secondary advanced drawers.

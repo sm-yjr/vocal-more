@@ -32,6 +32,17 @@ pub fn run_host_lifecycle_checks(cx: &mut App, data: &Path) -> Result<()> {
                 matches!(event,
                 UiEvent::Backend { method, .. } if method == "environment_changed")
             })?;
+            host.send(
+                "set_config",
+                json!({"key":"asr.model","value":"qwen3.5-omni-plus"}),
+                None,
+            );
+            pump_until(host, cx, |event| {
+                matches!(event,
+                UiEvent::Backend { method, params, .. }
+                    if method == "config_changed"
+                        && params["config"]["asr"]["model"] == "qwen3.5-omni-plus")
+            })?;
             let mut replay = HotkeyReplay::default();
             reconcile_with_full_driver_queue_hides_capsule_and_releases_app_nap(
                 host,
@@ -820,6 +831,16 @@ pub fn run_host_delivery_trace(
         let result = async {
             wait_for_native_trace(&host, cx, "platform startup", |host| {
                 host.platform.is_some()
+            })
+            .await?;
+            host.update(cx, |host, _| {
+                host.commands.request(
+                    "set_config",
+                    json!({"key":"asr.model","value":"qwen3.5-omni-plus"}),
+                );
+            });
+            wait_for_native_trace(&host, cx, "fixture model update", |host| {
+                host.snapshot["config"]["asr"]["model"] == "qwen3.5-omni-plus"
             })
             .await?;
             let deliveries = Rc::new(RefCell::new(Vec::new()));
