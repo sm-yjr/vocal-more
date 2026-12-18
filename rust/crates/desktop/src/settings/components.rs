@@ -12,8 +12,9 @@ use gpui_kit::*;
 
 use serde_json::Value;
 
-/// Elevated inset grouped card sitting on the muted canvas.
+/// Elevated Apple System Settings inset grouped card floating on the gray canvas.
 pub fn card(cx: &App) -> Div {
+    let dark = cx.theme().mode.is_dark();
     v_flex()
         .gap_3()
         .p_4()
@@ -21,8 +22,9 @@ pub fn card(cx: &App) -> Div {
         .min_w_0()
         .bg(cx.theme().group_box)
         .border_1()
-        .border_color(cx.theme().border)
-        .rounded(px(13.))
+        .border_color(cx.theme().border.opacity(if dark { 0.75 } else { 0.65 }))
+        .rounded(px(12.))
+        .when(!dark, |el| el.shadow_xs())
 }
 
 /// Heading above a grouped settings card.
@@ -31,7 +33,7 @@ pub fn section_heading(title: impl Into<SharedString>, cx: &App) -> Div {
         .ml_1p5()
         .text_size(px(13.))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(cx.theme().foreground)
+        .text_color(cx.theme().muted_foreground)
         .child(title.into())
 }
 
@@ -40,17 +42,18 @@ pub fn row_divider(cx: &App) -> Div {
         .w_full()
         .h(px(1.))
         .flex_shrink_0()
-        .bg(cx.theme().border)
+        .bg(cx.theme().border.opacity(0.65))
 }
 
-/// A tabular summary inset into a settings card.
+/// A clean tabular summary inset into a settings card without harsh box-in-box borders.
 pub fn summary_strip<const N: usize>(items: [(&str, String); N], large: bool, cx: &App) -> Div {
     h_flex()
         .w_full()
         .items_stretch()
-        .p_3()
+        .px_2()
+        .py_3()
         .rounded(px(9.))
-        .bg(cx.theme().popover)
+        .bg(cx.theme().muted.opacity(0.55))
         .children(
             items
                 .into_iter()
@@ -59,10 +62,11 @@ pub fn summary_strip<const N: usize>(items: [(&str, String); N], large: bool, cx
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .px_2()
+                        .px_3()
                         .gap_1()
                         .when(index > 0, |cell| {
-                            cell.border_l_1().border_color(cx.theme().border)
+                            cell.border_l_1()
+                                .border_color(cx.theme().border.opacity(0.75))
                         })
                         .child(
                             div()
@@ -73,7 +77,7 @@ pub fn summary_strip<const N: usize>(items: [(&str, String); N], large: bool, cx
                         )
                         .child(
                             div()
-                                .text_size(px(if large { 22. } else { 13. }))
+                                .text_size(px(if large { 22. } else { 13.5 }))
                                 .whitespace_normal()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(value),
@@ -185,30 +189,26 @@ pub fn status_dot(tone: Tone, cx: &App) -> Div {
     div().w(px(8.)).h(px(8.)).rounded_full().bg(color)
 }
 
-/// Semantic inline notice banner (info / warning / danger / success).
+/// Calm Apple-native inline notice strip without harsh thick outlines.
 pub fn banner(text: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
-    let (bg, border, icon_color, icon_name) = match tone {
+    let (bg, icon_color, icon_name) = match tone {
         Tone::Success => (
-            cx.theme().green_light,
-            cx.theme().green.opacity(0.32),
+            cx.theme().green_light.opacity(0.85),
             cx.theme().green,
             IconName::CircleCheck,
         ),
         Tone::Warning => (
-            cx.theme().yellow_light,
-            cx.theme().yellow.opacity(0.36),
+            cx.theme().yellow_light.opacity(0.85),
             cx.theme().yellow,
             IconName::TriangleAlert,
         ),
         Tone::Danger => (
-            cx.theme().red_light,
-            cx.theme().red.opacity(0.36),
+            cx.theme().red_light.opacity(0.85),
             cx.theme().red,
             IconName::CircleAlert,
         ),
         _ => (
             cx.theme().primary.opacity(0.08),
-            cx.theme().primary.opacity(0.26),
             cx.theme().primary,
             IconName::CircleAlert,
         ),
@@ -219,11 +219,9 @@ pub fn banner(text: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
         .items_start()
         .gap_2()
         .px_3()
-        .py_2p5()
-        .rounded(cx.theme().radius)
+        .py_2()
+        .rounded(px(9.))
         .bg(bg)
-        .border_1()
-        .border_color(border)
         .child(
             div()
                 .pt_0p5()
@@ -295,17 +293,17 @@ pub fn brand_mark() -> Div {
         )
 }
 
-/// Calm 24×24 icon anchor tile for primary setting rows.
+/// Calm 26×26 Apple System Settings icon anchor tile for primary setting rows.
 pub fn row_icon_anchor(icon: IconName, featured: bool, cx: &App) -> Div {
     let (bg, fg) = if featured {
-        (cx.theme().primary.opacity(0.10), cx.theme().primary)
+        (cx.theme().primary.opacity(0.12), cx.theme().primary)
     } else {
-        (cx.theme().secondary, cx.theme().muted_foreground)
+        (cx.theme().muted.opacity(0.9), cx.theme().muted_foreground)
     };
     h_flex()
-        .size(px(24.))
+        .size(px(26.))
         .flex_shrink_0()
-        .rounded(px(6.))
+        .rounded(px(7.))
         .items_center()
         .justify_center()
         .bg(bg)
@@ -320,17 +318,17 @@ pub fn advanced_section_divider(label: impl Into<SharedString>, cx: &App) -> Div
         .min_w_0()
         .items_center()
         .gap_3()
-        .pt_1()
-        .child(div().flex_1().h(px(1.)).bg(cx.theme().border.opacity(0.65)))
+        .pt_2()
+        .child(div().flex_1().h(px(1.)).bg(cx.theme().border.opacity(0.55)))
         .child(
             div()
                 .flex_shrink_0()
-                .text_size(px(11.))
+                .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(cx.theme().muted_foreground)
                 .child(label.into()),
         )
-        .child(div().flex_1().h(px(1.)).bg(cx.theme().border.opacity(0.65)))
+        .child(div().flex_1().h(px(1.)).bg(cx.theme().border.opacity(0.55)))
 }
 
 /// Visually recessed secondary container for collapsible advanced settings drawers.
@@ -339,10 +337,10 @@ pub fn recessed_disclosure_card(cx: &App) -> Div {
         .w_full()
         .min_w_0()
         .px_3p5()
-        .py_2p5()
-        .bg(cx.theme().secondary.opacity(0.42))
+        .py_2()
+        .bg(cx.theme().group_box.opacity(0.72))
         .border_1()
-        .border_color(cx.theme().border.opacity(0.72))
+        .border_color(cx.theme().border.opacity(0.6))
         .rounded(px(11.))
 }
 

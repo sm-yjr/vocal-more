@@ -3,7 +3,7 @@
 use super::{
     Control, MicState, SearchTarget, Settings, calibration,
     components::{
-        Tone, advanced_section_divider, badge, banner, brand_mark, bytes, card, disclosure_header,
+        Tone, advanced_section_divider, badge, banner, bytes, card, disclosure_header,
         disclosure_subheading, format_db_from_linear, keycap, literal_markdown, localized_mode,
         localized_status, money, number, readable_timestamp, readable_unix_timestamp, readout,
         recessed_disclosure_card, row_divider, row_icon_anchor, section_heading, status_dot,
@@ -45,26 +45,27 @@ fn app_icon(id: &str, edge: f32) -> Img {
 }
 
 fn tile(id: impl Into<ElementId>, label: &'static str, selected: bool, cx: &App) -> Button {
+    let dark = cx.theme().mode.is_dark();
     Button::new(id)
         .ghost()
         .w_full()
-        .rounded(px(11.))
+        .rounded(px(10.))
         .selected(selected)
         .border_2()
         .border_color(if selected {
-            rgb(0x007aff).into()
+            cx.theme().primary
         } else {
-            cx.theme().border
+            cx.theme().border.opacity(if dark { 0.85 } else { 0.7 })
         })
         .accessibility_label(label)
 }
 
 fn tile_caption(label: &'static str, selected: bool, cx: &App) -> Div {
     div()
-        .text_size(px(11.5))
+        .text_size(px(12.))
         .text_center()
         .text_color(if selected {
-            cx.theme().foreground
+            cx.theme().primary
         } else {
             cx.theme().muted_foreground
         })
@@ -82,7 +83,7 @@ fn waveform(heights: &[u8], width: f32) -> Div {
 
 fn waveform_with_color(heights: &[u8], width: f32, color: Hsla) -> Div {
     h_flex()
-        .h(px(24.))
+        .h(px(22.))
         .items_center()
         .gap(px(width + 1.))
         .children(heights.iter().map(|&height| {
@@ -95,40 +96,137 @@ fn waveform_with_color(heights: &[u8], width: f32, color: Hsla) -> Div {
 }
 
 fn mini_window(scheme: &str) -> Div {
+    let dot_bar = h_flex().gap(px(2.)).p_1().children(
+        [0xff5f57, 0xfebc2e, 0x28c840]
+            .map(|color| div().size(px(3.5)).rounded_full().bg(rgb(color))),
+    );
     div()
-        .w(px(46.))
-        .h(px(35.))
+        .w(px(54.))
+        .h(px(38.))
         .rounded(px(6.))
-        .shadow_sm()
+        .shadow_xs()
         .border_1()
-        .border_color(rgba(0xffffff8c))
+        .border_color(rgba(0x00000022))
         .bg(match scheme {
-            "light" => rgb(0xeaf1ff).into(),
-            "dark" => rgb(0x252838).into(),
+            "light" => rgb(0xffffff).into(),
+            "dark" => rgb(0x2c2c2e).into(),
             _ => linear_gradient(
                 115.,
-                linear_color_stop(rgb(0xeaf1ff), 0.49),
-                linear_color_stop(rgb(0x252838), 0.51),
+                linear_color_stop(rgb(0xffffff), 0.49),
+                linear_color_stop(rgb(0x2c2c2e), 0.51),
             ),
         })
-        .child(
-            h_flex().gap(px(2.)).p_1().children(
-                [0xff5f57, 0xfabc32, 0x28c840]
-                    .map(|color| div().size(px(3.)).rounded_full().bg(rgb(color))),
-            ),
-        )
+        .child(dot_bar)
         .child(
             v_flex()
-                .ml(px(14.))
-                .mr_1()
-                .gap_px()
-                .children([1, 2].map(|_| {
+                .ml(px(16.))
+                .mr_1p5()
+                .mt(px(1.))
+                .gap(px(3.))
+                .children([0.65_f32, 0.45].map(|w| {
                     div()
-                        .w_full()
-                        .h(px(8.))
+                        .w(relative(w))
+                        .h(px(5.))
                         .rounded(px(2.))
-                        .bg(rgba(0x8b9bb67a))
+                        .bg(rgba(0x8e8e9366))
                 })),
+        )
+}
+
+fn mini_material_preview(glass: bool, dark: bool) -> Div {
+    let card_bg = if glass {
+        if dark {
+            rgba(0x3c3c44b8)
+        } else {
+            rgba(0xffffffa8)
+        }
+    } else if dark {
+        rgb(0x2c2c2e)
+    } else {
+        rgb(0xffffff)
+    };
+    let card_border = if glass {
+        if dark {
+            rgba(0xffffff38)
+        } else {
+            rgba(0xffffffd8)
+        }
+    } else if dark {
+        rgba(0xffffff1a)
+    } else {
+        rgba(0x0000001a)
+    };
+    div()
+        .relative()
+        .w(px(66.))
+        .h(px(38.))
+        .rounded(px(7.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(rgba(0x00000018))
+        .bg(if glass {
+            if dark {
+                linear_gradient(
+                    135.,
+                    linear_color_stop(rgb(0x2d4a6f), 0.0),
+                    linear_color_stop(rgb(0x454f5e), 1.0),
+                )
+            } else {
+                linear_gradient(
+                    135.,
+                    linear_color_stop(rgb(0xc8dff8), 0.0),
+                    linear_color_stop(rgb(0xe8eef5), 1.0),
+                )
+            }
+        } else if dark {
+            rgb(0x1e1e1f).into()
+        } else {
+            rgb(0xf2f2f7).into()
+        })
+        .when(glass, |bg| {
+            bg.child(
+                div()
+                    .absolute()
+                    .left(px(-6.))
+                    .top(px(-8.))
+                    .size(px(34.))
+                    .rounded_full()
+                    .bg(rgba(0x007aff52)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .right(px(-4.))
+                    .bottom(px(-8.))
+                    .size(px(30.))
+                    .rounded_full()
+                    .bg(rgba(0x5ac8fa4d)),
+            )
+        })
+        .child(
+            div()
+                .absolute()
+                .left(px(10.))
+                .top(px(8.))
+                .right(px(10.))
+                .bottom(px(8.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(card_border)
+                .bg(card_bg)
+                .shadow_xs()
+                .flex()
+                .items_center()
+                .px_2()
+                .gap_1()
+                .child(
+                    div()
+                        .w(px(12.))
+                        .h(px(3.))
+                        .rounded_full()
+                        .bg(rgba(0x8e8e9399)),
+                )
+                .child(div().flex_1().h(px(3.)).rounded_full().bg(rgba(0x8e8e9344))),
         )
 }
 
@@ -730,7 +828,7 @@ impl Settings {
                     .child(
                         Button::new("home-refresh-env")
                             .small()
-                            .rounded(px(20.))
+                            .rounded(px(7.))
                             .label(self.text("刷新状态", "Refresh status"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.action("refreshEnvironment", json!({}), cx);
@@ -800,7 +898,7 @@ impl Settings {
                     .child(
                         Button::new("home-goto-audio")
                             .small()
-                            .rounded(px(20.))
+                            .rounded(px(7.))
                             .icon(IconName::Info)
                             .accessibility_label(self.text("音频设置", "Audio settings"))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1430,7 +1528,7 @@ impl Settings {
                         .child(
                             Button::new("compact-history")
                                 .small()
-                                .rounded(px(20.))
+                                .rounded(px(7.))
                                 .label(if self.compacting {
                                     self.text("正在压缩…", "Compressing…")
                                 } else {
@@ -1845,9 +1943,7 @@ impl Settings {
                 "Office Whisper",
                 "+18 dB",
                 220,
-                (0xdff0f9, 0xddd7f6, 0x4b51a2),
-                (0x343956, 0x3f3258, 0xbfc7ff),
-                [3, 6, 7, 12, 19, 24, 16, 11, 7, 5, 3],
+                [3, 5, 7, 11, 17, 21, 15, 10, 6, 4, 3],
             ),
             (
                 "normal",
@@ -1855,9 +1951,7 @@ impl Settings {
                 "Normal Voice",
                 "+12 dB",
                 200,
-                (0xdaf1f1, 0xcbe5ee, 0x196e82),
-                (0x244449, 0x27384d, 0x9be4e5),
-                [4, 11, 17, 20, 12, 24, 17, 22, 16, 13, 8],
+                [4, 9, 14, 18, 11, 21, 15, 18, 13, 10, 6],
             ),
             (
                 "noisy",
@@ -1865,9 +1959,7 @@ impl Settings {
                 "Noisy Room",
                 "+16 dB",
                 280,
-                (0xf5e6d9, 0xedd8e9, 0x914d63),
-                (0x543b36, 0x49304e, 0xf4b4bf),
-                [8, 16, 24, 15, 20, 12, 21, 23, 13, 21, 14],
+                [7, 14, 21, 13, 17, 11, 18, 20, 12, 18, 12],
             ),
             (
                 "cardioid",
@@ -1875,58 +1967,89 @@ impl Settings {
                 "Cardioid Mic",
                 "+3 dB",
                 120,
-                (0xd7f3ea, 0xc7eadf, 0x136f63),
-                (0x1f3f3a, 0x223842, 0x8be4cf),
-                [2, 3, 5, 16, 22, 19, 14, 4, 2, 3, 2],
+                [2, 3, 5, 14, 19, 16, 12, 4, 2, 3, 2],
             ),
         ];
-        let preset_cards =
-            presets
-                .into_iter()
-                .map(|(id, zh, en, gain, freq, light, night, bars)| {
-                    let selected = active_preset == Some(id);
-                    let title = self.text(zh, en);
-                    let (top, bottom, ink) = if dark { night } else { light };
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1p5()
-                        .items_center()
-                        .child(
-                            tile(id, title, selected, cx)
-                                .h(px(if self.narrow { 68. } else { 91. }))
-                                .bg(gradient(top, bottom))
-                                .disabled(
-                                    self.audio_busy()
-                                        && !(self.mic == MicState::Recording
-                                            && self.calibration.phase.is_none()),
-                                )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.preset(id, window, cx)
-                                }))
-                                .child(
-                                    v_flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .text_color(rgb(ink))
-                                        .child(waveform_with_color(&bars, 2.3, rgb(ink).into()))
-                                        .child(
-                                            div()
-                                                .text_size(px(if self.narrow { 10. } else { 11. }))
-                                                .text_center()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child(format!(
-                                                    "{gain} · {freq} Hz{}",
-                                                    self.text(" 高通", " high-pass")
-                                                )),
-                                        ),
-                                ),
+        let preset_cards = presets.into_iter().map(|(id, zh, en, gain, freq, bars)| {
+            let selected = active_preset == Some(id);
+            let title = self.text(zh, en);
+            let tile_bg = if selected {
+                cx.theme().primary.opacity(if dark { 0.16 } else { 0.08 })
+            } else {
+                cx.theme().muted.opacity(if dark { 0.45 } else { 0.6 })
+            };
+            let wave_color: Hsla = if selected {
+                cx.theme().primary
+            } else {
+                cx.theme().muted_foreground.opacity(0.68)
+            };
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    tile(id, title, selected, cx)
+                        .h(px(if self.narrow { 68. } else { 84. }))
+                        .bg(tile_bg)
+                        .disabled(
+                            self.audio_busy()
+                                && !(self.mic == MicState::Recording
+                                    && self.calibration.phase.is_none()),
                         )
-                        .child(tile_caption(title, selected, cx))
-                });
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.preset(id, window, cx)),
+                        )
+                        .child(
+                            v_flex()
+                                .items_center()
+                                .justify_center()
+                                .gap_1p5()
+                                .child(waveform_with_color(&bars, 2.2, wave_color))
+                                .child(
+                                    div()
+                                        .text_size(px(if self.narrow { 10. } else { 11. }))
+                                        .text_center()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if selected {
+                                            cx.theme().primary
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        })
+                                        .child(format!("{gain} · {freq} Hz")),
+                                ),
+                        ),
+                )
+                .child(tile_caption(title, selected, cx))
+        });
+        let custom_preset_note = active_preset.is_none().then(|| {
+            badge(
+                self.text("当前为自定义参数", "Custom parameters active"),
+                Tone::Neutral,
+                cx,
+            )
+        });
         let scene_section = titled(
             self.text("低声预设", "Low-voice presets"),
             card(cx)
+                .when_some(custom_preset_note, |c, b| {
+                    c.child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(note(
+                                self.text(
+                                    "选择场景会自动配置增益与高通滤波；手动微调后会切换为自定义。",
+                                    "Choosing a preset sets gain and high-pass filter. Manual edits switch to Custom.",
+                                ),
+                                cx,
+                            ))
+                            .child(b),
+                    )
+                })
                 .child(h_flex().gap_2p5().items_stretch().children(preset_cards))
                 .child(row_divider(cx))
                 .child(
@@ -1958,7 +2081,7 @@ impl Settings {
                             Button::new("calibrate-whisper")
                                 .small()
                                 .primary()
-                                .rounded(px(20.))
+                                .rounded(px(7.))
                                 .label(self.text("开始校准", "Start calibration"))
                                 .disabled(self.audio_busy())
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2113,7 +2236,7 @@ impl Settings {
                             Button::new("apply-cardioid-adaptation")
                                 .small()
                                 .primary()
-                                .rounded(px(20.))
+                                .rounded(px(7.))
                                 .label(self.text("应用心形麦预设", "Apply cardioid preset"))
                                 .disabled(self.audio_busy())
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -2314,7 +2437,7 @@ impl Settings {
         Button::new("start-mic-test")
             .small()
             .primary()
-            .rounded(px(20.))
+            .rounded(px(7.))
             .label(if self.mic == MicState::Done {
                 self.text("重新试音", "Test again")
             } else {
@@ -2507,10 +2630,13 @@ impl Settings {
             ]
             .into_iter()
             .map(|(style_id, zh, en)| {
+                let is_selected = active_style == Some(style_id);
                 Button::new(SharedString::from(format!("polish-style-{style_id}")))
                     .xsmall()
+                    .rounded(px(7.))
                     .label(self.text(zh, en))
-                    .selected(active_style == Some(style_id))
+                    .selected(is_selected)
+                    .when(is_selected, |btn| btn.primary())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.apply_polish_style(style_id, window, cx)
                     }))
@@ -2522,18 +2648,40 @@ impl Settings {
             .child(self.field_row("enable_polish", false, cx));
 
         let style_card = card(cx)
-            .gap_2()
+            .gap_2p5()
             .child(
                 v_flex()
                     .gap_1p5()
                     .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(cx.theme().muted_foreground)
-                            .child(self.text("风格预设", "Style presets")),
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child(self.text("风格预设", "Style presets")),
+                            )
+                            .when(active_style.is_none(), |row| {
+                                row.child(badge(
+                                    self.text("自定义", "Custom"),
+                                    Tone::Neutral,
+                                    cx,
+                                ))
+                            }),
                     )
-                    .child(style_bar),
+                    .child(style_bar)
+                    .child(note(
+                        self.text(
+                            "点击预设将一键填充下方润色强度与高级风格微调，手动修改后自动切换为自定义。",
+                            "Picking a preset fills strength and advanced style options below; manual edits switch to Custom.",
+                        ),
+                        cx,
+                    )),
             )
             .child(row_divider(cx))
             .child(self.field_group(&["llm.output_language", "llm.level"], cx));
@@ -2851,8 +2999,8 @@ impl Settings {
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child(self.text(
-                                "最多 8 个触发键，区分左右修饰键。",
-                                "Up to 8 trigger keys, distinguishing left and right modifiers.",
+                                "上方开关仅控制 Fn 键；还可额外录制最多 8 个触发键（区分左右修饰键）。",
+                                "Toggle above controls Fn; you can also record up to 8 trigger keys (left/right modifiers distinguished).",
                             )),
                     )
                     .child(
@@ -2907,7 +3055,7 @@ impl Settings {
                 h_flex().gap_2().flex_wrap().child(
                     Button::new("check-models")
                         .small()
-                        .rounded(px(20.))
+                        .rounded(px(7.))
                         .label(self.text(
                             if self.model_checking {
                                 "验证中…"
@@ -3018,7 +3166,7 @@ impl Settings {
                     .child(
                         Button::new("check-updates")
                             .small()
-                            .rounded(px(20.))
+                            .rounded(px(7.))
                             .label(self.text("立即检查", "Check now"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.action("checkForUpdates", json!({}), cx);
@@ -3254,7 +3402,7 @@ impl Settings {
                     row.child(
                         Button::new("icloud-open-files-settings")
                             .small()
-                            .rounded(px(20.))
+                            .rounded(px(7.))
                             .label(self.text("打开隐私设置", "Open Privacy Settings"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.action("openFilesAndFoldersSettings", json!({}), cx);
@@ -3264,7 +3412,7 @@ impl Settings {
                 .child(
                     Button::new("icloud-sync-now")
                         .small()
-                        .rounded(px(20.))
+                        .rounded(px(7.))
                         .label(self.text("立即同步", "Sync now"))
                         .disabled(!enabled || status == "syncing")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -3317,6 +3465,8 @@ impl Settings {
             unreachable!()
         };
         let selected = get(self.config(), key);
+        let dark = cx.theme().mode.is_dark();
+        let studio_bg = if dark { rgb(0x232326) } else { rgb(0xf2f2f7) };
         h_flex()
             .gap_2p5()
             .w_full()
@@ -3326,20 +3476,12 @@ impl Settings {
                     "ui.app_icon" => app_icon(value, 38.).into_any_element(),
                     "ui.color_scheme" => mini_window(value).into_any_element(),
                     "ui.interface_material" => {
-                        let glass = value == "glass";
-                        div()
-                            .size(px(36.))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(rgb(0xffffff))
-                            .shadow_sm()
-                            .when(glass, |orb| orb.bg(gradient(0xffffff, 0xa3afe1)))
-                            .when(!glass, |orb| orb.bg(rgb(0xf2f3fa)))
-                            .into_any_element()
+                        mini_material_preview(value == "glass", dark).into_any_element()
                     }
                     _ => unreachable!(),
                 };
                 let label = self.text(zh, en);
+                let is_selected = *selected == value;
                 v_flex()
                     .flex_1()
                     .min_w_0()
@@ -3349,11 +3491,11 @@ impl Settings {
                         tile(
                             SharedString::from(format!("{key}--{value}")),
                             label,
-                            *selected == value,
+                            is_selected,
                             cx,
                         )
-                        .h(px(60.))
-                        .bg(gradient(0xc5e6f4, 0x8b77cb))
+                        .h(px(64.))
+                        .bg(studio_bg)
                         .child(preview)
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
@@ -3361,7 +3503,7 @@ impl Settings {
                             },
                         )),
                     )
-                    .child(tile_caption(label, *selected == value, cx))
+                    .child(tile_caption(label, is_selected, cx))
             }))
     }
 
@@ -3403,14 +3545,16 @@ impl Settings {
         let position = self.preferences.capsule_position;
         let preview = h_flex()
             .w_full()
-            .h(px(109.))
+            .h(px(108.))
             .p_4()
-            .rounded(px(9.))
+            .rounded(px(10.))
             .bg(if cx.theme().mode.is_dark() {
-                gradient(0x353549, 0x252d47)
+                gradient(0x28292e, 0x1c1d21)
             } else {
-                gradient(0xf3effa, 0xcfd9ee)
+                gradient(0xe9edf3, 0xd8dfe9)
             })
+            .border_1()
+            .border_color(cx.theme().border.opacity(0.65))
             .justify_center()
             .when(position == "top", |row| row.items_start())
             .when(position == "bottom", |row| row.items_end())
@@ -3424,9 +3568,9 @@ impl Settings {
                     .rounded_full()
                     .bg(rgb(0x000000))
                     .border_1()
-                    .border_color(rgba(0xffffff52))
+                    .border_color(rgba(0xffffff4a))
                     .shadow_lg()
-                    .text_color(rgb(0xeaeaea))
+                    .text_color(rgb(0xf2f2f7))
                     .child(waveform(&[3, 4, 6, 9, 12, 15, 12, 9, 6, 4, 3], 1.7))
                     .child(
                         div()
@@ -3435,48 +3579,47 @@ impl Settings {
                     ),
             );
 
-        let mut anchors = div()
-            .relative()
-            .w(px(131.))
-            .h(px(72.))
+        let anchor_btn =
+            |value: &'static str, zh: &'static str, en: &'static str, cx: &mut Context<Self>| {
+                let label = self.text(zh, en);
+                Button::new(SharedString::from(format!("ui.capsule_position--{value}")))
+                    .xsmall()
+                    .h(px(21.))
+                    .px_2p5()
+                    .rounded(px(6.))
+                    .label(label)
+                    .selected(position == value)
+                    .when(position == value, |button| button.primary())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_config("ui.capsule_position", json!(value), window, cx);
+                    }))
+            };
+        let anchors = v_flex()
+            .w(px(148.))
+            .h(px(88.))
             .flex_shrink_0()
+            .p_1p5()
+            .justify_between()
+            .items_center()
             .rounded(px(10.))
             .border_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().popover);
-        for (value, zh, en, x, y) in [
-            ("top", "顶部", "Top", 31., 4.),
-            ("custom", "自定义", "Custom", 67., 25.),
-            ("bottom", "底部", "Bottom", 31., 46.),
-        ] {
-            let label = self.text(zh, en);
-            anchors = anchors.child(
-                div().absolute().left(px(x)).top(px(y)).child(
-                    Button::new(SharedString::from(format!("ui.capsule_position--{value}")))
-                        .xsmall()
-                        .h(px(20.))
-                        .rounded(px(10.))
-                        .label(label)
-                        .selected(position == value)
-                        .when(position == value, |button| button.primary())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.set_config("ui.capsule_position", json!(value), window, cx);
-                        })),
-                ),
-            );
-        }
+            .bg(cx.theme().popover)
+            .child(anchor_btn("top", "顶部", "Top", cx))
+            .child(anchor_btn("custom", "自定义", "Custom", cx))
+            .child(anchor_btn("bottom", "底部", "Bottom", cx));
         let capsule = titled(self.text("悬浮胶囊", "Floating capsule"), card(cx).gap_2p5()
             .child(preview)
             .child(row_divider(cx))
             .child(h_flex().items_center().gap_3()
                 .child(v_flex().flex_1().min_w_0().gap_1()
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(self.text("胶囊位置", "Capsule position")))
-                    .child(note(self.text("免提录音时可直接拖动胶囊调整位置。", "Drag the capsule during hands-free recording to move it."), cx)))
+                    .child(note(self.text("选择屏幕上的停靠位置；免提录音时也可直接拖动胶囊。", "Pick a screen anchor, or drag the capsule directly while dictating."), cx)))
                 .child(anchors))
             .child(row_divider(cx))
             .child(h_flex().justify_between().gap_2().items_center().flex_wrap()
                 .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(self.text("重置自定义位置", "Reset custom position")))
-                .child(Button::new("reset-capsule-position").small().rounded(px(20.))
+                .child(Button::new("reset-capsule-position").small().rounded(px(7.))
                     .label(self.text("恢复底部默认", "Reset to bottom"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.apply_form_patch(json!({"ui": {
@@ -3829,17 +3972,52 @@ impl Settings {
         ];
 
         let stepper = h_flex()
-            .gap_2()
-            .flex_wrap()
+            .w_full()
+            .p_1()
+            .gap_1()
+            .rounded(px(10.))
+            .bg(cx.theme().muted.opacity(0.75))
             .children(step_defs.into_iter().map(|(idx, zh, en)| {
+                let active = step == idx;
+                let done = idx < step;
                 Button::new(("onboarding-step", idx))
                     .small()
                     .ghost()
-                    .label(self.text(zh, en))
-                    .selected(step == idx)
+                    .flex_1()
+                    .rounded(px(7.))
+                    .selected(active)
+                    .when(active, |b| b.bg(cx.theme().group_box).shadow_xs())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.set_onboarding_step(idx, window, cx);
                     }))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_1p5()
+                            .when(done, |r| {
+                                r.child(
+                                    Icon::new(IconName::CircleCheck)
+                                        .small()
+                                        .text_color(cx.theme().success),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if active {
+                                        cx.theme().foreground
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .child(self.text(zh, en)),
+                            ),
+                    )
             }));
 
         let step_card = match step {
@@ -4092,26 +4270,36 @@ impl Settings {
 
         v_flex()
             .w_full()
-            .max_w(px(680.))
+            .max_w(px(620.))
             .mx_auto()
-            .gap_4()
+            .pt_6()
+            .gap_5()
             .child(
-                h_flex().items_center().gap_3().child(brand_mark()).child(
-                    v_flex()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_xl()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(self.text("欢迎使用 Vocal More", "Welcome to Vocal More")),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(self.text("三步完成基础配置。", "Three steps to finish setup.")),
-                        ),
-                ),
+                v_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2p5()
+                    .child(self.active_icon(52.))
+                    .child(
+                        v_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(self.text("欢迎使用 Vocal More", "Welcome to Vocal More")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(self.text(
+                                        "三步完成设置，即可按 Fn 开始轻声听写。",
+                                        "Three quick steps, then press Fn to whisper and dictate.",
+                                    )),
+                            ),
+                    ),
             )
             .child(stepper)
             .child(step_card)
@@ -4407,23 +4595,23 @@ impl Settings {
             self.active_icon(34.).into_any_element()
         } else {
             let (name, top, bottom, ink) = match tab {
-                Tab::General => (IconName::Settings, 0xaeb6bf, 0x7e8993, 0xffffff),
-                Tab::Audio => (IconName::AudioLines, 0x38adf9, 0x0969dc, 0xffffff),
-                Tab::Recognition => (IconName::Languages, 0x6c6be0, 0x5250c8, 0xffffff),
-                Tab::SmartContext => (IconName::Sparkles, 0x9b6df6, 0x6b46c1, 0xffffff),
-                Tab::Dictionary => (IconName::BookOpen, 0xff9b67, 0xee593d, 0xffffff),
-                Tab::History => (IconName::Clock, 0x56d7bb, 0x179b9f, 0xffffff),
+                Tab::General => (IconName::Settings, 0x98989d, 0x6e6e73, 0xffffff),
+                Tab::Audio => (IconName::AudioLines, 0x2b95ff, 0x007aff, 0xffffff),
+                Tab::Recognition => (IconName::Languages, 0x667eea, 0x4c5fd5, 0xffffff),
+                Tab::SmartContext => (IconName::Sparkles, 0x8e72e8, 0x654bc4, 0xffffff),
+                Tab::Dictionary => (IconName::BookOpen, 0xea8b56, 0xd4603a, 0xffffff),
+                Tab::History => (IconName::Clock, 0x3eb8a0, 0x249186, 0xffffff),
                 Tab::Engine => unreachable!(),
             };
             h_flex()
-                .size(px(24.))
+                .size(px(22.))
                 .flex_shrink_0()
                 .rounded(px(6.))
                 .items_center()
                 .justify_center()
                 .bg(gradient(top, bottom))
                 .text_color(rgb(ink))
-                .child(Icon::new(name).small())
+                .child(Icon::new(name).xsmall())
                 .into_any_element()
         };
         Button::new(tab.id())
@@ -4571,47 +4759,35 @@ impl Settings {
     }
 
     fn settings_header(&self, cx: &mut Context<Self>) -> Div {
-        let glass = self.preferences.interface_material == "glass";
-        let surface = cx.theme().popover;
-        let pill = || {
-            h_flex()
-                .h(px(32.))
-                .items_center()
-                .rounded_full()
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(if glass {
-                    surface.opacity(0.89)
-                } else {
-                    surface
-                })
-        };
         h_flex()
-            .h(px(56.))
+            .h(px(52.))
             .flex_shrink_0()
             .px(px(24.))
-            .gap(px(14.))
+            .gap(px(10.))
             .items_center()
             .child(
-                pill()
+                h_flex()
+                    .items_center()
+                    .gap_0p5()
                     .child(
                         Button::new("nav-back")
                             .ghost()
                             .small()
-                            .rounded(px(16.))
-                            .w(px(34.))
+                            .rounded(px(7.))
+                            .w(px(28.))
+                            .h(px(28.))
                             .icon(IconName::ChevronLeft)
                             .accessibility_label(self.text("后退", "Back"))
                             .disabled(self.nav_index == 0)
                             .on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx))),
                     )
-                    .child(div().w(px(1.)).h(px(15.)).bg(cx.theme().border))
                     .child(
                         Button::new("nav-forward")
                             .ghost()
                             .small()
-                            .rounded(px(16.))
-                            .w(px(34.))
+                            .rounded(px(7.))
+                            .w(px(28.))
+                            .h(px(28.))
                             .icon(IconName::ChevronRight)
                             .accessibility_label(self.text("前进", "Forward"))
                             .disabled(self.nav_index + 1 == self.nav_history.len())
@@ -4628,23 +4804,21 @@ impl Settings {
                     .items_center()
                     .window_control_area(WindowControlArea::Drag)
                     .text_size(px(16.))
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .child(self.tab.title(self.english())),
             )
             .when(self.tab == Tab::History, |header| {
                 header.child(
-                    pill().size(px(32.)).child(
-                        Button::new("page-actions")
-                            .ghost()
-                            .small()
-                            .rounded(px(16.))
-                            .size(px(30.))
-                            .icon(IconName::Ellipsis)
-                            .accessibility_label(self.text("刷新录音", "Refresh recordings"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.action("getRecordings", json!({}), cx);
-                            })),
-                    ),
+                    Button::new("page-actions")
+                        .ghost()
+                        .small()
+                        .rounded(px(7.))
+                        .size(px(28.))
+                        .icon(IconName::Ellipsis)
+                        .accessibility_label(self.text("刷新录音", "Refresh recordings"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.action("getRecordings", json!({}), cx);
+                        })),
                 )
             })
     }

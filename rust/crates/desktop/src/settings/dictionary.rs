@@ -1085,7 +1085,10 @@ impl Settings {
                                     .gap_2()
                                     .child(status_dot(top_tone, cx))
                                     .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(
-                                        self.text("启用自动学习", "Enable automatic learning"),
+                                        self.text(
+                                            "自动学习新词（不影响手动词条与隐私名单）",
+                                            "Auto-learn new terms (keeps manual terms & privacy active)",
+                                        ),
                                     )),
                             )
                             .child(
@@ -1157,14 +1160,9 @@ impl Settings {
                 .small()
                 .ghost()
                 .flex_1()
-                .rounded(cx.theme().radius)
+                .rounded(px(7.))
                 .selected(active)
-                .when(active, |button| {
-                    button
-                        .bg(cx.theme().group_box)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                })
+                .when(active, |button| button.bg(cx.theme().group_box).shadow_xs())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.dict.sub_tab = tab;
                     cx.notify();
@@ -1177,10 +1175,8 @@ impl Settings {
             .min_w_0()
             .p_1()
             .gap_1()
-            .rounded(cx.theme().radius_lg)
-            .bg(cx.theme().secondary.opacity(0.65))
-            .border_1()
-            .border_color(cx.theme().border.opacity(0.75))
+            .rounded(px(9.))
+            .bg(cx.theme().muted.opacity(0.8))
             .child(segment(
                 "dict-tab-terms",
                 DictionaryTab::Terms,

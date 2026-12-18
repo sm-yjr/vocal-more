@@ -213,20 +213,31 @@ impl Settings {
                     .items_center()
                     .gap_2()
                     .flex_wrap()
-                    .px_3()
-                    .py_2()
-                    .rounded(cx.theme().radius)
-                    .bg(cx.theme().yellow_light)
-                    .border_1()
-                    .border_color(cx.theme().yellow.opacity(0.45))
-                    .child(div().text_xs().whitespace_normal().child(self.text(
-                        "需要屏幕录制权限，仅读取当前窗口、不保存截图。",
-                        "Needs Screen Recording permission. Reads the active window only and saves no screenshots.",
-                    )))
+                    .pl(px(36.))
+                    .pb_1()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_1()
+                            .min_w_0()
+                            .child(status_dot(Tone::Warning, cx))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .whitespace_normal()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(self.text(
+                                        "尚未授予屏幕录制权限，仅读取当前窗口、不保存截图。",
+                                        "Screen Recording permission needed. Reads active window only; no screenshots saved.",
+                                    )),
+                            ),
+                    )
                     .child(
                         Button::new("ai-fix-screen-recording")
                             .xsmall()
-                            .label(self.text("授权屏幕录制", "Grant Screen Recording"))
+                            .rounded(px(6.))
+                            .label(self.text("前往授权", "Grant"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.action("openScreenRecordingSettings", json!({}), cx);
                             })),
@@ -248,20 +259,31 @@ impl Settings {
                     .items_center()
                     .gap_2()
                     .flex_wrap()
-                    .px_3()
-                    .py_2()
-                    .rounded(cx.theme().radius)
-                    .bg(cx.theme().yellow_light)
-                    .border_1()
-                    .border_color(cx.theme().yellow.opacity(0.45))
-                    .child(div().text_xs().whitespace_normal().child(self.text(
-                        "需要辅助功能权限才能读取光标附近文本。",
-                        "Needs Accessibility permission to read text near the cursor.",
-                    )))
+                    .pl(px(36.))
+                    .pb_1()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_1()
+                            .min_w_0()
+                            .child(status_dot(Tone::Warning, cx))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .whitespace_normal()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(self.text(
+                                        "尚未授予辅助功能权限，无法读取光标附近文本。",
+                                        "Accessibility permission needed to read text near the cursor.",
+                                    )),
+                            ),
+                    )
                     .child(
                         Button::new("ai-fix-ax")
                             .xsmall()
-                            .label(self.text("授权辅助功能", "Grant Accessibility"))
+                            .rounded(px(6.))
+                            .label(self.text("前往授权", "Grant"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.action("openAccessibilitySettings", json!({}), cx);
                             })),
@@ -559,81 +581,7 @@ impl Settings {
                 card(cx)
                     .id("smart-context-privacy-card")
                     .test_support()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(status_dot(
-                                        if ax_ok { Tone::Success } else { Tone::Warning },
-                                        cx,
-                                    ))
-                                    .child(div().text_sm().child(self.text(
-                                        "辅助功能（光标上下文）",
-                                        "Accessibility (cursor context)",
-                                    ))),
-                            )
-                            .child(if ax_ok {
-                                badge(self.text("已授权", "Granted"), Tone::Success, cx)
-                                    .into_any_element()
-                            } else {
-                                Button::new("smart-context-fix-ax")
-                                    .xsmall()
-                                    .label(self.text("授权辅助功能", "Grant Accessibility"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.action("openAccessibilitySettings", json!({}), cx);
-                                    }))
-                                    .into_any_element()
-                            }),
-                    )
-                    .child(row_divider(cx))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(status_dot(
-                                        if screen_ok {
-                                            Tone::Success
-                                        } else {
-                                            Tone::Neutral
-                                        },
-                                        cx,
-                                    ))
-                                    .child(div().text_sm().child(self.text(
-                                        "屏幕录制（看当前窗口）",
-                                        "Screen Recording (active window)",
-                                    ))),
-                            )
-                            .child(if screen_ok {
-                                badge(self.text("已授权", "Granted"), Tone::Success, cx)
-                                    .into_any_element()
-                            } else {
-                                Button::new("smart-context-fix-screen")
-                                    .xsmall()
-                                    .label(self.text("授权屏幕录制", "Grant Screen Recording"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.action("openScreenRecordingSettings", json!({}), cx);
-                                    }))
-                                    .into_any_element()
-                            }),
-                    )
-                    .child(row_divider(cx))
+                    .gap_2p5()
                     .child(
                         v_flex()
                             .w_full()
@@ -660,8 +608,8 @@ impl Settings {
                                             )
                                             .child(note(
                                                 self.text(
-                                                    "名单中的应用与系统密码框会自动跳过窗口截屏、光标读取、输入预测与语义记忆。",
-                                                    "Excluded apps and system password fields automatically skip screenshots, cursor reads, prediction, and semantic memory.",
+                                                    "名单中的应用与系统密码框会自动跳过窗口截屏、光标读取、输入预测、语义记忆与自动学词。",
+                                                    "Excluded apps and system password fields automatically skip screenshots, cursor reads, prediction, semantic memory, and auto-learning.",
                                                 ),
                                                 cx,
                                             )),
@@ -669,14 +617,109 @@ impl Settings {
                                     .child(
                                         Button::new("smart-context-privacy-link")
                                             .xsmall()
-                                            .ghost()
-                                            .label(self.text("管理排除应用", "Manage excluded apps"))
+                                            .rounded(px(6.))
+                                            .label(self.text("管理自定义应用", "Manage custom apps"))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.open_privacy_excluded_apps(window, cx);
                                             })),
                                     ),
                             )
                             .child(presets_row),
+                    )
+                    .child(row_divider(cx))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .flex_wrap()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_4()
+                                    .flex_wrap()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(status_dot(
+                                                if ax_ok { Tone::Success } else { Tone::Warning },
+                                                cx,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(if ax_ok {
+                                                        self.text("辅助功能 · 已授权", "Accessibility · Granted")
+                                                    } else {
+                                                        self.text("辅助功能 · 未授权", "Accessibility · Missing")
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(status_dot(
+                                                if screen_ok {
+                                                    Tone::Success
+                                                } else {
+                                                    Tone::Neutral
+                                                },
+                                                cx,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(if screen_ok {
+                                                        self.text("屏幕录制 · 已授权", "Screen Recording · Granted")
+                                                    } else {
+                                                        self.text("屏幕录制 · 未授权", "Screen Recording · Missing")
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            .when(!ax_ok || !screen_ok, |row| {
+                                row.child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .when(!ax_ok, |actions| {
+                                            actions.child(
+                                                Button::new("smart-context-fix-ax")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label(self.text("授权辅助功能", "Grant Accessibility"))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.action(
+                                                            "openAccessibilitySettings",
+                                                            json!({}),
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                        })
+                                        .when(!screen_ok, |actions| {
+                                            actions.child(
+                                                Button::new("smart-context-fix-screen")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label(self.text("授权屏幕录制", "Grant Screen Recording"))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.action(
+                                                            "openScreenRecordingSettings",
+                                                            json!({}),
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                        }),
+                                )
+                            }),
                     ),
             )
     }
