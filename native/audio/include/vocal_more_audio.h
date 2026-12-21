@@ -88,6 +88,15 @@ VM_AUDIO_EXPORT vm_audio_stream *vm_audio_create_configured(
 // destination returns -1; neither enumeration nor status requests permission.
 VM_AUDIO_EXPORT int32_t vm_audio_list_devices(char *json_buffer, size_t capacity);
 VM_AUDIO_EXPORT int32_t vm_audio_microphone_authorization(void);
+// Read macOS Control Center preferred and active microphone modes without
+// opening an audio stream or triggering microphone capture. Writes "standard",
+// "wide_spectrum", "voice_isolation", or "unavailable" to each non-null buffer.
+VM_AUDIO_EXPORT int32_t vm_audio_microphone_modes(
+    char *preferred_buffer,
+    size_t preferred_capacity,
+    char *active_buffer,
+    size_t active_capacity
+);
 // Zero means that route notifications are unavailable. The signature check
 // compares the current default/selected device UID and input channels with the
 // prepared graph. Call it on the stream owner.

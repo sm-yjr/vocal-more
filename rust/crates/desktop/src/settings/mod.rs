@@ -1434,6 +1434,9 @@ impl Settings {
             Tab::Dictionary if matches_any("自定义词条 词条 custom terms term") => {
                 (Some(dictionary::DictionaryTab::Terms), None, None)
             }
+            Tab::Labs if matches_any("保留 缓存 缓冲 retention cache storage preroll") => {
+                (None, Some("always-on"), None)
+            }
             _ => (None, None, None),
         };
         let scroll_target = custom_scroll.or_else(|| {
@@ -1461,6 +1464,9 @@ impl Settings {
             | "audio.noise_gate_threshold_db"
             | "audio.waveform_ceiling_dbfs"
             | "audio.tail_padding_ms" => Some("audio"),
+            "always_on.retention_hours" | "always_on.max_storage_mb" | "always_on.preroll_ms" => {
+                Some("always-on")
+            }
             "asr.realtime_url" => Some("recognition"),
             "smart_context.prediction_enabled"
             | "smart_context.dynamic_hotwords_enabled"
@@ -2340,6 +2346,14 @@ impl Settings {
                     return;
                 }
                 if self.tab != Tab::General {
+                    return;
+                }
+            }
+            "always_on_changed" => {
+                if !replace_value(&mut self.snapshot["always_on"], params) {
+                    return;
+                }
+                if self.tab != Tab::Labs {
                     return;
                 }
             }

@@ -2089,7 +2089,9 @@ impl Settings {
                                     cx.notify();
                                 })),
                         ),
-                ),
+                )
+                .child(row_divider(cx))
+                .child(self.field_row("asr.whisper_omni_route", false, cx)),
             cx,
         );
 
@@ -2149,6 +2151,16 @@ impl Settings {
                         "Microphone input is muted. Check the hardware mute button or System Settings > Sound > Input.",
                     ),
                     Tone::Danger,
+                    cx,
+                ));
+            }
+            Some("voice_isolation_active") => {
+                mic_section = mic_section.child(banner(
+                    self.text(
+                        "当前系统开启了「语音突显」麦克风模式，可能会将轻声气声当作环境噪音过滤。建议在菜单栏控制中心（橙色麦克风图标）中切换为「标准」模式。",
+                        "macOS Voice Isolation is active and may suppress unvoiced whispers as background noise. Switch Mic Mode to Standard in Control Center (orange mic icon in the menu bar).",
+                    ),
+                    Tone::Warning,
                     cx,
                 ));
             }
@@ -2431,6 +2443,180 @@ impl Settings {
                     .child(advanced_audio)
                     .child(diagnostics),
             )
+    }
+
+    fn labs_page(&self, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_4()
+            .child(banner(
+                self.text(
+                    "实验室功能默认关闭，适合尝鲜验证。开启后可随时在下方或菜单栏一键暂停与关闭，不会影响原有手动听写模式。",
+                    "Labs features are experimental and off by default. You can pause or disable them anytime here or from the menu bar without affecting standard manual dictation.",
+                ),
+                Tone::Neutral,
+                cx,
+            ))
+            .child(self.always_on_section(cx))
+    }
+
+    fn always_on_section(&self, cx: &mut Context<Self>) -> Div {
+        let ao = &self.snapshot["always_on"];
+        let enabled = get(self.config(), "always_on.enabled") == true;
+        let state = ao["state"].as_str().unwrap_or(if enabled {
+            "starting"
+        } else {
+            "disabled"
+        });
+        let paused = ao["paused"] == true;
+        let bluetooth_advisory = ao["bluetooth_advisory"] == true;
+        let last_error = ao["last_error"].as_str().filter(|s| !s.is_empty());
+        let total_bytes = ao["storage"]["total_bytes"].as_u64().unwrap_or(0);
+        let max_mb = get(self.config(), "always_on.max_storage_mb")
+            .as_u64()
+            .unwrap_or(1024);
+        let retention_h = get(self.config(), "always_on.retention_hours")
+            .as_u64()
+            .unwrap_or(24);
+        let segment_count = ao["storage"]["segment_count"].as_u64().unwrap_or(0);
+        let span_count = ao["storage"]["span_count"].as_u64().unwrap_or(0);
+
+        let (state_label, tone) = match state {
+            "listening" => (self.text("持续录音中", "Listening"), Tone::Success),
+            "marking" => (self.text("正在标记转写", "Marking"), Tone::Success),
+            "starting" => (self.text("正在启动", "Starting"), Tone::Neutral),
+            "paused" => (self.text("已暂停", "Paused"), Tone::Warning),
+            "suspended" => (self.text("锁屏已暂停", "Suspended"), Tone::Neutral),
+            "recovering" => (self.text("设备重连中", "Reconnecting"), Tone::Warning),
+            "error" => (self.text("异常", "Error"), Tone::Danger),
+            _ => (self.text("已关闭（手动模式）", "Off (Manual mode)"), Tone::Neutral),
+        };
+
+        let used_mb = total_bytes as f64 / (1024.0 * 1024.0);
+        let storage_summary = if self.english() {
+            format!(
+                "{used_mb:.1} / {max_mb} MB · {segment_count} segments · {span_count} marks · {retention_h}h retention"
+            )
+        } else {
+            format!(
+                "已用 {used_mb:.1} / {max_mb} MB · {segment_count} 段 · {span_count} 次标记 · 保留 {retention_h} 小时"
+            )
+        };
+
+        let mut content = card(cx)
+            .gap_2p5()
+            .child(self.field_row("always_on.enabled", false, cx))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(badge(
+                                self.text("实验性", "Experimental"),
+                                Tone::Warning,
+                                cx,
+                            ))
+                            .child(badge(state_label, tone, cx))
+                            .child(note(storage_summary, cx)),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .when(enabled, |row| {
+                                row.child(
+                                    Button::new("always-on-pause-resume")
+                                        .xsmall()
+                                        .rounded(px(7.))
+                                        .label(if paused {
+                                            self.text("恢复录音", "Resume")
+                                        } else {
+                                            self.text("暂停录音", "Pause")
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            let method = if paused {
+                                                "always_on_resume"
+                                            } else {
+                                                "always_on_pause"
+                                            };
+                                            this.commands.request(method, json!({}));
+                                        })),
+                                )
+                            })
+                            .when(segment_count > 0 || span_count > 0, |row| {
+                                row.child(
+                                    Button::new("always-on-clear-storage")
+                                        .xsmall()
+                                        .rounded(px(7.))
+                                        .label(self.text("清空本地缓存", "Clear cache"))
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            this.commands
+                                                .request("always_on_clear_storage", json!({}));
+                                        })),
+                                )
+                            }),
+                    ),
+            );
+
+        if enabled && bluetooth_advisory {
+            content = content.child(banner(
+                self.text(
+                    "当前为蓝牙麦克风：全天常开录音会保持蓝牙 HFP 通话模式并降低耳机播放音质，建议改用内置或有线麦克风。",
+                    "Bluetooth mic active: always-on capture holds HFP/SCO mode and reduces headset playback quality. Built-in or wired mics are recommended.",
+                ),
+                Tone::Warning,
+                cx,
+            ));
+        }
+        if let Some(error) = last_error {
+            content = content.child(banner(error, Tone::Danger, cx));
+        }
+
+        let policy_summary = if self.english() {
+            format!(
+                "{retention_h}h · {max_mb} MB · {} ms pre-roll",
+                get(self.config(), "always_on.preroll_ms")
+                    .as_u64()
+                    .unwrap_or(150)
+            )
+        } else {
+            format!(
+                "保留 {retention_h} 小时 · 上限 {max_mb} MB · 前缓冲 {} ms",
+                get(self.config(), "always_on.preroll_ms")
+                    .as_u64()
+                    .unwrap_or(150)
+            )
+        };
+        let storage_disclosure = self.disclosure(
+            "always-on",
+            self.text("存储保留与标记缓冲", "Retention, storage cap and pre-roll"),
+            policy_summary,
+            |this, cx| {
+                this.field_group(
+                    &[
+                        "always_on.retention_hours",
+                        "always_on.max_storage_mb",
+                        "always_on.preroll_ms",
+                    ],
+                    cx,
+                )
+            },
+            cx,
+        );
+
+        titled(
+            self.text("常开录音模式", "Always-On recording"),
+            v_flex().w_full().min_w_0().gap_2p5().child(content).child(storage_disclosure),
+            cx,
+        )
     }
 
     fn mic_start_button(&self, cx: &mut Context<Self>) -> Button {
@@ -4499,6 +4685,9 @@ impl Settings {
                 "自定义词条 隐私 学习审查 bundle id yaml 词典文件 custom terms privacy learning review file"
             }
             Tab::History => "录音 费用 存储 压缩 recordings billing storage compression",
+            Tab::Labs => {
+                "实验室 实验 常开录音 滚动录音 持续录音 标记 时间段 保留时长 缓存 前缓冲 labs experimental always-on rolling recording mark retention cache preroll"
+            }
         };
         query.to_lowercase().split_whitespace().all(|word| {
             tab.title(en).to_lowercase().contains(word)
@@ -4596,6 +4785,7 @@ impl Settings {
         } else {
             let (name, top, bottom, ink) = match tab {
                 Tab::General => (IconName::Settings, 0x98989d, 0x6e6e73, 0xffffff),
+                Tab::Labs => (IconName::WandSparkles, 0xf59e0b, 0xd97706, 0xffffff),
                 Tab::Audio => (IconName::AudioLines, 0x2b95ff, 0x007aff, 0xffffff),
                 Tab::Recognition => (IconName::Languages, 0x667eea, 0x4c5fd5, 0xffffff),
                 Tab::SmartContext => (IconName::Sparkles, 0x8e72e8, 0x654bc4, 0xffffff),
@@ -4698,7 +4888,7 @@ impl Settings {
         for group in [
             &[Tab::Engine][..],
             &[Tab::Audio, Tab::Recognition, Tab::SmartContext],
-            &[Tab::Dictionary, Tab::History, Tab::General],
+            &[Tab::Dictionary, Tab::History, Tab::General, Tab::Labs],
         ] {
             let mut items = v_flex().gap_0p5();
             let mut has_items = false;
@@ -4860,6 +5050,7 @@ impl Render for Settings {
                 Tab::Dictionary => self.dictionary_page(cx),
                 Tab::History => self.history_page(cx),
                 Tab::General => self.general_page(cx),
+                Tab::Labs => self.labs_page(cx),
             };
             root = root.child(self.settings_sidebar(attention, cx)).child(
                 v_flex()

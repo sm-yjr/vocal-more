@@ -13,9 +13,10 @@ pub enum Tab {
     Dictionary,
     History,
     General,
+    Labs,
 }
 impl Tab {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Engine,
         Self::Audio,
         Self::Recognition,
@@ -23,6 +24,7 @@ impl Tab {
         Self::Dictionary,
         Self::History,
         Self::General,
+        Self::Labs,
     ];
     pub fn id(self) -> &'static str {
         match self {
@@ -33,6 +35,7 @@ impl Tab {
             Self::Dictionary => "dictionary",
             Self::History => "history",
             Self::General => "general",
+            Self::Labs => "labs",
         }
     }
 
@@ -45,6 +48,7 @@ impl Tab {
             Self::Dictionary => ("词典", "Dictionary"),
             Self::History => ("历史", "History"),
             Self::General => ("通用与外观", "General"),
+            Self::Labs => ("实验室", "Labs"),
         };
         if english { en } else { zh }
     }
@@ -58,6 +62,7 @@ impl Tab {
             "dictionary" => Self::Dictionary,
             "history" => Self::History,
             "general" | "appearance" => Self::General,
+            "labs" | "lab" | "experimental" | "always-on" | "always_on" => Self::Labs,
             _ => Self::Engine,
         }
     }
@@ -322,6 +327,64 @@ pub const FIELDS: &[Field] = &[
         "Keep a 90s buffer after dictation to avoid clipping; releases on idle or lock."
     ),
     field!(
+        "always_on.enabled",
+        Labs,
+        "常开录音模式",
+        "Always-On recording",
+        false,
+        Kind::Toggle,
+        "全天本地滚动录音并留存上下文；快捷键改为标记时间段，仅截取该段转写。",
+        "Keep local rolling recording active all day; shortcuts mark a time window and transcribe only that slice."
+    ),
+    field!(
+        "always_on.retention_hours",
+        Labs,
+        "本地保留时长",
+        "Local retention window",
+        true,
+        Kind::Slider {
+            min: 1.,
+            max: 168.,
+            step: 1.,
+            unit: "h",
+            gain_db: false
+        },
+        "超过保留时长的旧录音片段会自动清理。",
+        "Automatically prune sealed local segments older than this window."
+    ),
+    field!(
+        "always_on.max_storage_mb",
+        Labs,
+        "最大本地缓存",
+        "Max local cache",
+        true,
+        Kind::Slider {
+            min: 64.,
+            max: 4096.,
+            step: 64.,
+            unit: "MB",
+            gain_db: false
+        },
+        "达到上限时优先淘汰最早的已封存片段（16 kHz 单声道约 115 MB/小时）。",
+        "Prune oldest sealed segments once storage hits this cap (~115 MB/hour at 16 kHz mono)."
+    ),
+    field!(
+        "always_on.preroll_ms",
+        Labs,
+        "标记前缓冲",
+        "Mark pre-roll",
+        true,
+        Kind::Slider {
+            min: 0.,
+            max: 500.,
+            step: 50.,
+            unit: "ms",
+            gain_db: false
+        },
+        "按下标记时向前补齐的毫秒数，防止漏掉首字。",
+        "Milliseconds of rolling audio prepended when starting a mark."
+    ),
+    field!(
         "audio.gain_mode",
         Audio,
         "增益控制",
@@ -527,6 +590,16 @@ pub const FIELDS: &[Field] = &[
         "Control context sent to models; Minimal omits cursor text and recent turns."
     ),
     field!(
+        "asr.whisper_omni_route",
+        Audio,
+        "气声优先模式（Omni 忠实转写）",
+        "Unvoiced Whisper Route (Omni Verbatim)",
+        false,
+        Kind::Toggle,
+        "极低声纯气声时改用 Omni 实时模型按停顿分段忠实转写，再交由润色模型校准同音字与标点。",
+        "Route unvoiced whispers through Qwen3.8 Omni Realtime with pause-chunked verbatim transcription, then polish in Stage 2."
+    ),
+    field!(
         "asr.realtime_url",
         Recognition,
         "空间实时端点",
@@ -657,6 +730,8 @@ pub fn field_icon(key: &str) -> Option<IconName> {
         "default_mode" => Some(IconName::Keyboard),
         "auto_paste" => Some(IconName::ClipboardPaste),
         "audio.input_device" => Some(IconName::Mic),
+        "asr.whisper_omni_route" => Some(IconName::AudioLines),
+        "always_on.enabled" => Some(IconName::Mic),
         "enable_polish" => Some(IconName::WandSparkles),
         "llm.output_language" => Some(IconName::Globe),
         "llm.level" => Some(IconName::Gauge),
@@ -748,6 +823,23 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
         "输入设备",
         "Input device",
         &["audio.input_device"],
+    ),
+    (
+        Tab::Audio,
+        "低声预设",
+        "Low-voice presets",
+        &["asr.whisper_omni_route"],
+    ),
+    (
+        Tab::Labs,
+        "常开录音模式",
+        "Always-On recording",
+        &[
+            "always_on.enabled",
+            "always_on.retention_hours",
+            "always_on.max_storage_mb",
+            "always_on.preroll_ms",
+        ],
     ),
     (
         Tab::Audio,
@@ -1613,9 +1705,6 @@ mod tests {
             audio_preset_updates("normal")
         );
     }
-    /// Extract actual persisted keys from the existing TypeScript form model,
-    /// then verify that every key is mapped to a native control or composite.
-    /// This fails when a new old-UI option is added without migration coverage.
     fn read_repo_file(rel_path: &str) -> String {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../..")
@@ -1623,7 +1712,9 @@ mod tests {
         std::fs::read_to_string(&path)
             .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()))
     }
-
+    /// Extract actual persisted keys from the existing TypeScript form model,
+    /// then verify that every key is mapped to a native control or composite.
+    /// This fails when a new old-UI option is added without migration coverage.
     #[test]
     fn native_controls_cover_existing_form_contract() {
         let source = read_repo_file("frontend/settings/src/settings/types.ts");
@@ -1676,20 +1767,19 @@ mod tests {
     #[test]
     fn native_actions_cover_existing_frontend_workflows() {
         let sources = [
-            read_repo_file("frontend/settings/src/components/settings/general-settings.tsx"),
-            read_repo_file("frontend/settings/src/components/settings/audio-settings.tsx"),
-            read_repo_file("frontend/settings/src/components/settings/recognition-settings.tsx"),
-            read_repo_file("frontend/settings/src/components/settings/polish-settings.tsx"),
-            read_repo_file("frontend/settings/src/components/settings/shortcuts-settings.tsx"),
-            read_repo_file("frontend/settings/src/components/settings/dictionary-settings.tsx"),
-            read_repo_file("frontend/settings/src/components/settings/history-settings.tsx"),
-            read_repo_file("frontend/settings/src/components/settings/onboarding.tsx"),
-            read_repo_file(
-                "frontend/settings/src/components/settings/whisper-calibration-wizard.tsx",
-            ),
+            "frontend/settings/src/components/settings/general-settings.tsx",
+            "frontend/settings/src/components/settings/audio-settings.tsx",
+            "frontend/settings/src/components/settings/recognition-settings.tsx",
+            "frontend/settings/src/components/settings/polish-settings.tsx",
+            "frontend/settings/src/components/settings/shortcuts-settings.tsx",
+            "frontend/settings/src/components/settings/dictionary-settings.tsx",
+            "frontend/settings/src/components/settings/history-settings.tsx",
+            "frontend/settings/src/components/settings/onboarding.tsx",
+            "frontend/settings/src/components/settings/whisper-calibration-wizard.tsx",
         ];
         let mut count = 0;
-        for source in sources {
+        for rel_path in sources {
+            let source = read_repo_file(rel_path);
             for suffix in source.split("sendAction(\"").skip(1) {
                 let action = suffix.split('"').next().unwrap();
                 assert!(
@@ -1707,7 +1797,6 @@ mod tests {
     #[test]
     fn every_action_has_an_authoritative_backend_or_native_route() {
         let source = read_repo_file("rust/crates/backend/src/application.rs");
-        let platform = read_repo_file("rust/crates/desktop/src/platform/mod.rs");
         let registry = source.split("fn ui_method(action: &str)").nth(1).unwrap();
         let aliases = registry
             .lines()
@@ -1723,6 +1812,7 @@ mod tests {
             aliases.len() > 25,
             "backend registry parser must see the full settings protocol"
         );
+        let platform = read_repo_file("rust/crates/desktop/src/platform/mod.rs");
         for action in ACTIONS {
             let native_method = match *action {
                 "openMicrophoneSettings" => Some("open_microphone_settings"),
@@ -1897,5 +1987,55 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing home icon asset {path} in SettingsIcons"));
             assert!(!bytes.is_empty(), "home icon {path} loaded empty bytes");
         }
+    }
+
+    #[test]
+    fn always_on_lives_under_labs_tab() {
+        assert_eq!(Tab::from_id("labs"), Tab::Labs);
+        assert_eq!(Tab::from_id("experimental"), Tab::Labs);
+        assert_eq!(Tab::from_id("always_on"), Tab::Labs);
+        assert_eq!(Tab::Labs.title(false), "实验室");
+        assert_eq!(Tab::Labs.title(true), "Labs");
+        for key in [
+            "always_on.enabled",
+            "always_on.retention_hours",
+            "always_on.max_storage_mb",
+            "always_on.preroll_ms",
+        ] {
+            let field = FIELDS
+                .iter()
+                .find(|field| field.key == key)
+                .unwrap_or_else(|| panic!("missing field {key}"));
+            assert_eq!(field.tab, Tab::Labs, "{key} must belong to Tab::Labs");
+        }
+    }
+
+    #[test]
+    fn whisper_omni_route_and_microphone_mode_diagnostics_contract() {
+        let field = FIELDS
+            .iter()
+            .find(|field| field.key == "asr.whisper_omni_route")
+            .expect("asr.whisper_omni_route field missing");
+        assert_eq!(field.tab, Tab::Audio);
+        assert!(!field.advanced);
+        assert!(matches!(field.kind, Kind::Toggle));
+        assert!(field_icon("asr.whisper_omni_route").is_some());
+
+        assert_eq!(
+            format_diagnostic_value("active_microphone_mode", &json!("voice_isolation"), false),
+            "语音突显"
+        );
+        assert_eq!(
+            format_diagnostic_value("active_microphone_mode", &json!("voice_isolation"), true),
+            "Voice Isolation"
+        );
+        assert_eq!(
+            format_diagnostic_value("active_microphone_mode", &json!("standard"), true),
+            "Standard"
+        );
+        assert_eq!(
+            format_diagnostic_value("active_microphone_mode", &json!("wide_spectrum"), false),
+            "宽谱模式"
+        );
     }
 }

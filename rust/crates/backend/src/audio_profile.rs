@@ -216,6 +216,7 @@ pub fn classify_device(device: Option<&Value>) -> DeviceProfile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileAdvisory {
     InputMuted,
+    VoiceIsolationActive,
     CardioidVoiceProcessingActive,
     CardioidGainTooHigh,
     CardioidNoiseGateOff,
@@ -226,6 +227,7 @@ impl ProfileAdvisory {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::InputMuted => "input_muted",
+            Self::VoiceIsolationActive => "voice_isolation_active",
             Self::CardioidVoiceProcessingActive => "cardioid_voice_processing_active",
             Self::CardioidGainTooHigh => "cardioid_gain_too_high",
             Self::CardioidNoiseGateOff => "cardioid_noise_gate_off",
@@ -241,6 +243,9 @@ pub fn evaluate_advisory(
 ) -> Option<ProfileAdvisory> {
     if device.is_some_and(|d| d["input_muted"] == true) {
         return Some(ProfileAdvisory::InputMuted);
+    }
+    if device.is_some_and(|d| d["active_microphone_mode"] == "voice_isolation") {
+        return Some(ProfileAdvisory::VoiceIsolationActive);
     }
     if profile == DeviceProfile::CardioidUsb {
         if cfg.get("audio.capture_backend") == "voice_processing" {
@@ -349,10 +354,51 @@ mod tests {
         assert_eq!(ProfileAdvisory::InputMuted.as_str(), "input_muted");
 
         let unmuted_builtin =
-            json!({"name": "MacBook Pro Microphone", "input_muted": false, "input_volume": 1.0});
+            json!({"name": "MacBook Pro Microphone", "input_muted": false, "input_volume": 1.0, "active_microphone_mode": "standard"});
         assert_eq!(
             evaluate_advisory(DeviceProfile::BuiltIn, Some(&unmuted_builtin), &cfg),
             None
+        );
+
+        let voice_isolation_builtin = json!({
+            "name": "MacBook Pro Microphone",
+            "input_muted": false,
+            "active_microphone_mode": "voice_isolation"
+        });
+        assert_eq!(
+            evaluate_advisory(DeviceProfile::BuiltIn, Some(&voice_isolation_builtin), &cfg),
+            Some(ProfileAdvisory::VoiceIsolationActive)
+        );
+        assert_eq!(
+            ProfileAdvisory::VoiceIsolationActive.as_str(),
+            "voice_isolation_active"
+        );
+
+        // InputMuted still takes highest priority over VoiceIsolationActive.
+        let muted_voice_isolation = json!({
+            "name": "MacBook Pro Microphone",
+            "input_muted": true,
+            "active_microphone_mode": "voice_isolation"
+        });
+        assert_eq!(
+            evaluate_advisory(DeviceProfile::BuiltIn, Some(&muted_voice_isolation), &cfg),
+            Some(ProfileAdvisory::InputMuted)
+        );
+
+        // VoiceIsolationActive takes priority over cardioid advisories too.
+        let voice_isolation_seiren = json!({
+            "name": "Razer Seiren X",
+            "transport": "usb",
+            "input_muted": false,
+            "active_microphone_mode": "voice_isolation"
+        });
+        assert_eq!(
+            evaluate_advisory(
+                DeviceProfile::CardioidUsb,
+                Some(&voice_isolation_seiren),
+                &cfg
+            ),
+            Some(ProfileAdvisory::VoiceIsolationActive)
         );
 
         let seiren = json!({

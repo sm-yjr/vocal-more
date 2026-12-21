@@ -655,6 +655,7 @@ mod macos {
                             Tab::Recognition => "enable_polish",
                             Tab::SmartContext => "cursor_context_enabled",
                             Tab::General => "check-updates",
+                            Tab::Labs => "always_on.enabled",
                         };
                         assert!(
                             this.find(anchor)?.role().is_some(),

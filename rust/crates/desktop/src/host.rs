@@ -1480,6 +1480,13 @@ impl DesktopHost {
             "dictionary_changed" => self.snapshot["dictionary"] = params.clone(),
             "semantic_memory_changed" => self.snapshot["semantic_memory"] = params.clone(),
             "icloud_sync_changed" => self.snapshot["icloud_sync"] = params.clone(),
+            "always_on_changed" => {
+                self.snapshot["always_on"] = params.clone();
+                if let Some(platform) = &mut self.platform {
+                    platform.update_menu(&self.snapshot);
+                }
+                self.update_activity(cx);
+            }
             "effective_excluded_changed" => {
                 if let Some(ids) = params.get("bundle_ids").filter(|value| value.is_array())
                     && effective_excluded_rev(&params) >= effective_excluded_rev(&self.snapshot)
@@ -2500,18 +2507,20 @@ impl DesktopHost {
         }
     }
     fn update_activity(&mut self, cx: &Context<Self>) {
-        let active = dictation_activity_needed(&self.snapshot["state"], &self.provisional_start)
-            || self.native_delivery.is_some()
-            || self.deliveries.has_work()
-            || !self.pastes.is_empty()
-            || self
-                .platform
-                .as_ref()
-                .is_some_and(Platform::paste_is_pending);
+        let cancel_armed =
+            dictation_activity_needed(&self.snapshot["state"], &self.provisional_start)
+                || self.native_delivery.is_some()
+                || self.deliveries.has_work()
+                || !self.pastes.is_empty()
+                || self
+                    .platform
+                    .as_ref()
+                    .is_some_and(Platform::paste_is_pending);
+        let prevent_nap = cancel_armed || self.snapshot["always_on"]["capturing"] == true;
         if let Some(platform) = &self.platform {
-            platform.set_cancel_armed(active);
+            platform.set_cancel_armed(cancel_armed);
         }
-        sync_activity(&mut self.activity, active, || {
+        sync_activity(&mut self.activity, prevent_nap, || {
             cx.background_executor()
                 .prevent_app_nap("Vocal More dictation")
         });
@@ -2871,6 +2880,7 @@ fn settings_handles(method: &str) -> bool {
             | "dictionary_learning_changed"
             | "semantic_memory_changed"
             | "icloud_sync_changed"
+            | "always_on_changed"
             | "smart_context_updated"
             | "smart_context_cleared"
             | "recordings_changed"

@@ -100,11 +100,60 @@
 
 namespace {
 
-float reference_dynamics(float sample, float &envelope, float rate) {
+struct ReferenceDynamicsState {
+    float envelope = 0.0F;
+    float low_envelope = 0.0F;
+    float lp_state = 0.0F;
+};
+
+float reference_band_gain(float env) {
+    if (env <= 0.15848932F) return 1.0F;
+    const float over_db = 20.0F * std::log10(env) + 14.0F;
+    constexpr float slope = 1.0F / 2.5F - 1.0F;
+    float gain_db = 0.0F;
+    if (over_db >= 2.0F) {
+        gain_db = slope * over_db;
+    } else if (over_db > -2.0F) {
+        const float delta = over_db + 2.0F;
+        gain_db = slope * (delta * delta) / 8.0F;
+    }
+    return gain_db < 0.0F ? std::pow(10.0F, gain_db / 20.0F) : 1.0F;
+}
+
+float reference_dynamics(float sample, ReferenceDynamicsState &state, float rate) {
+    const float lp_alpha = std::exp(-6.283185307179586F * 380.0F / rate);
+    state.lp_state = lp_alpha * state.lp_state + (1.0F - lp_alpha) * sample;
+    const float low = state.lp_state;
+    const float high = sample - low;
+
+    const float low_level = std::abs(low);
+    const float low_coeff = std::exp(-1.0F / ((low_level > state.low_envelope ? 0.005F : 0.040F) * rate));
+    state.low_envelope = low_coeff * state.low_envelope + (1.0F - low_coeff) * low_level;
+
+    const float high_level = std::abs(high);
+    const float high_coeff = std::exp(-1.0F / ((high_level > state.envelope ? 0.005F : 0.022F) * rate));
+    state.envelope = high_coeff * state.envelope + (1.0F - high_coeff) * high_level;
+
+    const float low_gain = reference_band_gain(state.low_envelope);
+    const float high_gain = reference_band_gain(state.envelope);
+    if (low_gain < 1.0F || high_gain < 1.0F) {
+        sample = low * low_gain + high * high_gain;
+    }
+
+    constexpr float knee = 0.708F;
+    constexpr float headroom = 0.944F - knee;
+    if (std::abs(sample) > knee) {
+        const float limited = knee + headroom * std::tanh((std::abs(sample) - knee) / headroom);
+        sample = sample >= 0 ? limited : -limited;
+    }
+    return sample;
+}
+
+float legacy_broadband_dynamics(float sample, float &envelope, float rate) {
     const float level = std::abs(sample);
     const float coefficient = std::exp(-1.0F / ((level > envelope ? 0.005F : 0.090F) * rate));
     envelope = coefficient * envelope + (1.0F - coefficient) * level;
-    if (envelope > 1.0e-5F) {
+    if (envelope > 0.11220185F) {
         const float over_db = 20.0F * std::log10(envelope) + 16.0F;
         constexpr float slope = 1.0F / 3.0F - 1.0F;
         float gain_db = 0.0F;
@@ -131,7 +180,7 @@ void verify_dsp() {
     ButterworthHighpass4 filter(517);
     LowVoiceDynamics dynamics;
     BiquadSection first, second;
-    float envelope = 0;
+    ReferenceDynamicsState dyn_state;
     uint32_t offset = 0;
     for (size_t block = 0; block < std::size(sizes); ++block) {
         if (block == 7) {
@@ -139,7 +188,7 @@ void verify_dsp() {
             first.reset();
             second.reset();
             dynamics.reset();
-            envelope = 0;
+            dyn_state = {};
         }
         const float rate = block < 6 ? 16000.0F : 48000.0F;
         const double cutoff = cutoffs[block];
@@ -162,7 +211,7 @@ void verify_dsp() {
             const float source = whisper_and_plosive[i];
             const float expected = static_cast<float>(second.process(first.process(source)));
             assert(std::abs(filtered[i] - expected) <= 2e-10F + 2e-7F * std::abs(expected));
-            assert(std::abs(compressed[i] - reference_dynamics(source, envelope, rate)) <= 2e-7F);
+            assert(std::abs(compressed[i] - reference_dynamics(source, dyn_state, rate)) <= 2e-7F);
         }
     }
 }
@@ -197,7 +246,7 @@ void verify_dsp_snapshot_under_concurrent_updates() {
     BiquadSection first, second;
     first.configure_highpass(16000, 320, ButterworthHighpass4::kQ1);
     second.configure_highpass(16000, 320, ButterworthHighpass4::kQ2);
-    float envelope = 0.0F;
+    ReferenceDynamicsState dyn_state;
     const auto process_block = [&] {
         const float signal[block_frames] = {0.25F};
         consume_converted(&stream, signal, block_frames);
@@ -210,7 +259,7 @@ void verify_dsp_snapshot_under_concurrent_updates() {
             float sample = signal[i];
             if (profile_b) {
                 sample = static_cast<float>(second.process(first.process(sample)));
-                sample = reference_dynamics(sample * 8.0F, envelope, 16000.0F);
+                sample = reference_dynamics(sample * 8.0F, dyn_state, 16000.0F);
             }
             const auto expected = static_cast<int16_t>(sample * 32767.0F);
             assert(std::abs(pcm[i] - expected) <= 1);
@@ -254,9 +303,9 @@ void verify_unity_gain_limiter() {
     assert(limited[1] < limited[2] && limited[1] < linear[1]);
     assert(limited[3] < limited[4] && limited[4] > linear[4]);
     assert(limited_rms == linear_rms);
-    float envelope = 0.0F;
+    ReferenceDynamicsState dyn_state;
     for (size_t i = 0; i < std::size(input); ++i) {
-        const auto expected = static_cast<int16_t>(32767.0F * reference_dynamics(input[i], envelope, 16000.0F));
+        const auto expected = static_cast<int16_t>(32767.0F * reference_dynamics(input[i], dyn_state, 16000.0F));
         assert(std::abs(limited[i] - expected) <= 1);
         assert(std::abs(limited[i]) < 32767);
     }
@@ -435,11 +484,11 @@ void verify_resampled_whisper_drain() {
     BiquadSection first, second;
     first.configure_highpass(rate, cutoff, ButterworthHighpass4::kQ1);
     second.configure_highpass(rate, cutoff, ButterworthHighpass4::kQ2);
-    float envelope = 0.0F;
+    ReferenceDynamicsState dyn_state;
     int max_error = 0;
     for (size_t i = 0; i < pcm.size(); ++i) {
         const float filtered = static_cast<float>(second.process(first.process(converted[i])));
-        const float limited = reference_dynamics(filtered * gain, envelope, rate);
+        const float limited = reference_dynamics(filtered * gain, dyn_state, rate);
         const auto expected = static_cast<int16_t>(32767.0F * limited);
         max_error = std::max(max_error, std::abs(pcm[i] - expected));
         assert(std::abs(pcm[i]) < 32767);
@@ -1488,6 +1537,125 @@ void verify_automatic_gain_dsp_bypass_invariant() {
     std::puts("automatic_gain DSP bypass invariant passed");
 }
 
+void verify_unvoiced_whisper_vowel_recovery() {
+    constexpr float rate = 16000.0F;
+    constexpr uint32_t burst_frames = 240;  // 15 ms plosive / sibilant burst
+    constexpr uint32_t vowel_frames = 800;  // 50 ms quiet whispered vowel immediately following
+    constexpr uint32_t total_frames = burst_frames + vowel_frames;
+
+    const auto rms_slice = [](const std::vector<float> &buf, uint32_t begin, uint32_t end) {
+        double sum = 0.0;
+        for (uint32_t i = begin; i < end; ++i) {
+            sum += static_cast<double>(buf[i]) * static_cast<double>(buf[i]);
+        }
+        return std::sqrt(sum / static_cast<double>(end - begin));
+    };
+
+    // 1. Low-frequency breath/plosive pop (120 Hz, 0.90 peak, 15 ms) -> quiet whispered vowel
+    //    (multi-formant 1.1 kHz + 2.4 kHz @ -28 dBFS). Two-band crossover prevents sub-380 Hz
+    //    pops from ducking the formant band.
+    {
+        std::vector<float> signal(total_frames, 0.0F);
+        for (uint32_t i = 0; i < burst_frames; ++i) {
+            signal[i] = 0.90F * std::sin(2.0F * static_cast<float>(M_PI) * 120.0F * i / rate);
+        }
+        for (uint32_t i = burst_frames; i < total_frames; ++i) {
+            const float t = static_cast<float>(i - burst_frames) / rate;
+            signal[i] = 0.032F * std::sin(2.0F * static_cast<float>(M_PI) * 1100.0F * t)
+                      + 0.022F * std::sin(2.0F * static_cast<float>(M_PI) * 2400.0F * t);
+        }
+
+        std::vector<float> upgraded = signal;
+        LowVoiceDynamics dynamics;
+        dynamics.process_in_place(upgraded.data(), total_frames, rate);
+
+        std::vector<float> legacy = signal;
+        float legacy_env = 0.0F;
+        for (float &s : legacy) s = legacy_broadband_dynamics(s, legacy_env, rate);
+
+        const double dry_rms = rms_slice(signal, burst_frames + 80, total_frames);
+        const double upgraded_rms = rms_slice(upgraded, burst_frames + 80, total_frames);
+        const double legacy_rms = rms_slice(legacy, burst_frames + 80, total_frames);
+        const double upgraded_loss_db = 20.0 * std::log10(upgraded_rms / dry_rms);
+        const double legacy_loss_db = 20.0 * std::log10(legacy_rms / dry_rms);
+        assert(upgraded_loss_db > -1.0);
+        assert(upgraded_loss_db > legacy_loss_db + 3.0);
+    }
+
+    // 2. High-frequency sibilant/aspirated burst (3.5 kHz, 0.90 peak, 15 ms) -> quiet whispered
+    //    vowel (50 ms). Fast high-band release (~22 ms) preserves far more post-burst vowel energy
+    //    than legacy 90 ms broadband DRC.
+    {
+        std::vector<float> signal(total_frames, 0.0F);
+        for (uint32_t i = 0; i < burst_frames; ++i) {
+            signal[i] = 0.90F * std::sin(2.0F * static_cast<float>(M_PI) * 3500.0F * i / rate);
+        }
+        for (uint32_t i = burst_frames; i < total_frames; ++i) {
+            const float t = static_cast<float>(i - burst_frames) / rate;
+            signal[i] = 0.032F * std::sin(2.0F * static_cast<float>(M_PI) * 1200.0F * t)
+                      + 0.022F * std::sin(2.0F * static_cast<float>(M_PI) * 2600.0F * t);
+        }
+
+        std::vector<float> upgraded = signal;
+        LowVoiceDynamics dynamics;
+        dynamics.process_in_place(upgraded.data(), total_frames, rate);
+
+        std::vector<float> legacy = signal;
+        float legacy_env = 0.0F;
+        for (float &s : legacy) s = legacy_broadband_dynamics(s, legacy_env, rate);
+
+        const double dry_rms = rms_slice(signal, burst_frames + 160, total_frames);
+        const double upgraded_rms = rms_slice(upgraded, burst_frames + 160, total_frames);
+        const double legacy_rms = rms_slice(legacy, burst_frames + 160, total_frames);
+        const double upgraded_gain_over_legacy_db = 20.0 * std::log10(upgraded_rms / legacy_rms);
+        assert(upgraded_rms > 0.85 * dry_rms);
+        assert(upgraded_gain_over_legacy_db > 2.5);
+    }
+
+    // 3. Normal speech below -16 dBFS stays strictly linear; extreme peaks stay <= -0.4 dBFS.
+    {
+        constexpr uint32_t frames = 640;
+        std::vector<float> linear(frames);
+        for (uint32_t i = 0; i < frames; ++i) {
+            linear[i] = 0.12F * std::sin(2.0F * static_cast<float>(M_PI) * 600.0F * i / rate);
+        }
+        auto processed = linear;
+        LowVoiceDynamics dynamics;
+        dynamics.process_in_place(processed.data(), frames, rate);
+        for (uint32_t i = 0; i < frames; ++i) {
+            assert(std::abs(processed[i] - linear[i]) <= 1e-6F);
+        }
+
+        std::vector<float> hot(frames, 2.0F);
+        for (uint32_t i = 1; i < frames; i += 2) hot[i] = -2.0F;
+        dynamics.process_in_place(hot.data(), frames, rate);
+        for (float s : hot) {
+            assert(std::isfinite(s));
+            assert(std::abs(s) <= 0.955F);  // strictly <= -0.4 dBFS
+        }
+    }
+
+    std::puts("unvoiced whisper vowel recovery and ceiling probe passed");
+}
+
+void verify_microphone_modes_abi() {
+    char preferred[64] = {};
+    char active[64] = {};
+    assert(vm_audio_microphone_modes(preferred, sizeof(preferred), active, sizeof(active)) == 0);
+    const auto valid_label = [](const char *label) {
+        return std::strcmp(label, "standard") == 0
+            || std::strcmp(label, "wide_spectrum") == 0
+            || std::strcmp(label, "voice_isolation") == 0
+            || std::strcmp(label, "unavailable") == 0;
+    };
+    assert(valid_label(preferred));
+    assert(valid_label(active));
+    assert(vm_audio_microphone_modes(preferred, 0, active, sizeof(active)) == -1);
+    assert(vm_audio_microphone_modes(nullptr, 16, active, sizeof(active)) == -1);
+    assert(vm_audio_microphone_modes(preferred, 4, active, sizeof(active)) == -1);
+    std::printf("microphone modes ABI: preferred=%s active=%s\n", preferred, active);
+}
+
 }  // namespace
 
 int main() {
@@ -1516,5 +1684,7 @@ int main() {
         verify_hal_standby_splice_and_wipe();
         verify_noise_gate_expander();
         verify_automatic_gain_dsp_bypass_invariant();
+        verify_unvoiced_whisper_vowel_recovery();
+        verify_microphone_modes_abi();
     }
 }

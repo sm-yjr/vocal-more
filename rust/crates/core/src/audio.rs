@@ -174,6 +174,7 @@ type CreateConfigured = unsafe extern "C" fn(
 ) -> *mut c_void;
 type ListDevices = unsafe extern "C" fn(*mut c_char, usize) -> i32;
 type Authorization = unsafe extern "C" fn() -> i32;
+type MicrophoneModes = unsafe extern "C" fn(*mut c_char, usize, *mut c_char, usize) -> i32;
 type Transliterate = unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> i32;
 type SetDsp = unsafe extern "C" fn(*mut c_void, f32, bool, f32, bool);
 type SetNoiseGate = unsafe extern "C" fn(*mut c_void, bool, f32);
@@ -444,6 +445,7 @@ struct NativeSymbols {
     create_configured: Option<CreateConfigured>,
     list_devices: Option<ListDevices>,
     authorization: Option<Authorization>,
+    microphone_modes: Option<MicrophoneModes>,
     transliterate: Option<Transliterate>,
     set_dsp: Option<SetDsp>,
     set_noise_gate: Option<SetNoiseGate>,
@@ -550,6 +552,9 @@ impl NativeAudio {
     pub fn microphone_authorization(&self) -> Result<i32> {
         self.0.symbols.authorization()
     }
+    pub fn microphone_modes(&self) -> (Option<String>, Option<String>) {
+        self.0.symbols.microphone_modes()
+    }
     pub fn transliterate(&self, text: &str) -> Option<String> {
         if text.is_ascii() {
             return Some(text.to_owned());
@@ -568,6 +573,134 @@ impl NativeAudio {
     /// Release any idle standby or warm graph on shutdown.
     pub fn shutdown(&self) {
         let _ = self.0.worker.release_standby();
+    }
+
+    /// Start a single-owner continuous native capture stream (used by Always-On mode).
+    /// Reuses the exact same `NativeLease`, two-phase drain, and route-discontinuity
+    /// machinery as manual dictation capture.
+    pub fn start_continuous_capture(
+        &self,
+        source: &Source,
+        startup_deadline: Instant,
+    ) -> Result<ContinuousCapture> {
+        let (dsp, device) = match source {
+            Source::Native { dsp } => (dsp.clone(), None),
+            Source::ConfiguredNative { dsp, device } => {
+                device.validate()?;
+                (dsp.clone(), Some(device.clone()))
+            }
+            _ => bail!("continuous native capture requires a native audio source"),
+        };
+        dsp.validate()?;
+        ensure!(
+            !self.quarantined(),
+            "native cleanup failed; restart host before capturing again"
+        );
+        ensure!(!self.busy(), "native audio capture or cleanup is already active");
+        let stop = CancellationToken::new();
+        let cancel = CancellationToken::new();
+        let wake = SessionWake::default();
+        let (raw_tx, mut raw_rx) = mpsc::channel(crate::AUDIO_QUEUE_BLOCKS);
+        let (event_tx, event_rx) = mpsc::channel(crate::AUDIO_QUEUE_BLOCKS);
+        self.0.capture(
+            worker::Capture {
+                wake: wake.clone(),
+                dsp,
+                device,
+                include_preroll: false,
+                stop: stop.clone(),
+                cancel: cancel.clone(),
+                startup_deadline,
+            },
+            raw_tx,
+        )?;
+        tokio::spawn(async move {
+            while let Some(input) = raw_rx.recv().await {
+                let event = match input {
+                    Input::Ready => CaptureEvent::Ready,
+                    Input::Pcm {
+                        bytes,
+                        rms,
+                        produced_at,
+                    } => {
+                        let rms = rms.unwrap_or_else(|| {
+                            let samples = bytes
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|pair| i16::from_le_bytes(*pair));
+                            pcm_rms(samples)
+                        });
+                        CaptureEvent::Pcm {
+                            bytes,
+                            rms,
+                            produced_at,
+                        }
+                    }
+                    Input::Discontinuity => CaptureEvent::Discontinuity,
+                    Input::Finish => CaptureEvent::End,
+                    Input::Fault(message) => CaptureEvent::Fault(message),
+                };
+                if event_tx.send(event).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(ContinuousCapture {
+            stop,
+            cancel,
+            wake,
+            rx: event_rx,
+        })
+    }
+}
+
+/// Events emitted by a continuous capture stream (native or synthetic).
+#[derive(Clone, Debug)]
+pub enum CaptureEvent {
+    Ready,
+    Pcm {
+        bytes: Bytes,
+        rms: f64,
+        produced_at: Instant,
+    },
+    Discontinuity,
+    End,
+    Fault(String),
+}
+
+/// Handle to a running continuous native capture session. Dropping cancels capture.
+pub struct ContinuousCapture {
+    stop: CancellationToken,
+    cancel: CancellationToken,
+    wake: SessionWake,
+    rx: mpsc::Receiver<CaptureEvent>,
+}
+
+impl ContinuousCapture {
+    pub async fn recv(&mut self) -> Option<CaptureEvent> {
+        self.rx.recv().await
+    }
+
+    /// Request graceful two-phase drain and hardware release.
+    pub fn stop(&self) {
+        self.stop.cancel();
+        self.wake.signal();
+    }
+
+    /// Request immediate cancellation and hardware release.
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+        self.stop.cancel();
+        self.wake.signal();
+    }
+}
+
+impl Drop for ContinuousCapture {
+    fn drop(&mut self) {
+        if !self.stop.is_cancelled() {
+            self.cancel();
+        }
     }
 }
 
@@ -612,6 +745,10 @@ impl NativeSymbols {
                     .map(|v| *v),
                 authorization: library
                     .get::<Authorization>(b"vm_audio_microphone_authorization\0")
+                    .ok()
+                    .map(|v| *v),
+                microphone_modes: library
+                    .get::<MicrophoneModes>(b"vm_audio_microphone_modes\0")
                     .ok()
                     .map(|v| *v),
                 transliterate: library
@@ -698,7 +835,48 @@ impl NativeSymbols {
 
     fn diagnostic_value(&self) -> Value {
         let snapshot = *self.diagnostics.lock().unwrap();
-        snapshot.value()
+        let mut value = snapshot.value();
+        let (preferred, active) = self.microphone_modes();
+        if let Some(preferred) = preferred.as_deref() {
+            value["preferred_microphone_mode"] = json!(preferred);
+            if let Some(last) = value.get_mut("last_session").and_then(Value::as_object_mut) {
+                last.insert("preferred_microphone_mode".into(), json!(preferred));
+            }
+        }
+        if let Some(active) = active.as_deref() {
+            value["active_microphone_mode"] = json!(active);
+            if let Some(last) = value.get_mut("last_session").and_then(Value::as_object_mut) {
+                last.insert("active_microphone_mode".into(), json!(active));
+            }
+        }
+        value
+    }
+
+    fn microphone_modes(&self) -> (Option<String>, Option<String>) {
+        let Some(call) = self.microphone_modes else {
+            return (None, None);
+        };
+        let mut preferred = [0u8; 64];
+        let mut active = [0u8; 64];
+        // SAFETY: writable buffers remain valid for the synchronous read-only call
+        // and the native function does not open any audio device or stream.
+        let status = unsafe {
+            call(
+                preferred.as_mut_ptr().cast(),
+                preferred.len(),
+                active.as_mut_ptr().cast(),
+                active.len(),
+            )
+        };
+        if status != 0 {
+            return (None, None);
+        }
+        let parse = |buf: &[u8]| {
+            let end = buf.iter().position(|b| *b == 0)?;
+            let label = std::str::from_utf8(&buf[..end]).ok()?.trim();
+            (!label.is_empty()).then(|| label.to_owned())
+        };
+        (parse(&preferred), parse(&active))
     }
 
     fn preview(&self, dsp: Dsp) -> Result<()> {

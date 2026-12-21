@@ -132,18 +132,25 @@ pub(crate) async fn finish_until(
         .unwrap_or(("", "", ""));
     let completion = if realtime_completed {
         let mut primary = status.transcript;
+        let audio_seconds = (status.pcm_bytes > 0)
+            .then_some(status.pcm_bytes as f64 / (vocal_more_core::SAMPLE_RATE as f64 * 2.0));
         if !bypass_raw.is_empty()
             && primary.trim() != bypass_raw
-            && let Some(reason) =
-                guard::detect_answer_drift(&primary, &bypass_raw, &provider.config).or_else(|| {
-                    guard::detect_context_echo(
-                        &primary,
-                        &bypass_raw,
-                        cursor_before,
-                        cursor_after,
-                        cursor_selected,
-                    )
-                })
+            && let Some(reason) = guard::detect_answer_drift_with_audio(
+                &primary,
+                &bypass_raw,
+                &provider.config,
+                audio_seconds,
+            )
+            .or_else(|| {
+                guard::detect_context_echo(
+                    &primary,
+                    &bypass_raw,
+                    cursor_before,
+                    cursor_after,
+                    cursor_selected,
+                )
+            })
         {
             warnings.push(reason.warning().into());
             primary = bypass_raw.clone();
@@ -346,6 +353,7 @@ mod tests {
                 "ws://127.0.0.1:1",
             )?;
             let mut config = Config::default();
+            config.apply_update("asr.whisper_omni_route", &json!(false))?;
             config.apply_update("asr.model", &json!("qwen-audio-3.1-asr-flash-message"))?;
             config.apply_update("enable_polish", &json!(true))?;
             let provider = Provider::new(config, vec![], "", endpoints, None);
@@ -468,6 +476,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn omni_drift_guard_preserves_long_whisper_and_catches_short_expansion_and_prefix()
+    -> Result<()> {
+        let make_provider = || -> Result<Provider> {
+            let mut config = Config::default();
+            config.apply_update("asr.model", &json!("qwen3.8-omni-flash-realtime"))?;
+            config.apply_update("enable_polish", &json!(false))?;
+            Ok(Provider::new(
+                config,
+                vec![],
+                "",
+                Endpoints::loopback("http://127.0.0.1:1", "ws://127.0.0.1:1")?,
+                Some("fixture-key"),
+            ))
+        };
+
+        // (a) 20 s whisper: accurate 75-char Omni output must NOT be overwritten by 12-char broken sidecar.
+        let long_whisper = "今天下午在星巴克测试低声耳语识别效果发现长段气声输入时副路纯语音识别会丢掉很多音节但是主路多模态模型能够完整还原用户的真实口述内容并且保持语意连贯";
+        let broken_sidecar = "今天下午星巴克测试结果好";
+        let outcome_whisper = finish(
+            make_provider()?,
+            Status {
+                phase: Phase::Completed,
+                pcm_bytes: 20 * 32_000, // 20.0 s
+                transcript: long_whisper.into(),
+                raw_transcript: broken_sidecar.into(),
+                usage: json!({"input_tokens": 200, "output_tokens": 75}),
+                ..Default::default()
+            },
+            Path::new("/nonexistent.wav"),
+            "",
+            &CancellationToken::new(),
+            Arc::new(|_| {}),
+            None,
+        )
+        .await?;
+        assert_eq!(outcome_whisper.final_text, long_whisper);
+        assert!(outcome_whisper.warnings.is_empty());
+
+        // (b) 2.5 s short question: 80-char answer vs 10-char sidecar is STILL caught as RunawayExpansion.
+        let short_sidecar = "今天北京天气怎么样啊";
+        let short_answer = "今天北京天气晴朗气温二十度左右空气质量优良微风二级非常适合户外活动和日常通勤建议早晚适当添衣避免着凉感冒并且祝您今天工作生活一切顺利愉快开心每一天";
+        let outcome_short = finish(
+            make_provider()?,
+            Status {
+                phase: Phase::Completed,
+                pcm_bytes: 80_000, // 2.5 s
+                transcript: short_answer.into(),
+                raw_transcript: short_sidecar.into(),
+                usage: json!({"input_tokens": 80, "output_tokens": 80}),
+                ..Default::default()
+            },
+            Path::new("/nonexistent.wav"),
+            "",
+            &CancellationToken::new(),
+            Arc::new(|_| {}),
+            None,
+        )
+        .await?;
+        assert_eq!(outcome_short.final_text, short_sidecar);
+        assert!(
+            outcome_short
+                .warnings
+                .iter()
+                .any(|w| w.contains("abnormal output expansion"))
+        );
+
+        // (c) 20 s assistant reply starting with "好的，我可以帮你..." is STILL caught as AssistantReplyPrefix.
+        let outcome_prefix = finish(
+            make_provider()?,
+            Status {
+                phase: Phase::Completed,
+                pcm_bytes: 20 * 32_000, // 20.0 s
+                transcript: "好的，我可以帮你总结刚才的低声识别测试结果并整理成下一步行动项清单。".into(),
+                raw_transcript: broken_sidecar.into(),
+                usage: json!({"input_tokens": 200, "output_tokens": 40}),
+                ..Default::default()
+            },
+            Path::new("/nonexistent.wav"),
+            "",
+            &CancellationToken::new(),
+            Arc::new(|_| {}),
+            None,
+        )
+        .await?;
+        assert_eq!(outcome_prefix.final_text, broken_sidecar);
+        assert!(
+            outcome_prefix
+                .warnings
+                .iter()
+                .any(|w| w.contains("assistant-style reply drift"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn short_silence_hallucination_is_rejected_before_paste() -> Result<()> {
         let provider = Provider::new(
             Config::default(),
@@ -549,6 +652,7 @@ mod tests {
             "ws://127.0.0.1:1",
         )?;
         let mut config = Config::default();
+        config.apply_update("asr.whisper_omni_route", &json!(false))?;
         config.apply_update("llm.level", &json!("balanced"))?;
         config.apply_update("llm.structured", &json!(true))?;
         let provider = Provider::new(config.clone(), vec![], "", endpoints, Some("fixture-key"));

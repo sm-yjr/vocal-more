@@ -29,7 +29,8 @@
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": []
+        "extra_corpus_terms": [],
+        "whisper_omni_route": true
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",
@@ -88,7 +89,14 @@
       "screen_context_enabled": true,
       "cursor_context_enabled": true,
       "default_mode": "realtime_long",
-      "update_channel": null
+      "update_channel": null,
+      "always_on": {
+        "enabled": false,
+        "retention_hours": 24,
+        "max_storage_mb": 1024,
+        "segment_seconds": 60,
+        "preroll_ms": 150
+      }
     }
   },
   {
@@ -123,7 +131,8 @@
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": []
+        "extra_corpus_terms": [],
+        "whisper_omni_route": true
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",
@@ -182,7 +191,14 @@
       "screen_context_enabled": true,
       "cursor_context_enabled": true,
       "default_mode": "realtime_long",
-      "update_channel": null
+      "update_channel": null,
+      "always_on": {
+        "enabled": false,
+        "retention_hours": 24,
+        "max_storage_mb": 1024,
+        "segment_seconds": 60,
+        "preroll_ms": 150
+      }
     }
   },
   {
@@ -220,7 +236,8 @@
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": []
+        "extra_corpus_terms": [],
+        "whisper_omni_route": true
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",
@@ -279,7 +296,14 @@
       "screen_context_enabled": true,
       "cursor_context_enabled": true,
       "default_mode": "realtime_long",
-      "update_channel": null
+      "update_channel": null,
+      "always_on": {
+        "enabled": false,
+        "retention_hours": 24,
+        "max_storage_mb": 1024,
+        "segment_seconds": 60,
+        "preroll_ms": 150
+      }
     }
   },
   {
@@ -317,7 +341,8 @@
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": []
+        "extra_corpus_terms": [],
+        "whisper_omni_route": true
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",
@@ -376,7 +401,14 @@
       "screen_context_enabled": true,
       "cursor_context_enabled": true,
       "default_mode": "realtime_long",
-      "update_channel": null
+      "update_channel": null,
+      "always_on": {
+        "enabled": false,
+        "retention_hours": 24,
+        "max_storage_mb": 1024,
+        "segment_seconds": 60,
+        "preroll_ms": 150
+      }
     }
   },
   {
@@ -413,7 +445,8 @@
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": []
+        "extra_corpus_terms": [],
+        "whisper_omni_route": true
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",
@@ -472,7 +505,14 @@
       "screen_context_enabled": true,
       "cursor_context_enabled": true,
       "default_mode": "realtime_long",
-      "update_channel": null
+      "update_channel": null,
+      "always_on": {
+        "enabled": false,
+        "retention_hours": 24,
+        "max_storage_mb": 1024,
+        "segment_seconds": 60,
+        "preroll_ms": 150
+      }
     }
   },
   {
@@ -507,7 +547,8 @@
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": []
+        "extra_corpus_terms": [],
+        "whisper_omni_route": true
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",
@@ -566,7 +607,14 @@
       "screen_context_enabled": true,
       "cursor_context_enabled": true,
       "default_mode": "realtime_long",
-      "update_channel": null
+      "update_channel": null,
+      "always_on": {
+        "enabled": false,
+        "retention_hours": 24,
+        "max_storage_mb": 1024,
+        "segment_seconds": 60,
+        "preroll_ms": 150
+      }
     }
   },
   {
@@ -605,7 +653,8 @@
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": []
+        "extra_corpus_terms": [],
+        "whisper_omni_route": true
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",
@@ -664,7 +713,14 @@
       "screen_context_enabled": true,
       "cursor_context_enabled": true,
       "default_mode": "realtime_long",
-      "update_channel": null
+      "update_channel": null,
+      "always_on": {
+        "enabled": false,
+        "retention_hours": 24,
+        "max_storage_mb": 1024,
+        "segment_seconds": 60,
+        "preroll_ms": 150
+      }
     }
   },
   {
@@ -707,7 +763,8 @@
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": []
+        "extra_corpus_terms": [],
+        "whisper_omni_route": true
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",
@@ -766,7 +823,14 @@
       "screen_context_enabled": true,
       "cursor_context_enabled": true,
       "default_mode": "realtime_long",
-      "update_channel": null
+      "update_channel": null,
+      "always_on": {
+        "enabled": false,
+        "retention_hours": 24,
+        "max_storage_mb": 1024,
+        "segment_seconds": 60,
+        "preroll_ms": 150
+      }
     }
   },
   {
@@ -805,7 +869,8 @@
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": []
+        "extra_corpus_terms": [],
+        "whisper_omni_route": true
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",
@@ -864,7 +929,14 @@
       "screen_context_enabled": true,
       "cursor_context_enabled": true,
       "default_mode": "realtime_long",
-      "update_channel": null
+      "update_channel": null,
+      "always_on": {
+        "enabled": false,
+        "retention_hours": 24,
+        "max_storage_mb": 1024,
+        "segment_seconds": 60,
+        "preroll_ms": 150
+      }
     }
   },
   {
@@ -903,7 +975,8 @@
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": []
+        "extra_corpus_terms": [],
+        "whisper_omni_route": true
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",
@@ -962,7 +1035,14 @@
       "screen_context_enabled": false,
       "cursor_context_enabled": true,
       "default_mode": "realtime_long",
-      "update_channel": null
+      "update_channel": null,
+      "always_on": {
+        "enabled": false,
+        "retention_hours": 24,
+        "max_storage_mb": 1024,
+        "segment_seconds": 60,
+        "preroll_ms": 150
+      }
     }
   },
   {
@@ -1005,7 +1085,8 @@
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": []
+        "extra_corpus_terms": [],
+        "whisper_omni_route": true
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",
@@ -1064,7 +1145,14 @@
       "screen_context_enabled": false,
       "cursor_context_enabled": true,
       "default_mode": "realtime_long",
-      "update_channel": null
+      "update_channel": null,
+      "always_on": {
+        "enabled": false,
+        "retention_hours": 24,
+        "max_storage_mb": 1024,
+        "segment_seconds": 60,
+        "preroll_ms": 150
+      }
     }
   },
   {
@@ -1101,7 +1189,8 @@
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": []
+        "extra_corpus_terms": [],
+        "whisper_omni_route": true
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",
@@ -1160,7 +1249,14 @@
       "screen_context_enabled": true,
       "cursor_context_enabled": true,
       "default_mode": "realtime_long",
-      "update_channel": null
+      "update_channel": null,
+      "always_on": {
+        "enabled": false,
+        "retention_hours": 24,
+        "max_storage_mb": 1024,
+        "segment_seconds": 60,
+        "preroll_ms": 150
+      }
     }
   }
 ]

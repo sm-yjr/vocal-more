@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! One command owner, bounded messages, independent cancellable network jobs.
 use crate::{
+    always_on::{
+        self, AlwaysOnController, AlwaysOnState, CaptureFactory, LiveTapEvent, MarkedSpan,
+        NativeCaptureFactory, RetentionPolicy, RuntimeConfig as AlwaysOnRuntimeConfig,
+        TimelineEvent,
+    },
     billing,
     catalog::CONTRACT,
     config::{
@@ -78,6 +83,8 @@ pub struct Options {
     history_write_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     embedding_sync_hook: Option<EmbeddingSyncHook>,
     archive_stall: Option<(u32, CancellationToken)>,
+    always_on_capture_factory: Option<Arc<dyn CaptureFactory>>,
+    always_on_backoff_ms: Option<Vec<u64>>,
     #[cfg(feature = "perf-test")]
     observation_projection_hook: Option<crate::observation::ProjectionHook>,
     #[cfg(test)]
@@ -105,6 +112,8 @@ impl Options {
             history_write_hook: None,
             embedding_sync_hook: None,
             archive_stall: None,
+            always_on_capture_factory: None,
+            always_on_backoff_ms: None,
             #[cfg(feature = "perf-test")]
             observation_projection_hook: None,
             #[cfg(test)]
@@ -186,6 +195,17 @@ impl Options {
     ) {
         assert!(self.allow_test_sources);
         self.archive_stall = Some((byte_budget, release));
+    }
+
+    #[doc(hidden)]
+    pub fn set_always_on_capture_factory_for_test(
+        &mut self,
+        factory: Arc<dyn CaptureFactory>,
+        backoff_ms: Option<Vec<u64>>,
+    ) {
+        assert!(self.allow_test_sources);
+        self.always_on_capture_factory = Some(factory);
+        self.always_on_backoff_ms = backoff_ms;
     }
 
     #[cfg(feature = "perf-test")]
@@ -408,6 +428,18 @@ enum Internal {
         result: std::result::Result<(), String>,
     },
     ICloudPushFinished(ICloudPushFinishedPayload),
+    AlwaysOnTimeline(TimelineEvent),
+    AlwaysOnTapPcm {
+        generation: u64,
+        core_generation: u64,
+        bytes: bytes::Bytes,
+        rms: f64,
+    },
+    AlwaysOnTapDiscontinuity {
+        generation: u64,
+        core_generation: u64,
+    },
+    ReconcileAlwaysOn,
     BackgroundError(anyhow::Error),
 }
 
@@ -454,6 +486,14 @@ enum ContextOrigin {
     Allowed { bundle_id: String, app_name: String },
 }
 
+struct ActiveAlwaysOnMark {
+    mark_id: u64,
+    start_unix_ms: u64,
+    end_unix_ms: Option<u64>,
+    tap_stop: CancellationToken,
+    detached: bool,
+}
+
 struct Active {
     generation: u64,
     core_generation: u64,
@@ -464,6 +504,7 @@ struct Active {
     mode: String,
     microphone_test: bool,
     is_native: bool,
+    always_on_mark: Option<ActiveAlwaysOnMark>,
     mic_started: bool,
     finish_at: Option<Instant>,
     tail_finish: Option<CancellationToken>,
@@ -591,6 +632,12 @@ struct State {
     smart_context_view_rev: u64,
     started_at: Instant,
     standby_lifecycle: StandbyLifecycle,
+    always_on: Option<AlwaysOnController>,
+    always_on_paused_for_mic_test: bool,
+    last_always_on_enabled: bool,
+    last_always_on_policy: RetentionPolicy,
+    last_always_on_preroll_ms: u64,
+    last_always_on_audio_sig: Value,
 }
 fn ordered_pastes(pastes: &HashMap<String, Value>) -> Vec<&Value> {
     let mut pending: Vec<_> = pastes.values().collect();
@@ -673,6 +720,16 @@ fn rpc_method<'a>(method: &'a str, params: &Value) -> Result<&'a str> {
             "clearSemanticMemory" => "clear_semantic_memory",
             "refreshSemanticMemory" => "refresh_semantic_memory",
             "syncIcloudNow" => "sync_icloud_now",
+        "alwaysOnStatus" => "always_on_status",
+        "alwaysOnStart" => "always_on_start",
+        "alwaysOnStop" => "always_on_stop",
+        "alwaysOnPause" => "always_on_pause",
+        "alwaysOnResume" => "always_on_resume",
+        "alwaysOnListSegments" => "always_on_list_segments",
+        "alwaysOnListSpans" => "always_on_list_spans",
+        "alwaysOnListEvents" => "always_on_list_events",
+        "alwaysOnTranscribeRange" => "always_on_transcribe_range",
+        "alwaysOnClearStorage" => "always_on_clear_storage",
             "openFilesAndFoldersSettings" => "open_files_and_folders_settings",
             _ => method,
         })
@@ -945,6 +1002,14 @@ impl Application {
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
+        let last_always_on_enabled = config.config.get("always_on.enabled") == true;
+        let last_always_on_policy = always_on_policy_from_config(&config.config);
+        let last_always_on_preroll_ms = config
+            .config
+            .get("always_on.preroll_ms")
+            .as_u64()
+            .unwrap_or(150);
+        let last_always_on_audio_sig = always_on_audio_sig_from_config(&config.config);
         let last_icloud_sync_enabled = config.config.get("icloud_sync.enabled") == true;
         let sidecar_exists = options
             .data_dir
@@ -1115,6 +1180,12 @@ impl Application {
             smart_context_view_rev: 0,
             started_at: Instant::now(),
             standby_lifecycle: StandbyLifecycle::Initial,
+            always_on: None,
+            always_on_paused_for_mic_test: false,
+            last_always_on_enabled,
+            last_always_on_policy,
+            last_always_on_preroll_ms,
+            last_always_on_audio_sig,
         };
         if startup_purged {
             state.persist_semantic_memory();
@@ -1134,6 +1205,9 @@ impl Application {
         }
         if state.icloud_sync_enabled() {
             state.start_icloud_sync();
+        }
+        if state.always_on_enabled() {
+            let _ = state.internal.try_send(Internal::ReconcileAlwaysOn);
         }
         let mut core_commits = state.host.subscribe_commits();
         let mut preview_commits = state.preview.subscribe_commits();
@@ -1588,6 +1662,25 @@ impl State {
         } else if !self.icloud_applying_config_sync && excluded_changed && icloud_enabled {
             self.schedule_icloud_sync_debounced();
         }
+        let ao_enabled = self.always_on_enabled();
+        let ao_policy = self.always_on_policy();
+        let ao_preroll = self.always_on_preroll_ms();
+        let ao_audio_sig = self.always_on_audio_sig();
+        if ao_enabled != self.last_always_on_enabled
+            || ao_policy != self.last_always_on_policy
+            || ao_preroll != self.last_always_on_preroll_ms
+            || ao_audio_sig != self.last_always_on_audio_sig
+        {
+            let _ = self.internal.try_send(Internal::ReconcileAlwaysOn);
+        } else if ao_enabled
+            && self
+                .always_on
+                .as_ref()
+                .is_some_and(|ao| ao.status().state.is_capturing())
+            && let Some(native) = &self.options.native
+        {
+            let _ = native.preview_dsp(dsp(&self.config.config));
+        }
     }
     fn enforce_excluded_privacy_cleanup(
         &mut self,
@@ -1694,6 +1787,14 @@ impl State {
         let Some(native) = &self.options.native else {
             return;
         };
+        if self.always_on_enabled()
+            && self
+                .always_on
+                .as_ref()
+                .is_some_and(|ao| ao.status().state.is_capturing())
+        {
+            return;
+        }
         if self.standby_lifecycle == StandbyLifecycle::Suspended {
             let _ = native.release_standby();
             return;
@@ -1781,14 +1882,43 @@ impl State {
                 native["standby_reason"].as_str(),
             )
         };
+        let preferred_microphone_mode = native
+            .get("preferred_microphone_mode")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                device
+                    .and_then(|d| d.get("preferred_microphone_mode"))
+                    .and_then(Value::as_str)
+            });
+        let active_microphone_mode = native
+            .get("active_microphone_mode")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                device
+                    .and_then(|d| d.get("active_microphone_mode"))
+                    .and_then(Value::as_str)
+            });
+        let advisory_device = match (device, active_microphone_mode) {
+            (Some(d), Some(mode)) if d.get("active_microphone_mode").is_none() => {
+                let mut merged = d.clone();
+                merged["active_microphone_mode"] = json!(mode);
+                Some(merged)
+            }
+            (Some(d), _) => Some(d.clone()),
+            (None, Some(mode)) => Some(json!({"active_microphone_mode": mode})),
+            (None, None) => None,
+        };
         let profile = crate::audio_profile::classify_device(device);
-        let advisory = crate::audio_profile::evaluate_advisory(profile, device, cfg);
+        let advisory =
+            crate::audio_profile::evaluate_advisory(profile, advisory_device.as_ref(), cfg);
         let mut status = json!({"session_startup_timing_ms":timing.startup_timing_ms,"warm_prepared":native["warm_prepared"],"instant_capture":instant_capture,"standby_state":standby_state,"standby_reason":standby_reason,"phase":phase,"device_name":device.map(|d|d["name"].clone()).unwrap_or(json!("")),
             "device_profile":profile.as_str(),
             "device_transport":device.and_then(|d|d.get("transport")).cloned().unwrap_or(Value::Null),
             "device_manufacturer":device.and_then(|d|d.get("manufacturer")).cloned().unwrap_or(Value::Null),
             "input_volume":device.and_then(|d|d.get("input_volume")).cloned().unwrap_or(Value::Null),
             "input_muted":device.and_then(|d|d.get("input_muted")).cloned().unwrap_or(Value::Null),
+            "preferred_microphone_mode":preferred_microphone_mode.map(|m|json!(m)).unwrap_or(Value::Null),
+            "active_microphone_mode":active_microphone_mode.map(|m|json!(m)).unwrap_or(Value::Null),
             "system_default":selected.is_null() || device.is_some_and(|d|d["is_default"]==true),
             "max_input_channels":device.map(|d|d["max_input_channels"].clone()).unwrap_or(json!(1)),"capture_channels":channels,
             "processing_mode":if voice {"macos_voice_processing"}else if channels>1 {"vocal_more_array"}else{"standard"},
@@ -1918,6 +2048,7 @@ impl State {
             "semantic_memory":self.semantic_memory_public_view(),
             "smart_context":self.smart_context_public_view(),
             "icloud_sync":self.icloud_sync_public_view(),
+            "always_on":self.always_on_public_view(),
             "devices_revision":self.device_applied}),
         )
     }
@@ -2024,7 +2155,33 @@ impl State {
             microphone_test || self.key_present(),
             "DashScope API key is missing"
         );
-        let source = self.source(params)?;
+        if microphone_test
+            && let Some(controller) = &self.always_on
+            && controller.status().state.is_capturing()
+        {
+            let _ = controller.pause("microphone_test", false).await;
+            self.always_on_paused_for_mic_test = true;
+            self.emit_always_on_changed();
+        }
+        let use_always_on_mark = !microphone_test
+            && params.get("source").is_none()
+            && self.always_on_enabled()
+            && self
+                .always_on
+                .as_ref()
+                .is_some_and(|ao| ao.status().state == AlwaysOnState::Listening);
+        let (source, started_mark) = if use_always_on_mark {
+            let preroll_ms = self.always_on_preroll_ms();
+            let mark = self
+                .always_on
+                .as_ref()
+                .unwrap()
+                .begin_mark(preroll_ms)
+                .await?;
+            (Source::Stream, Some(mark))
+        } else {
+            (self.source(params)?, None)
+        };
         let is_native = source.is_native();
         let mut provider = self.provider(params["context"].as_str().unwrap_or(""));
         if !microphone_test && let Some(scene) = provider.config.shared_scenes().active() {
@@ -2199,7 +2356,6 @@ impl State {
         self.preview_path = None;
         if !microphone_test {
             self.flush_and_end_observation();
-            let _ = provider.prewarm_http();
         }
         self.generation += 1;
         self.paste_seq = 0;
@@ -2207,14 +2363,18 @@ impl State {
         let external = (!microphone_test && provider.model_info()["transport"] == "realtime_ws")
             .then(|| provider.clone().external())
             .transpose()?;
+        if !microphone_test {
+            let _ = provider.prewarm_http();
+        }
         let host = if microphone_test {
             &mut self.preview
         } else {
             &mut self.host
         };
-        let include_preroll =
-            !microphone_test && provider.config.get("audio.instant_capture") == true;
-        let core = host
+        let include_preroll = !microphone_test
+            && started_mark.is_none()
+            && provider.config.get("audio.instant_capture") == true;
+        let core_result = host
             .start_with_acceptance_preroll(
                 StartRequest { source, asr: None },
                 external,
@@ -2225,7 +2385,71 @@ impl State {
                     }
                 },
             )
-            .await?;
+            .await;
+        let core = match core_result {
+            Ok(core) => core,
+            Err(error) => {
+                if let Some(mark) = started_mark {
+                    let mark_id = mark.mark_id;
+                    drop(mark.guard);
+                    if let Some(controller) = &self.always_on {
+                        let _ = controller.end_mark(mark_id).await;
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let always_on_mark = if let Some(mark) = started_mark {
+            for frame in &mark.preroll {
+                let _ = self
+                    .host
+                    .append_with_rms(core.generation, frame.bytes.clone(), Some(frame.rms));
+            }
+            let tap_stop = self.shutdown.child_token();
+            let tap_stop_task = tap_stop.clone();
+            let internal = self.internal.clone();
+            let core_gen = core.generation;
+            let mut rx = mark.rx;
+            let guard = mark.guard;
+            self.tasks.spawn(async move {
+                let _guard = guard;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = tap_stop_task.cancelled() => break,
+                        event = rx.recv() => {
+                            let Some(event) = event else { break };
+                            match event {
+                                LiveTapEvent::Pcm(frame) => {
+                                    let _ = internal.try_send(Internal::AlwaysOnTapPcm {
+                                        generation,
+                                        core_generation: core_gen,
+                                        bytes: frame.bytes,
+                                        rms: frame.rms,
+                                    });
+                                }
+                                LiveTapEvent::Discontinuity => {
+                                    let _ = internal.try_send(Internal::AlwaysOnTapDiscontinuity {
+                                        generation,
+                                        core_generation: core_gen,
+                                    });
+                                }
+                                LiveTapEvent::Ended => break,
+                            }
+                        }
+                    }
+                }
+            });
+            Some(ActiveAlwaysOnMark {
+                mark_id: mark.mark_id,
+                start_unix_ms: mark.audio_start_unix_ms,
+                end_unix_ms: None,
+                tap_stop,
+                detached: false,
+            })
+        } else {
+            None
+        };
         if let Some(jpeg) = initial_screen_frame
             && provider.supports_screen_context()
             && let Err(error) = self.host.append_image(core.generation, jpeg)
@@ -2246,6 +2470,7 @@ impl State {
             mode: self.mode.clone(),
             microphone_test,
             is_native,
+            always_on_mark,
             mic_started: false,
             finish_at: None,
             tail_finish: None,
@@ -2345,7 +2570,9 @@ impl State {
         active.finish_at = Some(started);
         let deadline = (started + FINISH_OPERATION_BUDGET).into();
         if !active.core_done {
-            let tail_ms = if !active.microphone_test && active.is_native {
+            let tail_ms = if !active.microphone_test
+                && (active.is_native || active.always_on_mark.is_some())
+            {
                 active
                     .provider
                     .config
@@ -2380,6 +2607,7 @@ impl State {
                 }
             } else {
                 let generation = active.core_generation;
+                self.detach_active_always_on_mark();
                 if let Err(error) = self.active_host().finish_until(generation, deadline) {
                     self.active.as_mut().unwrap().finish_at = None;
                     return Err(error);
@@ -2404,7 +2632,9 @@ impl State {
             }
             active.cancel.cancel();
             let generation = active.core_generation;
-            if !active.core_done {
+            let core_done = active.core_done;
+            self.detach_active_always_on_mark();
+            if !core_done {
                 let _ = self.active_host().cancel(generation);
             }
             self.change_state("cancelling");
@@ -2412,6 +2642,7 @@ impl State {
         Ok(json!({"ok":true}))
     }
     fn idle(&mut self, arm_burst_standby: bool) {
+        self.detach_active_always_on_mark();
         self.active = None;
         self.pressed_at = None;
         self.pressed_edge_ms = None;
@@ -2424,7 +2655,11 @@ impl State {
             .unwrap()
             .into();
         self.change_state("idle");
-        self.prepare_audio(arm_burst_standby);
+        if std::mem::take(&mut self.always_on_paused_for_mic_test) && self.always_on_enabled() {
+            let _ = self.internal.try_send(Internal::ReconcileAlwaysOn);
+        } else {
+            self.prepare_audio(arm_burst_standby);
+        }
         if arm_burst_standby {
             let warm_provider = self.provider("");
             let _ = warm_provider.prewarm_realtime();
@@ -3009,7 +3244,17 @@ impl State {
                 }
                 next.apply_update("asr.scenes", &json!(scenes))?;
             }
-            "set_asr_model" => next.apply_update("asr.model", &params["model"])?,
+            "set_asr_model" => {
+                next.apply_update("asr.model", &params["model"])?;
+                if !next
+                    .get("asr.model")
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("omni")
+                {
+                    next.apply_update("asr.whisper_omni_route", &json!(false))?;
+                }
+            }
             "set_device" => next.apply_update("audio.input_device", &params["device"])?,
             "set_active_hotkeys" => {
                 next.apply_update("hotkey.active_hotkeys", &params["hotkeys"])?
@@ -3240,6 +3485,17 @@ impl State {
                 } else {
                     StandbyLifecycle::Active
                 };
+                if let Some(controller) = &self.always_on {
+                    if suspended {
+                        let _ = controller.suspend().await;
+                    } else {
+                        let cfg = self.always_on_runtime_config();
+                        let _ = controller.wake(cfg).await;
+                    }
+                    self.emit_always_on_changed();
+                } else if !suspended && self.always_on_enabled() {
+                    self.reconcile_always_on().await;
+                }
                 self.prepare_audio(false);
                 self.emit("audio_input_status", self.input_status());
                 Ok(json!({"ok":true,"suspended":suspended}))
@@ -3867,6 +4123,64 @@ impl State {
                 let started = self.trigger_icloud_sync_rpc(reason);
                 Ok(json!({"started": started, "status": self.icloud_sync_public_view()}))
             }
+            "always_on_status" => Ok(self.always_on_public_view()),
+            "always_on_start" => self.always_on_resume_rpc().await,
+            "always_on_stop" => self.always_on_stop_rpc().await,
+            "always_on_pause" => self.always_on_pause_rpc().await,
+            "always_on_resume" => self.always_on_resume_rpc().await,
+            "always_on_list_segments" => {
+                let start = params.get("start_unix_ms").and_then(Value::as_u64);
+                let end = params.get("end_unix_ms").and_then(Value::as_u64);
+                let limit = params
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(100) as usize;
+                let (segments, storage) = if let Some(controller) = &self.always_on {
+                    (
+                        controller.list_segments(start, end, limit)?,
+                        controller.storage_summary()?,
+                    )
+                } else {
+                    (Vec::new(), always_on::StorageSummary::default())
+                };
+                Ok(json!({"segments": segments, "storage": storage}))
+            }
+            "always_on_list_spans" => {
+                let start = params.get("start_unix_ms").and_then(Value::as_u64);
+                let end = params.get("end_unix_ms").and_then(Value::as_u64);
+                let limit = params
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(100) as usize;
+                let spans = if let Some(controller) = &self.always_on {
+                    controller.list_spans(start, end, limit)?
+                } else {
+                    Vec::new()
+                };
+                Ok(json!({"spans": spans}))
+            }
+            "always_on_list_events" => {
+                let limit = params
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(100) as usize;
+                let events = if let Some(controller) = &self.always_on {
+                    controller.list_events(limit)?
+                } else {
+                    Vec::new()
+                };
+                Ok(json!({"events": events}))
+            }
+            "always_on_clear_storage" => {
+                if let Some(controller) = &self.always_on {
+                    let status = controller.clear_storage().await?;
+                    self.emit_always_on_changed();
+                    Ok(always_on::public_status_json(&status))
+                } else {
+                    Ok(self.always_on_public_view())
+                }
+            }
+            "always_on_transcribe_range" => self.always_on_transcribe_range_rpc(&params).await,
             "open_files_and_folders_settings" => {
                 self.emit(
                     "open_url",
@@ -4800,6 +5114,19 @@ impl State {
         };
         let arm_burst = matches!(&result, Some(Ok(_)));
         let finish_at = active.finish_at;
+        let mark_span_info = active.always_on_mark.as_ref().map(|mark| {
+            (
+                mark.start_unix_ms,
+                mark.end_unix_ms.unwrap_or_else(always_on::unix_now_ms),
+            )
+        });
+        let cursor_for_span = provider.cursor_context.as_deref().map(|c| {
+            (
+                c.app_bundle_id.clone(),
+                c.app_name.clone(),
+                c.window_title.clone(),
+            )
+        });
         // The actor owns delivery. No persistence callback can re-enter this
         // path, and clearing Active below consumes this generation's outcome.
         let journal = result
@@ -4843,6 +5170,46 @@ impl State {
                 "audio_discontinuity":result.audio_discontinuity,"partial":result.audio_discontinuity
             });
             self.emit("final_result", self.last_result.clone());
+            if let (Some((mark_start, mark_end)), Some(controller)) =
+                (mark_span_info, self.always_on.as_ref())
+            {
+                let (bundle_id, app_name, window_title) = if is_excluded_origin {
+                    (None, None, None)
+                } else if let Some((b, a, w)) = cursor_for_span.clone() {
+                    (
+                        (!b.is_empty()).then_some(b),
+                        (!a.is_empty()).then_some(a),
+                        (!w.is_empty()).then_some(w),
+                    )
+                } else if let Some((b, a)) = allowed_app.clone() {
+                    (Some(b), Some(a), None)
+                } else {
+                    (None, None, None)
+                };
+                let _ = controller.record_span(MarkedSpan {
+                    id: Uuid::new_v4().to_string(),
+                    kind: "dictation_mark".into(),
+                    start_unix_ms: mark_start,
+                    end_unix_ms: mark_end.max(mark_start),
+                    recording_id: Some(id.clone()),
+                    app_bundle_id: bundle_id,
+                    app_name,
+                    window_title,
+                    transcript: result.final_text.clone(),
+                    status: if result.audio_discontinuity {
+                        "partial".into()
+                    } else {
+                        "completed".into()
+                    },
+                    metadata: json!({
+                        "mode": mode,
+                        "raw_text": result.raw_text,
+                        "audio_discontinuity": result.audio_discontinuity,
+                    }),
+                    created_unix_ms: always_on::unix_now_ms(),
+                });
+                self.emit_always_on_changed();
+            }
             if let Some(text) = &result.paste_text {
                 self.paste(
                     text.clone(),
@@ -5059,11 +5426,12 @@ impl State {
                             (a.finish_at? + FINISH_OPERATION_BUDGET).into(),
                         ))
                     });
-                if let Some((core_generation, deadline)) = core_finish
-                    && let Err(error) = self.active_host().finish_until(core_generation, deadline)
-                {
-                    self.active.as_mut().unwrap().finish_at = None;
-                    return Err(error);
+                if let Some((core_generation, deadline)) = core_finish {
+                    self.detach_active_always_on_mark();
+                    if let Err(error) = self.active_host().finish_until(core_generation, deadline) {
+                        self.active.as_mut().unwrap().finish_at = None;
+                        return Err(error);
+                    }
                 }
             }
             Internal::Retry(id, result) => self.finish_retry(id, result)?,
@@ -5593,6 +5961,42 @@ impl State {
             Internal::ICloudPushFinished(payload) => {
                 self.handle_icloud_push_finished(payload);
             }
+            Internal::AlwaysOnTimeline(_event) => {
+                self.emit_always_on_changed();
+            }
+            Internal::AlwaysOnTapPcm {
+                generation,
+                core_generation,
+                bytes,
+                rms,
+            } => {
+                if self.active.as_ref().is_some_and(|a| {
+                    a.generation == generation
+                        && a.core_generation == core_generation
+                        && !a.core_done
+                        && !a.cancel.is_cancelled()
+                        && a.always_on_mark.as_ref().is_some_and(|m| !m.detached)
+                }) {
+                    let _ = self
+                        .host
+                        .append_with_rms(core_generation, bytes, Some(rms));
+                }
+            }
+            Internal::AlwaysOnTapDiscontinuity {
+                generation,
+                core_generation,
+            } => {
+                if self.active.as_ref().is_some_and(|a| {
+                    a.generation == generation
+                        && a.core_generation == core_generation
+                        && !a.core_done
+                }) {
+                    let _ = self.host.append_discontinuity(core_generation);
+                }
+            }
+            Internal::ReconcileAlwaysOn => {
+                self.reconcile_always_on().await;
+            }
         }
         Ok(())
     }
@@ -5863,6 +6267,9 @@ impl State {
         }
         if let Some((_, cancel, _)) = &self.retry {
             cancel.cancel();
+        }
+        if let Some(mut always_on) = self.always_on.take() {
+            always_on.shutdown().await;
         }
         if let Some(native) = &self.options.native {
             let _ = native.release_standby();
@@ -7249,6 +7656,413 @@ impl State {
             }
         }
     }
+
+    fn always_on_enabled(&self) -> bool {
+        self.config.config.get("always_on.enabled") == true
+    }
+
+    fn always_on_policy(&self) -> RetentionPolicy {
+        always_on_policy_from_config(&self.config.config)
+    }
+
+    fn always_on_preroll_ms(&self) -> u64 {
+        self.config
+            .config
+            .get("always_on.preroll_ms")
+            .as_u64()
+            .unwrap_or(150)
+            .min(500)
+    }
+
+    fn always_on_audio_sig(&self) -> Value {
+        always_on_audio_sig_from_config(&self.config.config)
+    }
+
+    fn always_on_runtime_config(&self) -> AlwaysOnRuntimeConfig {
+        let devices = self.devices().unwrap_or(json!([]));
+        let selected = self.config.config.get("audio.input_device");
+        let device = select_input_device(&devices, selected);
+        let device_name = device
+            .and_then(|d| d["name"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        let bluetooth_advisory = device
+            .and_then(|d| d["transport"].as_str())
+            .is_some_and(|t| t.to_ascii_lowercase().contains("bluetooth"));
+        AlwaysOnRuntimeConfig {
+            source: self.native_source(),
+            device_name,
+            bluetooth_advisory,
+            policy: self.always_on_policy(),
+            preroll_ms: self.always_on_preroll_ms(),
+        }
+    }
+
+    fn ensure_always_on_controller(&mut self) -> Result<&AlwaysOnController> {
+        if self.always_on.is_none() {
+            let factory: Arc<dyn CaptureFactory> = self
+                .options
+                .always_on_capture_factory
+                .clone()
+                .unwrap_or_else(|| NativeCaptureFactory::new(self.options.native.clone()));
+            let controller = AlwaysOnController::open(
+                &self.options.data_dir,
+                factory,
+                self.options.always_on_backoff_ms.clone(),
+            )?;
+            let mut rx = controller.subscribe_events();
+            let internal = self.internal.clone();
+            let cancel = self.shutdown.child_token();
+            self.tasks.spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        event = rx.recv() => {
+                            match event {
+                                Ok(ev) => {
+                                    let _ = internal.try_send(Internal::AlwaysOnTimeline(ev));
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    }
+                }
+            });
+            self.always_on = Some(controller);
+        }
+        Ok(self.always_on.as_ref().unwrap())
+    }
+
+    fn always_on_public_view(&self) -> Value {
+        if let Some(controller) = &self.always_on {
+            always_on::public_status_json(&controller.status())
+        } else {
+            let mut status = always_on::AlwaysOnStatus {
+                enabled: self.always_on_enabled(),
+                retention: self.always_on_policy(),
+                preroll_ms: self.always_on_preroll_ms(),
+                ..Default::default()
+            };
+            if self.standby_lifecycle == StandbyLifecycle::Suspended && status.enabled {
+                status.state = AlwaysOnState::Suspended;
+                status.suspended = true;
+            }
+            always_on::public_status_json(&status)
+        }
+    }
+
+    fn emit_always_on_changed(&self) {
+        self.emit("always_on_changed", self.always_on_public_view());
+    }
+
+    fn detach_active_always_on_mark(&mut self) {
+        let Some(mark) = self
+            .active
+            .as_mut()
+            .and_then(|active| active.always_on_mark.as_mut())
+        else {
+            return;
+        };
+        if mark.detached {
+            return;
+        }
+        mark.detached = true;
+        mark.tap_stop.cancel();
+        let mark_id = mark.mark_id;
+        let now_ms = always_on::unix_now_ms();
+        mark.end_unix_ms = Some(now_ms.max(mark.start_unix_ms));
+        if let Some(controller) = &self.always_on {
+            controller.end_mark_nonblocking(mark_id);
+        }
+    }
+
+    async fn reconcile_always_on(&mut self) {
+        let enabled = self.always_on_enabled();
+        let policy = self.always_on_policy();
+        let preroll_ms = self.always_on_preroll_ms();
+        let audio_sig = self.always_on_audio_sig();
+        let enabled_changed = enabled != self.last_always_on_enabled;
+        let audio_sig_changed = audio_sig != self.last_always_on_audio_sig;
+        self.last_always_on_enabled = enabled;
+        self.last_always_on_policy = policy;
+        self.last_always_on_preroll_ms = preroll_ms;
+        self.last_always_on_audio_sig = audio_sig;
+
+        if !enabled {
+            if let Some(controller) = &self.always_on {
+                let _ = controller.disable().await;
+            }
+            self.always_on_paused_for_mic_test = false;
+            self.prepare_audio(false);
+            self.emit_always_on_changed();
+            return;
+        }
+
+        if let Some(native) = &self.options.native {
+            let _ = native.release_standby();
+        }
+        let cfg = self.always_on_runtime_config();
+        let suspended = self.standby_lifecycle == StandbyLifecycle::Suspended;
+        if let Err(error) = self.ensure_always_on_controller() {
+            self.emit(
+                "error",
+                json!({"message": format!("Always-On initialization failed: {error}")}),
+            );
+            return;
+        }
+        let controller = self.always_on.as_ref().unwrap();
+        let current = controller.status();
+        if suspended {
+            let _ = controller.suspend().await;
+        } else if enabled_changed || current.state == AlwaysOnState::Disabled {
+            if let Err(error) = controller.enable(cfg).await
+                && error
+                    .to_string()
+                    .contains("Microphone permission is required")
+            {
+                self.emit(
+                    "microphone_permission_required",
+                    json!({"retry_after_grant": false}),
+                );
+            }
+        } else if current.state == AlwaysOnState::Paused
+            && current.pause_reason.as_deref() == Some("microphone_test")
+            && self.active.is_none()
+        {
+            let _ = controller.resume(cfg).await;
+        } else {
+            let _ = controller.reconfigure(cfg, audio_sig_changed).await;
+        }
+        self.emit_always_on_changed();
+    }
+
+    async fn always_on_pause_rpc(&mut self) -> Result<Value> {
+        if let Some(controller) = &self.always_on {
+            let status = controller.pause("user", true).await?;
+            self.emit_always_on_changed();
+            return Ok(always_on::public_status_json(&status));
+        }
+        Ok(self.always_on_public_view())
+    }
+
+    async fn always_on_resume_rpc(&mut self) -> Result<Value> {
+        if !self.always_on_enabled() {
+            self.config
+                .config
+                .apply_update("always_on.enabled", &json!(true))?;
+            self.last_always_on_enabled = true;
+        }
+        if let Some(native) = &self.options.native {
+            let _ = native.release_standby();
+        }
+        let cfg = self.always_on_runtime_config();
+        self.ensure_always_on_controller()?;
+        let status = self.always_on.as_ref().unwrap().resume(cfg).await?;
+        self.emit_always_on_changed();
+        Ok(always_on::public_status_json(&status))
+    }
+
+    async fn always_on_stop_rpc(&mut self) -> Result<Value> {
+        self.config
+            .config
+            .apply_update("always_on.enabled", &json!(false))?;
+        self.last_always_on_enabled = false;
+        self.always_on_paused_for_mic_test = false;
+        let status = if let Some(controller) = &self.always_on {
+            always_on::public_status_json(&controller.disable().await?)
+        } else {
+            self.always_on_public_view()
+        };
+        self.prepare_audio(false);
+        self.emit_always_on_changed();
+        Ok(status)
+    }
+
+    async fn always_on_transcribe_range_rpc(&mut self, params: &Value) -> Result<Value> {
+        ensure!(self.key_present(), "DashScope API key is missing");
+        let start_unix_ms = params
+            .get("start_unix_ms")
+            .and_then(Value::as_u64)
+            .context("start_unix_ms is required")?;
+        let end_unix_ms = params
+            .get("end_unix_ms")
+            .and_then(Value::as_u64)
+            .context("end_unix_ms is required")?;
+        ensure!(
+            end_unix_ms > start_unix_ms,
+            "end_unix_ms must be greater than start_unix_ms"
+        );
+        self.ensure_always_on_controller()?;
+        let controller = self.always_on.as_ref().unwrap();
+        let slice = controller.extract_pcm_range(start_unix_ms, end_unix_ms)?;
+        ensure!(
+            slice.pcm.len() >= 3_200,
+            "selected time range has less than 100ms of recorded audio"
+        );
+        let temp_dir = tempfile::tempdir()?;
+        let wav_path = temp_dir.path().join("slice.wav");
+        controller.write_slice_wav(&slice, &wav_path)?;
+
+        let mut provider = self.provider(params["context"].as_str().unwrap_or(""));
+        if let Some(intent) = params["intent"]
+            .as_str()
+            .filter(|s| ["dictation", "prompt"].contains(s))
+        {
+            Arc::make_mut(&mut provider.config).apply_update("llm.polish_mode", &json!(intent))?;
+        }
+        let excluded = self.effective_excluded_bundle_ids_vec();
+        let mut span_bundle: Option<String> = None;
+        let mut span_app: Option<String> = None;
+        let mut span_window: Option<String> = None;
+        if let Some(snapshot) = params.get("cursor_context").filter(|v| !v.is_null())
+            && !context::snapshot_is_excluded(snapshot, &excluded)
+            && let Some(parsed) = context::parse_cursor_context(snapshot, &excluded)
+        {
+            span_bundle = (!parsed.app_bundle_id.is_empty()).then_some(parsed.app_bundle_id.clone());
+            span_app = (!parsed.app_name.is_empty()).then_some(parsed.app_name.clone());
+            span_window = (!parsed.window_title.is_empty()).then_some(parsed.window_title.clone());
+            provider.set_cursor_context(Some(parsed));
+        }
+        let file_model = provider.fallback_model();
+        let cancel = self.shutdown.child_token();
+        let completion = provider
+            .transcribe_file(&wav_path, &file_model, &cancel, None)
+            .await?;
+        let raw_text = completion.text.trim().to_owned();
+        let normalized = provider.compiled_dict.normalize(&raw_text);
+        let mut polished_text = None;
+        if provider.needs_second_stage_polish() && !normalized.trim().is_empty() {
+            let prepared = provider.resolve_prepared_context();
+            let (cursor_before, cursor_after, cursor_selected) = prepared
+                .snapshot
+                .as_ref()
+                .map(|s| {
+                    (
+                        s.cursor.before_cursor.as_str(),
+                        s.cursor.after_cursor.as_str(),
+                        s.cursor.selected_text.as_str(),
+                    )
+                })
+                .unwrap_or(("", "", ""));
+            let deadline = tokio::time::Instant::now()
+                + vocal_more_core::runtime::FINISH_OPERATION_BUDGET;
+            match provider
+                .polish_normalized_until(&normalized, &cancel, None, deadline)
+                .await
+            {
+                Ok(polished) => {
+                    let drifted = crate::guard::detect_answer_drift(
+                        &polished.text,
+                        &raw_text,
+                        &provider.config,
+                    )
+                    .or_else(|| {
+                        crate::guard::detect_context_echo(
+                            &polished.text,
+                            &raw_text,
+                            cursor_before,
+                            cursor_after,
+                            cursor_selected,
+                        )
+                    })
+                    .or_else(|| {
+                        crate::guard::detect_over_deletion(
+                            &polished.text,
+                            &normalized,
+                            &provider.config,
+                        )
+                    });
+                    if drifted.is_none() {
+                        polished_text = Some(polished.text);
+                    }
+                }
+                Err(_) if cancel.is_cancelled() => bail!("range transcription cancelled"),
+                Err(_) => {}
+            }
+        }
+        let mut final_text =
+            crate::text::bilingual(polished_text.as_deref().unwrap_or(&normalized));
+        if provider.config.get("enable_polish") == true {
+            final_text = crate::text::structured(&final_text, &provider.config);
+        }
+        let span_id = Uuid::new_v4().to_string();
+        let span = MarkedSpan {
+            id: span_id.clone(),
+            kind: "range_transcription".into(),
+            start_unix_ms: slice.actual_start_unix_ms.unwrap_or(start_unix_ms),
+            end_unix_ms: slice.actual_end_unix_ms.unwrap_or(end_unix_ms),
+            recording_id: None,
+            app_bundle_id: span_bundle,
+            app_name: span_app,
+            window_title: span_window,
+            transcript: final_text.clone(),
+            status: if slice.has_discontinuity {
+                "partial".into()
+            } else {
+                "completed".into()
+            },
+            metadata: json!({
+                "model": completion.model,
+                "requested_start_unix_ms": start_unix_ms,
+                "requested_end_unix_ms": end_unix_ms,
+                "covered_ms": slice.covered_ms,
+                "missing_gap_ms": slice.missing_gap_ms,
+                "segment_ids": slice.segment_ids,
+            }),
+            created_unix_ms: always_on::unix_now_ms(),
+        };
+        if let Some(controller) = &self.always_on {
+            let _ = controller.record_span(span);
+        }
+        self.emit_always_on_changed();
+        Ok(json!({
+            "ok": true,
+            "span_id": span_id,
+            "text": final_text,
+            "raw_text": raw_text,
+            "model": completion.model,
+            "start_unix_ms": start_unix_ms,
+            "end_unix_ms": end_unix_ms,
+            "actual_start_unix_ms": slice.actual_start_unix_ms,
+            "actual_end_unix_ms": slice.actual_end_unix_ms,
+            "covered_ms": slice.covered_ms,
+            "missing_gap_ms": slice.missing_gap_ms,
+            "audio_discontinuity": slice.has_discontinuity,
+            "segment_ids": slice.segment_ids,
+        }))
+    }
+}
+
+fn always_on_policy_from_config(cfg: &Config) -> RetentionPolicy {
+    RetentionPolicy {
+        retention_hours: cfg
+            .get("always_on.retention_hours")
+            .as_u64()
+            .unwrap_or(24)
+            .clamp(1, 168),
+        max_storage_mb: cfg
+            .get("always_on.max_storage_mb")
+            .as_u64()
+            .unwrap_or(1024)
+            .clamp(64, 16384),
+        segment_seconds: cfg
+            .get("always_on.segment_seconds")
+            .as_u64()
+            .unwrap_or(60)
+            .clamp(10, 300),
+    }
+}
+
+fn always_on_audio_sig_from_config(cfg: &Config) -> Value {
+    json!({
+        "input_device": cfg.get("audio.input_device"),
+        "capture_backend": cfg.get("audio.capture_backend"),
+        "capture_channels": cfg.get("audio.capture_channels"),
+        "blocksize": cfg.get("audio.blocksize"),
+        "gain_mode": cfg.get("audio.gain_mode"),
+    })
 }
 
 fn ui_method(action: &str) -> Result<&'static str> {
@@ -7279,6 +8093,16 @@ fn ui_method(action: &str) -> Result<&'static str> {
         "clearSemanticMemory" => "clear_semantic_memory",
         "refreshSemanticMemory" => "refresh_semantic_memory",
         "syncIcloudNow" => "sync_icloud_now",
+        "alwaysOnStatus" => "always_on_status",
+        "alwaysOnStart" => "always_on_start",
+        "alwaysOnStop" => "always_on_stop",
+        "alwaysOnPause" => "always_on_pause",
+        "alwaysOnResume" => "always_on_resume",
+        "alwaysOnListSegments" => "always_on_list_segments",
+        "alwaysOnListSpans" => "always_on_list_spans",
+        "alwaysOnListEvents" => "always_on_list_events",
+        "alwaysOnTranscribeRange" => "always_on_transcribe_range",
+        "alwaysOnClearStorage" => "always_on_clear_storage",
         "openFilesAndFoldersSettings" => "open_files_and_folders_settings",
         "getSmartContextDiagnostics" => "get_smart_context_diagnostics",
         "clearSmartContextDiagnostics" => "clear_smart_context_diagnostics",
@@ -7350,6 +8174,7 @@ mod tests {
                 mode: "realtime_long".into(),
                 microphone_test: false,
                 is_native: false,
+                always_on_mark: None,
                 mic_started: true,
                 finish_at: None,
                 tail_finish: None,

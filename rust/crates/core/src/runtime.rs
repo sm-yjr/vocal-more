@@ -897,6 +897,10 @@ impl Host {
     }
 
     pub fn append(&mut self, generation: u64, pcm: Bytes) -> Result<()> {
+        self.append_with_rms(generation, pcm, None)
+    }
+
+    pub fn append_with_rms(&mut self, generation: u64, pcm: Bytes, rms: Option<f64>) -> Result<()> {
         let produced_at = Instant::now();
         ensure!(
             !pcm.is_empty() && pcm.len() <= crate::BLOCK_BYTES && pcm.len().is_multiple_of(2),
@@ -912,7 +916,7 @@ impl Host {
             .input
             .try_send(Input::Pcm {
                 bytes: pcm,
-                rms: None,
+                rms,
                 produced_at,
             })
             .map_err(|error| match error {
@@ -925,6 +929,19 @@ impl Host {
             crate::AUDIO_QUEUE_BLOCKS - active.input.capacity(),
             Ordering::Relaxed,
         );
+        Ok(())
+    }
+
+    pub fn append_discontinuity(&mut self, generation: u64) -> Result<()> {
+        let active = self.active_for(generation)?;
+        ensure!(
+            matches!(active.source, Source::Stream),
+            "discontinuity injection is only available for stream input"
+        );
+        if active.finishing {
+            return Ok(());
+        }
+        let _ = active.input.try_send(Input::Discontinuity);
         Ok(())
     }
 

@@ -1804,57 +1804,95 @@ private:
     }
 };
 
-// Smooth soft-knee DRC + thresholded ceiling limiter for low-voice speech:
-// preserves quiet whispers linearly while smoothly taming plosives and loud peaks.
+// Two-band soft-knee DRC + thresholded ceiling limiter for low-voice/unvoiced
+// whisper speech: splits sub-380 Hz breath/plosive energy from the 380 Hz+
+// vowel/formant band with zero algorithmic latency so low-frequency pops never
+// duck whispered vowels, while fast high-band release (~22 ms) prevents brief
+// sibilant/aspirated bursts from ducking immediately following vowels.
+// Preserves normal voiced speech linearly below -16 dBFS and enforces a strict
+// -0.5 dBFS asymptotic ceiling.
 struct LowVoiceDynamics {
-    float envelope = 0.0F;
+    float envelope = 0.0F;      // High-band (>380 Hz) vowel/formant envelope
+    float low_envelope = 0.0F;  // Low-band (<380 Hz) breath/plosive envelope
+    float lp_state = 0.0F;      // 1st-order complementary crossover state (~380 Hz)
     float configured_rate = 0.0F;
+    float lp_alpha = 0.0F;
     float attack = 0.0F;
     float release = 0.0F;
+    float low_release = 0.0F;
 
     void reset() noexcept {
         envelope = 0.0F;
+        low_envelope = 0.0F;
+        lp_state = 0.0F;
+    }
+
+    static float compute_band_gain(float env) noexcept {
+        constexpr float kKneeStartLinear = 0.15848932F;  // -16.0 dBFS (linear below this)
+        constexpr float kThresholdDb = -14.0F;
+        constexpr float kKneeWidthDb = 4.0F;
+        constexpr float kHalfKneeDb = kKneeWidthDb * 0.5F;
+        constexpr float kRatio = 2.5F;
+        constexpr float kInvSlope = (1.0F / kRatio) - 1.0F;
+
+        if (env <= kKneeStartLinear) {
+            return 1.0F;
+        }
+        const float env_db = 20.0F * std::log10(env);
+        const float over_db = env_db - kThresholdDb;
+        float gain_db = 0.0F;
+        if (over_db >= kHalfKneeDb) {
+            gain_db = kInvSlope * over_db;
+        } else if (over_db > -kHalfKneeDb) {
+            const float delta = over_db + kHalfKneeDb;
+            gain_db = kInvSlope * (delta * delta) / (2.0F * kKneeWidthDb);
+        }
+        return gain_db < 0.0F ? std::exp(gain_db * 0.1151292546F) : 1.0F;
     }
 
     void process_in_place(float *samples, uint32_t frames, float sample_rate) noexcept {
-        constexpr float kKneeStartLinear = 0.11220185F;
-        constexpr float kThresholdDb = -16.0F;
-        constexpr float kKneeWidthDb = 6.0F;
-        constexpr float kHalfKneeDb = kKneeWidthDb * 0.5F;
-        constexpr float kRatio = 3.0F;
-        constexpr float kInvSlope = (1.0F / kRatio) - 1.0F;
+        constexpr float kCrossoverHz = 380.0F;
+        constexpr float kTwoPi = 6.283185307179586F;
         constexpr float kLimiterKnee = 0.708F;     // -3.0 dBFS: linear below this
         constexpr float kLimiterCeiling = 0.944F;  // -0.5 dBFS: smooth asymptotic ceiling
         constexpr float kLimiterHeadroom = kLimiterCeiling - kLimiterKnee;
 
         const float rate = std::max(8000.0F, sample_rate);
         if (rate != configured_rate) {
+            lp_alpha = std::exp(-kTwoPi * kCrossoverHz / rate);
             attack = std::exp(-1.0F / (0.005F * rate));
-            release = std::exp(-1.0F / (0.090F * rate));
+            release = std::exp(-1.0F / (0.022F * rate));
+            low_release = std::exp(-1.0F / (0.040F * rate));
             configured_rate = rate;
         }
 
-        float env = envelope;
+        float high_env = envelope;
+        float low_env = low_envelope;
+        float lp = lp_state;
+        const float one_minus_lp = 1.0F - lp_alpha;
+
         for (uint32_t index = 0; index < frames; ++index) {
             float sample = samples[index];
             if (!std::isfinite(sample)) sample = 0.0F;
-            const float level = std::abs(sample);
-            const float coeff = level > env ? attack : release;
-            env = coeff * env + (1.0F - coeff) * level;
 
-            if (env > kKneeStartLinear) {
-                const float env_db = 20.0F * std::log10(env);
-                const float over_db = env_db - kThresholdDb;
-                float gain_db = 0.0F;
-                if (over_db >= kHalfKneeDb) {
-                    gain_db = kInvSlope * over_db;
-                } else if (over_db > -kHalfKneeDb) {
-                    const float delta = over_db + kHalfKneeDb;
-                    gain_db = kInvSlope * (delta * delta) / (2.0F * kKneeWidthDb);
-                }
-                if (gain_db < 0.0F) {
-                    sample *= std::exp(gain_db * 0.1151292546F);
-                }
+            // Complementary 1st-order split: low + high == sample (bit-exact unity pass-through
+            // whenever both band gains equal 1.0, with zero added latency).
+            lp = lp_alpha * lp + one_minus_lp * sample;
+            const float low = lp;
+            const float high = sample - low;
+
+            const float low_level = std::abs(low);
+            const float low_coeff = low_level > low_env ? attack : low_release;
+            low_env = low_coeff * low_env + (1.0F - low_coeff) * low_level;
+
+            const float high_level = std::abs(high);
+            const float high_coeff = high_level > high_env ? attack : release;
+            high_env = high_coeff * high_env + (1.0F - high_coeff) * high_level;
+
+            const float low_gain = compute_band_gain(low_env);
+            const float high_gain = compute_band_gain(high_env);
+            if (low_gain < 1.0F || high_gain < 1.0F) {
+                sample = low * low_gain + high * high_gain;
             }
 
             const float abs_sample = std::abs(sample);
@@ -1865,7 +1903,9 @@ struct LowVoiceDynamics {
             }
             samples[index] = sample;
         }
-        envelope = env;
+        envelope = high_env;
+        low_envelope = low_env;
+        lp_state = lp;
     }
 };
 
@@ -3281,6 +3321,53 @@ int32_t vm_audio_list_devices(char *json_buffer, size_t capacity) {
 int32_t vm_audio_microphone_authorization(void) {
     return run_abi_guarded([]() -> int32_t {
         return static_cast<int32_t>([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]);
+    }, nullptr, 0);
+}
+
+static const char *microphone_mode_label(AVCaptureMicrophoneMode mode) noexcept
+    API_AVAILABLE(macos(12.0)) {
+    switch (mode) {
+        case AVCaptureMicrophoneModeStandard:
+            return "standard";
+        case AVCaptureMicrophoneModeWideSpectrum:
+            return "wide_spectrum";
+        case AVCaptureMicrophoneModeVoiceIsolation:
+            return "voice_isolation";
+        default:
+            return "unavailable";
+    }
+}
+
+int32_t vm_audio_microphone_modes(
+    char *preferred_buffer,
+    size_t preferred_capacity,
+    char *active_buffer,
+    size_t active_capacity
+) {
+    if ((preferred_buffer == nullptr && preferred_capacity > 0) ||
+        (active_buffer == nullptr && active_capacity > 0) ||
+        (preferred_buffer != nullptr && preferred_capacity == 0) ||
+        (active_buffer != nullptr && active_capacity == 0)) {
+        return -1;
+    }
+    return run_abi_guarded([&]() -> int32_t {
+        const char *preferred = "unavailable";
+        const char *active = "unavailable";
+        if (@available(macOS 12.0, *)) {
+            preferred = microphone_mode_label([AVCaptureDevice preferredMicrophoneMode]);
+            active = microphone_mode_label([AVCaptureDevice activeMicrophoneMode]);
+        }
+        if (preferred_buffer != nullptr) {
+            const size_t len = std::strlen(preferred);
+            if (len >= preferred_capacity) return -1;
+            std::memcpy(preferred_buffer, preferred, len + 1);
+        }
+        if (active_buffer != nullptr) {
+            const size_t len = std::strlen(active);
+            if (len >= active_capacity) return -1;
+            std::memcpy(active_buffer, active, len + 1);
+        }
+        return 0;
     }, nullptr, 0);
 }
 

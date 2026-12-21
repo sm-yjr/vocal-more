@@ -68,8 +68,10 @@ pub struct Menu {
     has_result: bool,
     /// True when API key or any macOS environment check needs user action.
     has_issue: bool,
+    /// Current always-on capture state ("disabled", "listening", "marking", "paused", etc.).
+    always_on_state: String,
 }
-pub(super) fn menu_structure_fields(snapshot: &Value) -> [&Value; 15] {
+pub(super) fn menu_structure_fields(snapshot: &Value) -> [&Value; 17] {
     let config = &snapshot["config"];
     [
         &config["ui"]["language"],
@@ -77,6 +79,8 @@ pub(super) fn menu_structure_fields(snapshot: &Value) -> [&Value; 15] {
         &config["hotkey"]["active_hotkeys"],
         &config["hotkey"]["custom_keys"],
         &config["default_mode"],
+        &config["always_on"]["enabled"],
+        &snapshot["always_on"]["paused"],
         &config["asr"]["scenes"],
         &config["audio"]["input_device"],
         &config["enable_polish"],
@@ -169,6 +173,7 @@ impl Menu {
             hotkeys_enabled,
             has_result: false,
             has_issue: false,
+            always_on_state: "disabled".into(),
         }
     }
     fn item(
@@ -356,6 +361,32 @@ impl Menu {
                 Some("set_mode"),
                 json!({"mode":id}),
                 config["default_mode"] == id,
+            );
+        }
+        let always_on_enabled = config["always_on"]["enabled"].as_bool().unwrap_or(false);
+        if always_on_enabled {
+            let paused = snapshot["always_on"]["paused"].as_bool().unwrap_or(false);
+            self.add(
+                &menu,
+                if paused {
+                    self.t("恢复常开录音（实验室）", "Resume Always-On (Labs)")
+                } else {
+                    self.t("暂停常开录音（实验室）", "Pause Always-On (Labs)")
+                },
+                Some(if paused {
+                    "always_on_resume"
+                } else {
+                    "always_on_pause"
+                }),
+                json!({}),
+                false,
+            );
+            self.add(
+                &menu,
+                self.t("关闭常开录音", "Turn Off Always-On"),
+                Some("set_config"),
+                json!({"key":"always_on.enabled","value":false}),
+                false,
             );
         }
         let scenes = self.sub(&menu, self.t("听写场景", "Dictation Scene"));
@@ -565,6 +596,10 @@ impl Menu {
     }
     pub fn update_status(&mut self, snapshot: &Value) {
         self.update_issue(snapshot);
+        self.always_on_state = snapshot["always_on"]["state"]
+            .as_str()
+            .unwrap_or("disabled")
+            .to_owned();
         let state = snapshot["state"].as_str().unwrap_or("idle");
         let busy = state != "idle"
             || matches!(
@@ -594,6 +629,41 @@ impl Menu {
                         "Setup needed · Open Vocal More",
                     )
                     .to_owned();
+            }
+            match self.always_on_state.as_str() {
+                "listening" | "starting" => {
+                    return match (&self.trigger, self.language == "en") {
+                        (Some(key), true) => {
+                            format!("Always-On Listening · Tap or hold {key} to mark")
+                        }
+                        (Some(key), false) => {
+                            format!("常开录音中 · 轻按或按住 {key} 标记转写")
+                        }
+                        (None, true) => "Always-On Listening".into(),
+                        (None, false) => "常开录音中".into(),
+                    };
+                }
+                "paused" => {
+                    return self
+                        .t("常开录音已暂停 · 随时可恢复", "Always-On Paused")
+                        .to_owned();
+                }
+                "suspended" => {
+                    return self
+                        .t("常开录音已随锁屏暂停", "Always-On Suspended (Locked)")
+                        .to_owned();
+                }
+                "recovering" => {
+                    return self
+                        .t("常开麦克风重连中…", "Always-On Reconnecting Mic…")
+                        .to_owned();
+                }
+                "error" => {
+                    return self
+                        .t("常开录音异常 · 打开设置查看", "Always-On Error · Open Settings")
+                        .to_owned();
+                }
+                _ => {}
             }
             return match (&self.trigger, self.language == "en") {
                 (Some(key), true) => format!("Ready · Tap or hold {key} to talk"),
@@ -637,7 +707,11 @@ impl Menu {
         }
         if let Some(button) = &self.button {
             unsafe {
-                let recording = matches!(state, "starting" | "recording");
+                let recording = matches!(state, "starting" | "recording")
+                    || matches!(
+                        self.always_on_state.as_str(),
+                        "listening" | "marking" | "starting"
+                    );
                 if self.current_is_recording != Some(recording) {
                     self.current_is_recording = Some(recording);
                     let image = if recording {

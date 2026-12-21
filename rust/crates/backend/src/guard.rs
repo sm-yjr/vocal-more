@@ -35,6 +35,9 @@ const ASSISTANT_PREFIXES: &[&str] = &[
     "好的，为您",
     "好的，以下是",
     "好的，关于",
+    "好的，我来帮",
+    "好的，我可以帮",
+    "我可以帮你",
     "当然可以",
     "根据您的问题",
     "关于您的问题",
@@ -114,6 +117,22 @@ pub fn detect_answer_drift(
     reference: &str,
     config: &Config,
 ) -> Option<DriftReason> {
+    detect_answer_drift_with_audio(candidate, reference, config, None)
+}
+
+/// Duration-aware variant of [`detect_answer_drift`].
+///
+/// Explicit assistant reply prefixes remain unconditional regardless of audio
+/// length. For `RunawayExpansion`, when `audio_seconds >= 3.0`, outputs with an
+/// acoustically plausible speaking rate (`<= 10.0` meaningful chars/s) are not
+/// flagged, preventing an accurate long-whisper Omni transcript from being
+/// overwritten by a dropped pure-ASR sidecar reference.
+pub fn detect_answer_drift_with_audio(
+    candidate: &str,
+    reference: &str,
+    config: &Config,
+    audio_seconds: Option<f64>,
+) -> Option<DriftReason> {
     if config.get("llm.polish_mode") == "prompt" {
         return None;
     }
@@ -124,19 +143,25 @@ pub fn detect_answer_drift(
     }
 
     // 1. Explicit assistant reply prefix absent from what the user spoke,
-    //    combined with noticeable expansion.
+    //    combined with noticeable expansion. Unconditional regardless of duration.
     if starts_with_assistant_prefix(candidate, reference) && cand_len >= ref_len + 8 {
         return Some(DriftReason::AssistantReplyPrefix);
     }
 
     // 2. Extreme runaway expansion in normal dictation (e.g. answering a short
     //    question with a multi-sentence paragraph). Exempt explicit translation
-    //    (zh->en expands character count by ~3x) and strong/structured modes.
+    //    (zh->en expands character count by ~3x), strong/structured modes, and
+    //    long recordings whose output density is acoustically plausible (<= 10
+    //    meaningful chars/s for audio >= 3.0 s).
     let same_language = config.get("llm.output_language") == "auto";
     let allows_heavy_rewrite =
         config.get("llm.structured") == true || config.get("llm.level") == "strong";
+    let acoustically_plausible = audio_seconds
+        .filter(|secs| secs.is_finite() && *secs >= 3.0)
+        .is_some_and(|secs| (cand_len as f64 / secs) <= 10.0);
     if same_language
         && !allows_heavy_rewrite
+        && !acoustically_plausible
         && ref_len >= 6
         && cand_len >= 60
         && cand_len >= ref_len.saturating_mul(4)
@@ -486,6 +511,44 @@ mod tests {
         ));
         assert!(!is_short_audio_hallucination("原始的rust文本", 0.2));
         assert!(!is_short_audio_hallucination("感谢观看今天的演示", 2.5));
+    }
+
+    #[test]
+    fn duration_aware_drift_guard_protects_long_whisper_without_weakening_short_or_prefix_checks() {
+        let cfg = Config::default();
+
+        // (a) 20 s unvoiced whisper: Omni outputs 75 meaningful chars while pure-ASR
+        // sidecar drops most syllables (12 chars). 75 / 20 = 3.75 chars/s <= 10.0 -> NOT overwritten.
+        let whisper_omni = "今天下午在星巴克测试低声耳语识别效果发现长段气声输入时副路纯语音识别会丢掉很多音节但是主路多模态模型能够完整还原用户的真实口述内容并且保持语意连贯清晰";
+        let broken_sidecar = "今天下午星巴克测试结果好";
+        assert!(meaningful_len(whisper_omni) >= 70);
+        assert_eq!(meaningful_len(broken_sidecar), 12);
+        assert_eq!(
+            detect_answer_drift_with_audio(whisper_omni, broken_sidecar, &cfg, Some(20.0)),
+            None
+        );
+
+        // (b) 2.5 s short question: Omni answers with 80 chars vs 10-char sidecar -> STILL caught.
+        let short_question_sidecar = "今天北京天气怎么样啊";
+        let llm_answer = "今天北京天气整体以晴到多云为主白天气温大约二十度左右空气质量优良微风二级非常适合户外活动和日常通勤建议早晚适当添衣避免着凉祝您工作生活愉快顺利开心每一天";
+        assert!(meaningful_len(llm_answer) >= 75);
+        assert_eq!(meaningful_len(short_question_sidecar), 10);
+        assert_eq!(
+            detect_answer_drift_with_audio(llm_answer, short_question_sidecar, &cfg, Some(2.5)),
+            Some(DriftReason::RunawayExpansion)
+        );
+        // Also caught when audio >= 3.0 s but speaking rate is physically implausible (> 10 chars/s).
+        assert_eq!(
+            detect_answer_drift_with_audio(llm_answer, short_question_sidecar, &cfg, Some(4.0)),
+            Some(DriftReason::RunawayExpansion)
+        );
+
+        // (c) 20 s assistant reply starting with "好的，我可以帮你..." -> STILL caught as AssistantReplyPrefix.
+        let assistant_reply = "好的，我可以帮你整理这份低声语音识别测试报告并列出下一步优化计划与回归验证清单。";
+        assert_eq!(
+            detect_answer_drift_with_audio(assistant_reply, broken_sidecar, &cfg, Some(20.0)),
+            Some(DriftReason::AssistantReplyPrefix)
+        );
     }
 
     #[test]

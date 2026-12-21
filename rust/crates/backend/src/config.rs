@@ -213,6 +213,7 @@ impl Config {
             "semantic_memory",
             "smart_context",
             "icloud_sync",
+            "always_on",
         ] {
             let Some(fields) = value[section].as_object() else {
                 continue;
@@ -281,6 +282,7 @@ impl Config {
             | "audio.noise_gate"
             | "audio.auto_preset_applied"
             | "asr.use_dictionary_corpus"
+            | "asr.whisper_omni_route"
             | "llm.enable_thinking"
             | "llm.structured"
             | "ui.onboarding_completed"
@@ -292,7 +294,8 @@ impl Config {
             | "smart_context.dynamic_hotwords_enabled"
             | "smart_context.boundary_adjustment_enabled"
             | "semantic_memory.enabled"
-            | "icloud_sync.enabled" => {
+            | "icloud_sync.enabled"
+            | "always_on.enabled" => {
                 json!(boolean(value, current.as_bool().unwrap_or(false)))
             }
             "smart_context.context_detail" => {
@@ -311,12 +314,20 @@ impl Config {
             | "audio.blocksize"
             | "audio.highpass_freq"
             | "audio.tail_padding_ms"
+            | "always_on.retention_hours"
+            | "always_on.max_storage_mb"
+            | "always_on.segment_seconds"
+            | "always_on.preroll_ms"
             | "llm.max_tokens" => {
                 let (min, max) = match key {
                     "audio.capture_channels" => (1.0, 3.0),
                     "audio.blocksize" => (128.0, 8192.0),
                     "audio.highpass_freq" => (50.0, 500.0),
                     "audio.tail_padding_ms" => (0.0, 500.0),
+                    "always_on.retention_hours" => (1.0, 168.0),
+                    "always_on.max_storage_mb" => (64.0, 16384.0),
+                    "always_on.segment_seconds" => (10.0, 300.0),
+                    "always_on.preroll_ms" => (0.0, 500.0),
                     _ => (1.0, 65536.0),
                 };
                 if key == "audio.blocksize" && ["640", "1600"].contains(&py_string(value).trim()) {
@@ -875,5 +886,35 @@ mod tests {
         assert_eq!(enabled.get("icloud_sync.enabled"), &json!(true));
         let reloaded = Config::from_persisted(&enabled.0);
         assert_eq!(reloaded.get("icloud_sync.enabled"), &json!(true));
+    }
+
+    #[test]
+    fn always_on_defaults_clamps_and_round_trips() {
+        let fresh = Config::default();
+        assert_eq!(fresh.get("always_on.enabled"), &json!(false));
+        assert_eq!(fresh.get("always_on.retention_hours"), &json!(24));
+        assert_eq!(fresh.get("always_on.max_storage_mb"), &json!(1024));
+        assert_eq!(fresh.get("always_on.segment_seconds"), &json!(60));
+        assert_eq!(fresh.get("always_on.preroll_ms"), &json!(150));
+
+        let mut cfg = Config::default();
+        cfg.apply_form(&json!({
+            "always_on": {
+                "enabled": true,
+                "retention_hours": 500,
+                "max_storage_mb": 10,
+                "segment_seconds": 5,
+                "preroll_ms": 900
+            }
+        }))
+        .unwrap();
+        assert_eq!(cfg.get("always_on.enabled"), &json!(true));
+        assert_eq!(cfg.get("always_on.retention_hours"), &json!(168));
+        assert_eq!(cfg.get("always_on.max_storage_mb"), &json!(64));
+        assert_eq!(cfg.get("always_on.segment_seconds"), &json!(10));
+        assert_eq!(cfg.get("always_on.preroll_ms"), &json!(500));
+
+        let reloaded = Config::from_persisted(&cfg.0);
+        assert_eq!(reloaded.0["always_on"], cfg.0["always_on"]);
     }
 }

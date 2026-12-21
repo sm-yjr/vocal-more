@@ -167,8 +167,20 @@ impl Provider {
             key: Arc::from(key),
         }
     }
+    pub fn whisper_omni_route_active(&self) -> bool {
+        self.config.get("asr.whisper_omni_route") == true
+            && self.config.get("asr.model") == "qwen-audio-3.1-asr-flash-message"
+    }
+    pub fn whisper_phonetic_hint_active(&self) -> bool {
+        self.config.get("asr.whisper_omni_route") == true
+            || crate::audio_profile::active_audio_preset(&self.config.0) == Some("whisper")
+    }
     pub fn model(&self) -> &str {
-        self.config.get("asr.model").as_str().unwrap()
+        if self.whisper_omni_route_active() {
+            "qwen3.8-omni-flash-realtime"
+        } else {
+            self.config.get("asr.model").as_str().unwrap()
+        }
     }
     pub fn model_info(&self) -> &'static Value {
         asr_model(self.model()).expect("normalized ASR model")
@@ -704,13 +716,15 @@ impl Provider {
     }
 
     pub(crate) fn polish_user_message(&self, transcript: &str) -> String {
+        let whisper_hint = self.whisper_phonetic_hint_active();
         let prepared = self.resolve_prepared_context();
         if prepared.access == ContextAccess::Revoked {
-            return text::build_polish_user_message(
+            return text::build_polish_user_message_with_whisper_hint(
                 transcript,
                 self.compiled_dict.prompt(),
                 "",
                 "",
+                whisper_hint,
             );
         }
         let appendix = smart_context::build_prompt_appendix(&prepared, Some(transcript));
@@ -727,11 +741,12 @@ impl Provider {
             .prompt_dictionary_override
             .as_deref()
             .unwrap_or_else(|| self.compiled_dict.prompt());
-        text::build_polish_user_message(
+        text::build_polish_user_message_with_whisper_hint(
             transcript,
             dictionary_prompt,
             &full_context,
             &prepared.scene,
+            whisper_hint,
         )
     }
 
@@ -797,10 +812,16 @@ impl Provider {
                     .get("audio.highpass_freq")
                     .as_f64()
                     .unwrap_or(200.0);
-                if gain_mode == "manual" && gain >= 6.0 && highpass_freq < 260.0 {
-                    params["speech_noise_threshold"] = json!(-0.25);
-                } else if highpass_freq >= 260.0 {
+                let is_whisper_preset =
+                    crate::audio_profile::active_audio_preset(&self.config.0) == Some("whisper");
+                let whisper_omni_route = self.config.get("asr.whisper_omni_route") == true;
+                if highpass_freq >= 260.0 {
                     params["speech_noise_threshold"] = json!(0.2);
+                } else if is_whisper_preset
+                    || whisper_omni_route
+                    || (gain_mode == "manual" && gain >= 6.0)
+                {
+                    params["speech_noise_threshold"] = json!(-0.25);
                 }
             }
             params
@@ -840,6 +861,7 @@ impl Provider {
         cancel: &CancellationToken,
     ) -> Result<()> {
         let mut provider = self.clone();
+        Arc::make_mut(&mut provider.config).apply_update("asr.whisper_omni_route", &json!(false))?;
         Arc::make_mut(&mut provider.config).apply_update("asr.model", &json!(model))?;
         ensure!(
             provider.model_info()["transport"] == "realtime_ws",
@@ -931,19 +953,52 @@ impl Provider {
         }
     }
 
+    fn rollover_policy(&self) -> Result<RolloverPolicy> {
+        if let Some(fixture_bytes) = self.endpoints.rollover_audio_bytes {
+            return Ok(RolloverPolicy {
+                hard_bytes: fixture_bytes,
+                soft_window_start: fixture_bytes.saturating_sub(ROLLOVER_SILENCE_WINDOW_BYTES),
+                vad_enabled: fixture_bytes >= ROLLOVER_VAD_MIN_LIMIT_BYTES,
+                adaptive_silence_floor: false,
+                max_silence_rms: ROLLOVER_SILENCE_RMS_THRESHOLD,
+            });
+        }
+        if self.config.get("asr.whisper_omni_route") == true {
+            let manual_gain = if self.config.get("audio.gain_mode") == "manual" {
+                self.config.get("audio.gain").as_f64().unwrap_or(2.0) as f32
+            } else {
+                2.0
+            };
+            return Ok(RolloverPolicy {
+                hard_bytes: WHISPER_ROLLOVER_HARD_BYTES,
+                soft_window_start: WHISPER_ROLLOVER_SOFT_BYTES,
+                vad_enabled: true,
+                adaptive_silence_floor: true,
+                max_silence_rms: (ROLLOVER_SILENCE_RMS_THRESHOLD
+                    * (manual_gain / 2.0).clamp(1.0, 4.5))
+                .min(1000.0),
+            });
+        }
+        let rollover_bytes = self.model_info()["rollover_audio_seconds"]
+            .as_u64()
+            .context("rollover duration missing")?
+            * 32_000;
+        Ok(RolloverPolicy {
+            hard_bytes: rollover_bytes,
+            soft_window_start: rollover_bytes.saturating_sub(ROLLOVER_SILENCE_WINDOW_BYTES),
+            vad_enabled: rollover_bytes >= ROLLOVER_VAD_MIN_LIMIT_BYTES,
+            adaptive_silence_floor: false,
+            max_silence_rms: ROLLOVER_SILENCE_RMS_THRESHOLD,
+        })
+    }
+
     async fn realtime_segmented(
         mut self,
         mut input: mpsc::Receiver<NetworkInput>,
         cancel: CancellationToken,
         reporter: NetworkReporter,
     ) -> Result<String> {
-        let rollover_bytes = self.endpoints.rollover_audio_bytes.unwrap_or(
-            self.model_info()["rollover_audio_seconds"]
-                .as_u64()
-                .context("rollover duration missing")?
-                * 32_000,
-        );
-        let vad_rollover_enabled = rollover_bytes >= ROLLOVER_VAD_MIN_LIMIT_BYTES;
+        let policy = self.rollover_policy()?;
         let mut updates = reporter.updates();
         let mut segments = JoinSet::new();
         let mut results = BTreeMap::new();
@@ -953,10 +1008,10 @@ impl Provider {
         let mut start = 0;
         let mut overlap_bytes = 0;
         let mut trailing_silence_bytes = 0;
+        let mut noise_floor: Option<f32> = None;
         let mut overlap_ring = VecDeque::new();
         let mut latest_segment_tail: Option<(usize, String)> = None;
         let mut input_finished = false;
-        let rollover_window_start = rollover_bytes.saturating_sub(ROLLOVER_SILENCE_WINDOW_BYTES);
         let mut warm = None;
         let initial_image = tokio::select! {
             biased;
@@ -1002,16 +1057,31 @@ impl Provider {
                     match next {
                         Some(NetworkInput::Pcm(pcm)) => {
                             let segment_bytes = total_bytes - start + overlap_bytes;
-                            if vad_rollover_enabled
-                                && segment_bytes >= rollover_window_start
-                                && pcm_rms_i16(&pcm) < ROLLOVER_SILENCE_RMS_THRESHOLD
+                            let rms = pcm_rms_i16(&pcm);
+                            let silence_threshold = if policy.adaptive_silence_floor {
+                                update_rollover_noise_floor(
+                                    &mut noise_floor,
+                                    rms,
+                                    policy.max_silence_rms,
+                                )
+                            } else {
+                                ROLLOVER_SILENCE_RMS_THRESHOLD
+                            };
+                            if policy.vad_enabled
+                                && segment_bytes >= policy.soft_window_start
+                                && rms < silence_threshold
                             {
                                 trailing_silence_bytes += pcm.len() as u64;
                             } else {
                                 trailing_silence_bytes = 0;
                             }
-                            let soft = should_soft_rollover(segment_bytes, rollover_bytes, trailing_silence_bytes);
-                            let hard = should_rollover(segment_bytes, pcm.len(), rollover_bytes);
+                            let soft = should_soft_rollover_at(
+                                policy.vad_enabled,
+                                segment_bytes,
+                                policy.soft_window_start,
+                                trailing_silence_bytes,
+                            );
+                            let hard = should_rollover(segment_bytes, pcm.len(), policy.hard_bytes);
                             if soft || hard {
                                 segment.finish(&mut cancelled_segments);
                                 ranges.push(start..total_bytes);
@@ -1032,12 +1102,12 @@ impl Provider {
                                 }
                                 overlap_ring.clear();
                             }
-                            if vad_rollover_enabled {
+                            if policy.vad_enabled {
                                 push_overlap(&mut overlap_ring, &pcm, ROLLOVER_OVERLAP_BYTES);
                             }
                             total_bytes += pcm.len() as u64;
-                            if vad_rollover_enabled && warm.is_none()
-                                && total_bytes - start + overlap_bytes >= rollover_window_start.saturating_sub(32_000)
+                            if policy.vad_enabled && warm.is_none()
+                                && total_bytes - start + overlap_bytes >= policy.soft_window_start.saturating_sub(32_000)
                             {
                                 let provider = self.clone();
                                 warm = Some(AbortOnDropHandle::new(tokio::spawn(async move {
@@ -1842,9 +1912,39 @@ fn merge_usage(total: &mut Value, next: &Value) {
 
 const ROLLOVER_VAD_MIN_LIMIT_BYTES: u64 = 60 * 32_000;
 const ROLLOVER_SILENCE_WINDOW_BYTES: u64 = 30 * 32_000;
+const WHISPER_ROLLOVER_SOFT_BYTES: u64 = 18 * 32_000;
+const WHISPER_ROLLOVER_HARD_BYTES: u64 = 30 * 32_000;
 const ROLLOVER_SILENCE_MIN_BYTES: u64 = 9_600; // 300ms @ 16kHz 16-bit mono
 const ROLLOVER_SILENCE_RMS_THRESHOLD: f32 = 220.0; // ~ -43.5 dBFS
 const ROLLOVER_OVERLAP_BYTES: usize = 48_000; // 1.5s overlap on forced hard cut
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RolloverPolicy {
+    hard_bytes: u64,
+    soft_window_start: u64,
+    vad_enabled: bool,
+    adaptive_silence_floor: bool,
+    max_silence_rms: f32,
+}
+
+fn update_rollover_noise_floor(floor: &mut Option<f32>, rms: f32, max_rms: f32) -> f32 {
+    let updated = match *floor {
+        None => rms,
+        Some(prev) if rms < prev => prev * 0.7 + rms * 0.3,
+        Some(prev) => prev * 0.998 + rms * 0.002,
+    };
+    *floor = Some(updated);
+    (updated * 1.45).clamp(ROLLOVER_SILENCE_RMS_THRESHOLD, max_rms)
+}
+
+fn should_soft_rollover_at(
+    vad_enabled: bool,
+    current_bytes: u64,
+    window_start: u64,
+    silence_bytes: u64,
+) -> bool {
+    vad_enabled && current_bytes >= window_start && silence_bytes >= ROLLOVER_SILENCE_MIN_BYTES
+}
 
 fn pcm_rms_i16(pcm: &[u8]) -> f32 {
     let (samples, _) = pcm.as_chunks::<2>();
@@ -1872,10 +1972,14 @@ fn should_rollover(current_bytes: u64, incoming_bytes: usize, limit_bytes: u64) 
     current_bytes > 0 && current_bytes.saturating_add(incoming_bytes as u64) > limit_bytes
 }
 
+#[cfg(test)]
 fn should_soft_rollover(current_bytes: u64, limit_bytes: u64, silence_bytes: u64) -> bool {
-    limit_bytes >= ROLLOVER_VAD_MIN_LIMIT_BYTES
-        && current_bytes >= limit_bytes.saturating_sub(ROLLOVER_SILENCE_WINDOW_BYTES)
-        && silence_bytes >= ROLLOVER_SILENCE_MIN_BYTES
+    should_soft_rollover_at(
+        limit_bytes >= ROLLOVER_VAD_MIN_LIMIT_BYTES,
+        current_bytes,
+        limit_bytes.saturating_sub(ROLLOVER_SILENCE_WINDOW_BYTES),
+        silence_bytes,
+    )
 }
 
 // The server does not reliably timestamp the recognized text within the
@@ -2008,6 +2112,148 @@ mod tests {
         assert_eq!(texts[1], memory);
         assert!(texts[2].contains("semantic_memory.rs"));
         assert_eq!(&texts[3..], &["t2", "t3"]);
+    }
+
+    #[test]
+    fn whisper_omni_route_selects_omni_verbatim_rollover_and_stage2_phonetic_hint() {
+        use super::{
+            Config, Endpoints, Provider, WHISPER_ROLLOVER_HARD_BYTES, WHISPER_ROLLOVER_SOFT_BYTES,
+            update_rollover_noise_floor,
+        };
+        use crate::text::{self, PromptKind};
+
+        // Opt-out normal speech path: disabling whisper_omni_route stays on qwen-audio-3.1-asr-flash-message with no whisper hint.
+        let mut normal_cfg = Config::default();
+        normal_cfg
+            .apply_update("asr.whisper_omni_route", &json!(false))
+            .unwrap();
+        let baseline = Provider::new(normal_cfg.clone(), vec![], "", Endpoints::default(), None);
+        assert_eq!(baseline.model(), "qwen-audio-3.1-asr-flash-message");
+        assert!(!baseline.whisper_omni_route_active());
+        assert!(!baseline.whisper_phonetic_hint_active());
+        let baseline_system = text::build_prompt(&baseline.config, PromptKind::System, "", "");
+        assert!(!baseline.polish_user_message("测试文本").contains("音频特征提示"));
+
+        // Default config has whisper_omni_route=true: Stage 1 routes to Qwen3.8 Omni Realtime verbatim + 18s/30s rollover.
+        let mut whisper_cfg = Config::default();
+        assert_eq!(whisper_cfg.get("asr.whisper_omni_route"), true);
+        for (k, v) in crate::audio_profile::audio_preset_updates("whisper") {
+            whisper_cfg.apply_update(&k, &v).unwrap();
+        }
+        let whisper_provider =
+            Provider::new(whisper_cfg.clone(), vec![], "", Endpoints::default(), None);
+        assert!(whisper_provider.whisper_omni_route_active());
+        assert_eq!(whisper_provider.model(), "qwen3.8-omni-flash-realtime");
+        assert!(whisper_provider.needs_second_stage_polish());
+        let session = whisper_provider.session_update();
+        assert!(session["session"]["turn_detection"].is_null());
+        assert!(
+            session["session"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("只输出听写文本")
+        );
+
+        let policy = whisper_provider.rollover_policy().unwrap();
+        assert_eq!(policy.soft_window_start, WHISPER_ROLLOVER_SOFT_BYTES);
+        assert_eq!(policy.hard_bytes, WHISPER_ROLLOVER_HARD_BYTES);
+        assert!(policy.vad_enabled);
+        assert!(policy.adaptive_silence_floor);
+        assert!(policy.max_silence_rms >= 800.0);
+
+        // Adaptive noise floor handles boosted cafe pause (~550 RMS) without cutting speech (~1800 RMS).
+        let mut floor = None;
+        let pause_thr = update_rollover_noise_floor(&mut floor, 550.0, policy.max_silence_rms);
+        assert!(550.0 < pause_thr && pause_thr < 1200.0);
+        assert!(1800.0 >= pause_thr);
+
+        // Stage-2 KV cache invariant: system prompt is byte-for-byte identical, phonetic hint lives in user message.
+        let whisper_system =
+            text::build_prompt(&whisper_provider.config, PromptKind::System, "", "");
+        assert_eq!(whisper_system, baseline_system);
+        let user_msg = whisper_provider.polish_user_message("测试气声");
+        assert!(user_msg.contains("<context>"));
+        assert!(user_msg.contains("b/p、d/t、g/k、v/f、z/s"));
+        assert!(user_msg.ends_with("<transcript>\n测试气声\n</transcript>"));
+
+        // Non-whisper Omni keeps legacy 510s/540s rollover policy unchanged.
+        let mut omni_cfg = Config::default();
+        omni_cfg
+            .apply_update("asr.whisper_omni_route", &json!(false))
+            .unwrap();
+        omni_cfg
+            .apply_update("asr.model", &json!("qwen3.8-omni-flash-realtime"))
+            .unwrap();
+        let omni_provider = Provider::new(omni_cfg, vec![], "", Endpoints::default(), None);
+        let legacy_policy = omni_provider.rollover_policy().unwrap();
+        assert_eq!(legacy_policy.soft_window_start, 510 * 32_000);
+        assert_eq!(legacy_policy.hard_bytes, 540 * 32_000);
+        assert!(!legacy_policy.adaptive_silence_floor);
+    }
+
+    #[test]
+    fn speech_noise_threshold_is_decoupled_for_whisper_and_preserves_noisy_highpass() {
+        use super::{Config, Endpoints, Provider};
+
+        // Whisper preset triggers -0.25 on 3.1 ASR recognition_start.
+        let mut whisper_cfg = Config::default();
+        whisper_cfg
+            .apply_update("asr.whisper_omni_route", &json!(false))
+            .unwrap();
+        for (k, v) in crate::audio_profile::audio_preset_updates("whisper") {
+            whisper_cfg.apply_update(&k, &v).unwrap();
+        }
+        let p = Provider::new(whisper_cfg, vec![], "", Endpoints::default(), None);
+        assert_eq!(
+            p.recognition_start("t1")["payload"]["parameters"]["speech_noise_threshold"],
+            json!(-0.25)
+        );
+
+        // Noisy preset (highpass >= 260 Hz) still preserves +0.2 even with gain >= 6.0.
+        let mut noisy_cfg = Config::default();
+        noisy_cfg
+            .apply_update("asr.whisper_omni_route", &json!(false))
+            .unwrap();
+        for (k, v) in crate::audio_profile::audio_preset_updates("noisy") {
+            noisy_cfg.apply_update(&k, &v).unwrap();
+        }
+        let p_noisy = Provider::new(noisy_cfg, vec![], "", Endpoints::default(), None);
+        assert_eq!(
+            p_noisy.recognition_start("t2")["payload"]["parameters"]["speech_noise_threshold"],
+            json!(0.2)
+        );
+
+        // Manual gain >= 6.0 with highpass < 260 Hz activates -0.25.
+        let mut manual_high_gain = Config::default();
+        manual_high_gain
+            .apply_update("asr.whisper_omni_route", &json!(false))
+            .unwrap();
+        manual_high_gain
+            .apply_update("asr.model", &json!("qwen-audio-3.1-asr-flash-message"))
+            .unwrap();
+        manual_high_gain
+            .apply_update("audio.gain_mode", &json!("manual"))
+            .unwrap();
+        manual_high_gain
+            .apply_update("audio.gain", &json!(6.0))
+            .unwrap();
+        let p_manual = Provider::new(manual_high_gain, vec![], "", Endpoints::default(), None);
+        assert_eq!(
+            p_manual.recognition_start("t3")["payload"]["parameters"]["speech_noise_threshold"],
+            json!(-0.25)
+        );
+
+        // Normal automatic gain without whisper flags omits speech_noise_threshold override.
+        let mut normal_auto = Config::default();
+        normal_auto
+            .apply_update("asr.whisper_omni_route", &json!(false))
+            .unwrap();
+        let p_default = Provider::new(normal_auto, vec![], "", Endpoints::default(), None);
+        assert!(
+            p_default.recognition_start("t4")["payload"]["parameters"]
+                .get("speech_noise_threshold")
+                .is_none()
+        );
     }
 }
 

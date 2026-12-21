@@ -1141,8 +1141,10 @@ mod tests {
         assert_eq!(effective_polish_max_tokens(1024, &"字".repeat(10000)), 8192);
         assert_eq!(effective_polish_max_tokens(16384, "短句"), 16384);
 
+        let mut cfg = crate::config::Config::default();
+        cfg.apply_update("asr.whisper_omni_route", &json!(false))?;
         let mut provider = Provider::new(
-            crate::config::Config::default(),
+            cfg,
             vec![crate::dictionary::Entry {
                 term: "Vocal More".into(),
                 aliases: vec!["vocal mall".into()],

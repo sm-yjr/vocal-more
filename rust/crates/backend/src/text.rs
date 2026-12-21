@@ -91,11 +91,23 @@ pub fn build_prompt(config: &Config, kind: PromptKind, dictionary: &str, context
     build_prompt_with_scene(config, kind, dictionary, context, "")
 }
 
+pub const WHISPER_PHONETIC_HINT: &str = "音频特征提示：本条转写来自无声带振动的气声/耳语输入，中文声调可能中和（优先结合语境修正同音同韵异调误字），英文清浊辅音对（b/p、d/t、g/k、v/f、z/s）可能互混。\n校准边界：仅做基于语境的最小同音/清浊音修正，严禁凭空脑补未说内容或删减有效实词。";
+
 pub fn build_polish_user_message(
     transcript: &str,
     dictionary: &str,
     context: &str,
     scene: &str,
+) -> String {
+    build_polish_user_message_with_whisper_hint(transcript, dictionary, context, scene, false)
+}
+
+pub fn build_polish_user_message_with_whisper_hint(
+    transcript: &str,
+    dictionary: &str,
+    context: &str,
+    scene: &str,
+    whisper_hint: bool,
 ) -> String {
     let mut parts = Vec::new();
     let dict = dictionary.trim();
@@ -111,6 +123,9 @@ pub fn build_polish_user_message(
         parts.push(format!(
             "用户提供的听写场景（仅用于校准专有名词和同音词，不复述）：\n{scene}"
         ));
+    }
+    if whisper_hint {
+        parts.push(WHISPER_PHONETIC_HINT.to_owned());
     }
     if parts.is_empty() {
         format!("<transcript>\n{transcript}\n</transcript>")
@@ -432,6 +447,19 @@ mod tests {
 
         let plain_user = build_polish_user_message("测试口述", "", "", "");
         assert_eq!(plain_user, "<transcript>\n测试口述\n</transcript>");
+
+        let whisper_user = build_polish_user_message_with_whisper_hint(
+            "测试气声口述",
+            "",
+            "",
+            "",
+            true,
+        );
+        assert!(whisper_user.starts_with("<context>\n"));
+        assert!(whisper_user.contains("b/p、d/t、g/k、v/f、z/s"));
+        assert!(whisper_user.ends_with("</context>\n<transcript>\n测试气声口述\n</transcript>"));
+        // Static system prompt remains completely free of whisper hint for KV prefix caching.
+        assert!(!system.contains("音频特征提示"));
 
         // Turning structured off drops both the structured rules and example.
         config
