@@ -2089,9 +2089,7 @@ impl Settings {
                                     cx.notify();
                                 })),
                         ),
-                )
-                .child(row_divider(cx))
-                .child(self.field_row("asr.whisper_omni_route", false, cx)),
+                ),
             cx,
         );
 

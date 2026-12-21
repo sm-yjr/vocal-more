@@ -157,12 +157,15 @@ def main() -> None:
     parser.add_argument("--sparkle-account", default="")
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--skip-checks", action="store_true")
+    parser.add_argument("--verify-local", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--directory", type=Path, default=Path("candidate"))
     parser.add_argument("--backup", type=Path, default=Path("release-backup"))
     args = parser.parse_args()
     try:
         api = GitHub()
+        if hasattr(api, "enable_http_pool"):
+            api.enable_http_pool()
         context = context_for(args.root, args.tag, args.source_sha)
         if args.command == "local-release":
             result = local.run_local_release(
@@ -173,6 +176,7 @@ def main() -> None:
                 sparkle_account=args.sparkle_account,
                 skip_build=args.skip_build,
                 skip_checks=args.skip_checks,
+                verify_local=args.verify_local,
                 dry_run=args.dry_run,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))

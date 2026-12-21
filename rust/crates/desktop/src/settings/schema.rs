@@ -590,16 +590,6 @@ pub const FIELDS: &[Field] = &[
         "Control context sent to models; Minimal omits cursor text and recent turns."
     ),
     field!(
-        "asr.whisper_omni_route",
-        Audio,
-        "气声优先模式（Omni 忠实转写）",
-        "Unvoiced Whisper Route (Omni Verbatim)",
-        false,
-        Kind::Toggle,
-        "极低声纯气声时改用 Omni 实时模型按停顿分段忠实转写，再交由润色模型校准同音字与标点。",
-        "Route unvoiced whispers through Qwen3.8 Omni Realtime with pause-chunked verbatim transcription, then polish in Stage 2."
-    ),
-    field!(
         "asr.realtime_url",
         Recognition,
         "空间实时端点",
@@ -730,7 +720,6 @@ pub fn field_icon(key: &str) -> Option<IconName> {
         "default_mode" => Some(IconName::Keyboard),
         "auto_paste" => Some(IconName::ClipboardPaste),
         "audio.input_device" => Some(IconName::Mic),
-        "asr.whisper_omni_route" => Some(IconName::AudioLines),
         "always_on.enabled" => Some(IconName::Mic),
         "enable_polish" => Some(IconName::WandSparkles),
         "llm.output_language" => Some(IconName::Globe),
@@ -828,7 +817,7 @@ pub const SECTIONS: &[(Tab, &str, &str, &[&str])] = &[
         Tab::Audio,
         "低声预设",
         "Low-voice presets",
-        &["asr.whisper_omni_route"],
+        &[],
     ),
     (
         Tab::Labs,
@@ -2011,16 +2000,7 @@ mod tests {
     }
 
     #[test]
-    fn whisper_omni_route_and_microphone_mode_diagnostics_contract() {
-        let field = FIELDS
-            .iter()
-            .find(|field| field.key == "asr.whisper_omni_route")
-            .expect("asr.whisper_omni_route field missing");
-        assert_eq!(field.tab, Tab::Audio);
-        assert!(!field.advanced);
-        assert!(matches!(field.kind, Kind::Toggle));
-        assert!(field_icon("asr.whisper_omni_route").is_some());
-
+    fn microphone_mode_diagnostics_contract() {
         assert_eq!(
             format_diagnostic_value("active_microphone_mode", &json!("voice_isolation"), false),
             "语音突显"

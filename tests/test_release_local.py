@@ -352,3 +352,261 @@ def test_verification_report_path_avoids_spaces_for_date_builds(tmp_path):
     )
     assert " " not in path.name
     assert path.name == f"verification-0.9.7-build-26.1211.21-{SOURCE[:12]}.json"
+
+
+def test_overlapped_notarization_delta_prestage_and_stapled_dmg_resign(tmp_path, monkeypatch):
+    import base64
+    from release import publish
+
+    api = LocalFakeGitHub()
+    previous, old_feed = previous_release(api, "0.6.1-beta.1+2")
+    version = "0.6.1-beta.2+3"
+    val = Version.parse(version)
+    repo_root = Path(__file__).resolve().parents[1]
+    notes_dir = tmp_path / "docs/releases"
+    notes_dir.mkdir(parents=True)
+    notes_bytes = b"## 0.6.1-beta.2\n- Overlapped notarization + delta\n"
+    (notes_dir / val.notes_name).write_bytes(notes_bytes)
+    (tmp_path / "dist").mkdir()
+    (tmp_path / "packaging/macos").mkdir(parents=True)
+    (tmp_path / "packaging/macos/normalize_appcast_urls.py").write_bytes(
+        (repo_root / "packaging/macos/normalize_appcast_urls.py").read_bytes()
+    )
+    context = {
+        "repository": "sm-yjr/vocal-more",
+        "source_sha": SOURCE,
+        "version": version,
+        "release_tag": val.tag,
+        "channel": val.channel,
+        "feed_tag": val.feed_tag,
+        "dmg_name": val.dmg_name,
+        "notes_sha256": sha256(notes_bytes),
+    }
+
+    pre_dmg_bytes = b"pre-notarized-dmg"
+    stapled_dmg_bytes = pre_dmg_bytes + b"-stapled-ticket-bytes"
+    stapled_sig = base64.b64encode(b"S" * 64).decode()
+
+    monkeypatch.delenv("SPARKLE_PRIVATE_KEY", raising=False)
+    monkeypatch.setattr(local, "assert_clean_worktree", lambda _: None)
+    monkeypatch.setattr(local, "detect_signing_identity", lambda: "Developer ID Application: Test (TEAM)")
+    monkeypatch.setattr(feed, "verify_keychain_sparkle_key", lambda *a, **kw: SPARKLE_PUBLIC_ED_KEY)
+
+    def fake_check_output(command, **kwargs):
+        if str(command[0]).endswith("install_sparkle.sh"):
+            return "/mock/sparkle\n"
+        return "mock 1.0\n"
+
+    monkeypatch.setattr(local.subprocess, "check_output", fake_check_output)
+    monkeypatch.setattr(feed.subprocess, "check_output", fake_check_output)
+
+    verified_signatures = []
+    generate_calls = []
+
+    def fake_subprocess_run(command, **kwargs):
+        cmd0 = str(command[0])
+        if cmd0.endswith("build_dmg.sh"):
+            (tmp_path / "dist" / "Vocal More.app").mkdir(exist_ok=True)
+            (tmp_path / "dist" / val.dmg_name).write_bytes(pre_dmg_bytes)
+        elif cmd0.endswith("notarize_dmg.sh"):
+            # Simulate stapler appending ticket bytes to the DMG container.
+            (tmp_path / "dist" / val.dmg_name).write_bytes(stapled_dmg_bytes)
+            write_json(Path(kwargs["env"]["VOCAL_MORE_NOTARY_RESULT_PATH"]), {"id": "sub-2", "status": "Accepted"})
+        elif len(command) > 1 and str(command[1]).endswith("verify_release_artifact.py"):
+            report_path = Path(command[command.index("--report") + 1])
+            write_json(
+                report_path,
+                {
+                    "status": "passed",
+                    "version": version,
+                    "channel": val.channel,
+                    "dmg_sha256": sha256(stapled_dmg_bytes),
+                    "notarization": {"id": "sub-2", "status": "Accepted"},
+                },
+            )
+        elif Path(cmd0).name == "generate_appcast":
+            generate_calls.append(command)
+            updates = Path(command[-1])
+            xml = xml_for(version, size=len(pre_dmg_bytes), previous=previous["version"], keep=old_feed).decode()
+            (updates / "update.delta").write_bytes(b"delta")
+            (updates / "appcast.xml").write_text(xml)
+        elif Path(cmd0).name == "sign_update":
+            if "-p" in command:
+                return SimpleNamespace(returncode=0, stdout=f"{stapled_sig}\n", stderr="")
+            if "--verify" in command and len(command) >= 2:
+                verified_signatures.append((Path(command[-2]).name if not command[-1].endswith(".xml") else Path(command[-1]).name, command[-1]))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(feed, "verify_delta", lambda *a: None)
+
+    # Confirm prestage_draft_assets never uploads manifest.json early.
+    orig_prestage = publish.prestage_draft_assets
+    prestaged_names = []
+
+    def spy_prestage(a, ctx, notes_p, assets):
+        prestaged_names.extend(p.name for p in assets)
+        assert "manifest.json" not in prestaged_names
+        return orig_prestage(a, ctx, notes_p, assets)
+
+    monkeypatch.setattr(publish, "prestage_draft_assets", spy_prestage)
+
+    receipt = local.run_local_release(api, tmp_path, context, read_public=lambda *a: None)
+    assert receipt["status"] == "PUBLISHED"
+    assert len(generate_calls) == 1
+    assert "update.delta" in prestaged_names
+    assert "verify_and_finalize_feed" in receipt["timings"]
+    # Final published appcast must advertise the stapled DMG's updated length and signature.
+    live_xml = api.asset_bytes(named_asset(api.release("sparkle-feed"), "appcast.xml")).decode()
+    assert f'length="{len(stapled_dmg_bytes)}"' in live_xml
+    assert f'sparkle:edSignature="{stapled_sig}"' in live_xml
+    assert any(sig == stapled_sig for _, sig in verified_signatures)
+
+
+def test_commit_detects_toctou_feed_change_even_with_prechecked_baseline(tmp_path, monkeypatch):
+    from release import publish
+    from release.state import baseline
+
+    api = LocalFakeGitHub()
+    previous, old_feed = previous_release(api, "0.6.1-beta.1+2")
+    context, directory, _ = make_candidate(tmp_path, monkeypatch, "0.6.1-beta.2+3", previous=previous, old_feed=old_feed)
+    prechecked = baseline(api, context)
+    publish.stage(api, directory, context, tmp_path / "backup", require_tag=False, prechecked_baseline=prechecked)
+
+    # Another publisher advances the feed while our local build was in flight!
+    previous_release(api, "0.6.1-beta.3+4")
+    with pytest.raises(ReleaseError, match="SUPERSEDED"):
+        publish.commit(api, directory, context, read_public=lambda *a: None, require_tag=False, prechecked_baseline=prechecked)
+
+
+def test_pooled_https_github_adapter_media_types_and_auth_redirect_isolation(monkeypatch):
+    from release.github import GitHub, _HTTPSPool
+
+    monkeypatch.setenv("GH_TOKEN", "secret-token")
+    for var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(var, raising=False)
+
+    gh = GitHub(use_http=True)
+    seen = []
+
+    def fake_request(method, url, *, headers=None, body=None, file_path=None, timeout=None):
+        seen.append((method, url, dict(headers or {})))
+        return 200, {}, b"binary archive"
+
+    monkeypatch.setattr(gh._pool, "request", fake_request)
+    assert gh.api("actions/artifacts/123/zip", binary=True) == b"binary archive"
+    assert gh.api("releases/assets/123", binary=True) == b"binary archive"
+    assert seen[0][2]["Accept"] == "application/vnd.github+json"
+    assert seen[1][2]["Accept"] == "application/octet-stream"
+
+    # Cross-origin redirect must drop Authorization header.
+    pool = _HTTPSPool()
+    hops = []
+
+    def fake_send(host, port, method, target, headers, **kwargs):
+        hops.append((host, dict(headers)))
+        if host == "api.github.com":
+            return 302, {"location": "https://objects.githubusercontent.com/blob/123"}, b""
+        return 200, {}, b"ok"
+
+    monkeypatch.setattr(pool, "_send_once", fake_send)
+    status, _, payload = pool.request(
+        "GET",
+        "https://api.github.com/repos/sm-yjr/vocal-more/releases/assets/123",
+        headers={"Authorization": "Bearer secret-token", "Accept": "application/octet-stream"},
+    )
+    assert status == 200 and payload == b"ok"
+    assert hops[0][0] == "api.github.com" and "Authorization" in hops[0][1]
+    assert hops[1][0] == "objects.githubusercontent.com" and "Authorization" not in hops[1][1]
+
+
+def test_verify_local_overlaps_notarization_and_blocks_publish_on_test_failure(tmp_path, monkeypatch):
+    import base64
+
+    api = LocalFakeGitHub()
+    previous, old_feed = previous_release(api, "0.6.1-beta.1+2")
+    version = "0.6.1-beta.2+3"
+    val = Version.parse(version)
+    repo_root = Path(__file__).resolve().parents[1]
+    notes_dir = tmp_path / "docs/releases"
+    notes_dir.mkdir(parents=True)
+    notes_bytes = b"## 0.6.1-beta.2\n- Verify local gate\n"
+    (notes_dir / val.notes_name).write_bytes(notes_bytes)
+    (tmp_path / "dist").mkdir()
+    (tmp_path / "packaging/macos").mkdir(parents=True)
+    (tmp_path / "packaging/macos/normalize_appcast_urls.py").write_bytes(
+        (repo_root / "packaging/macos/normalize_appcast_urls.py").read_bytes()
+    )
+    context = {
+        "repository": "sm-yjr/vocal-more",
+        "source_sha": SOURCE,
+        "version": version,
+        "release_tag": val.tag,
+        "channel": val.channel,
+        "feed_tag": val.feed_tag,
+        "dmg_name": val.dmg_name,
+        "notes_sha256": sha256(notes_bytes),
+    }
+
+    stapled_sig = base64.b64encode(b"V" * 64).decode()
+    monkeypatch.delenv("SPARKLE_PRIVATE_KEY", raising=False)
+    monkeypatch.setattr(local, "assert_clean_worktree", lambda _: None)
+    monkeypatch.setattr(local, "detect_signing_identity", lambda: "Developer ID Application: Test (TEAM)")
+    monkeypatch.setattr(feed, "verify_keychain_sparkle_key", lambda *a, **kw: SPARKLE_PUBLIC_ED_KEY)
+    monkeypatch.setattr(local.subprocess, "check_output", lambda *a, **kw: "/mock/sparkle\n")
+    monkeypatch.setattr(feed.subprocess, "check_output", lambda *a, **kw: "/mock/sparkle\n")
+    monkeypatch.setattr(feed, "verify_delta", lambda *a: None)
+
+    seen_verify_flags = []
+
+    def fake_run(command, **kwargs):
+        cmd0 = str(command[0])
+        if cmd0.endswith("build_dmg.sh"):
+            (tmp_path / "dist" / "Vocal More.app").mkdir(exist_ok=True)
+            (tmp_path / "dist" / val.dmg_name).write_bytes(b"dmg-bytes")
+        elif cmd0.endswith("notarize_dmg.sh"):
+            write_json(Path(kwargs["env"]["VOCAL_MORE_NOTARY_RESULT_PATH"]), {"id": "sub-3", "status": "Accepted"})
+        elif len(command) > 1 and str(command[1]).endswith("verify_release_artifact.py"):
+            report_p = Path(command[command.index("--report") + 1])
+            if "--verify-payload-only" in command:
+                seen_verify_flags.append("payload_only")
+                write_json(report_p, {"status": "payload_passed", "version": version, "channel": val.channel, "pre_dmg_sha256": sha256(b"dmg-bytes")})
+            else:
+                seen_verify_flags.append("preverified" if "--preverified-payload" in command else "full")
+                write_json(report_p, {"status": "passed", "version": version, "channel": val.channel, "dmg_sha256": sha256(b"dmg-bytes"), "notarization": {"id": "sub-3", "status": "Accepted"}})
+        elif Path(cmd0).name == "generate_appcast":
+            updates = Path(command[-1])
+            xml = xml_for(version, size=len(b"dmg-bytes"), previous=previous["version"], keep=old_feed).decode()
+            (updates / "update.delta").write_bytes(b"delta")
+            (updates / "appcast.xml").write_text(xml)
+        elif Path(cmd0).name == "sign_update" and "-p" in command:
+            return SimpleNamespace(returncode=0, stdout=f"{stapled_sig}\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # 1. Failing local test suite MUST abort before manifest.json upload and before public publish!
+    monkeypatch.setattr(
+        local,
+        "run_local_verification_suite",
+        lambda _: (_ for _ in ()).throw(ReleaseError("Local verification failed (cargo test)")),
+    )
+    with pytest.raises(ReleaseError, match="Local verification failed"):
+        local.run_local_release(api, tmp_path, context, verify_local=True, read_public=lambda *a: None)
+
+    assert seen_verify_flags == ["payload_only", "preverified"]
+    draft = api.release(val.tag)
+    assert draft is not None and draft["draft"] is True
+    assert named_asset(draft, "manifest.json") is None
+    assert api.asset_bytes(named_asset(api.release("sparkle-feed"), "appcast.xml")) == old_feed
+
+    # 2. Once tests pass, resuming succeeds cleanly and records local_verification in receipt.
+    monkeypatch.setattr(
+        local,
+        "run_local_verification_suite",
+        lambda _: {"status": "passed", "seconds": 18.5},
+    )
+    receipt = local.run_local_release(api, tmp_path, context, verify_local=True, read_public=lambda *a: None)
+    assert receipt["status"] == "PUBLISHED"
+    assert receipt["local_verification"]["status"] == "passed"
+    assert not api.release(val.tag)["draft"]

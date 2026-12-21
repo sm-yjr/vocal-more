@@ -1,5 +1,5 @@
 {
-  "source_version": "0.10.4",
+  "source_version": "0.10.5",
   "defaults": {
     "api_key": "",
     "audio": {
@@ -23,13 +23,12 @@
     },
     "asr": {
       "backend": "realtime_ws",
-      "model": "qwen-audio-3.1-asr-flash-message",
+      "model": "qwen3.8-omni-flash-realtime",
       "language": "auto",
       "batch_mode": "manual",
       "realtime_url": "",
       "use_dictionary_corpus": true,
-      "extra_corpus_terms": [],
-      "whisper_omni_route": true
+      "extra_corpus_terms": []
     },
     "llm": {
       "model": "deepseek-v4.1-flash-1214",
@@ -376,22 +375,6 @@
     }
   ],
   "asr_models": [
-    {
-      "id": "qwen-audio-3.1-asr-flash-message",
-      "display_name": "Qwen Audio 3.1 ASR Flash Message",
-      "transport": "realtime_ws",
-      "protocol": "audio_recognition",
-      "fallback_model": "qwen-audio-3.1-asr-flash",
-      "supports_transcription_params": false,
-      "input_audio_transcription_model": null,
-      "handles_inline_polish": false,
-      "supports_instant_hotwords": true,
-      "supports_super_hotwords": true,
-      "supports_native_disfluency_removal": true,
-      "supports_vad_tuning": true,
-      "supports_continue_context": true,
-      "pipeline": "hybrid_asr"
-    },
     {
       "id": "qwen3.8-omni-flash-realtime",
       "display_name": "Qwen3.8 Omni Flash Realtime",

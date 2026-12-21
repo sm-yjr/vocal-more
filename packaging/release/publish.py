@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 from .candidate import validate
-from .github import APIError, named_asset
+from .github import APIError, named_asset, pooled_get
 from .model import (
     LEGACY_FEED_TAGS,
     ReleaseError,
@@ -45,21 +45,41 @@ def assert_tag(api, context: dict, *, allow_missing: bool = False, retry_missing
     return True
 
 
-def ensure_asset(api, tag: str, path: Path) -> None:
-    release = api.release(tag)
-    asset = named_asset(release, path.name)
+def _fetch_release(api, tag: str, release_id: int | None = None) -> dict | None:
+    if release_id is not None and hasattr(api, "release_by_id"):
+        return api.release_by_id(release_id, tag=tag)
+    return api.release(tag)
+
+
+def _upload_asset(api, release_id: int | None, tag: str, path: Path) -> dict | None:
+    if hasattr(api, "upload_to_release"):
+        return api.upload_to_release(release_id, tag, path)
+    api.upload(tag, path)
+    return None
+
+
+def ensure_asset(api, tag: str, path: Path, *, release: dict | None = None) -> dict:
+    current = release if release is not None else api.release(tag)
+    release_id = current["id"] if current else None
+    asset = named_asset(current, path.name)
     if asset is None:
         try:
-            api.upload(tag, path)
+            uploaded = _upload_asset(api, release_id, tag, path)
+            if uploaded is not None:
+                asset = uploaded
         except Exception:
             # A timed-out upload may have succeeded. Never blindly repeat or clobber it.
-            asset = named_asset(api.release(tag), path.name)
+            refreshed = _fetch_release(api, tag, release_id)
+            asset = named_asset(refreshed, path.name)
             if asset is None:
                 raise
-    asset = named_asset(api.release(tag), path.name)
+    if asset is None:
+        refreshed = _fetch_release(api, tag, release_id)
+        asset = named_asset(refreshed, path.name)
     if asset is None:
         raise ReleaseError(f"Upload not visible: {path.name}")
     api.verify_asset(asset, path)
+    return asset
 
 
 def public_read(url: str, expected_hash: str | None = None) -> None:
@@ -71,8 +91,14 @@ def public_read(url: str, expected_hash: str | None = None) -> None:
             headers = {"Cache-Control": "no-cache"}
             if expected_hash is None:
                 headers["Range"] = "bytes=0-0"
-            with urlopen(Request(url, headers=headers), timeout=10) as response:
-                data = response.read() if expected_hash else response.read(1)
+            pooled = pooled_get(url, headers=headers, timeout=10.0)
+            if pooled is not None:
+                status, data = pooled
+                if status >= 400:
+                    raise ReleaseError(f"HTTP {status}")
+            else:
+                with urlopen(Request(url, headers=headers), timeout=10) as response:
+                    data = response.read() if expected_hash else response.read(1)
             if not data or (expected_hash and sha256(data) != expected_hash):
                 raise ReleaseError("Public URL content has not converged")
             return
@@ -81,21 +107,48 @@ def public_read(url: str, expected_hash: str | None = None) -> None:
     raise ReleaseError(f"Public asset not ready: {url}: {error}")
 
 
-def verify_remote_payload(api, directory: Path, context: dict, manifest: dict) -> dict:
-    release = api.release(context["release_tag"])
-    if release is None:
+def verify_remote_payload(
+    api,
+    directory: Path,
+    context: dict,
+    manifest: dict,
+    *,
+    release: dict | None = None,
+) -> dict:
+    remote = release if release is not None else api.release(context["release_tag"])
+    if remote is None:
         raise ReleaseError("Target release is missing")
     for name in ["manifest.json", *manifest["files"]]:
-        asset = named_asset(release, name)
+        asset = named_asset(remote, name)
         if asset is None:
             raise ReleaseError(f"Published candidate snapshot is incomplete: {name}")
         api.verify_asset(asset, directory / name)
-    if bool(release["prerelease"]) != (context["channel"] != "stable"):
+    if bool(remote["prerelease"]) != (context["channel"] != "stable"):
         raise ReleaseError("Release channel flag mismatch")
-    return release
+    return remote
 
 
-def check_baseline(api, directory: Path, context: dict, manifest: dict) -> bool:
+def check_baseline(
+    api,
+    directory: Path,
+    context: dict,
+    manifest: dict,
+    *,
+    prechecked_baseline: tuple[dict, bytes, dict[str, str]] | None = None,
+) -> bool:
+    if prechecked_baseline is not None:
+        current, data, _ = prechecked_baseline
+        expected = manifest["files"]["appcast.xml"]["sha256"]
+        if data and sha256(data) == expected:
+            return True
+        versions = feed_versions(data)
+        target = Version.parse(context["version"])
+        if any(not target.is_newer_build_than(v) for v in versions):
+            raise ReleaseError("SUPERSEDED_OR_CONFLICTING_FEED")
+        if baseline_key(current) != baseline_key(manifest["baseline"]):
+            raise ReleaseError("STALE_BASELINE")
+        return False
+
     _, _, data = channel_feed(api, context)
     expected = manifest["files"]["appcast.xml"]["sha256"]
     if data and sha256(data) == expected:
@@ -109,7 +162,7 @@ def check_baseline(api, directory: Path, context: dict, manifest: dict) -> bool:
     if not data and release and not release["draft"]:
         # A killed publisher may have deleted the old feed. Prove ownership from
         # the complete immutable snapshot before using its backup to recover.
-        verify_remote_payload(api, directory, context, manifest)
+        verify_remote_payload(api, directory, context, manifest, release=release)
         recovery = read_baseline(directory / "baseline-appcast.xml")
     current, _, _ = baseline(api, context, recovery_feed=recovery)
     if baseline_key(current) != baseline_key(manifest["baseline"]):
@@ -117,8 +170,61 @@ def check_baseline(api, directory: Path, context: dict, manifest: dict) -> bool:
     return False
 
 
-def stage(api, directory: Path, context: dict, backup: Path, *, require_tag: bool = True) -> dict:
+def ensure_draft_release(api, context: dict, notes_text: str) -> dict:
+    """Create or reuse the target draft release without sealing or publishing it."""
     existing = api.release(context["release_tag"])
+    if existing is not None:
+        if existing.get("draft"):
+            target = existing.get("target_commitish")
+            if target and target != context["source_sha"]:
+                raise ReleaseError("Existing draft release targets a different source SHA")
+        return existing
+    return api.api("releases", method="POST", data={
+        "tag_name": context["release_tag"], "target_commitish": context["source_sha"],
+        "name": f"Vocal More {context['version']}", "body": notes_text,
+        "draft": True, "prerelease": context["channel"] != "stable", "make_latest": "false",
+    })
+
+
+def prestage_draft_assets(api, context: dict, notes_path: Path, asset_paths: list[Path]) -> dict:
+    """Upload finalized non-DMG assets (e.g. notes, baseline, verified delta) into the draft
+    release while Apple notarizes the DMG. Never uploads manifest.json or publishes.
+    """
+    draft = ensure_draft_release(api, context, notes_path.read_text(encoding="utf-8"))
+    if not draft.get("draft"):
+        return draft
+    release_id = draft["id"]
+    missing = []
+    for path in asset_paths:
+        if not path.is_file():
+            continue
+        asset = named_asset(draft, path.name)
+        if asset:
+            api.verify_asset(asset, path)
+        else:
+            missing.append(path)
+    if missing:
+        with ThreadPoolExecutor(max_workers=min(4, len(missing))) as executor:
+            futures = [executor.submit(_upload_asset, api, release_id, context["release_tag"], path) for path in missing]
+            for future in futures:
+                try:
+                    future.result()
+                except (ReleaseError, subprocess.CalledProcessError):
+                    pass  # Final stage() verifies every asset from remote state.
+    return _fetch_release(api, context["release_tag"], release_id) or draft
+
+
+def stage(
+    api,
+    directory: Path,
+    context: dict,
+    backup: Path,
+    *,
+    require_tag: bool = True,
+    prechecked_baseline: tuple[dict, bytes, dict[str, str]] | None = None,
+    existing_release: dict | None = None,
+) -> dict:
+    existing = existing_release if existing_release is not None else api.release(context["release_tag"])
     manifest = validate(directory, context, allow_expired=bool(existing and not existing["draft"]))
     if manifest["release_tag"] != context["release_tag"]:
         raise ReleaseError("Candidate was signed for a different tag URL")
@@ -127,18 +233,21 @@ def stage(api, directory: Path, context: dict, backup: Path, *, require_tag: boo
         target = existing.get("target_commitish")
         if target and target != context["source_sha"]:
             raise ReleaseError("Existing draft release targets a different source SHA")
-    check_baseline(api, directory, context, manifest)
+    check_baseline(api, directory, context, manifest, prechecked_baseline=prechecked_baseline)
     if existing is None:
-        api.api("releases", method="POST", data={
+        remote = api.api("releases", method="POST", data={
             "tag_name": context["release_tag"], "target_commitish": context["source_sha"],
             "name": f"Vocal More {context['version']}", "body": (directory / "release-notes.md").read_text(),
             "draft": True, "prerelease": context["channel"] != "stable", "make_latest": "false",
         })
     elif not existing["draft"]:
-        verify_remote_payload(api, directory, context, manifest)
+        remote = verify_remote_payload(api, directory, context, manifest, release=existing)
+    else:
+        remote = existing
+
+    release_id = remote["id"] if remote else None
     # Read once, verify existing bytes, then upload independent missing assets.
     # Seal with manifest last so a partial draft cannot masquerade as a snapshot.
-    remote = api.release(context["release_tag"])
     missing = []
     for name in manifest["files"]:
         path = directory / name
@@ -147,21 +256,24 @@ def stage(api, directory: Path, context: dict, backup: Path, *, require_tag: boo
             api.verify_asset(asset, path)
         else:
             missing.append(path)
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        futures = [executor.submit(api.upload, context["release_tag"], path) for path in missing]
-        for future in futures:
-            try:
-                future.result()
-            except (ReleaseError, subprocess.CalledProcessError):
-                pass  # Resolve uncertain uploads from the refreshed remote hashes below.
-    remote = api.release(context["release_tag"])
-    for name in manifest["files"]:
-        asset = named_asset(remote, name)
-        if asset is None:
-            raise ReleaseError(f"Upload not visible: {name}")
-        api.verify_asset(asset, directory / name)
-    ensure_asset(api, context["release_tag"], directory / "manifest.json")
-    verify_remote_payload(api, directory, context, manifest)
+    if missing:
+        with ThreadPoolExecutor(max_workers=min(6, len(missing))) as executor:
+            futures = [executor.submit(_upload_asset, api, release_id, context["release_tag"], path) for path in missing]
+            for future in futures:
+                try:
+                    future.result()
+                except (ReleaseError, subprocess.CalledProcessError):
+                    pass  # Resolve uncertain uploads from the refreshed remote hashes below.
+        remote = _fetch_release(api, context["release_tag"], release_id)
+        for name in manifest["files"]:
+            asset = named_asset(remote, name)
+            if asset is None:
+                raise ReleaseError(f"Upload not visible: {name}")
+            api.verify_asset(asset, directory / name)
+    manifest_asset = ensure_asset(api, context["release_tag"], directory / "manifest.json", release=remote)
+    if remote is not None and named_asset(remote, "manifest.json") is None:
+        remote = {**remote, "assets": [*remote.get("assets", []), manifest_asset]}
+    verify_remote_payload(api, directory, context, manifest, release=remote)
     backup.mkdir(parents=True, exist_ok=True)
     shutil.copy2(directory / "baseline-appcast.xml", backup / "appcast.xml")
     write_json(backup / "recovery.json", {**context, "baseline": manifest["baseline"], "prepared_at": timestamp()})
@@ -184,27 +296,36 @@ def mirror_legacy_feed(api, directory: Path, context: dict, tag: str, expected_h
         return
     staged_path = directory.parent / f"appcast-{tag}-{expected_hash}.xml"
     shutil.copy2(directory / "appcast.xml", staged_path)
-    ensure_asset(api, tag, staged_path)
-    staged = named_asset(api.release(tag), staged_path.name)
+    staged = ensure_asset(api, tag, staged_path, release=release)
     if live:
         api.api(f"releases/assets/{live['id']}", method="DELETE")
-    api.api(f"releases/assets/{staged['id']}", method="PATCH", data={"name": "appcast.xml"})
-    final = named_asset(api.release(tag), "appcast.xml")
-    if final is None or sha256(api.asset_bytes(final)) != expected_hash:
-        raise ReleaseError(f"LEGACY_FEED_PENDING: {tag}")
+    renamed = api.api(f"releases/assets/{staged['id']}", method="PATCH", data={"name": "appcast.xml"})
+    if not renamed or renamed.get("name") != "appcast.xml":
+        final = named_asset(_fetch_release(api, tag, release["id"]), "appcast.xml")
+        if final is None or sha256(api.asset_bytes(final)) != expected_hash:
+            raise ReleaseError(f"LEGACY_FEED_PENDING: {tag}")
     read_public(feed_url(tag), expected_hash)
 
 
-def commit(api, directory: Path, context: dict, *, read_public=public_read, require_tag: bool = True) -> dict:
-    release = api.release(context["release_tag"])
+def commit(
+    api,
+    directory: Path,
+    context: dict,
+    *,
+    read_public=public_read,
+    require_tag: bool = True,
+    staged_release: dict | None = None,
+    prechecked_baseline: tuple[dict, bytes, dict[str, str]] | None = None,
+) -> dict:
+    release = staged_release if staged_release is not None else api.release(context["release_tag"])
     manifest = validate(directory, context, allow_expired=bool(release and not release["draft"]))
     if manifest["release_tag"] != context["release_tag"]:
         raise ReleaseError("Candidate was signed for a different tag URL")
     assert_tag(api, context, allow_missing=not require_tag)
-    release = verify_remote_payload(api, directory, context, manifest)
-    already_current = check_baseline(api, directory, context, manifest)
+    release = verify_remote_payload(api, directory, context, manifest, release=release)
+    already_current = check_baseline(api, directory, context, manifest, prechecked_baseline=prechecked_baseline)
     if release["draft"]:
-        api.api(f"releases/{release['id']}", method="PATCH", data={
+        release = api.api(f"releases/{release['id']}", method="PATCH", data={
             "draft": False, "prerelease": context["channel"] != "stable",
             "make_latest": "true" if context["channel"] == "stable" else "false",
         })
@@ -215,31 +336,48 @@ def commit(api, directory: Path, context: dict, *, read_public=public_read, requ
         for name in manifest["files"]
         if name.endswith((".dmg", ".delta"))
     ]
-    if len(public_urls) > 1:
-        with ThreadPoolExecutor(max_workers=min(4, len(public_urls))) as executor:
-            for future in [executor.submit(read_public, url) for url in public_urls]:
-                future.result()
-    else:
-        for url in public_urls:
-            read_public(url)
     expected_hash = manifest["files"]["appcast.xml"]["sha256"]
+
+    def _verify_public_downloads() -> None:
+        if len(public_urls) > 1:
+            with ThreadPoolExecutor(max_workers=min(4, len(public_urls))) as executor:
+                for future in [executor.submit(read_public, url) for url in public_urls]:
+                    future.result()
+        else:
+            for url in public_urls:
+                read_public(url)
+
     if not already_current:
-        feed_release, _, _ = channel_feed(api, context)
+        feed_release, old_asset_pre, old_data_pre = channel_feed(api, context)
         if feed_release is None:
-            api.api("releases", method="POST", data={
+            feed_release = api.api("releases", method="POST", data={
                 "tag_name": context["feed_tag"], "target_commitish": context["source_sha"],
                 "name": f"Sparkle {context['channel']} update feed", "draft": False,
                 "prerelease": True, "make_latest": "false", "body": "Signed Vocal More update metadata.",
             })
-        # Upload before removing the live asset. Rename is still not an atomic
-        # swap, but a failed large/network upload cannot remove the working feed.
         staged_path = directory.parent / f"appcast-{expected_hash}.xml"
         shutil.copy2(directory / "appcast.xml", staged_path)
-        ensure_asset(api, context["feed_tag"], staged_path)
+        # Overlap public download readiness checks with staging the new appcast XML!
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            pub_future = executor.submit(_verify_public_downloads)
+            staged_future = executor.submit(ensure_asset, api, context["feed_tag"], staged_path, release=feed_release)
+            pub_future.result()
+            staged = staged_future.result()
+
         assert_tag(api, context)
-        check_baseline(api, directory, context, manifest)
-        feed_release, old_asset, old_data = channel_feed(api, context)
-        staged = named_asset(feed_release, staged_path.name)
+        # Zero-extra-latency TOCTOU check: verify live feed bytes fetched right before upload still match baseline.
+        baseline_unchanged = (
+            prechecked_baseline is not None
+            and sha256(old_data_pre) == sha256(prechecked_baseline[1])
+        )
+        if not baseline_unchanged:
+            check_baseline(api, directory, context, manifest)
+            feed_release, old_asset, old_data = channel_feed(api, context)
+            staged = named_asset(feed_release, staged_path.name) or staged
+        else:
+            old_asset = old_asset_pre
+            old_data = old_data_pre
+
         if staged is None:
             raise ReleaseError("Staged feed is missing")
         try:
@@ -260,21 +398,21 @@ def commit(api, directory: Path, context: dict, *, read_public=public_read, requ
                 raise
             else:
                 raise ReleaseError("Feed changed externally; refused to overwrite it")
+    else:
+        _verify_public_downloads()
+
     _, _, final = channel_feed(api, context)
     if sha256(final) != expected_hash:
         raise ReleaseError("RELEASE_PUBLISHED_FEED_PENDING")
-    read_public(Version.parse(context["version"]).feed_url, expected_hash)
-    if len(LEGACY_FEED_TAGS) > 1:
-        with ThreadPoolExecutor(max_workers=len(LEGACY_FEED_TAGS)) as executor:
-            futures = [
-                executor.submit(mirror_legacy_feed, api, directory, context, tag, expected_hash, read_public=read_public)
-                for tag in LEGACY_FEED_TAGS
-            ]
-            for future in futures:
-                future.result()
-    else:
-        for tag in LEGACY_FEED_TAGS:
-            mirror_legacy_feed(api, directory, context, tag, expected_hash, read_public=read_public)
+
+    # Verify public main feed URL concurrently with mirroring legacy feeds.
+    tasks = [lambda: read_public(Version.parse(context["version"]).feed_url, expected_hash)]
+    for tag in LEGACY_FEED_TAGS:
+        tasks.append(lambda t=tag: mirror_legacy_feed(api, directory, context, t, expected_hash, read_public=read_public))
+    with ThreadPoolExecutor(max_workers=len(tasks)) as executor:
+        for future in [executor.submit(task) for task in tasks]:
+            future.result()
+
     return {**context, "status": "PUBLISHED", "published_at": timestamp(),
             "producer": manifest["producer"], "files": manifest["files"],
             "notarization": json.loads((directory / "verification.json").read_text()).get("notarization")}

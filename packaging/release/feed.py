@@ -154,16 +154,20 @@ def tree_contents(root: Path) -> dict:
 
 
 def verify_delta(sparkle: Path, previous: Path, current: Path, delta: Path) -> None:
-    with (
-        mounted_app(previous) as old,
-        mounted_app(current) as new,
-        tempfile.TemporaryDirectory(prefix="vocal-release-delta-") as temp,
-    ):
-        patched = Path(temp) / "Vocal More.app"
-        subprocess.run([str(sparkle / "bin/BinaryDelta"), "apply", str(old), str(patched), str(delta)], check=True)
-        subprocess.run(["codesign", "--verify", "--deep", "--strict", str(patched)], check=True)
-        if tree_contents(patched) != tree_contents(new):
-            raise ReleaseError("Applied delta differs from final signed application")
+    def _verify(old_app: Path, new_app: Path) -> None:
+        with tempfile.TemporaryDirectory(prefix="vocal-release-delta-") as temp:
+            patched = Path(temp) / "Vocal More.app"
+            subprocess.run([str(sparkle / "bin/BinaryDelta"), "apply", str(old_app), str(patched), str(delta)], check=True)
+            subprocess.run(["codesign", "--verify", "--deep", "--strict", str(patched)], check=True)
+            if tree_contents(patched) != tree_contents(new_app):
+                raise ReleaseError("Applied delta differs from final signed application")
+
+    with mounted_app(previous) as old:
+        if current.is_dir():
+            _verify(old, current)
+        else:
+            with mounted_app(current) as new:
+                _verify(old, new)
 
 
 def finish_appcast(xml: str, version: Version, old_feed: bytes) -> str:
@@ -302,3 +306,210 @@ def prepare(
                 shutil.copy2(path, candidate_dir / name)
         shutil.copy2(appcast, candidate_dir / "appcast.xml")
     return state
+
+
+def _patch_dmg_enclosure(xml: str, version: Version, dmg_name: str, length: int, signature: str) -> str:
+    """Update only the target version's full-DMG enclosure length and Ed25519 signature."""
+    updated = False
+
+    def patch_item(match):
+        nonlocal updated
+        item = match.group(0)
+        build = re.search(r"<sparkle:version>([^<]+)</sparkle:version>", item)
+        if not build or build[1] != version.bundle_version:
+            return item
+
+        def patch_enclosure(enc_match):
+            nonlocal updated
+            tag = enc_match.group(0)
+            url_m = re.search(r'\burl="([^"]+)"', tag)
+            if not url_m or unquote(urlsplit(url_m[1]).path.rsplit("/", 1)[-1]) != dmg_name:
+                return tag
+            tag = re.sub(r'\blength="[^"]*"', f'length="{length}"', tag, count=1)
+            tag = re.sub(r'\bsparkle:edSignature="[^"]*"', f'sparkle:edSignature="{signature}"', tag, count=1)
+            updated = True
+            return tag
+
+        return re.sub(r"<enclosure\b[^>]*>", patch_enclosure, item)
+
+    patched = re.sub(r"<item>.*?</item>", patch_item, xml, flags=re.DOTALL)
+    if not updated:
+        raise ReleaseError(f"Failed to locate full DMG enclosure for {version.text} in appcast")
+    return patched
+
+
+def _make_signed_runner(sparkle: Path, *, allow_keychain: bool, sparkle_account: str):
+    secret = os.environ.get("SPARKLE_PRIVATE_KEY")
+    use_keychain = False
+    resolved_account = sparkle_account
+    if not secret:
+        if not allow_keychain:
+            raise ReleaseError("Missing SPARKLE_PRIVATE_KEY")
+        resolved_account = resolve_keychain_sparkle_account(sparkle, account=sparkle_account)
+        use_keychain = True
+
+    def signed_tool(tool: str, args: list[str], *, capture_output: bool = False) -> str:
+        if use_keychain:
+            command = [str(sparkle / "bin" / tool)]
+            if resolved_account:
+                command += ["--account", resolved_account]
+            command += args
+            res = subprocess.run(command, text=True, capture_output=capture_output, check=True)
+            return res.stdout if capture_output else ""
+        # The private key is never a command-line argument or logged payload.
+        res = subprocess.run(
+            [str(sparkle / "bin" / tool), "--ed-key-file", "-", *args],
+            input=secret + "\n",
+            text=True,
+            capture_output=capture_output,
+            check=True,
+        )
+        return res.stdout if capture_output else ""
+
+    return signed_tool
+
+
+def prepare_pre_notarize(
+    api,
+    context: dict,
+    pre_notarized_dmg: Path,
+    notes_path: Path,
+    staging_dir: Path,
+    root: Path,
+    *,
+    app_bundle: Path | None = None,
+    allow_keychain: bool = False,
+    sparkle_account: str = "",
+    previous_cache_dir: Path | None = None,
+    prefetched_previous: Path | None = None,
+    baseline_result: tuple[dict, bytes, dict[str, str]] | None = None,
+) -> dict:
+    """Build & verify Sparkle delta + appcast template while Apple notarizes the DMG.
+
+    Stapling a DMG only attaches the ticket to the outer DMG container without
+    altering the signed ``Vocal More.app`` inside, so delta bytes and signature
+    are final prior to notarization. Only the outer DMG's length and signature
+    are refreshed in ``finalize_stapled_feed`` after stapling completes.
+    """
+    version = Version.parse(context["version"])
+    state, old_feed, tag_map = baseline_result if baseline_result is not None else baseline(api, context)
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    baseline_path = staging_dir / "baseline-appcast.xml"
+    baseline_path.write_bytes(old_feed or EMPTY_BASELINE)
+    sparkle = Path(subprocess.check_output([str(root / "packaging/macos/install_sparkle.sh")], text=True).strip())
+    signed_tool = _make_signed_runner(sparkle, allow_keychain=allow_keychain, sparkle_account=sparkle_account)
+
+    with tempfile.TemporaryDirectory(prefix="vocal-release-prefeed-") as temp:
+        updates = Path(temp)
+        current = updates / context["dmg_name"]
+        shutil.copy2(pre_notarized_dmg, current)
+        shutil.copy2(notes_path, current.with_suffix(".md"))
+        if old_feed:
+            (updates / "appcast.xml").write_bytes(old_feed)
+            signed_tool("sign_update", ["--verify", str(updates / "appcast.xml")])
+        previous_path = None
+        if state["previous"]:
+            previous = state["previous"]
+            previous_path = updates / previous["asset"]["name"]
+            if (
+                prefetched_previous is not None
+                and prefetched_previous.is_file()
+                and "sha256:" + file_hash(prefetched_previous) == previous["digest"]
+            ):
+                shutil.copy2(prefetched_previous, previous_path)
+            elif previous_cache_dir is not None:
+                cached = ensure_cached_previous_dmg(api, previous, previous_cache_dir)
+                shutil.copy2(cached, previous_path)
+            else:
+                previous_data = api.asset_bytes(previous["asset"])
+                if "sha256:" + sha256(previous_data) != previous["digest"]:
+                    raise ReleaseError("Previous DMG changed during candidate preparation")
+                previous_path.write_bytes(previous_data)
+
+        signed_tool("generate_appcast", [
+            "--download-url-prefix", f"https://github.com/{REPOSITORY}/releases/download/{context['release_tag']}/",
+            "--embed-release-notes", "--versions", version.bundle_version, "--maximum-versions", "10",
+            "--maximum-deltas", "1", "--delta-compression", "lzfse", "--link", f"https://github.com/{REPOSITORY}",
+            "-o", str(updates / "appcast.xml"), str(updates),
+        ])
+        for delta in updates.glob("*.delta"):
+            normalized = delta.name.replace(" ", ".")
+            if normalized != delta.name:
+                delta.rename(updates / normalized)
+
+        spec = importlib.util.spec_from_file_location("release_url_normalizer", root / "packaging/macos/normalize_appcast_urls.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        appcast = updates / "appcast.xml"
+        xml = module.normalize_appcast_urls(appcast.read_text(), tag_map=tag_map)
+        xml = finish_appcast(xml, version, old_feed)
+        appcast.write_text(xml)
+        feed_versions(appcast.read_bytes())
+
+        tree = ET.fromstring(appcast.read_bytes())
+        item = next((i for i in tree.findall("./channel/item") if i.findtext(f"{{{SPARKLE_NS}}}version") == version.bundle_version), None)
+        if item is None:
+            raise ReleaseError("Sparkle did not generate the requested version")
+
+        delta_path: Path | None = None
+        delta_sig = ""
+        for entry in item.findall(f"{{{SPARKLE_NS}}}deltas/enclosure"):
+            name = unquote(urlsplit(entry.attrib["url"]).path.rsplit("/", 1)[-1])
+            path = updates / name
+            if path.parent != updates or not path.is_file():
+                raise ReleaseError("Sparkle generated an invalid delta reference")
+            delta_sig = entry.attrib[f"{{{SPARKLE_NS}}}edSignature"]
+            signed_tool("sign_update", ["--verify", str(path), delta_sig])
+            if previous_path is None:
+                raise ReleaseError("Unexpected delta without a baseline")
+            verify_target = app_bundle if (app_bundle is not None and app_bundle.is_dir()) else current
+            verify_delta(sparkle, previous_path, verify_target, path)
+            delta_path = staging_dir / name
+            shutil.copy2(path, delta_path)
+
+        template_path = staging_dir / "appcast.template.xml"
+        shutil.copy2(appcast, template_path)
+    return {
+        "state": state,
+        "sparkle": sparkle,
+        "baseline_path": baseline_path,
+        "template_path": template_path,
+        "delta_path": delta_path,
+        "delta_signature": delta_sig,
+    }
+
+
+def finalize_stapled_feed(
+    pre_notarized: dict,
+    context: dict,
+    stapled_dmg: Path,
+    candidate_dir: Path,
+    *,
+    allow_keychain: bool = False,
+    sparkle_account: str = "",
+) -> dict:
+    """Re-sign the stapled DMG enclosure and appcast.xml in <1s using pre-built delta."""
+    version = Version.parse(context["version"])
+    sparkle = Path(pre_notarized["sparkle"])
+    signed_tool = _make_signed_runner(sparkle, allow_keychain=allow_keychain, sparkle_account=sparkle_account)
+
+    dmg_sig = signed_tool("sign_update", ["-p", str(stapled_dmg)], capture_output=True).strip().splitlines()[-1].strip()
+    if not dmg_sig:
+        raise ReleaseError("Sparkle sign_update returned empty signature for stapled DMG")
+    signed_tool("sign_update", ["--verify", str(stapled_dmg), dmg_sig])
+
+    shutil.copy2(pre_notarized["baseline_path"], candidate_dir / "baseline-appcast.xml")
+    delta_path: Path | None = pre_notarized.get("delta_path")
+    if delta_path is not None and delta_path.is_file():
+        target_delta = candidate_dir / delta_path.name
+        shutil.copy2(delta_path, target_delta)
+        signed_tool("sign_update", ["--verify", str(target_delta), pre_notarized["delta_signature"]])
+
+    xml = Path(pre_notarized["template_path"]).read_text(encoding="utf-8")
+    patched = _patch_dmg_enclosure(xml, version, context["dmg_name"], stapled_dmg.stat().st_size, dmg_sig)
+    appcast = candidate_dir / "appcast.xml"
+    appcast.write_text(patched, encoding="utf-8")
+    feed_versions(appcast.read_bytes())
+    signed_tool("sign_update", [str(appcast)])
+    signed_tool("sign_update", ["--verify", str(appcast)])
+    return pre_notarized["state"]

@@ -158,13 +158,18 @@ impl Config {
                     || persisted_asr_backend.and_then(Value::as_str) == Some("realtime_ws");
                 if realtime_or_omitted
                     && (persisted_asr_model.is_none_or(Value::is_null)
-                        || persisted_asr_model.and_then(Value::as_str)
-                            == Some("qwen-audio-3.1-asr-flash-message"))
+                        || matches!(
+                            persisted_asr_model.and_then(Value::as_str),
+                            Some(
+                                "qwen-audio-3.1-asr-flash-message"
+                                    | "qwen3.8-omni-flash-realtime"
+                            )
+                        ))
                 {
                     config.0["screen_context_enabled"] = json!(true);
                 }
             }
-            config.0["asr"]["model"] = json!("qwen-audio-3.1-asr-flash-message");
+            config.0["asr"]["model"] = json!("qwen3.8-omni-flash-realtime");
             config.0["asr"]["backend"] = json!("realtime_ws");
             config.0["llm"]["model"] = json!("deepseek-v4.1-flash-1214");
         }
@@ -282,7 +287,6 @@ impl Config {
             | "audio.noise_gate"
             | "audio.auto_preset_applied"
             | "asr.use_dictionary_corpus"
-            | "asr.whisper_omni_route"
             | "llm.enable_thinking"
             | "llm.structured"
             | "ui.onboarding_completed"
@@ -377,7 +381,7 @@ impl Config {
                     self.0["asr"]["model"] = json!(match backend.as_str().unwrap() {
                         "short_file" => "qwen-audio-3.1-asr-flash",
                         "omni_offline" => "qwen3.8-omni-flash",
-                        _ => "qwen-audio-3.1-asr-flash-message",
+                        _ => "qwen3.8-omni-flash-realtime",
                     });
                 }
                 backend
@@ -386,7 +390,7 @@ impl Config {
                 let id = value
                     .as_str()
                     .filter(|id| asr_model(id).is_some())
-                    .unwrap_or("qwen-audio-3.1-asr-flash-message");
+                    .unwrap_or("qwen3.8-omni-flash-realtime");
                 self.0["asr"]["backend"] = asr_model(id).unwrap()["transport"].clone();
                 json!(id)
             }

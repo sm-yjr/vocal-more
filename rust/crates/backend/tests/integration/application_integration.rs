@@ -1270,7 +1270,6 @@ uint32_t vm_audio_take_discontinuity(vm_audio_stream *s) {
     )?);
     let app = Application::open(options).await?;
     for (key, value) in [
-        ("asr.whisper_omni_route", json!(false)),
         ("asr.model", json!("qwen-audio-3.1-asr-flash-message")),
         ("llm.level", json!("balanced")),
         ("auto_paste", json!(true)),
@@ -3788,17 +3787,16 @@ async fn default_option_b_routes_screen_frames_to_stage2_vision_and_omni_keeps_n
     let mut events = app.subscribe();
 
     let cfg = app.call("get_config", json!({})).await?;
-    assert_eq!(cfg["asr"]["model"], "qwen-audio-3.1-asr-flash-message");
-    assert_eq!(cfg["asr"]["whisper_omni_route"], true);
+    assert_eq!(cfg["asr"]["model"], "qwen3.8-omni-flash-realtime");
     assert_eq!(cfg["llm"]["model"], "deepseek-v4.1-flash-1214");
     assert_eq!(cfg["screen_context_enabled"], true);
 
     let jpeg = STANDARD.encode([0xff, 0xd8, 0xff, 0xdb, 1, 2, 3, 0xff, 0xd9]);
 
-    // 1. Option B (message ASR + DeepSeek vision Stage 2 when whisper_omni_route=false) forwards screen frames to Stage 2.
+    // 1. Legacy message ASR forwards captured screen frames to Stage 2 multimodal vision.
     app.call(
-        "set_config",
-        json!({"key": "asr.whisper_omni_route", "value": false}),
+        "set_asr_model",
+        json!({"model": "qwen-audio-3.1-asr-flash-message"}),
     )
     .await?;
     let started_option_b = app

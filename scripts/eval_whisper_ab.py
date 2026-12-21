@@ -108,8 +108,7 @@ ARM_PRESETS: dict[str, ArmSpec] = {
         enable_polish=True,
         llm_model="deepseek-v4.1-flash-1214",
         config_overrides={
-            # Normal preset & disabled whisper_omni_route isolate 3.1 ASR streaming default VAD
-            "asr.whisper_omni_route": False,
+            # Normal preset isolates 3.1 ASR streaming default VAD
             "audio.gain_mode": "manual",
             "audio.gain": 4.0,
             "audio.highpass_freq": 200,
@@ -123,7 +122,6 @@ ARM_PRESETS: dict[str, ArmSpec] = {
         llm_model="deepseek-v4.1-flash-1214",
         config_overrides={
             # Matches audio_profile::whisper on 3.1 ASR so provider.rs sets speech_noise_threshold=-0.25
-            "asr.whisper_omni_route": False,
             "audio.gain_mode": "manual",
             "audio.gain": 8.0,
             "audio.highpass_freq": 220,
@@ -135,9 +133,6 @@ ARM_PRESETS: dict[str, ArmSpec] = {
         asr_model="qwen-audio-3.1-asr-flash",
         enable_polish=True,
         llm_model="deepseek-v4.1-flash-1214",
-        config_overrides={
-            "asr.whisper_omni_route": False,
-        },
     ),
     "M4": ArmSpec(
         name="M4",

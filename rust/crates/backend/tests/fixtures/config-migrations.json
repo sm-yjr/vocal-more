@@ -24,13 +24,12 @@
       },
       "asr": {
         "backend": "realtime_ws",
-        "model": "qwen-audio-3.1-asr-flash-message",
+        "model": "qwen3.8-omni-flash-realtime",
         "language": "auto",
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": [],
-        "whisper_omni_route": true
+        "extra_corpus_terms": []
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",
@@ -126,13 +125,12 @@
       },
       "asr": {
         "backend": "realtime_ws",
-        "model": "qwen-audio-3.1-asr-flash-message",
+        "model": "qwen3.8-omni-flash-realtime",
         "language": "auto",
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": [],
-        "whisper_omni_route": true
+        "extra_corpus_terms": []
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",
@@ -231,13 +229,12 @@
       },
       "asr": {
         "backend": "realtime_ws",
-        "model": "qwen-audio-3.1-asr-flash-message",
+        "model": "qwen3.8-omni-flash-realtime",
         "language": "auto",
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": [],
-        "whisper_omni_route": true
+        "extra_corpus_terms": []
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",
@@ -336,13 +333,12 @@
       },
       "asr": {
         "backend": "realtime_ws",
-        "model": "qwen-audio-3.1-asr-flash-message",
+        "model": "qwen3.8-omni-flash-realtime",
         "language": "auto",
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": [],
-        "whisper_omni_route": true
+        "extra_corpus_terms": []
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",
@@ -440,13 +436,12 @@
       },
       "asr": {
         "backend": "realtime_ws",
-        "model": "qwen-audio-3.1-asr-flash-message",
+        "model": "qwen3.8-omni-flash-realtime",
         "language": "auto",
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": [],
-        "whisper_omni_route": true
+        "extra_corpus_terms": []
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",
@@ -542,13 +537,12 @@
       },
       "asr": {
         "backend": "realtime_ws",
-        "model": "qwen-audio-3.1-asr-flash-message",
+        "model": "qwen3.8-omni-flash-realtime",
         "language": "auto",
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": [],
-        "whisper_omni_route": true
+        "extra_corpus_terms": []
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",
@@ -648,13 +642,12 @@
       },
       "asr": {
         "backend": "realtime_ws",
-        "model": "qwen-audio-3.1-asr-flash-message",
+        "model": "qwen3.8-omni-flash-realtime",
         "language": "auto",
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": [],
-        "whisper_omni_route": true
+        "extra_corpus_terms": []
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",
@@ -758,13 +751,12 @@
       },
       "asr": {
         "backend": "realtime_ws",
-        "model": "qwen-audio-3.1-asr-flash-message",
+        "model": "qwen3.8-omni-flash-realtime",
         "language": "auto",
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": [],
-        "whisper_omni_route": true
+        "extra_corpus_terms": []
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",
@@ -864,13 +856,12 @@
       },
       "asr": {
         "backend": "realtime_ws",
-        "model": "qwen-audio-3.1-asr-flash-message",
+        "model": "qwen3.8-omni-flash-realtime",
         "language": "auto",
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": [],
-        "whisper_omni_route": true
+        "extra_corpus_terms": []
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",
@@ -970,13 +961,12 @@
       },
       "asr": {
         "backend": "realtime_ws",
-        "model": "qwen-audio-3.1-asr-flash-message",
+        "model": "qwen3.8-omni-flash-realtime",
         "language": "auto",
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": [],
-        "whisper_omni_route": true
+        "extra_corpus_terms": []
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",
@@ -1080,13 +1070,12 @@
       },
       "asr": {
         "backend": "realtime_ws",
-        "model": "qwen-audio-3.1-asr-flash-message",
+        "model": "qwen3.8-omni-flash-realtime",
         "language": "auto",
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": [],
-        "whisper_omni_route": true
+        "extra_corpus_terms": []
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",
@@ -1184,13 +1173,12 @@
       },
       "asr": {
         "backend": "realtime_ws",
-        "model": "qwen-audio-3.1-asr-flash-message",
+        "model": "qwen3.8-omni-flash-realtime",
         "language": "auto",
         "batch_mode": "manual",
         "realtime_url": "",
         "use_dictionary_corpus": true,
-        "extra_corpus_terms": [],
-        "whisper_omni_route": true
+        "extra_corpus_terms": []
       },
       "llm": {
         "model": "deepseek-v4.1-flash-1214",

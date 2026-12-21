@@ -35,14 +35,19 @@ ditto "$APP" "$STAGING/Vocal More.app"
 ditto "$ROOT/LICENSE" "$STAGING/LICENSE.txt"
 ln -s /Applications "$STAGING/Applications"
 
-DMG_ZLIB_LEVEL="${VOCAL_MORE_DMG_ZLIB_LEVEL:-1}"
-hdiutil create \
-  -volname "$VOLNAME" \
-  -srcfolder "$STAGING" \
-  -ov \
-  -format UDZO \
-  -imagekey "zlib-level=${DMG_ZLIB_LEVEL}" \
-  "$DMG"
+DMG_FORMAT="${VOCAL_MORE_DMG_FORMAT:-ULFO}"
+HDIUTIL_ARGS=(
+  create
+  -volname "$VOLNAME"
+  -srcfolder "$STAGING"
+  -ov
+  -format "$DMG_FORMAT"
+)
+if [[ "$DMG_FORMAT" == "UDZO" ]]; then
+  DMG_ZLIB_LEVEL="${VOCAL_MORE_DMG_ZLIB_LEVEL:-1}"
+  HDIUTIL_ARGS+=(-imagekey "zlib-level=${DMG_ZLIB_LEVEL}")
+fi
+hdiutil "${HDIUTIL_ARGS[@]}" "$DMG"
 
 rm -rf "$STAGING"
 

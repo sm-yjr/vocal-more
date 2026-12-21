@@ -60,6 +60,8 @@ def main():
     for audio_key in ("noise_gate", "noise_gate_threshold_db", "auto_preset_applied"):
         if audio_key in existing_defaults.get("audio", {}) and audio_key not in defaults["audio"]:
             defaults["audio"][audio_key] = existing_defaults["audio"][audio_key]
+    if "always_on" in existing_defaults and "always_on" not in defaults:
+        defaults["always_on"] = existing_defaults["always_on"]
     constants = {name: getattr(polish, name) for name in (
         "COMMON_POLISH_RULES", "SPOKEN_TEXT_BASELINE", "POLISH_EXAMPLES",
         "STRUCTURED_POLISH_EXAMPLE", "COMMAND_CONTEXT_INSTRUCTIONS",
@@ -188,8 +190,10 @@ def main():
         expected["audio"]["auto_preset_applied"] = bool(raw) and (
             not isinstance(raw.get("audio"), dict) or "auto_preset_applied" not in raw["audio"]
         )
+        if "always_on" in defaults:
+            expected["always_on"] = defaults["always_on"]
         if raw:
-            expected["asr"]["model"] = "qwen-audio-3.1-asr-flash-message"
+            expected["asr"]["model"] = "qwen3.8-omni-flash-realtime"
             expected["asr"]["backend"] = "realtime_ws"
             expected["llm"]["model"] = "deepseek-v4.1-flash-1214"
         migration_cases.append({"input": raw, "expected": expected})

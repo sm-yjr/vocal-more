@@ -167,20 +167,21 @@ impl Provider {
             key: Arc::from(key),
         }
     }
-    pub fn whisper_omni_route_active(&self) -> bool {
-        self.config.get("asr.whisper_omni_route") == true
-            && self.config.get("asr.model") == "qwen-audio-3.1-asr-flash-message"
-    }
     pub fn whisper_phonetic_hint_active(&self) -> bool {
-        self.config.get("asr.whisper_omni_route") == true
-            || crate::audio_profile::active_audio_preset(&self.config.0) == Some("whisper")
+        if crate::audio_profile::active_audio_preset(&self.config.0) == Some("whisper") {
+            return true;
+        }
+        let gain_mode = self.config.get("audio.gain_mode").as_str().unwrap_or("");
+        let gain = self.config.get("audio.gain").as_f64().unwrap_or(1.0);
+        let highpass_freq = self
+            .config
+            .get("audio.highpass_freq")
+            .as_f64()
+            .unwrap_or(200.0);
+        gain_mode == "manual" && gain >= 6.0 && highpass_freq < 260.0
     }
     pub fn model(&self) -> &str {
-        if self.whisper_omni_route_active() {
-            "qwen3.8-omni-flash-realtime"
-        } else {
-            self.config.get("asr.model").as_str().unwrap()
-        }
+        self.config.get("asr.model").as_str().unwrap()
     }
     pub fn model_info(&self) -> &'static Value {
         asr_model(self.model()).expect("normalized ASR model")
@@ -814,13 +815,9 @@ impl Provider {
                     .unwrap_or(200.0);
                 let is_whisper_preset =
                     crate::audio_profile::active_audio_preset(&self.config.0) == Some("whisper");
-                let whisper_omni_route = self.config.get("asr.whisper_omni_route") == true;
                 if highpass_freq >= 260.0 {
                     params["speech_noise_threshold"] = json!(0.2);
-                } else if is_whisper_preset
-                    || whisper_omni_route
-                    || (gain_mode == "manual" && gain >= 6.0)
-                {
+                } else if is_whisper_preset || (gain_mode == "manual" && gain >= 6.0) {
                     params["speech_noise_threshold"] = json!(-0.25);
                 }
             }
@@ -861,7 +858,6 @@ impl Provider {
         cancel: &CancellationToken,
     ) -> Result<()> {
         let mut provider = self.clone();
-        Arc::make_mut(&mut provider.config).apply_update("asr.whisper_omni_route", &json!(false))?;
         Arc::make_mut(&mut provider.config).apply_update("asr.model", &json!(model))?;
         ensure!(
             provider.model_info()["transport"] == "realtime_ws",
@@ -963,7 +959,7 @@ impl Provider {
                 max_silence_rms: ROLLOVER_SILENCE_RMS_THRESHOLD,
             });
         }
-        if self.config.get("asr.whisper_omni_route") == true {
+        if self.model() == "qwen3.8-omni-flash-realtime" {
             let manual_gain = if self.config.get("audio.gain_mode") == "manual" {
                 self.config.get("audio.gain").as_f64().unwrap_or(2.0) as f32
             } else {
@@ -2115,35 +2111,31 @@ mod tests {
     }
 
     #[test]
-    fn whisper_omni_route_selects_omni_verbatim_rollover_and_stage2_phonetic_hint() {
+    fn unified_omni_verbatim_rollover_and_whisper_specific_stage2_phonetic_hint() {
         use super::{
             Config, Endpoints, Provider, WHISPER_ROLLOVER_HARD_BYTES, WHISPER_ROLLOVER_SOFT_BYTES,
             update_rollover_noise_floor,
         };
         use crate::text::{self, PromptKind};
 
-        // Opt-out normal speech path: disabling whisper_omni_route stays on qwen-audio-3.1-asr-flash-message with no whisper hint.
-        let mut normal_cfg = Config::default();
-        normal_cfg
-            .apply_update("asr.whisper_omni_route", &json!(false))
-            .unwrap();
-        let baseline = Provider::new(normal_cfg.clone(), vec![], "", Endpoints::default(), None);
-        assert_eq!(baseline.model(), "qwen-audio-3.1-asr-flash-message");
-        assert!(!baseline.whisper_omni_route_active());
+        // Unified default: all dictation uses qwen3.8-omni-flash-realtime verbatim + 18s/30s pause rollover.
+        let default_cfg = Config::default();
+        let baseline = Provider::new(default_cfg.clone(), vec![], "", Endpoints::default(), None);
+        assert_eq!(baseline.model(), "qwen3.8-omni-flash-realtime");
+        assert!(baseline.needs_second_stage_polish());
         assert!(!baseline.whisper_phonetic_hint_active());
         let baseline_system = text::build_prompt(&baseline.config, PromptKind::System, "", "");
         assert!(!baseline.polish_user_message("测试文本").contains("音频特征提示"));
 
-        // Default config has whisper_omni_route=true: Stage 1 routes to Qwen3.8 Omni Realtime verbatim + 18s/30s rollover.
+        // Whisper audio preset keeps the exact same Omni model while activating Stage-2 phonetic repair hints.
         let mut whisper_cfg = Config::default();
-        assert_eq!(whisper_cfg.get("asr.whisper_omni_route"), true);
         for (k, v) in crate::audio_profile::audio_preset_updates("whisper") {
             whisper_cfg.apply_update(&k, &v).unwrap();
         }
         let whisper_provider =
             Provider::new(whisper_cfg.clone(), vec![], "", Endpoints::default(), None);
-        assert!(whisper_provider.whisper_omni_route_active());
         assert_eq!(whisper_provider.model(), "qwen3.8-omni-flash-realtime");
+        assert!(whisper_provider.whisper_phonetic_hint_active());
         assert!(whisper_provider.needs_second_stage_polish());
         let session = whisper_provider.session_update();
         assert!(session["session"]["turn_detection"].is_null());
@@ -2176,19 +2168,14 @@ mod tests {
         assert!(user_msg.contains("b/p、d/t、g/k、v/f、z/s"));
         assert!(user_msg.ends_with("<transcript>\n测试气声\n</transcript>"));
 
-        // Non-whisper Omni keeps legacy 510s/540s rollover policy unchanged.
-        let mut omni_cfg = Config::default();
-        omni_cfg
-            .apply_update("asr.whisper_omni_route", &json!(false))
+        // Non-3.8 Omni keeps its own contract rollover policy.
+        let mut legacy_omni_cfg = Config::default();
+        legacy_omni_cfg
+            .apply_update("asr.model", &json!("qwen3.5-omni-plus-realtime"))
             .unwrap();
-        omni_cfg
-            .apply_update("asr.model", &json!("qwen3.8-omni-flash-realtime"))
-            .unwrap();
-        let omni_provider = Provider::new(omni_cfg, vec![], "", Endpoints::default(), None);
-        let legacy_policy = omni_provider.rollover_policy().unwrap();
-        assert_eq!(legacy_policy.soft_window_start, 510 * 32_000);
-        assert_eq!(legacy_policy.hard_bytes, 540 * 32_000);
-        assert!(!legacy_policy.adaptive_silence_floor);
+        let legacy_provider =
+            Provider::new(legacy_omni_cfg, vec![], "", Endpoints::default(), None);
+        assert!(legacy_provider.rollover_policy().is_err());
     }
 
     #[test]
@@ -2198,7 +2185,7 @@ mod tests {
         // Whisper preset triggers -0.25 on 3.1 ASR recognition_start.
         let mut whisper_cfg = Config::default();
         whisper_cfg
-            .apply_update("asr.whisper_omni_route", &json!(false))
+            .apply_update("asr.model", &json!("qwen-audio-3.1-asr-flash-message"))
             .unwrap();
         for (k, v) in crate::audio_profile::audio_preset_updates("whisper") {
             whisper_cfg.apply_update(&k, &v).unwrap();
@@ -2212,7 +2199,7 @@ mod tests {
         // Noisy preset (highpass >= 260 Hz) still preserves +0.2 even with gain >= 6.0.
         let mut noisy_cfg = Config::default();
         noisy_cfg
-            .apply_update("asr.whisper_omni_route", &json!(false))
+            .apply_update("asr.model", &json!("qwen-audio-3.1-asr-flash-message"))
             .unwrap();
         for (k, v) in crate::audio_profile::audio_preset_updates("noisy") {
             noisy_cfg.apply_update(&k, &v).unwrap();
@@ -2225,9 +2212,6 @@ mod tests {
 
         // Manual gain >= 6.0 with highpass < 260 Hz activates -0.25.
         let mut manual_high_gain = Config::default();
-        manual_high_gain
-            .apply_update("asr.whisper_omni_route", &json!(false))
-            .unwrap();
         manual_high_gain
             .apply_update("asr.model", &json!("qwen-audio-3.1-asr-flash-message"))
             .unwrap();
@@ -2246,7 +2230,7 @@ mod tests {
         // Normal automatic gain without whisper flags omits speech_noise_threshold override.
         let mut normal_auto = Config::default();
         normal_auto
-            .apply_update("asr.whisper_omni_route", &json!(false))
+            .apply_update("asr.model", &json!("qwen-audio-3.1-asr-flash-message"))
             .unwrap();
         let p_default = Provider::new(normal_auto, vec![], "", Endpoints::default(), None);
         assert!(

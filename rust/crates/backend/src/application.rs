@@ -3244,17 +3244,7 @@ impl State {
                 }
                 next.apply_update("asr.scenes", &json!(scenes))?;
             }
-            "set_asr_model" => {
-                next.apply_update("asr.model", &params["model"])?;
-                if !next
-                    .get("asr.model")
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("omni")
-                {
-                    next.apply_update("asr.whisper_omni_route", &json!(false))?;
-                }
-            }
+            "set_asr_model" => next.apply_update("asr.model", &params["model"])?,
             "set_device" => next.apply_update("audio.input_device", &params["device"])?,
             "set_active_hotkeys" => {
                 next.apply_update("hotkey.active_hotkeys", &params["hotkeys"])?

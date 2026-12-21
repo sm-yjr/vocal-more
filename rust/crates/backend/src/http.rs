@@ -1142,7 +1142,7 @@ mod tests {
         assert_eq!(effective_polish_max_tokens(16384, "短句"), 16384);
 
         let mut cfg = crate::config::Config::default();
-        cfg.apply_update("asr.whisper_omni_route", &json!(false))?;
+        cfg.apply_update("asr.model", &json!("qwen-audio-3.1-asr-flash-message"))?;
         let mut provider = Provider::new(
             cfg,
             vec![crate::dictionary::Entry {

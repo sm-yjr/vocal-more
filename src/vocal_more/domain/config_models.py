@@ -193,7 +193,7 @@ class ASRConfig:
     """ASR configuration."""
 
     backend: ASRBackend = "realtime_ws"
-    model: str = "qwen-audio-3.1-asr-flash-message"
+    model: str = "qwen3.8-omni-flash-realtime"
     language: ASRLanguage = "auto"
     batch_mode: Literal["manual"] = "manual"
     realtime_url: str = ""
@@ -364,7 +364,7 @@ def _parse_llm_model(raw: str) -> str:
 def _parse_asr_model(raw: str) -> str:
     if raw and raw in ASR_MODEL_IDS:
         return raw
-    return "qwen-audio-3.1-asr-flash-message"
+    return "qwen3.8-omni-flash-realtime"
 
 
 def _parse_semantic_memory_model(raw: object) -> str:
@@ -569,11 +569,19 @@ class AppConfig:
             )
             if persisted_asr_backend in (None, "realtime_ws") and (
                 persisted_asr_model is None
-                or persisted_asr_model == "qwen-audio-3.1-asr-flash-message"
+                or persisted_asr_model
+                in ("qwen-audio-3.1-asr-flash-message", "qwen3.8-omni-flash-realtime")
             ):
-                config.asr.model = "qwen-audio-3.1-asr-flash-message"
+                config.asr.model = "qwen3.8-omni-flash-realtime"
                 config.asr.backend = "realtime_ws"
                 config.screen_context_enabled = True
+        if (
+            legacy_existing_config
+            and isinstance(asr_data, dict)
+            and asr_data.get("model") == "qwen-audio-3.1-asr-flash-message"
+        ):
+            config.asr.model = "qwen3.8-omni-flash-realtime"
+            config.asr.backend = "realtime_ws"
         if (
             isinstance(audio_data, dict)
             and "capture_channels" not in audio_data

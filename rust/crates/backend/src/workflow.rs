@@ -353,7 +353,6 @@ mod tests {
                 "ws://127.0.0.1:1",
             )?;
             let mut config = Config::default();
-            config.apply_update("asr.whisper_omni_route", &json!(false))?;
             config.apply_update("asr.model", &json!("qwen-audio-3.1-asr-flash-message"))?;
             config.apply_update("enable_polish", &json!(true))?;
             let provider = Provider::new(config, vec![], "", endpoints, None);
@@ -611,10 +610,7 @@ mod tests {
 
         // 1. Option B: enable_polish=true ALWAYS routes to Stage 2 (even short minimal dictation).
         let default_cfg = Config::default();
-        assert_eq!(
-            default_cfg.get("asr.model"),
-            "qwen-audio-3.1-asr-flash-message"
-        );
+        assert_eq!(default_cfg.get("asr.model"), "qwen3.8-omni-flash-realtime");
         assert_eq!(default_cfg.get("llm.model"), "deepseek-v4.1-flash-1214");
         let default_provider = Provider::new(
             default_cfg,
@@ -652,7 +648,6 @@ mod tests {
             "ws://127.0.0.1:1",
         )?;
         let mut config = Config::default();
-        config.apply_update("asr.whisper_omni_route", &json!(false))?;
         config.apply_update("llm.level", &json!("balanced"))?;
         config.apply_update("llm.structured", &json!(true))?;
         let provider = Provider::new(config.clone(), vec![], "", endpoints, Some("fixture-key"));

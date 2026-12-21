@@ -239,10 +239,10 @@ fn noise_gate_defaults_clamping_and_persistence() -> anyhow::Result<()> {
 }
 
 #[test]
-fn fresh_defaults_enable_message_asr_deepseek_polish_screen_context_and_semantic_memory() {
+fn fresh_defaults_enable_omni_realtime_deepseek_polish_screen_context_and_semantic_memory() {
     let config = Config::default();
     assert_eq!(config.get("asr.backend"), "realtime_ws");
-    assert_eq!(config.get("asr.model"), "qwen-audio-3.1-asr-flash-message");
+    assert_eq!(config.get("asr.model"), "qwen3.8-omni-flash-realtime");
     assert_eq!(config.get("llm.model"), "deepseek-v4.1-flash-1214");
     assert_eq!(config.get("screen_context_enabled"), &json!(true));
     assert_eq!(
@@ -267,10 +267,10 @@ fn persisted_configs_migrate_legacy_defaults_once_and_preserve_explicit_choices(
     assert_eq!(legacy_default.get("asr.backend"), "realtime_ws");
     assert_eq!(
         legacy_default.get("asr.model"),
-        "qwen-audio-3.1-asr-flash-message"
+        "qwen3.8-omni-flash-realtime"
     );
     assert_eq!(legacy_default.get("llm.model"), "deepseek-v4.1-flash-1214");
-    assert_eq!(legacy_default.get("screen_context_enabled"), &json!(false));
+    assert_eq!(legacy_default.get("screen_context_enabled"), &json!(true));
     assert_eq!(
         legacy_default.get("semantic_memory"),
         &json!({"enabled": true, "model": "qwen4-max"})
@@ -280,8 +280,8 @@ fn persisted_configs_migrate_legacy_defaults_once_and_preserve_explicit_choices(
     let reloaded_upgraded = Config::from_persisted(&legacy_default.0);
     assert_eq!(reloaded_upgraded.0, legacy_default.0);
 
-    // Legacy pre-semantic_memory default message ASR enables screen_context_enabled once,
-    // while non-realtime backends keep their backend choice intact.
+    // Legacy pre-semantic_memory message ASR migrates cleanly to qwen3.8-omni-flash-realtime
+    // and enables screen_context_enabled once.
     let legacy_msg = Config::from_persisted(&json!({
         "asr": {
             "backend": "realtime_ws",
@@ -289,10 +289,7 @@ fn persisted_configs_migrate_legacy_defaults_once_and_preserve_explicit_choices(
         },
         "screen_context_enabled": false
     }));
-    assert_eq!(
-        legacy_msg.get("asr.model"),
-        "qwen-audio-3.1-asr-flash-message"
-    );
+    assert_eq!(legacy_msg.get("asr.model"), "qwen3.8-omni-flash-realtime");
     assert_eq!(legacy_msg.get("llm.model"), "deepseek-v4.1-flash-1214");
     assert_eq!(legacy_msg.get("screen_context_enabled"), &json!(true));
 
@@ -309,7 +306,7 @@ fn persisted_configs_migrate_legacy_defaults_once_and_preserve_explicit_choices(
         assert_eq!(migrated.get("asr.backend"), "realtime_ws", "{label}");
         assert_eq!(
             migrated.get("asr.model"),
-            "qwen-audio-3.1-asr-flash-message",
+            "qwen3.8-omni-flash-realtime",
             "{label}"
         );
         assert_eq!(
@@ -334,7 +331,7 @@ fn persisted_configs_migrate_legacy_defaults_once_and_preserve_explicit_choices(
     let opened_legacy = ConfigRepository::open(&legacy_path)?;
     assert_eq!(
         opened_legacy.config.get("asr.model"),
-        "qwen-audio-3.1-asr-flash-message"
+        "qwen3.8-omni-flash-realtime"
     );
     assert_eq!(
         opened_legacy.config.get("llm.model"),
@@ -351,18 +348,18 @@ fn persisted_configs_migrate_legacy_defaults_once_and_preserve_explicit_choices(
     );
 
     // Once semantic_memory is persisted, screen_context_enabled sticks across reloads while
-    // persisted retired model keys normalize to the flagship Option B pipeline.
+    // persisted retired model keys normalize to the unified Qwen3.8 Omni Realtime pipeline.
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("config.yaml");
     let mut repo = ConfigRepository::open(&path)?;
-    repo.update("asr.model", &json!("qwen3.8-omni-flash-realtime"))?;
+    repo.update("asr.model", &json!("qwen-audio-3.1-asr-flash-message"))?;
     repo.update("llm.model", &json!("qwen3.8-flash"))?;
     repo.update("screen_context_enabled", &json!(false))?;
     let reloaded = ConfigRepository::open(&path)?;
     assert_eq!(reloaded.config.get("asr.backend"), "realtime_ws");
     assert_eq!(
         reloaded.config.get("asr.model"),
-        "qwen-audio-3.1-asr-flash-message"
+        "qwen3.8-omni-flash-realtime"
     );
     assert_eq!(reloaded.config.get("llm.model"), "deepseek-v4.1-flash-1214");
     assert_eq!(reloaded.config.get("screen_context_enabled"), &json!(false));

@@ -188,20 +188,20 @@ def verify_native_audio_library(
     )
 
 
-def verify_release_artifact(
+def verify_dmg_payload(
     dmg: Path,
     *,
     command_runner: CommandRunner = subprocess.run,
 ) -> dict:
-    """Mount the final DMG and verify the exact app that will be uploaded."""
+    """Mount a signed DMG and verify the embedded app, dylib, notices, and licenses.
+
+    Safe to run against a pre-notarized copy of the DMG while Apple notarizes,
+    because ``xcrun stapler staple`` only attaches the ticket to the outer DMG
+    container without modifying the volume payload.
+    """
     dmg = Path(dmg).resolve()
     if not dmg.is_file():
         raise RuntimeError(f"Release DMG is missing: {dmg}")
-
-    _run(
-        ["xcrun", "stapler", "validate", dmg],
-        command_runner=command_runner,
-    )
     _run(
         ["codesign", "--verify", "--verbose=2", dmg],
         command_runner=command_runner,
@@ -273,9 +273,64 @@ def verify_release_artifact(
             print(f"Warning: {detach_error}", file=sys.stderr)
 
     return {
-        "status": "passed", "version": version.text, "channel": version.channel,
+        "status": "payload_passed",
+        "version": version.text,
+        "channel": version.channel,
+        "verified_at": datetime.now(timezone.utc).isoformat(),
+        "pre_dmg_sha256": hashlib.sha256(dmg.read_bytes()).hexdigest(),
+    }
+
+
+def verify_stapled_dmg_with_payload(
+    dmg: Path,
+    payload_report: dict,
+    *,
+    command_runner: CommandRunner = subprocess.run,
+) -> dict:
+    """Fast (<1s) post-staple verification combining stapler/codesign checks with pre-verified payload."""
+    dmg = Path(dmg).resolve()
+    if not dmg.is_file():
+        raise RuntimeError(f"Release DMG is missing: {dmg}")
+    if payload_report.get("status") != "payload_passed" or not payload_report.get("version") or not payload_report.get("channel"):
+        raise RuntimeError("Invalid pre-verified payload report")
+    _run(
+        ["xcrun", "stapler", "validate", dmg],
+        command_runner=command_runner,
+    )
+    _run(
+        ["codesign", "--verify", "--verbose=2", dmg],
+        command_runner=command_runner,
+    )
+    return {
+        "status": "passed",
+        "version": payload_report["version"],
+        "channel": payload_report["channel"],
         "verified_at": datetime.now(timezone.utc).isoformat(),
         "dmg_sha256": hashlib.sha256(dmg.read_bytes()).hexdigest(),
+    }
+
+
+def verify_release_artifact(
+    dmg: Path,
+    *,
+    command_runner: CommandRunner = subprocess.run,
+) -> dict:
+    """Mount the final DMG and verify the exact app that will be uploaded."""
+    dmg = Path(dmg).resolve()
+    if not dmg.is_file():
+        raise RuntimeError(f"Release DMG is missing: {dmg}")
+
+    _run(
+        ["xcrun", "stapler", "validate", dmg],
+        command_runner=command_runner,
+    )
+    payload = verify_dmg_payload(dmg, command_runner=command_runner)
+    return {
+        "status": "passed",
+        "version": payload["version"],
+        "channel": payload["channel"],
+        "verified_at": datetime.now(timezone.utc).isoformat(),
+        "dmg_sha256": payload["pre_dmg_sha256"],
     }
 
 
@@ -286,10 +341,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("dmg", type=Path)
     parser.add_argument("--report", type=Path)
     parser.add_argument("--notary-result", type=Path)
+    parser.add_argument("--verify-payload-only", action="store_true")
+    parser.add_argument("--preverified-payload", type=Path)
     args = parser.parse_args(argv)
     try:
-        report = verify_release_artifact(args.dmg)
-        if args.notary_result:
+        if args.verify_payload_only:
+            report = verify_dmg_payload(args.dmg)
+        elif args.preverified_payload:
+            payload_report = json.loads(args.preverified_payload.read_text(encoding="utf-8"))
+            report = verify_stapled_dmg_with_payload(args.dmg, payload_report)
+        else:
+            report = verify_release_artifact(args.dmg)
+        if not args.verify_payload_only and args.notary_result:
             notary = json.loads(args.notary_result.read_text())
             if not notary.get("id") or notary.get("status") != "Accepted":
                 raise RuntimeError("Missing accepted notarization result")

@@ -115,10 +115,7 @@ async fn streamed_polish_handles_fragmented_unicode_and_matches_dashscope_reques
     let (endpoint, server) = http_fixture(200, compat_body, true).await?;
     let partials = Arc::new(Mutex::new(Vec::new()));
     let capture = partials.clone();
-    let mut base_provider = provider(&endpoint);
-    std::sync::Arc::make_mut(&mut base_provider.config)
-        .apply_update("asr.whisper_omni_route", &json!(false))?;
-    let response = base_provider
+    let response = provider(&endpoint)
         .polish(
             "需要整理的口述",
             &CancellationToken::new(),
@@ -149,8 +146,6 @@ async fn streamed_polish_handles_fragmented_unicode_and_matches_dashscope_reques
     let partials = Arc::new(Mutex::new(Vec::new()));
     let capture = partials.clone();
     let mut p = provider(&endpoint);
-    std::sync::Arc::make_mut(&mut p.config)
-        .apply_update("asr.whisper_omni_route", &json!(false))?;
     std::sync::Arc::make_mut(&mut p.config).apply_update("llm.model", &json!("qwen3.8-flash"))?;
     let response = p
         .polish(

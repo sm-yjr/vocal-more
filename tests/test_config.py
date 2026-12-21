@@ -28,7 +28,7 @@ def test_config_load(tmp_path, monkeypatch):
     assert config.audio.input_device is None
     assert config.audio.gain_mode == "automatic"
     assert config.asr.backend == "realtime_ws"
-    assert config.asr.model == "qwen-audio-3.1-asr-flash-message"
+    assert config.asr.model == "qwen3.8-omni-flash-realtime"
     assert config.asr.language == "auto"
     assert config.asr.batch_mode == "manual"
     assert config.asr.realtime_url == ""
@@ -1080,8 +1080,8 @@ def test_parse_asr_model_unknown_falls_back():
     """Test _parse_asr_model falls back to default for unknown IDs."""
     from vocal_more.config import _parse_asr_model
 
-    assert _parse_asr_model("bogus") == "qwen-audio-3.1-asr-flash-message"
-    assert _parse_asr_model("") == "qwen-audio-3.1-asr-flash-message"
+    assert _parse_asr_model("bogus") == "qwen3.8-omni-flash-realtime"
+    assert _parse_asr_model("") == "qwen3.8-omni-flash-realtime"
 
 
 def test_get_llm_model_info():
@@ -1420,7 +1420,7 @@ def test_fresh_defaults_enable_qwen38_omni_screen_context_and_semantic_memory():
 
     config = AppConfig()
     assert config.asr.backend == "realtime_ws"
-    assert config.asr.model == "qwen-audio-3.1-asr-flash-message"
+    assert config.asr.model == "qwen3.8-omni-flash-realtime"
     assert config.llm.model == "deepseek-v4.1-flash-1214"
     assert config.screen_context_enabled is True
     assert config.semantic_memory.enabled is True
@@ -1446,7 +1446,7 @@ def test_legacy_default_model_upgrades_once_and_preserves_custom_and_post_upgrad
         }
     )
     assert upgraded.asr.backend == "realtime_ws"
-    assert upgraded.asr.model == "qwen-audio-3.1-asr-flash-message"
+    assert upgraded.asr.model == "qwen3.8-omni-flash-realtime"
     assert upgraded.screen_context_enabled is True
     assert upgraded.semantic_memory.enabled is True
     assert upgraded.semantic_memory.model == "qwen4-max"
@@ -1488,7 +1488,7 @@ def test_legacy_default_model_upgrades_once_and_preserves_custom_and_post_upgrad
     assert omni_offline.asr.model == "qwen3.8-omni-flash"
     assert omni_offline.screen_context_enabled is False
 
-    # Post-upgrade config (semantic_memory present) keeps explicit choices across reloads.
+    # Post-upgrade config (semantic_memory present) migrates retired 3.1 message model to Qwen3.8 Omni while keeping screen_context_enabled.
     post_upgrade = AppConfig.from_dict(
         {
             "asr": {
@@ -1499,7 +1499,7 @@ def test_legacy_default_model_upgrades_once_and_preserves_custom_and_post_upgrad
             "semantic_memory": {"enabled": True, "model": "qwen3.8-max"},
         }
     )
-    assert post_upgrade.asr.model == "qwen-audio-3.1-asr-flash-message"
+    assert post_upgrade.asr.model == "qwen3.8-omni-flash-realtime"
     assert post_upgrade.screen_context_enabled is False
 
 

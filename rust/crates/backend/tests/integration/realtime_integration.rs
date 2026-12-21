@@ -50,9 +50,6 @@ fn session_parameters_match_installed_python_sdk_for_every_conversation_model() 
         serde_json::from_str(include_str!("../fixtures/realtime-session.json")).unwrap();
     for case in cases {
         let mut config = Config::default();
-        config
-            .apply_update("asr.whisper_omni_route", &json!(false))
-            .unwrap();
         config.apply_form(&case["config"]).unwrap();
         let provider = provider(config, "ws://127.0.0.1:1");
         assert_eq!(
@@ -189,7 +186,6 @@ async fn all_realtime_models_exchange_real_pcm_and_complete_under_existing_polis
                 let listener = TcpListener::bind("127.0.0.1:0").await?;
                 let endpoint = format!("ws://{}", listener.local_addr()?);
                 let mut config = Config::default();
-                config.apply_update("asr.whisper_omni_route", &json!(false))?;
                 config.apply_update("asr.model", &model["id"])?;
                 config.apply_update("enable_polish", &json!(enable))?;
                 let provider = provider(config, &endpoint);
@@ -249,7 +245,6 @@ async fn degraded_transport_retains_subsequent_audio_until_user_finishes() -> Re
     let dir = tempfile::tempdir()?;
     let mut host = Host::new(RecordingStore::open(dir.path()).await?, None, None);
     let mut config = Config::default();
-    config.apply_update("asr.whisper_omni_route", &json!(false))?;
     config.apply_update("asr.model", &json!("qwen-audio-3.1-asr-flash-message"))?;
     let generation = host
         .start_external(Source::Stream, provider(config, &endpoint).external()?)
@@ -911,13 +906,13 @@ fn qwen_audio_3_1_message_builds_super_hotwords_vad_tuning_and_always_on_polish_
     let mut config = Config::default();
     assert_eq!(
         config.get("asr.model").as_str(),
-        Some("qwen-audio-3.1-asr-flash-message")
+        Some("qwen3.8-omni-flash-realtime")
     );
     assert_eq!(
         config.get("llm.model").as_str(),
         Some("deepseek-v4.1-flash-1214")
     );
-    config.apply_update("asr.whisper_omni_route", &json!(false))?;
+    config.apply_update("asr.model", &json!("qwen-audio-3.1-asr-flash-message"))?;
     config.apply_update("audio.gain_mode", &json!("manual"))?;
     config.apply_update("audio.gain", &json!(8.0))?;
     config.apply_update("audio.highpass_freq", &json!(220))?;
@@ -1046,7 +1041,6 @@ async fn qwen_audio_3_1_message_streams_continue_task_context_and_parses_token_u
     });
 
     let mut config = Config::default();
-    config.apply_update("asr.whisper_omni_route", &json!(false))?;
     config.apply_update("asr.model", &json!("qwen-audio-3.1-asr-flash-message"))?;
     let provider = provider(config, &endpoint);
     let dir = tempfile::tempdir()?;

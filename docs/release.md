@@ -32,13 +32,14 @@ rm -P /path/to/sparkle_ed_private_key
 python3 packaging/release_cli.py local-release --dry-run
 ```
 
-3. 执行单命令直发：
+3. 执行单命令直发（推荐带 `--verify-local`，在 Apple 公证等待期间并发跑完 Rust 全工作区测试 + Clippy + Python 全量测试并作为公开前硬门禁，端到端约 55–65 秒）：
 
 ```bash
-python3 packaging/release_cli.py local-release
+python3 packaging/release_cli.py local-release --verify-local
 ```
 
 常用参数：
+- `--verify-local`（推荐）：把全量本地测试（`cargo test --workspace` + `cargo clippy -D warnings` + `pytest`）重叠进 Apple 公证窗口执行并作为发布前硬门禁，不再先串行干等测试或远端 CI。
 - `--skip-checks`：本地已跑完测试、不想等待远端 CI check runs 时直接放行。
 - `--skip-build`：强制复用 `dist/` 下已通过公证与校验的同提交 DMG。
 - `--notary-profile <name>` / `--sparkle-account <name>`：覆盖默认公证 profile 或 Sparkle 钥匙串账号。
