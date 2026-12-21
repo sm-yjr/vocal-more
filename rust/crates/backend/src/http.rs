@@ -26,8 +26,26 @@ use vocal_more_core::runtime::FINISH_OPERATION_BUDGET;
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
 const MULTIMODAL: &str = "/api/v1/services/aigc/multimodal-generation/generation";
 const COMPATIBLE_CHAT: &str = "/compatible-mode/v1/chat/completions";
-pub const INLINE_REFINE_MODEL: &str = "deepseek-v4.1-flash-1214";
+const HTTP_PREWARM_WINDOW: Duration = Duration::from_secs(60);
+const HTTP_PREWARM_TIMEOUT: Duration = Duration::from_secs(3);
 pub type TextCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
+pub(crate) fn effective_polish_max_tokens(configured_max: u64, normalized: &str) -> u64 {
+    let dynamic = ((normalized.chars().count() as u64) * 2 + 128).clamp(1024, 8192);
+    configured_max.max(dynamic)
+}
+
+fn strip_wrapping_transcript_tags(text: &str) -> String {
+    let trimmed = text.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("<transcript>")
+        .and_then(|rest| rest.strip_suffix("</transcript>"))
+    {
+        inner.trim().to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
 
 pub(crate) fn semantic_memory_uses_low_reasoning(model: &str) -> bool {
     crate::catalog::llm_model(model).is_some_and(|m| m["supports_reasoning_effort"] == true)
@@ -45,8 +63,13 @@ pub struct Completion {
 
 type ClientKey = (bool, Option<String>);
 
+struct PooledClient {
+    client: reqwest::Client,
+    last_activity: Option<std::time::Instant>,
+}
+
 #[derive(Default)]
-pub(crate) struct HttpClientPool(Mutex<VecDeque<(ClientKey, reqwest::Client)>>);
+pub(crate) struct HttpClientPool(Mutex<VecDeque<(ClientKey, PooledClient)>>);
 
 const MAX_HTTP_CLIENTS: usize = 16;
 const TERMINAL_USAGE_WINDOW: Duration = Duration::from_millis(15);
@@ -82,21 +105,58 @@ impl HttpClientPool {
             return Ok(existing);
         }
         let evicted = (clients.len() == MAX_HTTP_CLIENTS).then(|| clients.pop_front());
-        clients.push_back((key, client.clone()));
+        clients.push_back((
+            key,
+            PooledClient {
+                client: client.clone(),
+                last_activity: None,
+            },
+        ));
         drop(clients);
         drop(evicted);
         Ok(client)
     }
 
     fn cached(
-        clients: &mut VecDeque<(ClientKey, reqwest::Client)>,
+        clients: &mut VecDeque<(ClientKey, PooledClient)>,
         key: &ClientKey,
     ) -> Option<reqwest::Client> {
         let position = clients.iter().position(|(cached, _)| cached == key)?;
         let entry = clients.remove(position).unwrap();
-        let client = entry.1.clone();
+        let client = entry.1.client.clone();
         clients.push_back(entry);
         Some(client)
+    }
+
+    pub(crate) fn recently_active(
+        &self,
+        fixture: bool,
+        proxy: Option<&str>,
+        window: Duration,
+    ) -> bool {
+        let key = (fixture, proxy.map(str::to_owned));
+        let clients = self.0.lock().unwrap();
+        clients
+            .iter()
+            .find(|(cached, _)| cached == &key)
+            .and_then(|(_, entry)| entry.last_activity)
+            .is_some_and(|at| at.elapsed() < window)
+    }
+
+    pub(crate) fn mark_activity(&self, fixture: bool, proxy: Option<&str>) {
+        let key = (fixture, proxy.map(str::to_owned));
+        let mut clients = self.0.lock().unwrap();
+        if let Some((_, entry)) = clients.iter_mut().find(|(cached, _)| cached == &key) {
+            entry.last_activity = Some(std::time::Instant::now());
+        }
+    }
+
+    fn clear_activity(&self, fixture: bool, proxy: Option<&str>) {
+        let key = (fixture, proxy.map(str::to_owned));
+        let mut clients = self.0.lock().unwrap();
+        if let Some((_, entry)) = clients.iter_mut().find(|(cached, _)| cached == &key) {
+            entry.last_activity = None;
+        }
     }
 }
 
@@ -141,22 +201,71 @@ impl Serialize for FileRequest<'_> {
 }
 
 impl Provider {
+    fn proxy_url(&self) -> Option<&str> {
+        self.config
+            .get("network.proxy_url")
+            .as_str()
+            .filter(|value| !value.is_empty())
+    }
+
     fn http_client(&self) -> Result<reqwest::Client> {
-        self.http_pool.client(
-            self.endpoints.fixture,
-            self.config
-                .get("network.proxy_url")
-                .as_str()
-                .filter(|value| !value.is_empty()),
-        )
+        self.http_pool
+            .client(self.endpoints.fixture, self.proxy_url())
+    }
+
+    /// Mic-active / burst-standby non-blocking HTTP/2+TLS pre-warming.
+    /// Zero idle timers, zero billing, zero auth needed.
+    pub fn prewarm_http(&self) -> Option<tokio::task::JoinHandle<()>> {
+        if self.endpoints.fixture || self.config.get("enable_polish") != true {
+            return None;
+        }
+        let proxy = self.proxy_url();
+        if self
+            .http_pool
+            .recently_active(self.endpoints.fixture, proxy, HTTP_PREWARM_WINDOW)
+        {
+            return None;
+        }
+        let client = self.http_client().ok()?;
+        self.http_pool.mark_activity(self.endpoints.fixture, proxy);
+        let url = format!("{}/compatible-mode/v1/models", self.http_base_url());
+        let pool = self.http_pool.clone();
+        let fixture = self.endpoints.fixture;
+        let proxy_owned = proxy.map(str::to_owned);
+        Some(tokio::spawn(async move {
+            match client.head(&url).timeout(HTTP_PREWARM_TIMEOUT).send().await {
+                Ok(_) => pool.mark_activity(fixture, proxy_owned.as_deref()),
+                Err(_) => pool.clear_activity(fixture, proxy_owned.as_deref()),
+            }
+        }))
     }
 
     pub async fn probe_model(&self, model: &str, cancel: &CancellationToken) -> Result<()> {
         let client = self.http_client()?;
-        let payload = json!({"model":model,"input":{"messages":[{"role":"user","content":[{"text":"Reply with OK."}]}]},
-            "parameters":{"enable_thinking":false,"max_tokens":1}});
+        let compatible = crate::catalog::llm_model(model)
+            .is_some_and(|m| m["protocol"] == "compatible_chat" || m["api"] == "compatible_chat");
+        let (path, payload) = if compatible {
+            (
+                COMPATIBLE_CHAT,
+                json!({
+                    "model": model,
+                    "messages": [{"role": "user", "content": "Reply with OK."}],
+                    "enable_thinking": false,
+                    "max_tokens": 1
+                }),
+            )
+        } else {
+            (
+                MULTIMODAL,
+                json!({
+                    "model": model,
+                    "input": {"messages": [{"role": "user", "content": [{"text": "Reply with OK."}]}]},
+                    "parameters": {"enable_thinking": false, "max_tokens": 1}
+                }),
+            )
+        };
         let mut request = client
-            .post(format!("{}{MULTIMODAL}", self.http_base_url()))
+            .post(format!("{}{path}", self.http_base_url()))
             .timeout(Duration::from_secs(10))
             .json(&payload);
         if let Some(key) = self.api_key()? {
@@ -251,8 +360,7 @@ impl Provider {
         .await??;
         let mut result = Completion {
             model: model.into(),
-            inline_polished: info["handles_inline_polish"] == true
-                && self.config.get("enable_polish") == true,
+            inline_polished: false,
             ..Default::default()
         };
         let omni = info["transport"] == "omni_offline";
@@ -393,11 +501,8 @@ impl Provider {
             if self.config.get("asr.language") != "auto" {
                 parameters["language_hints"] = json!([self.config.get("asr.language")]);
             }
-            if info.is_some_and(|m| m["supports_native_disfluency_removal"] == true)
-                && self.config.get("enable_polish") == true
-                && !self.needs_second_stage_polish()
-            {
-                parameters["disfluency_removal_enabled"] = json!(true);
+            if info.is_some_and(|m| m["supports_native_disfluency_removal"] == true) {
+                parameters["disfluency_removal_enabled"] = json!(false);
             }
             return json!({
                 "model": model,
@@ -430,9 +535,7 @@ impl Provider {
     }
 
     fn omni_payload(&self, model: &str, audio: Value) -> Value {
-        let prompt = if self.config.get("enable_polish") == true {
-            self.prompt(PromptKind::Inline)
-        } else if !self.scene.is_empty()
+        let prompt = if !self.scene.is_empty()
             || !self.semantic_memory_block.is_empty()
             || self.cursor_context.is_some()
             || !self.recent_turns.is_empty()
@@ -485,71 +588,87 @@ impl Provider {
         Ok(body)
     }
 
-    pub fn polish_request(&self, text: &str, _stream: bool) -> Value {
-        let llm = &self.config.0["llm"];
-        let system = self.prompt_with_transcript(PromptKind::System, Some(text));
-        json!({"model":llm["model"],"input":{"messages":[{"role":"system","content":[{"text":system}]},{"role":"user","content":[{"text":text}]}]},
-            "parameters":{"enable_thinking":llm["enable_thinking"],"temperature":llm["temperature"],"max_tokens":llm["max_tokens"],"incremental_output":true}})
-    }
-
-    pub fn inline_refine_request(&self, text: &str) -> Value {
-        let llm = &self.config.0["llm"];
-        let system = self.prompt_with_transcript(PromptKind::System, Some(text));
-        json!({
-            "model": INLINE_REFINE_MODEL,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": text},
-            ],
-            "temperature": 0.0,
-            "max_tokens": llm["max_tokens"],
-            "enable_thinking": false,
-            "stream": true,
-            "stream_options": {"include_usage": true},
-        })
-    }
-
-    pub(crate) async fn refine_inline_until(
-        &self,
-        normalized: &str,
-        cancel: &CancellationToken,
-        partial: Option<TextCallback>,
-        deadline: Instant,
-    ) -> Result<Completion> {
-        if normalized.trim().is_empty() {
-            return Ok(Completion {
-                text: normalized.into(),
-                ..Default::default()
-            });
+    pub(crate) fn polish_uses_compatible_chat(&self, has_image: bool) -> bool {
+        if has_image {
+            return true;
         }
-        ensure!(
-            Instant::now() < deadline,
-            "text polishing deadline exceeded"
-        );
-        let body = serde_json::to_vec(&self.inline_refine_request(normalized))?;
-        let mut response = timeout_at(
-            deadline,
-            self.request_body(
+        let model = self.config.get("llm.model").as_str().unwrap_or("");
+        crate::catalog::llm_model(model)
+            .is_some_and(|m| m["protocol"] == "compatible_chat" || m["api"] == "compatible_chat")
+    }
+
+    fn polish_request_envelope(&self, text: &str) -> (&'static str, bool, Value) {
+        let llm = &self.config.0["llm"];
+        let model = llm["model"].as_str().unwrap_or("deepseek-v4.1-flash-1214");
+        let stage2_image = self.stage2_screen_image();
+        let use_compatible = self.polish_uses_compatible_chat(stage2_image.is_some());
+        let system = text::build_prompt(&self.config, PromptKind::System, "", "");
+        let user_text = self.polish_user_message(text);
+        let configured_max = llm["max_tokens"].as_u64().unwrap_or(1024);
+        let max_tokens = effective_polish_max_tokens(configured_max, text);
+        let supports_thinking =
+            crate::catalog::llm_model(model).is_some_and(|m| m["supports_thinking"] == true);
+        let enable_thinking = llm["enable_thinking"] == true && supports_thinking;
+        if use_compatible {
+            let user_content = if let Some(image) = stage2_image {
+                let data_url = format!("data:image/jpeg;base64,{}", image.base64());
+                json!([
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": data_url,
+                            "detail": "low"
+                        }
+                    },
+                    {
+                        "type": "text",
+                        "text": user_text
+                    }
+                ])
+            } else {
+                json!(user_text)
+            };
+            (
                 COMPATIBLE_CHAT,
-                body,
-                ResponseMode {
-                    streaming: true,
-                    compatible: true,
-                },
-                cancel,
-                deadline,
-                partial,
-            ),
-        )
-        .await
-        .context("text polishing deadline exceeded")??;
-        response.text = text::structured(&response.text, &self.config);
-        ensure!(
-            !response.text.trim().is_empty(),
-            "provider returned empty polished text"
-        );
-        response.model = INLINE_REFINE_MODEL.into();
-        Ok(response)
+                true,
+                json!({
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": user_content},
+                    ],
+                    "temperature": llm["temperature"],
+                    "max_tokens": max_tokens,
+                    "enable_thinking": enable_thinking,
+                    "stream": true,
+                    "stream_options": {"include_usage": true},
+                }),
+            )
+        } else {
+            (
+                MULTIMODAL,
+                false,
+                json!({
+                    "model": model,
+                    "input": {
+                        "messages": [
+                            {"role": "system", "content": [{"text": system}]},
+                            {"role": "user", "content": [{"text": user_text}]}
+                        ]
+                    },
+                    "parameters": {
+                        "enable_thinking": enable_thinking,
+                        "temperature": llm["temperature"],
+                        "max_tokens": max_tokens,
+                        "incremental_output": true
+                    }
+                }),
+            )
+        }
+    }
+
+    pub fn polish_request(&self, text: &str, _stream: bool) -> Value {
+        self.polish_request_envelope(text).2
     }
 
     pub async fn polish(
@@ -594,15 +713,16 @@ impl Provider {
             Instant::now() < deadline,
             "text polishing deadline exceeded"
         );
-        let body = serde_json::to_vec(&self.polish_request(normalized, true))?;
+        let (path, compatible, payload) = self.polish_request_envelope(normalized);
+        let body = serde_json::to_vec(&payload)?;
         let mut response = timeout_at(
             deadline,
             self.request_body(
-                MULTIMODAL,
+                path,
                 body,
                 ResponseMode {
                     streaming: true,
-                    compatible: false,
+                    compatible,
                 },
                 cancel,
                 deadline,
@@ -611,6 +731,7 @@ impl Provider {
         )
         .await
         .context("text polishing deadline exceeded")??;
+        response.text = strip_wrapping_transcript_tags(&response.text);
         response.text = text::structured(&response.text, &self.config);
         ensure!(
             !response.text.trim().is_empty(),
@@ -773,6 +894,7 @@ impl Provider {
             _ = cancel.cancelled() => bail!("provider request cancelled"),
             result = async {
                 let response = request.send().await.map_err(|_|anyhow::anyhow!("provider connection or response timed out"))?;
+                self.http_pool.mark_activity(self.endpoints.fixture, self.proxy_url());
                 ensure!(response.status().is_success(),"provider HTTP {}",response.status().as_u16());
                 let sse = response.headers().get("content-type").and_then(|v|v.to_str().ok()).is_some_and(|v| v.contains("text/event-stream"));
                 let mut bytes = response.bytes_stream();
@@ -1010,5 +1132,77 @@ mod tests {
         assert!(decoder.push(&comment[MAX_EVENT_BYTES..]).is_err());
         assert!(decoder.push(b"\n")?.is_empty());
         decoder.finish()
+    }
+
+    #[test]
+    fn dynamic_max_tokens_and_multimodal_stage2_request_match_option_b_contract() -> Result<()> {
+        assert_eq!(effective_polish_max_tokens(1024, "短句"), 1024);
+        assert_eq!(effective_polish_max_tokens(1024, &"字".repeat(2000)), 4128);
+        assert_eq!(effective_polish_max_tokens(1024, &"字".repeat(10000)), 8192);
+        assert_eq!(effective_polish_max_tokens(16384, "短句"), 16384);
+
+        let mut provider = Provider::new(
+            crate::config::Config::default(),
+            vec![crate::dictionary::Entry {
+                term: "Vocal More".into(),
+                aliases: vec!["vocal mall".into()],
+            }],
+            "代码编辑",
+            crate::provider::Endpoints::loopback("http://127.0.0.1:1", "ws://127.0.0.1:1")?,
+            None,
+        );
+        let (path, compatible, payload) = provider.polish_request_envelope("嗯测试一下");
+        assert_eq!(path, COMPATIBLE_CHAT);
+        assert!(compatible);
+        assert_eq!(payload["model"], "deepseek-v4.1-flash-1214");
+        assert_eq!(payload["enable_thinking"], false);
+        let sys = payload["messages"][0]["content"].as_str().unwrap();
+        assert!(!sys.contains("Vocal More"));
+        assert!(!sys.contains("代码编辑"));
+        let user = payload["messages"][1]["content"].as_str().unwrap();
+        assert!(user.contains("<context>"));
+        assert!(user.contains("Vocal More"));
+        assert!(user.contains("代码编辑"));
+        assert!(user.ends_with("<transcript>\n嗯测试一下\n</transcript>"));
+
+        // Attaching an ROI image produces an OpenAI-compatible multimodal array with detail="low".
+        provider.enable_screen_context()?;
+        let jpeg = vocal_more_core::runtime::ScreenImage::from_jpeg(bytes::Bytes::from_static(&[
+            0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10,
+        ]))?;
+        provider.set_screen_image(Some(jpeg));
+        let (path_img, compatible_img, payload_img) = provider.polish_request_envelope("看屏幕");
+        assert_eq!(path_img, COMPATIBLE_CHAT);
+        assert!(compatible_img);
+        let parts = payload_img["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(parts[0]["type"], "image_url");
+        assert_eq!(parts[0]["image_url"]["detail"], "low");
+        assert!(
+            parts[0]["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/jpeg;base64,")
+        );
+        assert_eq!(parts[1]["type"], "text");
+
+        // Revoking smart context immediately clears the stored frame so excluded apps never leak.
+        provider.revoke_smart_context();
+        assert!(provider.stage2_screen_image().is_none());
+        let (_, _, payload_revoked) = provider.polish_request_envelope("隐私内容");
+        assert!(payload_revoked["messages"][1]["content"].is_string());
+        Ok(())
+    }
+
+    #[test]
+    fn http_pool_tracks_recent_activity_per_client_key() -> Result<()> {
+        let pool = HttpClientPool::default();
+        pool.client(false, None)?;
+        assert!(!pool.recently_active(false, None, Duration::from_secs(60)));
+        pool.mark_activity(false, None);
+        assert!(pool.recently_active(false, None, Duration::from_secs(60)));
+        assert!(!pool.recently_active(true, None, Duration::from_secs(60)));
+        pool.clear_activity(false, None);
+        assert!(!pool.recently_active(false, None, Duration::from_secs(60)));
+        Ok(())
     }
 }

@@ -1616,9 +1616,17 @@ mod tests {
     /// Extract actual persisted keys from the existing TypeScript form model,
     /// then verify that every key is mapped to a native control or composite.
     /// This fails when a new old-UI option is added without migration coverage.
+    fn read_repo_file(rel_path: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .join(rel_path);
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()))
+    }
+
     #[test]
     fn native_controls_cover_existing_form_contract() {
-        let source = include_str!("../../../../../frontend/settings/src/settings/types.ts");
+        let source = read_repo_file("frontend/settings/src/settings/types.ts");
         let form = source
             .split("export interface FormState {")
             .nth(1)
@@ -1668,30 +1676,16 @@ mod tests {
     #[test]
     fn native_actions_cover_existing_frontend_workflows() {
         let sources = [
-            include_str!(
-                "../../../../../frontend/settings/src/components/settings/general-settings.tsx"
-            ),
-            include_str!(
-                "../../../../../frontend/settings/src/components/settings/audio-settings.tsx"
-            ),
-            include_str!(
-                "../../../../../frontend/settings/src/components/settings/recognition-settings.tsx"
-            ),
-            include_str!(
-                "../../../../../frontend/settings/src/components/settings/polish-settings.tsx"
-            ),
-            include_str!(
-                "../../../../../frontend/settings/src/components/settings/shortcuts-settings.tsx"
-            ),
-            include_str!(
-                "../../../../../frontend/settings/src/components/settings/dictionary-settings.tsx"
-            ),
-            include_str!(
-                "../../../../../frontend/settings/src/components/settings/history-settings.tsx"
-            ),
-            include_str!("../../../../../frontend/settings/src/components/settings/onboarding.tsx"),
-            include_str!(
-                "../../../../../frontend/settings/src/components/settings/whisper-calibration-wizard.tsx"
+            read_repo_file("frontend/settings/src/components/settings/general-settings.tsx"),
+            read_repo_file("frontend/settings/src/components/settings/audio-settings.tsx"),
+            read_repo_file("frontend/settings/src/components/settings/recognition-settings.tsx"),
+            read_repo_file("frontend/settings/src/components/settings/polish-settings.tsx"),
+            read_repo_file("frontend/settings/src/components/settings/shortcuts-settings.tsx"),
+            read_repo_file("frontend/settings/src/components/settings/dictionary-settings.tsx"),
+            read_repo_file("frontend/settings/src/components/settings/history-settings.tsx"),
+            read_repo_file("frontend/settings/src/components/settings/onboarding.tsx"),
+            read_repo_file(
+                "frontend/settings/src/components/settings/whisper-calibration-wizard.tsx",
             ),
         ];
         let mut count = 0;
@@ -1712,7 +1706,8 @@ mod tests {
     }
     #[test]
     fn every_action_has_an_authoritative_backend_or_native_route() {
-        let source = include_str!("../../../../../rust/crates/backend/src/application.rs");
+        let source = read_repo_file("rust/crates/backend/src/application.rs");
+        let platform = read_repo_file("rust/crates/desktop/src/platform/mod.rs");
         let registry = source.split("fn ui_method(action: &str)").nth(1).unwrap();
         let aliases = registry
             .lines()
@@ -1736,7 +1731,6 @@ mod tests {
                 _ => None,
             };
             if let Some(method) = native_method {
-                let platform = include_str!("../platform/mod.rs");
                 assert!(
                     platform.contains(&format!("{method:?}")),
                     "Missing native route: {method}"

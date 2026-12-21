@@ -1,4 +1,3 @@
-#![allow(clippy::result_large_err)] // Tungstenite supplies the handshake error type.
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
@@ -217,25 +216,44 @@ impl Fixture {
                                 "retire_focus": []
                             }).to_string()
                         }
-                        else if matches!(payload["model"].as_str(), Some("qwen3.5-plus" | "qwen3.8-flash" | "qwen3.8-max" | "qwen4-max" | "deepseek-v4.1-flash-1214")) {"润色后的Rust文本".into()}else{"文件里的rust文本".into()};
+                        else if matches!(payload["model"].as_str(), Some("qwen3.5-plus" | "qwen3.8-flash" | "qwen3.8-max" | "qwen4-max" | "deepseek-v4.1-flash-1214")) {
+                            let compat_user = payload["messages"][1]["content"].to_string();
+                            if compat_user.contains("Rust") || user_text.contains("Rust") {
+                                "润色后的Rust文本".into()
+                            } else {
+                                "润色后的rust文本".into()
+                            }
+                        }else{"文件里的rust文本".into()};
                     let usage = if is_semantic_memory {
                         json!({"input_tokens":1200,"output_tokens":200})
                     } else {
                         json!({"input_tokens":40,"output_tokens":8})
                     };
-                    let body = if headers.contains("/embeddings") {
+                    let (content_type, body) = if headers.contains("/embeddings") {
                         let count = payload["input"].as_array().map_or(1, Vec::len);
                         let data: Vec<Value> = (0..count)
                             .map(|index| json!({"index": index, "embedding": [1.0, 0.0, 0.0]}))
                             .collect();
-                        json!({"data": data})
+                        ("application/json", json!({"data": data}).to_string())
+                    } else if compatible && payload["stream"] == true {
+                        let sse = format!(
+                            "data: {}\r\n\r\ndata: {}\r\n\r\ndata: [DONE]\r\n\r\n",
+                            json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}]}),
+                            json!({"choices":[],"usage":usage}),
+                        );
+                        ("text/event-stream", sse)
                     } else if compatible {
-                        json!({"choices":[{"message":{"content":text},"finish_reason":"stop"}],"usage":usage})
+                        (
+                            "application/json",
+                            json!({"choices":[{"message":{"content":text},"finish_reason":"stop"}],"usage":usage}).to_string(),
+                        )
                     } else {
-                        json!({"output":{"choices":[{"message":{"content":[{"text":text}]},"finish_reason":"stop"}]},"usage":usage})
-                    }
-                    .to_string();
-                    let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+                        (
+                            "application/json",
+                            json!({"output":{"choices":[{"message":{"content":[{"text":text}]},"finish_reason":"stop"}]},"usage":usage}).to_string(),
+                        )
+                    };
+                    let response=format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
                     let _=stream.write_all(response.as_bytes()).await;
                 });},_=clients.join_next(),if !clients.is_empty()=>{}}
             }
@@ -518,7 +536,8 @@ async fn broken_realtime_falls_back_without_losing_audio_and_retry_is_independen
         let requests = fixture.requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
         assert!(
-            requests[1]["input"]["messages"][1]["content"][0]["text"].is_string(),
+            requests[1]["messages"][1]["content"].is_string()
+                || requests[1]["input"]["messages"][1]["content"][0]["text"].is_string(),
             "unpolished fallback needs the secondary polish stage"
         );
         assert_eq!(requests[2]["model"], "qwen3.5-omni-plus");
@@ -528,7 +547,7 @@ async fn broken_realtime_falls_back_without_losing_audio_and_retry_is_independen
 }
 
 #[tokio::test]
-async fn successful_inline_fallback_skips_secondary_polish() -> Result<()> {
+async fn fallback_file_transcription_runs_stage2_polish_under_option_b() -> Result<()> {
     let fixture = Fixture::new().await?;
     fixture.fail_ws.store(true, Ordering::Relaxed);
     let dir = tempfile::tempdir()?;
@@ -543,12 +562,11 @@ async fn successful_inline_fallback_skips_secondary_polish() -> Result<()> {
     let mut events = app.subscribe();
     audio(&app).await?;
     let result = event(&mut events, "final_result").await?;
-    assert!(result["billing"]["polish"].is_null());
-    assert_eq!(fixture.requests.lock().unwrap().len(), 1);
-    assert_eq!(
-        fixture.requests.lock().unwrap()[0]["model"],
-        "qwen3.5-omni-plus"
-    );
+    assert!(!result["billing"]["polish"].is_null());
+    let requests = fixture.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["model"], "qwen3.5-omni-plus");
+    assert_eq!(requests[1]["model"], "deepseek-v4.1-flash-1214");
     app.close().await
 }
 
@@ -882,7 +900,7 @@ async fn settings_restart_model_check_and_learning_use_only_rust_services() -> R
     let models = models.as_array().unwrap();
     assert_eq!(models.len(), 1);
     assert_eq!(models[0]["family"], "asr");
-    assert_eq!(models[0]["model"], "qwen3.8-omni-flash-realtime");
+    assert_eq!(models[0]["model"], "qwen-audio-3.1-asr-flash-message");
     assert_eq!(models[0]["status"], "ok");
     // Prefiltered edits (filler deletion & numeric version bump) must resolve
     // locally without sending any HTTP request to the classifier model.
@@ -1181,7 +1199,10 @@ async fn failed_commit(history_failure: bool) -> Result<()> {
         "save failure must never trigger repeat ASR"
     );
     if let Some(polish) = requests.first() {
-        assert!(polish["input"]["messages"][1]["content"][0]["text"].is_string());
+        assert!(
+            polish["messages"][1]["content"].is_string()
+                || polish["input"]["messages"][1]["content"][0]["text"].is_string()
+        );
     }
 
     let reopened = fixture.app(temp.path()).await?;
@@ -1283,10 +1304,10 @@ uint32_t vm_audio_take_discontinuity(vm_audio_stream *s) {
     assert_eq!(result["audio_discontinuity"], true);
     assert_eq!(result["partial"], true);
     assert_eq!(result["raw_text"], "原始的rust文本");
-    assert_eq!(result["text"], "润色后的 Rust 文本");
+    assert_eq!(result["text"], "润色后的 rust 文本");
     assert!(result["billing"].is_object());
     let paste = saw_paste.context("partial route-change transcript should still auto-paste")?;
-    assert_eq!(paste["text"], "润色后的 Rust 文本");
+    assert_eq!(paste["text"], "润色后的 rust 文本");
     let snapshot = app.call("snapshot", json!({})).await?;
     assert_eq!(snapshot["last_result"], result);
     assert_eq!(snapshot["pending_pastes"].as_array().map(Vec::len), Some(1));
@@ -2493,7 +2514,7 @@ async fn fixture_session_emits_ordered_content_free_trace() -> Result<()> {
     let mut child = tokio::process::Command::new(std::env::current_exe()?)
         .args([
             "--exact",
-            "fixture_session_emits_ordered_content_free_trace",
+            "application_integration::fixture_session_emits_ordered_content_free_trace",
             "--nocapture",
         ])
         .env(CHILD, "1")
@@ -2650,7 +2671,7 @@ async fn message_asr_dual_track_and_cross_turn_context_work_end_to_end() -> Resu
     .await?;
     let mut events = app.subscribe();
 
-    // Turn 1: default qwen-audio-3.1-asr-flash-message with default minimal polish runs single-pass (no HTTP LLM call).
+    // Turn 1: Option B runs faithful Stage 1 ASR + always-on Stage 2 polish (deepseek-v4.1-flash-1214).
     let started = app
         .call(
             "start",
@@ -2676,11 +2697,10 @@ async fn message_asr_dual_track_and_cross_turn_context_work_end_to_end() -> Resu
     }
     app.call("finish", json!({})).await?;
     let first = event(&mut events, "final_result").await?;
-    assert_eq!(first["text"], "原始的 rust 文本");
-    assert!(
-        fixture.requests.lock().unwrap().is_empty(),
-        "default minimal mode on qwen-audio-3.1-asr-flash-message must skip second-stage HTTP LLM"
-    );
+    assert_eq!(first["text"], "润色后的 rust 文本");
+    let requests_1 = fixture.requests.lock().unwrap().clone();
+    assert_eq!(requests_1.len(), 1);
+    assert_eq!(requests_1[0]["model"], "deepseek-v4.1-flash-1214");
     let session_1 = fixture.sessions.lock().unwrap()[0].clone();
     assert_eq!(
         session_1["payload"]["model"],
@@ -2688,7 +2708,7 @@ async fn message_asr_dual_track_and_cross_turn_context_work_end_to_end() -> Resu
     );
     assert_eq!(
         session_1["payload"]["parameters"]["disfluency_removal_enabled"],
-        true
+        false
     );
     let vocab = session_1["payload"]["parameters"]["vocabulary"]
         .as_object()
@@ -2700,7 +2720,7 @@ async fn message_asr_dual_track_and_cross_turn_context_work_end_to_end() -> Resu
     );
     idle(&app).await?;
 
-    // Turn 2: switch to balanced polish; hybrid_asr cascades to qwen3.8-flash and carries turn 1 in recent history.
+    // Turn 2: switch to balanced polish; Stage 2 still runs deepseek-v4.1-flash-1214 and carries turn 1 in recent history.
     app.call(
         "set_config",
         json!({"key": "llm.level", "value": "balanced"}),
@@ -2731,17 +2751,17 @@ async fn message_asr_dual_track_and_cross_turn_context_work_end_to_end() -> Resu
     }
     app.call("finish", json!({})).await?;
     let second = event(&mut events, "final_result").await?;
-    assert_eq!(second["text"], "润色后的 Rust 文本");
+    assert_eq!(second["text"], "润色后的 rust 文本");
     let requests = fixture.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0]["model"], "qwen3.8-flash");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1]["model"], "deepseek-v4.1-flash-1214");
     let session_2 = fixture.sessions.lock().unwrap()[1].clone();
     let turns = session_2["payload"]["input"]["context"].as_array().unwrap();
     assert!(
         turns.iter().any(|t| {
             t["content"][0]["text"]
                 .as_str()
-                .is_some_and(|s| s.contains("原始的 rust 文本"))
+                .is_some_and(|s| s.contains("润色后的 rust 文本"))
         }),
         "turn 2 must carry recent dictation history for the same app: {turns:?}"
     );
@@ -2792,7 +2812,7 @@ async fn message_asr_dual_track_and_cross_turn_context_work_end_to_end() -> Resu
         "disabled cursor_context_enabled must never send cursor/window text: {ws_turn_3}"
     );
     assert!(
-        ws_turn_3.contains("原始的 rust 文本"),
+        ws_turn_3.contains("润色后的 rust 文本"),
         "PrivacyOnly mode still provides per-app persisted recent turns: {ws_turn_3}"
     );
     idle(&app).await?;
@@ -3526,7 +3546,14 @@ async fn semantic_memory_refresh_digests_with_qwen4_max_and_injects_high_confide
     assert_eq!(updated["long_term"].as_array().unwrap().len(), 2);
 
     // Verify DashScope multimodal HTTP requests used qwen4-max with low reasoning effort.
-    let requests = fixture.requests.lock().unwrap().clone();
+    let requests: Vec<Value> = fixture
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|req| req["model"] == "qwen4-max")
+        .cloned()
+        .collect();
     assert_eq!(
         requests.len(),
         2,
@@ -3541,6 +3568,11 @@ async fn semantic_memory_refresh_digests_with_qwen4_max_and_injects_high_confide
 
     // Subsequent Omni Realtime dictation in Cursor injects Cursor's high-confidence focus/durable
     // + global profile while omitting medium-confidence items.
+    app.call(
+        "set_asr_model",
+        json!({"model": "qwen3.8-omni-flash-realtime"}),
+    )
+    .await?;
     let sessions_before = fixture.sessions.lock().unwrap().len();
     let started2 = app
         .call(
@@ -3747,19 +3779,58 @@ async fn excluded_bundles_block_semantic_memory_signals_and_screen_frames() -> R
 }
 
 #[tokio::test]
-async fn default_omni_supports_screen_context_and_non_screen_model_is_not_hijacked() -> Result<()> {
+async fn default_option_b_routes_screen_frames_to_stage2_vision_and_omni_keeps_native_video()
+-> Result<()> {
     let fixture = Fixture::new().await?;
     let temp = tempfile::tempdir()?;
     let app = fixture.app(temp.path()).await?;
     let mut events = app.subscribe();
 
     let cfg = app.call("get_config", json!({})).await?;
-    assert_eq!(cfg["asr"]["model"], "qwen3.8-omni-flash-realtime");
+    assert_eq!(cfg["asr"]["model"], "qwen-audio-3.1-asr-flash-message");
+    assert_eq!(cfg["llm"]["model"], "deepseek-v4.1-flash-1214");
     assert_eq!(cfg["screen_context_enabled"], true);
 
     let jpeg = STANDARD.encode([0xff, 0xd8, 0xff, 0xdb, 1, 2, 3, 0xff, 0xd9]);
 
-    // 1. Default Omni starts cleanly without screen_context.
+    // 1. Default Option B (message ASR + DeepSeek vision Stage 2) accepts screen frames and forwards them to Stage 2.
+    let started_option_b = app
+        .call(
+            "start",
+            json!({"source": {"kind": "stream"}, "screen_context": true}),
+        )
+        .await?;
+    let accepted = app
+        .call(
+            "append_screen_frame",
+            json!({"generation": started_option_b["generation"], "jpeg_base64": jpeg}),
+        )
+        .await?;
+    assert_eq!(accepted["accepted"], true);
+    finish_stream(&app, &started_option_b["generation"]).await?;
+    let _ = event(&mut events, "final_result").await?;
+    idle(&app).await?;
+    let session_asr = fixture.sessions.lock().unwrap()[0].clone();
+    assert_eq!(session_asr["header"]["action"], "run-task");
+    assert_eq!(
+        session_asr["payload"]["model"],
+        "qwen-audio-3.1-asr-flash-message"
+    );
+    let stage2_req = fixture.requests.lock().unwrap()[0].clone();
+    assert_eq!(stage2_req["model"], "deepseek-v4.1-flash-1214");
+    assert!(
+        stage2_req["messages"][1]["content"]
+            .as_array()
+            .is_some_and(|parts| parts.iter().any(|p| p["type"] == "image_url")),
+        "expected captured ROI frame to attach to Stage 2 multimodal request: {stage2_req}"
+    );
+
+    // 2. Switching to Omni realtime starts cleanly with/without screen_context and sends native video config.
+    app.call(
+        "set_asr_model",
+        json!({"model": "qwen3.8-omni-flash-realtime"}),
+    )
+    .await?;
     let started_no_screen = app
         .call(
             "start",
@@ -3770,12 +3841,11 @@ async fn default_omni_supports_screen_context_and_non_screen_model_is_not_hijack
     let _ = event(&mut events, "final_result").await?;
     idle(&app).await?;
     assert!(
-        fixture.sessions.lock().unwrap()[0]["session"]
+        fixture.sessions.lock().unwrap()[1]["session"]
             .get("video")
             .is_none()
     );
 
-    // 2. Default Omni starts cleanly with screen_context and accepts screen frames.
     let started_with_screen = app
         .call(
             "start",
@@ -3793,18 +3863,22 @@ async fn default_omni_supports_screen_context_and_non_screen_model_is_not_hijack
     let _ = event(&mut events, "final_result").await?;
     idle(&app).await?;
     assert_eq!(
-        fixture.sessions.lock().unwrap()[1]["session"]["video"]["input"]["representation_compact"],
+        fixture.sessions.lock().unwrap()[2]["session"]["video"]["input"]["representation_compact"],
         "normal"
     );
 
-    // 3. Switching to qwen-audio-3.1-asr-flash-message respects the user's chosen model
-    // even when screen_context=true is passed (never hijacked back to Omni).
+    // 3. With polish disabled on message ASR, no model in the pipeline supports vision -> append_screen_frame is rejected.
     app.call(
         "set_asr_model",
         json!({"model": "qwen-audio-3.1-asr-flash-message"}),
     )
     .await?;
-    let started_asr = app
+    app.call(
+        "set_config",
+        json!({"key": "enable_polish", "value": false}),
+    )
+    .await?;
+    let started_no_vision = app
         .call(
             "start",
             json!({"source": {"kind": "stream"}, "screen_context": true}),
@@ -3813,21 +3887,14 @@ async fn default_omni_supports_screen_context_and_non_screen_model_is_not_hijack
     assert!(
         app.call(
             "append_screen_frame",
-            json!({"generation": started_asr["generation"], "jpeg_base64": jpeg}),
+            json!({"generation": started_no_vision["generation"], "jpeg_base64": jpeg}),
         )
         .await
         .is_err()
     );
-    finish_stream(&app, &started_asr["generation"]).await?;
+    finish_stream(&app, &started_no_vision["generation"]).await?;
     let _ = event(&mut events, "final_result").await?;
     idle(&app).await?;
-
-    let session_asr = fixture.sessions.lock().unwrap()[2].clone();
-    assert_eq!(session_asr["header"]["action"], "run-task");
-    assert_eq!(
-        session_asr["payload"]["model"],
-        "qwen-audio-3.1-asr-flash-message"
-    );
 
     app.close().await?;
     Ok(())
@@ -4411,6 +4478,16 @@ async fn per_app_ledger_isolation_and_blank_window_continuity_across_restart() -
     let fixture = Fixture::new().await?;
     let temp = tempfile::tempdir()?;
     let app = fixture.app(temp.path()).await?;
+    app.call(
+        "set_asr_model",
+        json!({"model": "qwen3.8-omni-flash-realtime"}),
+    )
+    .await?;
+    app.call(
+        "set_config",
+        json!({"key": "enable_polish", "value": false}),
+    )
+    .await?;
     let mut events = app.subscribe();
 
     // Dictate in App Alpha and App Beta (with grounded window titles as anchors).
@@ -4464,6 +4541,12 @@ async fn per_app_ledger_isolation_and_blank_window_continuity_across_restart() -
     // Restart application to verify persisted per-app ledgers + recent_turns survive restart.
     app.close().await?;
     let reopened = fixture.app(temp.path()).await?;
+    reopened
+        .call(
+            "set_asr_model",
+            json!({"model": "qwen3.8-omni-flash-realtime"}),
+        )
+        .await?;
     let mut events2 = reopened.subscribe();
 
     // Case 1: Full mode, blank new window in App Alpha (uppercase bundle ID, empty title/cursor)
@@ -4824,6 +4907,16 @@ async fn excluding_app_a_while_recording_in_app_b_retracts_global_promotion_live
     let fixture = Fixture::new().await?;
     let temp = tempfile::tempdir()?;
     let app = fixture.app(temp.path()).await?;
+    app.call(
+        "set_asr_model",
+        json!({"model": "qwen3.8-omni-flash-realtime"}),
+    )
+    .await?;
+    app.call(
+        "set_config",
+        json!({"key": "enable_polish", "value": false}),
+    )
+    .await?;
     let mut events = app.subscribe();
 
     // 1. Seed App A (sole source of global profile promotions) and compact + deep dream.
@@ -5063,7 +5156,7 @@ async fn smart_context_prediction_boundary_delivery_and_diagnostics_clear_end_to
                     "app_bundle_id": "com.todesktop.230313mzl4w4u92",
                     "app_name": "Cursor",
                     "window_title": "README.md — vocal-more",
-                    "before_cursor": "ghp_SecretTokenValue1234567890 生成的 rust ",
+                    "before_cursor": "ghp_SecretTokenValue1234567890 润色后的 rust ",
                     "after_cursor": "",
                     "selected_text": "",
                     "field_role": "AXTextArea",
@@ -5084,14 +5177,14 @@ async fn smart_context_prediction_boundary_delivery_and_diagnostics_clear_end_to
         "diagnostics must never leak raw secrets: {diag}"
     );
     assert!(
-        !diag.to_string().contains("生成的 rust"),
+        !diag.to_string().contains("润色后的 rust"),
         "diagnostics must never expose raw cursor text: {diag}"
     );
 
     finish_stream(&app, &started["generation"]).await?;
     let final_res = event(&mut events, "final_result").await?;
     let paste = event(&mut events, "paste_requested").await?;
-    assert_eq!(final_res["text"], "生成的 rust 文本");
+    assert_eq!(final_res["text"], "润色后的 rust 文本");
     assert_eq!(paste["delivery_kind"], "complete_adjusted");
     assert_eq!(paste["boundary_adjusted"], true);
     assert_eq!(paste["text"], "文本");

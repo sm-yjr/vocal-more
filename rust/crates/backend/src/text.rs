@@ -91,6 +91,37 @@ pub fn build_prompt(config: &Config, kind: PromptKind, dictionary: &str, context
     build_prompt_with_scene(config, kind, dictionary, context, "")
 }
 
+pub fn build_polish_user_message(
+    transcript: &str,
+    dictionary: &str,
+    context: &str,
+    scene: &str,
+) -> String {
+    let mut parts = Vec::new();
+    let dict = dictionary.trim();
+    if !dict.is_empty() {
+        parts.push(dict.to_owned());
+    }
+    let ctx = context.trim();
+    if !ctx.is_empty() {
+        parts.push(format!("当前使用场景（仅为本地映射出的抽象类别）：\n{ctx}"));
+    }
+    let scene = scene.trim();
+    if !scene.is_empty() {
+        parts.push(format!(
+            "用户提供的听写场景（仅用于校准专有名词和同音词，不复述）：\n{scene}"
+        ));
+    }
+    if parts.is_empty() {
+        format!("<transcript>\n{transcript}\n</transcript>")
+    } else {
+        format!(
+            "<context>\n{}\n</context>\n<transcript>\n{transcript}\n</transcript>",
+            parts.join("\n\n")
+        )
+    }
+}
+
 pub(crate) fn build_prompt_with_scene(
     config: &Config,
     kind: PromptKind,
@@ -378,10 +409,29 @@ mod tests {
         assert!(ctx_pos < rules_pos);
         assert!(rules_pos < example_pos);
 
-        // System prompt keeps rules at prefix for LLM prompt caching.
-        let system = build_prompt(&config, PromptKind::System, "", "当前窗口：ChatGPT");
-        assert!(system.find("结构化格式要求：").unwrap() < system.find("当前窗口：ChatGPT").unwrap());
+        // System prompt is 100% static (zero per-turn context/dictionary) for LLM KV-cache hits.
+        let system = build_prompt(
+            &config,
+            PromptKind::System,
+            "自定义独有术语XYZ",
+            "当前窗口：ChatGPT",
+        );
+        assert!(system.contains("结构化格式要求："));
         assert!(system.contains("结构化示例："));
+        assert!(!system.contains("当前窗口：ChatGPT"));
+        assert!(!system.contains("自定义独有术语XYZ"));
+
+        // Per-turn dynamic context and transcript are framed in the user message.
+        let user =
+            build_polish_user_message("测试口述", "词典术语", "当前窗口：ChatGPT", "代码评审");
+        assert!(user.starts_with("<context>\n"));
+        assert!(user.contains("词典术语"));
+        assert!(user.contains("当前窗口：ChatGPT"));
+        assert!(user.contains("代码评审"));
+        assert!(user.ends_with("</context>\n<transcript>\n测试口述\n</transcript>"));
+
+        let plain_user = build_polish_user_message("测试口述", "", "", "");
+        assert_eq!(plain_user, "<transcript>\n测试口述\n</transcript>");
 
         // Turning structured off drops both the structured rules and example.
         config

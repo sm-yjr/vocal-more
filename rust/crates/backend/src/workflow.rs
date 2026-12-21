@@ -67,9 +67,7 @@ pub fn completion_billing(completion: &Completion, seconds: f64) -> Vec<Value> {
 /// This predicate must cover every network branch in `finish`. Eligible calls
 /// only format the already committed realtime transcript locally.
 pub fn finishes_locally(provider: &Provider, status: &Status, streamed: &str) -> bool {
-    let seconds = status.pcm_bytes as f64 / 32000.0;
-    let needs_polish =
-        provider.needs_second_stage_polish() || provider.needs_inline_refinement(seconds);
+    let needs_polish = provider.needs_second_stage_polish();
     provider.model_info()["transport"] == "realtime_ws"
         && status.phase == Phase::Completed
         && status.pcm_bytes >= 3200
@@ -134,8 +132,6 @@ pub(crate) async fn finish_until(
         .unwrap_or(("", "", ""));
     let completion = if realtime_completed {
         let mut primary = status.transcript;
-        let mut inline_polished = provider.model_info()["handles_inline_polish"] == true
-            && provider.config.get("enable_polish") == true;
         if !bypass_raw.is_empty()
             && primary.trim() != bypass_raw
             && let Some(reason) =
@@ -151,7 +147,6 @@ pub(crate) async fn finish_until(
         {
             warnings.push(reason.warning().into());
             primary = bypass_raw.clone();
-            inline_polished = false;
         } else if let Some(cleaned) = guard::strip_leaked_context_framing(&primary) {
             primary = cleaned;
         }
@@ -159,7 +154,7 @@ pub(crate) async fn finish_until(
             text: primary,
             model: provider.model().into(),
             usage: status.usage,
-            inline_polished,
+            inline_polished: false,
             ..Default::default()
         }
     } else {
@@ -191,39 +186,22 @@ pub(crate) async fn finish_until(
     let normalized = provider.compiled_dict.normalize(&raw);
     let mut polished_text = None;
     let mut bills = completion_billing(&completion, seconds);
-    // Dual-track routing: single-pass models (inline Omni on default short
-    // minimal dictation, native ASR, or hybrid_asr in default minimal dictation)
-    // skip the second LLM hop. Cascade models, hybrid_asr with advanced
-    // settings, and inline_generation models with advanced settings or long
-    // utterances refine the transcript through a text polish LLM.
-    let fallback_needs_polish =
-        realtime && !realtime_completed && provider.config.get("enable_polish") == true;
-    let run_second_stage = !completion.inline_polished
-        && (provider.needs_second_stage_polish() || fallback_needs_polish);
-    let run_inline_refine =
-        completion.inline_polished && provider.needs_inline_refinement(seconds);
-    if (run_second_stage || run_inline_refine)
-        && (streamed.is_empty() || status.audio_discontinuity)
-    {
+    // Option B: Stage 1 always delivers faithful verbatim transcription; when
+    // enable_polish is true, Stage 2 LLM polishes every dictation turn.
+    if provider.needs_second_stage_polish() && (streamed.is_empty() || status.audio_discontinuity) {
         let polished = if Instant::now() < deadline {
             stage("polishing");
-            if run_inline_refine {
-                provider
-                    .refine_inline_until(&normalized, cancel, partial, deadline)
-                    .await
-            } else {
-                provider
-                    .polish_normalized_until(&normalized, cancel, partial, deadline)
-                    .await
-            }
+            provider
+                .polish_normalized_until(&normalized, cancel, partial, deadline)
+                .await
         } else {
             Err(anyhow::anyhow!("dictation deadline exceeded"))
         };
         match polished {
             Ok(polished) => {
                 if let Some(reason) =
-                    guard::detect_answer_drift(&polished.text, &raw, &provider.config).or_else(
-                        || {
+                    guard::detect_answer_drift(&polished.text, &raw, &provider.config)
+                        .or_else(|| {
                             guard::detect_context_echo(
                                 &polished.text,
                                 &raw,
@@ -231,15 +209,22 @@ pub(crate) async fn finish_until(
                                 cursor_after,
                                 cursor_selected,
                             )
-                        },
-                    )
+                        })
+                        .or_else(|| {
+                            guard::detect_over_deletion(
+                                &polished.text,
+                                &normalized,
+                                &provider.config,
+                            )
+                        })
                 {
                     warnings.push(reason.warning().into());
                 } else {
                     polished_text = Some(polished.text);
                 }
-                let thinking = !run_inline_refine
-                    && provider.config.get("llm.enable_thinking") == true;
+                let thinking = provider.config.get("llm.enable_thinking") == true
+                    && crate::catalog::llm_model(&polished.model)
+                        .is_some_and(|m| m["supports_thinking"] == true);
                 bills.push(billing::polish(&polished.model, thinking, &polished.usage));
             }
             Err(error) => {
@@ -451,6 +436,7 @@ mod tests {
     async fn omni_assistant_reply_drift_falls_back_to_bypass_transcript() -> Result<()> {
         let mut config = Config::default();
         config.apply_update("asr.model", &json!("qwen3.8-omni-flash-realtime"))?;
+        config.apply_update("enable_polish", &json!(false))?;
         let provider = Provider::new(
             config,
             vec![],
@@ -513,16 +499,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inline_omni_refines_advanced_and_long_audio_via_deepseek_with_local_structured_fallback()
-    -> Result<()> {
+    async fn always_on_stage2_polishes_via_deepseek_with_guard_and_local_fallback() -> Result<()> {
         use tokio::{
             io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
             net::TcpListener,
             time::timeout,
         };
 
-        // 1. Default short minimal dictation stays single-pass local.
+        // 1. Option B: enable_polish=true ALWAYS routes to Stage 2 (even short minimal dictation).
         let default_cfg = Config::default();
+        assert_eq!(
+            default_cfg.get("asr.model"),
+            "qwen-audio-3.1-asr-flash-message"
+        );
+        assert_eq!(default_cfg.get("llm.model"), "deepseek-v4.1-flash-1214");
         let default_provider = Provider::new(
             default_cfg,
             vec![],
@@ -536,20 +526,23 @@ mod tests {
             transcript: "短句测试。".into(),
             ..Default::default()
         };
-        assert!(!default_provider.needs_inline_refinement(2.0));
-        assert!(finishes_locally(&default_provider, &short_status, ""));
+        assert!(default_provider.needs_second_stage_polish());
+        assert!(!finishes_locally(&default_provider, &short_status, ""));
 
-        // 2. Long minimal audio (>= 15s) routes through inline refinement.
-        let long_status = Status {
-            phase: Phase::Completed,
-            pcm_bytes: 16 * 32_000, // 16.0s
-            transcript: "长句测试。".into(),
-            ..Default::default()
-        };
-        assert!(default_provider.needs_inline_refinement(16.0));
-        assert!(!finishes_locally(&default_provider, &long_status, ""));
+        // 2. When enable_polish=false, completed realtime WS finishes locally with zero Stage 2 hop.
+        let mut raw_cfg = Config::default();
+        raw_cfg.apply_update("enable_polish", &json!(false))?;
+        let raw_provider = Provider::new(
+            raw_cfg,
+            vec![],
+            "",
+            Endpoints::loopback("http://127.0.0.1:1", "ws://127.0.0.1:1")?,
+            Some("fixture-key"),
+        );
+        assert!(!raw_provider.needs_second_stage_polish());
+        assert!(finishes_locally(&raw_provider, &short_status, ""));
 
-        // 3. Balanced + structured triggers fast DeepSeek compatible-mode refinement.
+        // 3. Stage 2 hits /compatible-mode/v1/chat/completions with DeepSeek V4.1 Flash.
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let endpoints = Endpoints::loopback(
             &format!("http://{}", listener.local_addr()?),
@@ -559,8 +552,6 @@ mod tests {
         config.apply_update("llm.level", &json!("balanced"))?;
         config.apply_update("llm.structured", &json!(true))?;
         let provider = Provider::new(config.clone(), vec![], "", endpoints, Some("fixture-key"));
-        assert!(provider.needs_inline_refinement(2.0));
-        assert!(!finishes_locally(&provider, &short_status, ""));
 
         let peer = tokio::spawn(async move {
             let (socket, _) = listener.accept().await?;
@@ -585,10 +576,13 @@ mod tests {
             let mut body_bytes = vec![0; length.unwrap()];
             socket.read_exact(&mut body_bytes).await?;
             let req: Value = serde_json::from_slice(&body_bytes)?;
-            assert_eq!(req["model"], crate::http::INLINE_REFINE_MODEL);
+            assert_eq!(req["model"], "deepseek-v4.1-flash-1214");
             assert_eq!(req["enable_thinking"], false);
             assert_eq!(req["stream"], true);
-            assert_eq!(req["messages"][1]["content"], "我有两点建议：1. 第一点 2. 第二点");
+            assert_eq!(
+                req["messages"][1]["content"],
+                "<transcript>\n我有两点建议：1. 第一点 2. 第二点\n</transcript>"
+            );
             let resp = json!({
                 "choices": [{
                     "message": {"content": "我有两点建议：\n1. 第一点\n2. 第二点"},
@@ -633,7 +627,7 @@ mod tests {
         assert!(outcome.warnings.is_empty());
         assert!(outcome.billing["polish_cost_cny"].as_f64().unwrap_or(0.0) > 0.0);
 
-        // 4. If DeepSeek endpoint fails, fall back gracefully to Omni output and still apply text::structured().
+        // 4. If Stage 2 fails, fall back gracefully to Stage 1 output and still apply text::structured().
         let broken_provider = Provider::new(
             config,
             vec![],

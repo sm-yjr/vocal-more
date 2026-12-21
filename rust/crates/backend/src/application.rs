@@ -2143,20 +2143,28 @@ impl State {
         }
         let screen_context = !microphone_test
             && params["screen_context"] == true
-            && provider.supports_screen_context()
+            && provider.supports_any_screen_context()
             && !matches!(context_origin, ContextOrigin::Excluded);
         let initial_screen_frame = if screen_context {
             provider.enable_screen_context()?;
-            provider.context = [
-                provider.context.as_ref(),
-                "屏幕图像仅用于理解当前听写场景、专有名词、代码和界面文本；仍只输出用户所说内容，不描述或复述屏幕。",
-            ]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n")
-            .into();
-            initial_screen_image(params)?
+            if provider.supports_screen_context() {
+                provider.context = [
+                    provider.context.as_ref(),
+                    "屏幕图像仅用于理解当前听写场景、专有名词、代码和界面文本；仍只输出用户所说内容，不描述或复述屏幕。",
+                ]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into();
+            }
+            let frame = initial_screen_image(params)?;
+            if let Some(ref image) = frame
+                && provider.supports_stage2_screen_context()
+            {
+                provider.set_screen_image(Some(image.clone()));
+            }
+            frame
         } else {
             None
         };
@@ -2191,6 +2199,7 @@ impl State {
         self.preview_path = None;
         if !microphone_test {
             self.flush_and_end_observation();
+            let _ = provider.prewarm_http();
         }
         self.generation += 1;
         self.paste_seq = 0;
@@ -2218,6 +2227,7 @@ impl State {
             )
             .await?;
         if let Some(jpeg) = initial_screen_frame
+            && provider.supports_screen_context()
             && let Err(error) = self.host.append_image(core.generation, jpeg)
         {
             let _ = self.host.cancel(core.generation);
@@ -2416,7 +2426,9 @@ impl State {
         self.change_state("idle");
         self.prepare_audio(arm_burst_standby);
         if arm_burst_standby {
-            let _ = self.provider("").prewarm_realtime();
+            let warm_provider = self.provider("");
+            let _ = warm_provider.prewarm_realtime();
+            let _ = warm_provider.prewarm_http();
         }
         self.schedule_compaction();
         self.drain_deferred_semantic_memory_digest();
@@ -3356,8 +3368,13 @@ impl State {
                 }
                 ensure!(active.screen_context, "screen context is not active");
                 let jpeg = appended_screen_image(&params)?;
-                let generation = active.core_generation;
-                self.active_host().append_image(generation, jpeg)?;
+                if active.provider.supports_stage2_screen_context() {
+                    active.provider.set_screen_image(Some(jpeg.clone()));
+                }
+                if active.provider.supports_screen_context() {
+                    let generation = active.core_generation;
+                    self.active_host().append_image(generation, jpeg)?;
+                }
                 Ok(json!({"accepted":true}))
             }
             "update_session_context" => {
@@ -4063,14 +4080,14 @@ impl State {
         let cancel = self.shutdown.child_token();
         let internal = self.internal.clone();
         self.tasks.spawn(async move {
-            let model = "qwen3.8-omni-flash-realtime".to_string();
+            let model = provider.model().to_string();
             let display_name = CONTRACT["asr_models"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .find(|entry| entry["id"].as_str() == Some(model.as_str()))
                 .and_then(|entry| entry["display_name"].as_str())
-                .unwrap_or("Qwen3.8 Omni Flash Realtime")
+                .unwrap_or(model.as_str())
                 .to_string();
             let start = Instant::now();
             let result = tokio::time::timeout(

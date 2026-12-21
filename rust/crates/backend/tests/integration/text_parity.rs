@@ -8,7 +8,7 @@ use vocal_more_backend::{
 
 #[test]
 fn prompt_builders_match_python_across_modes_languages_and_overrides() {
-    let cases: Vec<Value> = serde_json::from_str(include_str!("fixtures/prompts.json")).unwrap();
+    let cases: Vec<Value> = serde_json::from_str(include_str!("../fixtures/prompts.json")).unwrap();
     for (index, case) in cases.iter().enumerate() {
         let config = Config::from_persisted(&case["config"]);
         for (kind, key) in [
@@ -33,7 +33,7 @@ fn prompt_builders_match_python_across_modes_languages_and_overrides() {
 #[test]
 fn final_text_boundaries_match_python_reference() {
     let cases: Vec<Value> =
-        serde_json::from_str(include_str!("fixtures/text-output.json")).unwrap();
+        serde_json::from_str(include_str!("../fixtures/text-output.json")).unwrap();
     let mut config = Config::default();
     config.apply_update("llm.structured", &json!(true)).unwrap();
     for case in cases {

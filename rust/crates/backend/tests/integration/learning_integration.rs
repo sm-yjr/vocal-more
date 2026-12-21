@@ -9,7 +9,7 @@ use vocal_more_backend::{
 
 #[test]
 fn correction_splitting_and_eligibility_match_python() -> Result<()> {
-    let cases: Value = serde_json::from_str(include_str!("fixtures/learning-validation.json"))?;
+    let cases: Value = serde_json::from_str(include_str!("../fixtures/learning-validation.json"))?;
     for case in cases.as_array().unwrap() {
         let decision = Decision::parse(case["decision"].clone())?;
         let entries: Vec<Entry> = serde_json::from_value(case["entries"].clone())?;
@@ -20,7 +20,7 @@ fn correction_splitting_and_eligibility_match_python() -> Result<()> {
         );
     }
     // Check all curated semantic cases from the baseline candidate fixture.
-    let cases: Value = serde_json::from_str(include_str!("fixtures/learning-candidates.json"))?;
+    let cases: Value = serde_json::from_str(include_str!("../fixtures/learning-candidates.json"))?;
     for case in cases.as_array().unwrap().iter().take(9) {
         let before = case["evidence"]["baseline_text"].as_str().unwrap();
         let after = case["evidence"]["edited_text"].as_str().unwrap();

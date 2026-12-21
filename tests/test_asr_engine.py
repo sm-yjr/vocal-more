@@ -1309,7 +1309,7 @@ def test_omni_inline_polish_uses_response_text_output(tmp_path, monkeypatch):
     assert captured["model"] == "qwen3.5-omni-plus-realtime"
     assert captured["update_kwargs"]["enable_turn_detection"] is False
     assert captured["update_kwargs"]["instructions"]
-    assert "润色强度" in captured["update_kwargs"]["instructions"]
+    assert "语音听写引擎" in captured["update_kwargs"]["instructions"]
     assert captured["create_response_called"] is True
     assert text == "这个方案已经确认了，可以开始执行。"
 

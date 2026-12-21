@@ -193,7 +193,7 @@ class ASRConfig:
     """ASR configuration."""
 
     backend: ASRBackend = "realtime_ws"
-    model: str = "qwen3.8-omni-flash-realtime"
+    model: str = "qwen-audio-3.1-asr-flash-message"
     language: ASRLanguage = "auto"
     batch_mode: Literal["manual"] = "manual"
     realtime_url: str = ""
@@ -207,7 +207,7 @@ class ASRConfig:
 class LLMConfig:
     """LLM configuration for text polishing."""
 
-    model: str = "qwen3.8-flash"
+    model: str = "deepseek-v4.1-flash-1214"
     temperature: float = 0.0
     enable_thinking: bool = False
     max_tokens: int = 1024
@@ -358,13 +358,13 @@ def _parse_llm_model(raw: str) -> str:
         return "qwen3.5-plus"
     if raw and raw in LLM_MODEL_IDS:
         return raw
-    return "qwen3.8-flash"
+    return "deepseek-v4.1-flash-1214"
 
 
 def _parse_asr_model(raw: str) -> str:
     if raw and raw in ASR_MODEL_IDS:
         return raw
-    return "qwen3.8-omni-flash-realtime"
+    return "qwen-audio-3.1-asr-flash-message"
 
 
 def _parse_semantic_memory_model(raw: object) -> str:
@@ -557,9 +557,9 @@ class AppConfig:
         ):
             config.audio.gain_mode = "manual"
         # Upgrade pre-semantic-memory installations that were still on the
-        # previous default dictation model (or omitted asr.model) to Qwen3.8
-        # Omni with screen context enabled. Once semantic_memory is persisted,
-        # user model and screen-context choices always stick.
+        # previous default dictation model (or omitted asr.model) so screen
+        # context is enabled by default. Once semantic_memory is persisted,
+        # user screen-context choices always stick.
         if legacy_existing_config and "semantic_memory" not in data:
             persisted_asr_backend = (
                 asr_data.get("backend") if isinstance(asr_data, dict) else None
@@ -571,7 +571,7 @@ class AppConfig:
                 persisted_asr_model is None
                 or persisted_asr_model == "qwen-audio-3.1-asr-flash-message"
             ):
-                config.asr.model = "qwen3.8-omni-flash-realtime"
+                config.asr.model = "qwen-audio-3.1-asr-flash-message"
                 config.asr.backend = "realtime_ws"
                 config.screen_context_enabled = True
         if (

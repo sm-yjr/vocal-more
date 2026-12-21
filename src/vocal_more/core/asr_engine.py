@@ -193,15 +193,9 @@ def _build_session_kwargs(
     if model_info and model_info.get("protocol") == "realtime_conversation":
         session_kwargs["voice"] = model_info.get("voice", "longanqian")
         session_kwargs["enable_input_audio_transcription"] = False
-        if config.enable_polish:
-            session_kwargs["instructions"] = build_omni_inline_polish_instructions(
-                config.llm,
-                context_instruction=context_instruction,
-            )
-        else:
-            session_kwargs["instructions"] = build_native_dictation_instructions(
-                context_instruction=context_instruction,
-            )
+        session_kwargs["instructions"] = build_native_dictation_instructions(
+            context_instruction=context_instruction,
+        )
     elif model_info and model_info.get("input_audio_transcription_model") is not None:
         # Realtime conversation models require a model-compatible voice even
         # for text-only output.
@@ -211,14 +205,9 @@ def _build_session_kwargs(
         ]
         session_kwargs["enable_search"] = False
         if (
-            config.enable_polish
-            and model_info.get("handles_inline_polish")
+            model_info.get("always_request_response")
+            or (config.enable_polish and model_info.get("handles_inline_polish"))
         ):
-            session_kwargs["instructions"] = build_omni_inline_polish_instructions(
-                config.llm,
-                context_instruction=context_instruction,
-            )
-        elif model_info.get("always_request_response"):
             session_kwargs["instructions"] = build_native_dictation_instructions(
                 context_instruction=context_instruction,
             )

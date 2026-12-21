@@ -4,7 +4,7 @@ use vocal_more_backend::billing;
 
 #[test]
 fn shipped_price_snapshot_and_usage_schemas_match_python() -> Result<()> {
-    let cases: Value = serde_json::from_str(include_str!("fixtures/billing.json"))?;
+    let cases: Value = serde_json::from_str(include_str!("../fixtures/billing.json"))?;
     for case in cases.as_array().unwrap() {
         let result = if case["stage"] == "asr" {
             billing::asr(

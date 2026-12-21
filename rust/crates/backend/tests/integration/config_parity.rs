@@ -14,7 +14,7 @@ fn set(value: &mut Value, key: &str, updated: &Value) {
 #[test]
 fn configuration_updates_match_python_reference() {
     let cases: Vec<Value> =
-        serde_json::from_str(include_str!("fixtures/config-updates.json")).unwrap();
+        serde_json::from_str(include_str!("../fixtures/config-updates.json")).unwrap();
     for case in cases {
         let mut config = Config::default();
         let result = config.apply_update(case["key"].as_str().unwrap(), &case["input"]);
@@ -34,7 +34,7 @@ fn configuration_updates_match_python_reference() {
 #[test]
 fn old_configuration_migration_matches_python_reference() {
     let cases: Vec<Value> =
-        serde_json::from_str(include_str!("fixtures/config-migrations.json")).unwrap();
+        serde_json::from_str(include_str!("../fixtures/config-migrations.json")).unwrap();
     for case in cases {
         assert_eq!(
             Config::from_persisted(&case["input"]).0,
@@ -239,10 +239,11 @@ fn noise_gate_defaults_clamping_and_persistence() -> anyhow::Result<()> {
 }
 
 #[test]
-fn fresh_defaults_enable_qwen38_omni_screen_context_and_semantic_memory() {
+fn fresh_defaults_enable_message_asr_deepseek_polish_screen_context_and_semantic_memory() {
     let config = Config::default();
     assert_eq!(config.get("asr.backend"), "realtime_ws");
-    assert_eq!(config.get("asr.model"), "qwen3.8-omni-flash-realtime");
+    assert_eq!(config.get("asr.model"), "qwen-audio-3.1-asr-flash-message");
+    assert_eq!(config.get("llm.model"), "deepseek-v4.1-flash-1214");
     assert_eq!(config.get("screen_context_enabled"), &json!(true));
     assert_eq!(
         config.get("semantic_memory"),
@@ -251,21 +252,25 @@ fn fresh_defaults_enable_qwen38_omni_screen_context_and_semantic_memory() {
 }
 
 #[test]
-fn persisted_configs_normalize_to_single_flagship_asr_model_and_preserve_screen_context_choice()
+fn persisted_configs_migrate_legacy_defaults_once_and_preserve_explicit_choices()
 -> anyhow::Result<()> {
     let legacy_default = Config::from_persisted(&json!({
         "asr": {
             "backend": "realtime_ws",
-            "model": "qwen-audio-3.1-asr-flash-message"
+            "model": "qwen3.8-omni-flash-realtime"
+        },
+        "llm": {
+            "model": "qwen3.8-flash"
         },
         "screen_context_enabled": false
     }));
     assert_eq!(legacy_default.get("asr.backend"), "realtime_ws");
     assert_eq!(
         legacy_default.get("asr.model"),
-        "qwen3.8-omni-flash-realtime"
+        "qwen-audio-3.1-asr-flash-message"
     );
-    assert_eq!(legacy_default.get("screen_context_enabled"), &json!(true));
+    assert_eq!(legacy_default.get("llm.model"), "deepseek-v4.1-flash-1214");
+    assert_eq!(legacy_default.get("screen_context_enabled"), &json!(false));
     assert_eq!(
         legacy_default.get("semantic_memory"),
         &json!({"enabled": true, "model": "qwen4-max"})
@@ -275,42 +280,41 @@ fn persisted_configs_normalize_to_single_flagship_asr_model_and_preserve_screen_
     let reloaded_upgraded = Config::from_persisted(&legacy_default.0);
     assert_eq!(reloaded_upgraded.0, legacy_default.0);
 
-    // Any persisted retired ASR model or non-realtime backend normalizes to the single flagship model.
-    for (label, persisted) in [
-        (
-            "legacy_streaming",
-            json!({
-                "asr": {
-                    "backend": "realtime_ws",
-                    "model": "qwen-audio-3.1-asr-flash-streaming"
-                },
-                "screen_context_enabled": false
-            }),
-        ),
-        (
-            "legacy_short_file",
-            json!({
-                "asr": {
-                    "backend": "short_file"
-                },
-                "screen_context_enabled": false
-            }),
-        ),
-        (
-            "legacy_omni_offline",
-            json!({
-                "asr": {
-                    "backend": "omni_offline"
-                },
-                "screen_context_enabled": false
-            }),
-        ),
+    // Legacy pre-semantic_memory default message ASR enables screen_context_enabled once,
+    // while non-realtime backends keep their backend choice intact.
+    let legacy_msg = Config::from_persisted(&json!({
+        "asr": {
+            "backend": "realtime_ws",
+            "model": "qwen-audio-3.1-asr-flash-message"
+        },
+        "screen_context_enabled": false
+    }));
+    assert_eq!(
+        legacy_msg.get("asr.model"),
+        "qwen-audio-3.1-asr-flash-message"
+    );
+    assert_eq!(legacy_msg.get("llm.model"), "deepseek-v4.1-flash-1214");
+    assert_eq!(legacy_msg.get("screen_context_enabled"), &json!(true));
+
+    for (label, backend) in [
+        ("legacy_short_file", "short_file"),
+        ("legacy_omni_offline", "omni_offline"),
     ] {
-        let migrated = Config::from_persisted(&persisted);
+        let migrated = Config::from_persisted(&json!({
+            "asr": {
+                "backend": backend
+            },
+            "screen_context_enabled": false
+        }));
         assert_eq!(migrated.get("asr.backend"), "realtime_ws", "{label}");
         assert_eq!(
             migrated.get("asr.model"),
-            "qwen3.8-omni-flash-realtime",
+            "qwen-audio-3.1-asr-flash-message",
+            "{label}"
+        );
+        assert_eq!(
+            migrated.get("llm.model"),
+            "deepseek-v4.1-flash-1214",
             "{label}"
         );
         assert_eq!(
@@ -320,7 +324,7 @@ fn persisted_configs_normalize_to_single_flagship_asr_model_and_preserve_screen_
         );
     }
 
-    // ConfigRepository::open persists the semantic_memory marker on legacy upgrade once.
+    // ConfigRepository::open persists the upgraded defaults + markers on legacy upgrade once.
     let legacy_dir = tempfile::tempdir()?;
     let legacy_path = legacy_dir.path().join("config.yaml");
     std::fs::write(
@@ -330,7 +334,11 @@ fn persisted_configs_normalize_to_single_flagship_asr_model_and_preserve_screen_
     let opened_legacy = ConfigRepository::open(&legacy_path)?;
     assert_eq!(
         opened_legacy.config.get("asr.model"),
-        "qwen3.8-omni-flash-realtime"
+        "qwen-audio-3.1-asr-flash-message"
+    );
+    assert_eq!(
+        opened_legacy.config.get("llm.model"),
+        "deepseek-v4.1-flash-1214"
     );
     assert_eq!(
         opened_legacy.config.get("screen_context_enabled"),
@@ -343,22 +351,20 @@ fn persisted_configs_normalize_to_single_flagship_asr_model_and_preserve_screen_
     );
 
     // Once semantic_memory is persisted, screen_context_enabled sticks across reloads while
-    // persisted retired ASR models always normalize back to qwen3.8-omni-flash-realtime.
+    // persisted retired model keys normalize to the flagship Option B pipeline.
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("config.yaml");
     let mut repo = ConfigRepository::open(&path)?;
-    repo.update("asr.model", &json!("qwen-audio-3.1-asr-flash-message"))?;
-    assert_eq!(
-        repo.config.get("asr.model"),
-        "qwen-audio-3.1-asr-flash-message"
-    );
+    repo.update("asr.model", &json!("qwen3.8-omni-flash-realtime"))?;
+    repo.update("llm.model", &json!("qwen3.8-flash"))?;
     repo.update("screen_context_enabled", &json!(false))?;
     let reloaded = ConfigRepository::open(&path)?;
     assert_eq!(reloaded.config.get("asr.backend"), "realtime_ws");
     assert_eq!(
         reloaded.config.get("asr.model"),
-        "qwen3.8-omni-flash-realtime"
+        "qwen-audio-3.1-asr-flash-message"
     );
+    assert_eq!(reloaded.config.get("llm.model"), "deepseek-v4.1-flash-1214");
     assert_eq!(reloaded.config.get("screen_context_enabled"), &json!(false));
     Ok(())
 }

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#![cfg(unix)]
 use anyhow::{Context, Result, ensure};
 use std::{path::Path, process::Command, time::Duration};
 use tokio::time::{sleep, timeout};

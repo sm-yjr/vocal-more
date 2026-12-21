@@ -1,0 +1,4 @@
+# Unified macOS deployment target so local dev/test, CI, and packaging/macos/build_app.sh
+# share one Cargo fingerprint cache instead of rebuilding gpui and objc2 repeatedly.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "14.0"

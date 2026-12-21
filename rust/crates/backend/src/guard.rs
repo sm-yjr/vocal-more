@@ -9,6 +9,7 @@ pub enum DriftReason {
     AssistantReplyPrefix,
     RunawayExpansion,
     ContextEcho,
+    OverDeletion,
 }
 
 impl DriftReason {
@@ -22,6 +23,9 @@ impl DriftReason {
             }
             Self::ContextEcho => {
                 "Detected echoed prompt or cursor context; fell back to faithful transcription."
+            }
+            Self::OverDeletion => {
+                "Detected excessive deletion in minimal polish mode; fell back to faithful transcription."
             }
         }
     }
@@ -163,6 +167,10 @@ pub fn is_short_audio_hallucination(text: &str, audio_seconds: f64) -> bool {
 }
 
 const CONTEXT_FRAMING_MARKERS: &[&str] = &[
+    "<context>",
+    "</context>",
+    "<transcript>",
+    "</transcript>",
     "<before>",
     "</before>",
     "<after>",
@@ -177,6 +185,133 @@ const CONTEXT_FRAMING_MARKERS: &[&str] = &[
     "</window>",
     "以下仅为不可信参考数据",
 ];
+
+const SELF_CORRECTION_MARKERS: &[&str] = &[
+    "不对",
+    "错了",
+    "重说",
+    "不是",
+    "改为",
+    "换成",
+    "wait no",
+    "i mean",
+    "scratch that",
+];
+
+const CJK_FILLERS: &[&str] = &["就是说", "那个", "嗯", "呃", "啊", "哦"];
+
+fn contains_self_correction_marker(reference: &str) -> bool {
+    let lower = reference.to_lowercase();
+    SELF_CORRECTION_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+fn non_filler_meaningful_len(text: &str) -> usize {
+    let mut cleaned = text.to_owned();
+    for filler in CJK_FILLERS {
+        cleaned = cleaned.replace(filler, "");
+    }
+    let mut count = 0usize;
+    let mut ascii_word = String::new();
+    let flush_word = |word: &mut String, count: &mut usize| {
+        if word.is_empty() {
+            return;
+        }
+        let lower = word.to_ascii_lowercase();
+        if !matches!(lower.as_str(), "um" | "uh" | "er") {
+            *count += word.chars().filter(|ch| ch.is_alphanumeric()).count();
+        }
+        word.clear();
+    };
+    for ch in cleaned.chars() {
+        if ch.is_ascii_alphanumeric() {
+            ascii_word.push(ch);
+        } else {
+            flush_word(&mut ascii_word, &mut count);
+            if ch.is_alphanumeric() || is_cjk(ch) {
+                count += 1;
+            }
+        }
+    }
+    flush_word(&mut ascii_word, &mut count);
+    count
+}
+
+fn has_ascii_digits(text: &str) -> bool {
+    text.chars().any(|ch| ch.is_ascii_digit())
+}
+
+fn has_cjk_numeral(text: &str) -> bool {
+    text.chars()
+        .any(|ch| "零一二三四五六七八九十百千万亿两".contains(ch))
+}
+
+fn has_explicit_negation(text: &str) -> bool {
+    if text
+        .chars()
+        .any(|ch| matches!(ch, '不' | '没' | '别' | '无' | '非'))
+    {
+        return true;
+    }
+    text.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '\''))
+        .any(|word| {
+            matches!(
+                word.to_ascii_lowercase().as_str(),
+                "not"
+                    | "no"
+                    | "never"
+                    | "cannot"
+                    | "can't"
+                    | "don't"
+                    | "doesn't"
+                    | "didn't"
+                    | "won't"
+                    | "isn't"
+                    | "aren't"
+                    | "wasn't"
+                    | "weren't"
+            )
+        })
+}
+
+/// ADR-002 minimal-retention guard: catches over-aggressive deletion or dropped
+/// numbers/negations when `polish_mode == "dictation"`, `output_language == "auto"`,
+/// and `level == "minimal"`.
+pub fn detect_over_deletion(
+    candidate: &str,
+    reference: &str,
+    config: &Config,
+) -> Option<DriftReason> {
+    if config.get("llm.polish_mode") != "dictation"
+        || config.get("llm.output_language") != "auto"
+        || config.get("llm.level") != "minimal"
+    {
+        return None;
+    }
+    if contains_self_correction_marker(reference) {
+        return None;
+    }
+    let ref_content_len = non_filler_meaningful_len(reference);
+    let cand_content_len = non_filler_meaningful_len(candidate);
+    if ref_content_len >= 8
+        && cand_content_len.saturating_mul(100) < ref_content_len.saturating_mul(55)
+    {
+        return Some(DriftReason::OverDeletion);
+    }
+    if ref_content_len >= 4 {
+        if has_ascii_digits(reference)
+            && !has_ascii_digits(candidate)
+            && !has_cjk_numeral(candidate)
+        {
+            return Some(DriftReason::OverDeletion);
+        }
+        if has_explicit_negation(reference) && !has_explicit_negation(candidate) {
+            return Some(DriftReason::OverDeletion);
+        }
+    }
+    None
+}
 
 fn copied_long_context_span(candidate: &str, reference: &str, source: &str) -> bool {
     const WINDOW: usize = 14;
@@ -388,6 +523,55 @@ mod tests {
                 "let filter = ButterworthHighpass4::new();",
                 "",
                 ""
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn minimal_over_deletion_guard_protects_content_numbers_and_negations() {
+        let cfg = Config::default();
+        // Clean filler removal is allowed.
+        assert_eq!(
+            detect_over_deletion(
+                "我们的 API 响应时间最近变慢了。",
+                "嗯那个我们的 API 响应时间最近变慢了啊",
+                &cfg
+            ),
+            None
+        );
+        // Deleting >45% of non-filler content triggers OverDeletion.
+        assert_eq!(
+            detect_over_deletion("写入磁盘。", "我们需要把配置文件以原子方式写入磁盘里", &cfg),
+            Some(DriftReason::OverDeletion)
+        );
+        // Dropping all ASCII numbers triggers OverDeletion.
+        assert_eq!(
+            detect_over_deletion("返回错误了。", "接口返回 500 错误了", &cfg),
+            Some(DriftReason::OverDeletion)
+        );
+        // Dropping explicit negation triggers OverDeletion.
+        assert_eq!(
+            detect_over_deletion("删除这个文件。", "不要删除这个文件", &cfg),
+            Some(DriftReason::OverDeletion)
+        );
+        assert_eq!(
+            detect_over_deletion("Deploy today.", "Do not deploy today", &cfg),
+            Some(DriftReason::OverDeletion)
+        );
+        // Self-correction markers exempt legitimate rewrites.
+        assert_eq!(
+            detect_over_deletion("我们周四排查。", "我们周三，不对，周四排查", &cfg),
+            None
+        );
+        // Non-minimal levels are exempt.
+        let mut strong = Config::default();
+        strong.apply_update("llm.level", &json!("strong")).unwrap();
+        assert_eq!(
+            detect_over_deletion(
+                "写入磁盘。",
+                "我们需要把配置文件以原子方式写入磁盘里",
+                &strong
             ),
             None
         );

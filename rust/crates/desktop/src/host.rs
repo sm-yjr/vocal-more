@@ -3010,10 +3010,30 @@ fn selected_asr_model_supports_screen_context(snapshot: &Value) -> bool {
         .is_some_and(|model| model["supports_screen_context"] == true)
 }
 
+fn selected_llm_model_supports_vision(snapshot: &Value) -> bool {
+    let Some(models) = snapshot["llm_models"].as_array().filter(|m| !m.is_empty()) else {
+        return false;
+    };
+    let Some(selected) = snapshot["config"]["llm"]["model"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+    else {
+        return false;
+    };
+    models
+        .iter()
+        .find(|model| model["id"].as_str() == Some(selected))
+        .is_some_and(|model| model["supports_vision"] == true)
+}
+
 fn screen_context_eligible(snapshot: &Value, has_permission: bool) -> bool {
-    snapshot["config"]["screen_context_enabled"] == true
-        && selected_asr_model_supports_screen_context(snapshot)
-        && has_permission
+    if snapshot["config"]["screen_context_enabled"] != true || !has_permission {
+        return false;
+    }
+    if selected_asr_model_supports_screen_context(snapshot) {
+        return true;
+    }
+    snapshot["config"]["enable_polish"] == true && selected_llm_model_supports_vision(snapshot)
 }
 
 fn is_screen_permission_error(error: &anyhow::Error) -> bool {
@@ -4442,6 +4462,49 @@ mod tests {
             ]
         });
         assert!(screen_context_eligible(&from_all_models, true));
+
+        // Option B: Stage 1 ASR without native video is still eligible when
+        // enable_polish is true and Stage 2 LLM supports vision.
+        let llm_models = json!([
+            {"id": "deepseek-v4.1-flash-1214", "supports_vision": true},
+            {"id": "qwen4-max", "supports_vision": false}
+        ]);
+        let stage2_vision = json!({
+            "config": {
+                "screen_context_enabled": true,
+                "enable_polish": true,
+                "asr": {"model": "qwen-audio-3.1-asr-flash-message"},
+                "llm": {"model": "deepseek-v4.1-flash-1214"}
+            },
+            "asr_models": models,
+            "llm_models": llm_models
+        });
+        assert!(screen_context_eligible(&stage2_vision, true));
+        assert!(!screen_context_eligible(&stage2_vision, false));
+
+        let stage2_polish_off = json!({
+            "config": {
+                "screen_context_enabled": true,
+                "enable_polish": false,
+                "asr": {"model": "qwen-audio-3.1-asr-flash-message"},
+                "llm": {"model": "deepseek-v4.1-flash-1214"}
+            },
+            "asr_models": models,
+            "llm_models": llm_models
+        });
+        assert!(!screen_context_eligible(&stage2_polish_off, true));
+
+        let stage2_non_vision = json!({
+            "config": {
+                "screen_context_enabled": true,
+                "enable_polish": true,
+                "asr": {"model": "qwen-audio-3.1-asr-flash-message"},
+                "llm": {"model": "qwen4-max"}
+            },
+            "asr_models": models,
+            "llm_models": llm_models
+        });
+        assert!(!screen_context_eligible(&stage2_non_vision, true));
 
         assert!(is_screen_permission_error(&anyhow::anyhow!(
             "Screen Recording permission required (System Settings -> Privacy & Security -> Screen Recording)"

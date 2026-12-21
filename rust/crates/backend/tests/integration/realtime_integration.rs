@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#![allow(clippy::result_large_err)] // Tungstenite supplies the handshake error type.
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
@@ -48,7 +47,7 @@ fn provider(config: Config, endpoint: &str) -> Provider {
 #[test]
 fn session_parameters_match_installed_python_sdk_for_every_conversation_model() {
     let cases: Vec<Value> =
-        serde_json::from_str(include_str!("fixtures/realtime-session.json")).unwrap();
+        serde_json::from_str(include_str!("../fixtures/realtime-session.json")).unwrap();
     for case in cases {
         let mut config = Config::default();
         config.apply_form(&case["config"]).unwrap();
@@ -555,10 +554,26 @@ async fn rollover_after_segment_one(error_code: Option<&'static str>) -> Result<
         Ok::<_, anyhow::Error>(())
     });
 
-    let fallback = error_code.map(|_| {
+    let fallback = error_code.map(|code| {
+        let polish_reply = format!("{first_text}\nno no 哈哈");
         tokio::spawn(async move {
             let (stream, _) = http.accept().await?;
-            serve_file_asr(stream, &[0x77; 1280], "no no 哈哈").await
+            serve_file_asr(stream, &[0x77; 1280], "no no 哈哈").await?;
+            if code == "503" {
+                let (mut stream, _) = http.accept().await?;
+                let mut buf = vec![0u8; 8192];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                let sse = format!(
+                    "data: {}\r\n\r\ndata: [DONE]\r\n\r\n",
+                    json!({"choices":[{"delta":{"content":polish_reply},"finish_reason":"stop"}]})
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                tokio::io::AsyncWriteExt::write_all(&mut stream, resp.as_bytes()).await?;
+            }
+            Ok::<_, anyhow::Error>(())
         })
     });
 
@@ -886,13 +901,17 @@ fn omni_realtime_contract_uses_the_supported_asr_submodel_and_preserves_legacy_f
 }
 
 #[test]
-fn qwen_audio_3_1_message_builds_super_hotwords_vad_tuning_and_dual_track_routing() -> Result<()> {
+fn qwen_audio_3_1_message_builds_super_hotwords_vad_tuning_and_always_on_polish_routing()
+-> Result<()> {
     let mut config = Config::default();
     assert_eq!(
         config.get("asr.model").as_str(),
-        Some("qwen3.8-omni-flash-realtime")
+        Some("qwen-audio-3.1-asr-flash-message")
     );
-    config.apply_update("asr.model", &json!("qwen-audio-3.1-asr-flash-message"))?;
+    assert_eq!(
+        config.get("llm.model").as_str(),
+        Some("deepseek-v4.1-flash-1214")
+    );
     config.apply_update("audio.gain_mode", &json!("manual"))?;
     config.apply_update("audio.gain", &json!(8.0))?;
     config.apply_update("audio.highpass_freq", &json!(220))?;
@@ -918,11 +937,11 @@ fn qwen_audio_3_1_message_builds_super_hotwords_vad_tuning_and_dual_track_routin
     }));
     provider.set_recent_turns(vec!["上一句提到 Qwen3.8 Omni".into()]);
 
-    // Default minimal dictation runs single-pass with native disfluency removal.
-    assert!(!provider.needs_second_stage_polish());
+    // Option B: Stage 1 stays faithful (disfluency_removal_enabled=false) and always routes to Stage 2 polish.
+    assert!(provider.needs_second_stage_polish());
     let start = provider.recognition_start("task-1");
     let params = &start["payload"]["parameters"];
-    assert_eq!(params["disfluency_removal_enabled"], true);
+    assert_eq!(params["disfluency_removal_enabled"], false);
     assert_eq!(params["intermediate_result_enabled"], true);
     assert_eq!(params["vad_model"], "near_meeting_16k");
     assert_eq!(params["speech_noise_threshold"], -0.25);
@@ -932,14 +951,12 @@ fn qwen_audio_3_1_message_builds_super_hotwords_vad_tuning_and_dual_track_routin
     let turns = start["payload"]["input"]["context"].as_array().unwrap();
     assert_eq!(turns.len(), 3);
 
-    // Enabling advanced polish (e.g. prompt mode or translation) cascades to LLM
-    // and turns off native disfluency removal to keep raw ASR input faithful.
-    std::sync::Arc::make_mut(&mut provider.config)
-        .apply_update("llm.polish_mode", &json!("prompt"))?;
-    assert!(provider.needs_second_stage_polish());
-    let prompt_start = provider.recognition_start("task-2");
+    // Disabling polish skips Stage 2 while keeping Stage 1 verbatim.
+    std::sync::Arc::make_mut(&mut provider.config).apply_update("enable_polish", &json!(false))?;
+    assert!(!provider.needs_second_stage_polish());
+    let raw_start = provider.recognition_start("task-2");
     assert_eq!(
-        prompt_start["payload"]["parameters"]["disfluency_removal_enabled"],
+        raw_start["payload"]["parameters"]["disfluency_removal_enabled"],
         false
     );
 

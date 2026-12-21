@@ -27,6 +27,14 @@ url = "2.5"
 uuid = { version = "1.18", features = ["v4", "serde"] }
 tempfile = "3.23"
 
+[profile.dev]
+# Keep debuginfo disabled in dev/test to eliminate macOS split-debuginfo=unpacked
+# .rcgu.o accumulation (rust-lang/rust#139453, #161824) and shrink link inputs.
+debug = 0
+
+[profile.dev.package."*"]
+debug = 0
+
 [profile.release]
 # The native termination and hotkey callbacks rely on catch_unwind.
 panic = "unwind"
@@ -34,3 +42,7 @@ lto = "thin"
 codegen-units = 16
 debug = false
 strip = "debuginfo"
+
+[profile.release-fast]
+inherits = "release"
+lto = "off"

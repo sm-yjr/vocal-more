@@ -28,7 +28,7 @@ def test_config_load(tmp_path, monkeypatch):
     assert config.audio.input_device is None
     assert config.audio.gain_mode == "automatic"
     assert config.asr.backend == "realtime_ws"
-    assert config.asr.model == "qwen3.8-omni-flash-realtime"
+    assert config.asr.model == "qwen-audio-3.1-asr-flash-message"
     assert config.asr.language == "auto"
     assert config.asr.batch_mode == "manual"
     assert config.asr.realtime_url == ""
@@ -44,7 +44,7 @@ def test_config_load(tmp_path, monkeypatch):
     assert config.network.proxy_url == ""
     assert config.asr.use_dictionary_corpus is True
     assert config.asr.extra_corpus_terms == []
-    assert config.llm.model == "qwen3.8-flash"
+    assert config.llm.model == "deepseek-v4.1-flash-1214"
     assert config.llm.temperature == 0.0
     assert config.llm.enable_thinking is False
     assert config.llm.max_tokens == 1024
@@ -1054,8 +1054,8 @@ def test_parse_llm_model_unknown_falls_back():
     """Test _parse_llm_model falls back to default for unknown IDs."""
     from vocal_more.config import _parse_llm_model
 
-    assert _parse_llm_model("nonexistent") == "qwen3.8-flash"
-    assert _parse_llm_model("") == "qwen3.8-flash"
+    assert _parse_llm_model("nonexistent") == "deepseek-v4.1-flash-1214"
+    assert _parse_llm_model("") == "deepseek-v4.1-flash-1214"
 
 
 def test_parse_llm_model_alias_preserved():
@@ -1080,8 +1080,8 @@ def test_parse_asr_model_unknown_falls_back():
     """Test _parse_asr_model falls back to default for unknown IDs."""
     from vocal_more.config import _parse_asr_model
 
-    assert _parse_asr_model("bogus") == "qwen3.8-omni-flash-realtime"
-    assert _parse_asr_model("") == "qwen3.8-omni-flash-realtime"
+    assert _parse_asr_model("bogus") == "qwen-audio-3.1-asr-flash-message"
+    assert _parse_asr_model("") == "qwen-audio-3.1-asr-flash-message"
 
 
 def test_get_llm_model_info():
@@ -1420,7 +1420,8 @@ def test_fresh_defaults_enable_qwen38_omni_screen_context_and_semantic_memory():
 
     config = AppConfig()
     assert config.asr.backend == "realtime_ws"
-    assert config.asr.model == "qwen3.8-omni-flash-realtime"
+    assert config.asr.model == "qwen-audio-3.1-asr-flash-message"
+    assert config.llm.model == "deepseek-v4.1-flash-1214"
     assert config.screen_context_enabled is True
     assert config.semantic_memory.enabled is True
     assert config.semantic_memory.model == "qwen4-max"
@@ -1445,7 +1446,7 @@ def test_legacy_default_model_upgrades_once_and_preserves_custom_and_post_upgrad
         }
     )
     assert upgraded.asr.backend == "realtime_ws"
-    assert upgraded.asr.model == "qwen3.8-omni-flash-realtime"
+    assert upgraded.asr.model == "qwen-audio-3.1-asr-flash-message"
     assert upgraded.screen_context_enabled is True
     assert upgraded.semantic_memory.enabled is True
     assert upgraded.semantic_memory.model == "qwen4-max"

@@ -83,6 +83,7 @@ def test_polish_uses_llm_with_no_thinking(tmp_path, monkeypatch):
         yaml.dump(
             {
                 "llm": {
+                    "model": "qwen3.8-flash",
                     "enable_thinking": False,
                     "temperature": 0.0,
                     "max_tokens": 65536,
@@ -118,9 +119,11 @@ def test_polish_uses_llm_with_no_thinking(tmp_path, monkeypatch):
     assert captured["temperature"] == 0.0
     assert captured["max_tokens"] == 65536
     system_prompt = captured["messages"][0]["content"][0]["text"]
-    assert "用户定义的专有名词词典" in system_prompt
-    assert "Vocal More（可能被误识别为：vocal mall）" in system_prompt
-    assert "Vocal More 已经接好了" in captured["messages"][1]["content"][0]["text"]
+    user_prompt = captured["messages"][1]["content"][0]["text"]
+    assert "用户定义的专有名词词典" not in system_prompt
+    assert "用户定义的专有名词词典" in user_prompt
+    assert "Vocal More（可能被误识别为：vocal mall）" in user_prompt
+    assert "<transcript>\n嗯 Vocal More 已经接好了\n</transcript>" in user_prompt
     assert result.polished_text == "Vocal More 已经接好了。"
     assert result.used_llm is True
     assert result.billing["cost_cny"] > 0
@@ -348,6 +351,7 @@ def test_custom_prompt_fragments_do_not_enter_omni_prompt_output_mode():
 def test_prompt_polish_mode_routes_text_polisher_messages(tmp_path, monkeypatch):
     from vocal_more.config import Config, reload_config
     from vocal_more.core.text_polisher import TextPolisher
+    from vocal_more.dictionary import reload_dictionary
 
     config_path = tmp_path / "config.yaml"
     monkeypatch.setattr(Config, "get_config_dir", classmethod(lambda cls: tmp_path))
@@ -357,12 +361,16 @@ def test_prompt_polish_mode_routes_text_polisher_messages(tmp_path, monkeypatch)
         yaml.dump({"llm": {"polish_mode": "prompt"}}, f)
 
     reload_config()
+    reload_dictionary()
     polisher = TextPolisher()
     messages = polisher._build_messages("帮我让模型分析这个 bug 怎么修")
 
     assert messages[0]["role"] == "system"
-    assert "把口语化输入转换成任务式 Prompt" in messages[0]["content"]
-    assert messages[1] == {"role": "user", "content": "帮我让模型分析这个 bug 怎么修"}
+    assert "任务式 Prompt" in messages[0]["content"]
+    assert messages[1] == {
+        "role": "user",
+        "content": "<transcript>\n帮我让模型分析这个 bug 怎么修\n</transcript>",
+    }
 
 
 def test_second_stage_prompt_includes_terms_without_aliases(tmp_path, monkeypatch):
@@ -385,8 +393,9 @@ def test_second_stage_prompt_includes_terms_without_aliases(tmp_path, monkeypatc
 
     messages = TextPolisher()._build_messages("新增防御赛模型")
 
-    assert "用户定义的专有名词词典" in messages[0]["content"]
-    assert "Fun-ASR Realtime" in messages[0]["content"]
+    assert "用户定义的专有名词词典" not in messages[0]["content"]
+    assert "用户定义的专有名词词典" in messages[1]["content"]
+    assert "Fun-ASR Realtime" in messages[1]["content"]
 
 
 def test_prompt_polish_mode_routes_omni_inline_instructions(tmp_path, monkeypatch):
@@ -483,7 +492,7 @@ def test_every_polish_level_shares_cleanup_without_losing_meaning(level, mode):
 
 def test_polish_strength_controls_rewriting_after_shared_cleanup():
     from vocal_more.core.text_polisher import LEVEL_INSTRUCTIONS
-    assert "不明显改写句式" in LEVEL_INSTRUCTIONS["minimal"]
+    assert "明显改写通顺句式" in LEVEL_INSTRUCTIONS["minimal"]
     assert "适度调整句式" in LEVEL_INSTRUCTIONS["balanced"]
     assert "更积极地压缩冗余" in LEVEL_INSTRUCTIONS["strong"]
 
@@ -493,14 +502,19 @@ def test_context_instruction_is_appended_without_app_identity():
     from vocal_more.core.text_polisher import (
         build_omni_inline_polish_instructions,
         build_polish_system_prompt,
+        build_polish_user_message,
     )
 
     context_instruction = (
         "当前是开发场景。保护代码、命令、API 名、路径和英文标识符。"
     )
 
-    second_stage = build_polish_system_prompt(
+    second_stage_system = build_polish_system_prompt(
         LLMConfig(),
+        context_instruction=context_instruction,
+    )
+    second_stage_user = build_polish_user_message(
+        "测试口述",
         context_instruction=context_instruction,
     )
     inline = build_omni_inline_polish_instructions(
@@ -508,9 +522,10 @@ def test_context_instruction_is_appended_without_app_identity():
         context_instruction=context_instruction,
     )
 
-    assert context_instruction in second_stage
+    assert context_instruction not in second_stage_system
+    assert context_instruction in second_stage_user
     assert context_instruction in inline
-    assert "com.microsoft.VSCode" not in second_stage
+    assert "com.microsoft.VSCode" not in second_stage_user
     assert "com.microsoft.VSCode" not in inline
 
 
@@ -522,8 +537,9 @@ def test_text_polisher_uses_per_session_context_instruction():
 
     messages = polisher._build_messages("你好")
 
-    assert "当前是即时沟通场景" in messages[0]["content"]
-    assert messages[1] == {"role": "user", "content": "你好"}
+    assert "当前是即时沟通场景" not in messages[0]["content"]
+    assert "当前是即时沟通场景" in messages[1]["content"]
+    assert messages[1]["content"].endswith("<transcript>\n你好\n</transcript>")
 
 
 def test_auto_output_language_keeps_default_rule_block_unchanged():

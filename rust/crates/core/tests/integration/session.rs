@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#![allow(clippy::result_large_err)] // Tungstenite supplies the handshake error type.
 use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;

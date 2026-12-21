@@ -107,6 +107,36 @@ fn event(value: Value) -> String {
 
 #[tokio::test]
 async fn streamed_polish_handles_fragmented_unicode_and_matches_dashscope_request() -> Result<()> {
+    // 1. Default model (deepseek-v4.1-flash-1214) uses OpenAI-compatible SSE with framed user message.
+    let compat_body = event(json!({"choices":[{"delta":{"content":"整理"},"finish_reason":null}]}))
+        + &event(json!({"choices":[{"delta":{"content":"文本"},"finish_reason":"stop"}]}))
+        + &event(json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3}}))
+        + "data: [DONE]\r\n\r\n";
+    let (endpoint, server) = http_fixture(200, compat_body, true).await?;
+    let partials = Arc::new(Mutex::new(Vec::new()));
+    let capture = partials.clone();
+    let response = provider(&endpoint)
+        .polish(
+            "需要整理的口述",
+            &CancellationToken::new(),
+            Some(Arc::new(move |text| {
+                capture.lock().unwrap().push(text.to_owned())
+            })),
+        )
+        .await?;
+    assert_eq!(response.text, "整理文本");
+    assert_eq!(response.usage["prompt_tokens"], 12);
+    assert_eq!(*partials.lock().unwrap(), ["整理", "整理文本"]);
+    let (headers, request) = server.await??;
+    assert!(headers.contains("/compatible-mode/v1/chat/completions"));
+    assert_eq!(request["model"], "deepseek-v4.1-flash-1214");
+    assert_eq!(request["stream"], true);
+    assert_eq!(
+        request["messages"][1]["content"],
+        "<transcript>\n需要整理的口述\n</transcript>"
+    );
+
+    // 2. Explicit DashScope multimodal-generation model (qwen3.8-flash without screen image) keeps native SSE.
     let body = event(
         json!({"output":{"choices":[{"message":{"content":[{"text":"整理"}]},"finish_reason":"null"}]}}),
     ) + &event(
@@ -115,7 +145,9 @@ async fn streamed_polish_handles_fragmented_unicode_and_matches_dashscope_reques
     let (endpoint, server) = http_fixture(200, body, true).await?;
     let partials = Arc::new(Mutex::new(Vec::new()));
     let capture = partials.clone();
-    let response = provider(&endpoint)
+    let mut p = provider(&endpoint);
+    std::sync::Arc::make_mut(&mut p.config).apply_update("llm.model", &json!("qwen3.8-flash"))?;
+    let response = p
         .polish(
             "需要整理的口述",
             &CancellationToken::new(),
@@ -135,7 +167,7 @@ async fn streamed_polish_handles_fragmented_unicode_and_matches_dashscope_reques
     assert!(request["parameters"].get("stream").is_none());
     assert_eq!(
         request["input"]["messages"][1]["content"][0]["text"],
-        "需要整理的口述"
+        "<transcript>\n需要整理的口述\n</transcript>"
     );
     Ok(())
 }
@@ -269,8 +301,12 @@ async fn non_streamed_responses_reject_incomplete_finish_reasons() -> Result<()>
 async fn empty_polish_response_preserves_transcription_and_paste() -> Result<()> {
     for sse in [false, true] {
         for text in ["", " \n\t "] {
-            let value = json!({"output":{"choices":[{"message":{"content":[{"text":text}]},"finish_reason":"stop"}]}});
-            let body = if sse { event(value) } else { value.to_string() };
+            let value = json!({"choices":[{"delta":{"content":text},"message":{"content":text},"finish_reason":"stop"}]});
+            let body = if sse {
+                event(value) + "data: [DONE]\r\n\r\n"
+            } else {
+                value.to_string()
+            };
             let (endpoint, server) = http_fixture(200, body, sse).await?;
             let mut provider = provider(&endpoint);
             std::sync::Arc::make_mut(&mut provider.config)

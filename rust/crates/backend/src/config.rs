@@ -164,8 +164,9 @@ impl Config {
                     config.0["screen_context_enabled"] = json!(true);
                 }
             }
-            config.0["asr"]["model"] = json!("qwen3.8-omni-flash-realtime");
+            config.0["asr"]["model"] = json!("qwen-audio-3.1-asr-flash-message");
             config.0["asr"]["backend"] = json!("realtime_ws");
+            config.0["llm"]["model"] = json!("deepseek-v4.1-flash-1214");
         }
         if value["audio"].get("capture_channels").is_none()
             && value["audio"].get("channels").is_some()
@@ -365,7 +366,7 @@ impl Config {
                     self.0["asr"]["model"] = json!(match backend.as_str().unwrap() {
                         "short_file" => "qwen-audio-3.1-asr-flash",
                         "omni_offline" => "qwen3.8-omni-flash",
-                        _ => "qwen3.8-omni-flash-realtime",
+                        _ => "qwen-audio-3.1-asr-flash-message",
                     });
                 }
                 backend
@@ -374,7 +375,7 @@ impl Config {
                 let id = value
                     .as_str()
                     .filter(|id| asr_model(id).is_some())
-                    .unwrap_or("qwen3.8-omni-flash-realtime");
+                    .unwrap_or("qwen-audio-3.1-asr-flash-message");
                 self.0["asr"]["backend"] = asr_model(id).unwrap()["transport"].clone();
                 json!(id)
             }
@@ -410,7 +411,7 @@ impl Config {
                     .as_str()
                     .map(|s| if s == "qwen-plus" { "qwen3.5-plus" } else { s })
                     .filter(|s| llm_model(s).is_some())
-                    .unwrap_or("qwen3.8-flash")
+                    .unwrap_or("deepseek-v4.1-flash-1214")
             ),
             "semantic_memory.model" => json!(
                 value

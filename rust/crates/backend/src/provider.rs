@@ -35,7 +35,6 @@ use vocal_more_core::{
 };
 
 pub const MAX_TEXT_BYTES: usize = 256 * 1024;
-pub const INLINE_REFINE_LONG_AUDIO_SECONDS: f64 = 15.0;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const CURSOR_CONTEXT_STARTUP_WAIT: Duration = Duration::from_millis(60);
@@ -109,6 +108,7 @@ pub struct Provider {
     pub(crate) await_cursor_context: bool,
     pub endpoints: Arc<Endpoints>,
     screen_context: bool,
+    pub(crate) screen_image: Arc<std::sync::Mutex<Option<ScreenImage>>>,
     key: Arc<str>,
 }
 
@@ -163,6 +163,7 @@ impl Provider {
             await_cursor_context: false,
             endpoints: Arc::new(endpoints),
             screen_context: false,
+            screen_image: Arc::new(std::sync::Mutex::new(None)),
             key: Arc::from(key),
         }
     }
@@ -200,50 +201,10 @@ impl Provider {
             self.endpoints.http.clone()
         }
     }
-    pub fn has_advanced_polish_settings(&self) -> bool {
-        let llm = &self.config.0["llm"];
-        let has_override = llm["prompt_overrides"].as_object().is_some_and(|map| {
-            map.values().any(|item| {
-                item["enabled"] == true
-                    && item["prompt"]
-                        .as_str()
-                        .is_some_and(|p| !p.trim().is_empty())
-            })
-        });
-        llm["polish_mode"] != "dictation"
-            || llm["output_language"] != "auto"
-            || llm["level"] != "minimal"
-            || llm["tone"] != "neutral"
-            || llm["persona"] != "default"
-            || llm["structured"] == true
-            || has_override
-    }
+    /// Option B: Stage 1 is always faithful verbatim transcription; whenever
+    /// polish is enabled, Stage 2 runs for every dictation turn.
     pub fn needs_second_stage_polish(&self) -> bool {
-        if self.config.get("enable_polish") != true {
-            return false;
-        }
-        let pipeline = self.model_info()["pipeline"].as_str().unwrap_or("");
-        if pipeline == "cascade" {
-            return true;
-        }
-        if pipeline != "hybrid_asr" {
-            return false;
-        }
-        self.has_advanced_polish_settings()
-    }
-    /// Inline audio-generation models (such as Qwen3.8 Omni Flash Realtime) keep
-    /// default short minimal dictation single-pass for lowest latency, but route
-    /// advanced polish settings or long utterances through a fast non-thinking
-    /// text LLM so filler cleanup, phrasing strength, and numbered lists stay reliable.
-    pub fn needs_inline_refinement(&self, audio_seconds: f64) -> bool {
-        if self.config.get("enable_polish") != true {
-            return false;
-        }
-        if self.model_info()["pipeline"].as_str() != Some("inline_generation") {
-            return false;
-        }
-        self.has_advanced_polish_settings()
-            || (audio_seconds.is_finite() && audio_seconds >= INLINE_REFINE_LONG_AUDIO_SECONDS)
+        self.config.get("enable_polish") == true
     }
     pub fn wants_response(&self) -> bool {
         self.model_info()["always_request_response"] == true
@@ -253,9 +214,21 @@ impl Provider {
     pub fn supports_screen_context(&self) -> bool {
         self.model_info()["supports_screen_context"] == true
     }
+    pub fn llm_supports_vision(&self) -> bool {
+        let model = self.config.get("llm.model").as_str().unwrap_or("");
+        crate::catalog::llm_model(model).is_some_and(|m| m["supports_vision"] == true)
+    }
+    pub fn supports_stage2_screen_context(&self) -> bool {
+        !self.supports_screen_context()
+            && self.config.get("enable_polish") == true
+            && self.llm_supports_vision()
+    }
+    pub fn supports_any_screen_context(&self) -> bool {
+        self.supports_screen_context() || self.supports_stage2_screen_context()
+    }
     pub fn enable_screen_context(&mut self) -> Result<()> {
         ensure!(
-            self.supports_screen_context(),
+            self.supports_any_screen_context(),
             "selected model does not support screen context"
         );
         self.screen_context = true;
@@ -263,6 +236,28 @@ impl Provider {
     }
     pub fn disable_screen_context(&mut self) {
         self.screen_context = false;
+        self.clear_screen_image();
+    }
+    pub fn set_screen_image(&self, image: Option<ScreenImage>) {
+        if let Ok(mut guard) = self.screen_image.lock() {
+            *guard = image;
+        }
+    }
+    pub fn clear_screen_image(&self) {
+        self.set_screen_image(None);
+    }
+    pub fn stage2_screen_image(&self) -> Option<ScreenImage> {
+        if !self.screen_context
+            || !self.supports_stage2_screen_context()
+            || self.config.get("screen_context_enabled") != true
+            || self
+                .prepared_context
+                .as_ref()
+                .is_some_and(|p| p.access == ContextAccess::Revoked)
+        {
+            return None;
+        }
+        self.screen_image.lock().ok()?.clone()
     }
     pub fn set_cursor_context(&mut self, cursor: Option<CursorContext>) {
         self.cursor_context = cursor.map(Arc::new);
@@ -277,6 +272,7 @@ impl Provider {
     }
     pub fn revoke_smart_context(&mut self) {
         self.screen_context = false;
+        self.clear_screen_image();
         self.cursor_context = None;
         self.recent_turns = Arc::default();
         self.semantic_memory_block = Arc::from("");
@@ -382,7 +378,7 @@ impl Provider {
                 return changed;
             }
             if obj.get("disable_screen") == Some(&Value::Bool(true)) && self.screen_context {
-                self.screen_context = false;
+                self.disable_screen_context();
                 changed = true;
             }
             if let Some(patch) = obj.get("context_config").filter(|v| v.is_object()) {
@@ -393,7 +389,7 @@ impl Provider {
                     changed = true;
                 }
                 if !after_policy.screen_enabled && self.screen_context {
-                    self.screen_context = false;
+                    self.disable_screen_context();
                     changed = true;
                 }
                 if !after_policy.cursor_enabled && self.cursor_context.take().is_some() {
@@ -707,10 +703,42 @@ impl Provider {
         )
     }
 
+    pub(crate) fn polish_user_message(&self, transcript: &str) -> String {
+        let prepared = self.resolve_prepared_context();
+        if prepared.access == ContextAccess::Revoked {
+            return text::build_polish_user_message(
+                transcript,
+                self.compiled_dict.prompt(),
+                "",
+                "",
+            );
+        }
+        let appendix = smart_context::build_prompt_appendix(&prepared, Some(transcript));
+        let full_context = [
+            prepared.manual_context.as_str(),
+            prepared.semantic_memory.as_str(),
+            appendix.as_str(),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+        let dictionary_prompt = self
+            .prompt_dictionary_override
+            .as_deref()
+            .unwrap_or_else(|| self.compiled_dict.prompt());
+        text::build_polish_user_message(
+            transcript,
+            dictionary_prompt,
+            &full_context,
+            &prepared.scene,
+        )
+    }
+
     pub fn session_update(&self) -> Value {
         let info = self.model_info();
         let mut session = json!({"modalities":["text"], "voice":null,"input_audio_format":"pcm16", "output_audio_format":"pcm16", "input_audio_transcription":{"model":null},"turn_detection":null});
-        if self.screen_context {
+        if self.screen_context && self.supports_screen_context() {
             session["video"] = json!({"input":{"representation_compact":"normal"}});
         }
         if info["protocol"] == "realtime_conversation" {
@@ -719,12 +747,7 @@ impl Provider {
                 .cloned()
                 .unwrap_or_else(|| json!("longanqian"));
             session["input_audio_transcription"] = Value::Null;
-            let kind = if self.config.get("enable_polish") == true {
-                PromptKind::Inline
-            } else {
-                PromptKind::Native
-            };
-            session["instructions"] = json!(self.prompt(kind));
+            session["instructions"] = json!(self.prompt(PromptKind::Native));
         } else if info
             .get("input_audio_transcription_model")
             .is_some_and(|m| !m.is_null())
@@ -734,12 +757,7 @@ impl Provider {
                 json!({"model":info["input_audio_transcription_model"]});
             session["enable_search"] = json!(false);
             if self.wants_response() {
-                let kind = if self.config.get("enable_polish") == true {
-                    PromptKind::Inline
-                } else {
-                    PromptKind::Native
-                };
-                session["instructions"] = json!(self.prompt(kind));
+                session["instructions"] = json!(self.prompt(PromptKind::Native));
             }
         } else {
             let mut params = json!({});
@@ -761,14 +779,14 @@ impl Provider {
         let info = self.model_info();
         let is_message_asr = info["supports_native_disfluency_removal"] == true;
         let mut parameters = if is_message_asr {
-            let native_polish =
-                self.config.get("enable_polish") == true && !self.needs_second_stage_polish();
+            // Stage 1 always returns faithful verbatim transcripts; Stage 2 LLM
+            // handles 100% of disfluency removal and polishing when enabled.
             let mut params = json!({
                 "format": "pcm",
                 "sample_rate": 16000,
                 "heartbeat": true,
                 "intermediate_result_enabled": true,
-                "disfluency_removal_enabled": native_polish
+                "disfluency_removal_enabled": false
             });
             if info["supports_vad_tuning"] == true {
                 params["vad_model"] = json!("near_meeting_16k");
@@ -1418,8 +1436,14 @@ impl Provider {
             reporter.ready();
             let mut pcm_frame = Vec::with_capacity(vocal_more_core::BLOCK_BYTES);
             let mut audio_sent = false;
-            let mut pending_image = if self.screen_context && !recognition {
+            let stage1_screen = self.supports_screen_context();
+            let mut pending_image = if self.screen_context && !recognition && stage1_screen {
                 initial_image
+            } else if self.screen_context && self.supports_stage2_screen_context() {
+                if let Some(image) = initial_image {
+                    self.set_screen_image(Some(image));
+                }
+                None
             } else {
                 let _ = updates.take_image();
                 None
@@ -1441,6 +1465,7 @@ impl Provider {
                             let changed = self.apply_context_update(&ctx);
                             if !self.screen_context {
                                 pending_image = None;
+                                self.clear_screen_image();
                                 let _ = updates.take_image();
                             }
                             if changed
@@ -1454,13 +1479,17 @@ impl Provider {
                                 sink.send(Message::Text(update.to_string().into())).await?;
                             }
                         }
-                        if self.screen_context && !recognition {
+                        if self.screen_context && !recognition && stage1_screen {
                             if let Some(image) = updates.take_image().or(pending_image.take()) {
                                 if audio_sent {
                                     sink.send(protocol::image_message(&image.base64())?).await?;
                                 } else {
                                     pending_image = Some(image);
                                 }
+                            }
+                        } else if self.screen_context && self.supports_stage2_screen_context() {
+                            if let Some(image) = updates.take_image() {
+                                self.set_screen_image(Some(image));
                             }
                         } else {
                             pending_image = None;
@@ -1500,6 +1529,7 @@ impl Provider {
                                     let changed = self.apply_context_update(&ctx);
                                     if !self.screen_context {
                                         pending_image = None;
+                                        self.clear_screen_image();
                                         let _ = updates.take_image();
                                     }
                                     if changed
@@ -1514,12 +1544,18 @@ impl Provider {
                                     }
                                 }
                                 if !audio_sent {
-                                    if self.screen_context && !recognition {
+                                    if self.screen_context && !recognition && stage1_screen {
                                         if let Some(image) =
                                             updates.take_image().or(pending_image.take())
                                         {
                                             sink.send(protocol::image_message(&image.base64())?)
                                                 .await?;
+                                        }
+                                    } else if self.screen_context
+                                        && self.supports_stage2_screen_context()
+                                    {
+                                        if let Some(image) = updates.take_image() {
+                                            self.set_screen_image(Some(image));
                                         }
                                     } else {
                                         pending_image = None;
@@ -1531,14 +1567,17 @@ impl Provider {
                         }
                     }
                     Some(NetworkInput::Image(image)) => {
-                        if self.screen_context && !recognition {
+                        if self.screen_context && !recognition && stage1_screen {
                             pending_image = Some(image);
+                        } else if self.screen_context && self.supports_stage2_screen_context() {
+                            self.set_screen_image(Some(image));
                         }
                     }
                     Some(NetworkInput::Context(ctx)) => {
                         let changed = self.apply_context_update(&ctx);
                         if !self.screen_context {
                             pending_image = None;
+                            self.clear_screen_image();
                             let _ = updates.take_image();
                         }
                         if changed
@@ -1557,6 +1596,7 @@ impl Provider {
                             let changed = self.apply_context_update(&ctx);
                             if !self.screen_context {
                                 pending_image = None;
+                                self.clear_screen_image();
                                 let _ = updates.take_image();
                             }
                             if changed
@@ -1577,7 +1617,7 @@ impl Provider {
                             sink.send(pcm_message(&pcm_frame, recognition)).await?;
                             audio_sent = true;
                         }
-                        if self.screen_context && !recognition && audio_sent {
+                        if self.screen_context && !recognition && stage1_screen && audio_sent {
                             if let Some(ctx) = updates.take_context() {
                                 self.apply_context_update(&ctx);
                             }
@@ -1587,6 +1627,19 @@ impl Provider {
                                 sink.send(protocol::image_message(&image.base64())?).await?;
                             } else if !self.screen_context {
                                 pending_image = None;
+                                self.clear_screen_image();
+                                let _ = updates.take_image();
+                            }
+                        } else if self.screen_context && self.supports_stage2_screen_context() {
+                            if let Some(ctx) = updates.take_context() {
+                                self.apply_context_update(&ctx);
+                            }
+                            if self.screen_context {
+                                if let Some(image) = updates.take_image() {
+                                    self.set_screen_image(Some(image));
+                                }
+                            } else {
+                                self.clear_screen_image();
                                 let _ = updates.take_image();
                             }
                         } else {

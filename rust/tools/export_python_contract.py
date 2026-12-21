@@ -47,7 +47,19 @@ def differences(before, after, prefix=""):
 
 
 def main():
-    defaults = AppConfig().to_dict()
+    contract_path = ROOT / "assets/product-contract.json"
+    existing_contract = (
+        json.loads(contract_path.read_text(encoding="utf-8"))
+        if contract_path.exists()
+        else {}
+    )
+    existing_defaults = existing_contract.get("defaults", {})
+    py_defaults = AppConfig().to_dict()
+    defaults = json.loads(json.dumps(py_defaults))
+    # Preserve Rust-managed default fields not present in Python AppConfig.
+    for audio_key in ("noise_gate", "noise_gate_threshold_db", "auto_preset_applied"):
+        if audio_key in existing_defaults.get("audio", {}) and audio_key not in defaults["audio"]:
+            defaults["audio"][audio_key] = existing_defaults["audio"][audio_key]
     constants = {name: getattr(polish, name) for name in (
         "COMMON_POLISH_RULES", "SPOKEN_TEXT_BASELINE", "POLISH_EXAMPLES",
         "STRUCTURED_POLISH_EXAMPLE", "COMMAND_CONTEXT_INSTRUCTIONS",
@@ -60,7 +72,7 @@ def main():
             config.polish_mode = mode
             templates[mode + "_system"] = polish.build_polish_system_prompt(config)
             templates[mode + "_inline"] = polish.build_omni_inline_polish_instructions(config)
-    write(ROOT / "assets/product-contract.json", {
+    write(contract_path, {
         "source_version": __version__, "defaults": defaults,
         "all_asr_models": ALL_ASR_MODELS, "asr_models": ASR_MODEL_CATALOG,
         "llm_models": LLM_MODEL_CATALOG,
@@ -134,7 +146,7 @@ def main():
     write(ROOT / "tests/fixtures/learning-candidates.json", split_cases)
     cases = []
     values = [None, True, False, 0, 1, -10, 999999, 0.25, "", "invalid", "false", "yes", "42.5", [], {}]
-    for key, initial in defaults.items():
+    for key, initial in py_defaults.items():
         fields = [(f"{key}.{k}", v) for k, v in initial.items()] if isinstance(initial, dict) else [(key, initial)]
         for field, current in fields:
             for value in [current, *values]:
@@ -144,7 +156,7 @@ def main():
                 except (ValueError, TypeError, AttributeError):
                     cases.append({"key": field, "input": value, "error": True})
                 else:
-                    cases.append({"key": field, "input": value, "changes": differences(defaults, config.to_dict())})
+                    cases.append({"key": field, "input": value, "changes": differences(py_defaults, config.to_dict())})
     for field, value in [
         ("asr.backend", "short_file"), ("asr.backend", "omni_offline"),
         *[("asr.model", model["id"]) for model in ALL_ASR_MODELS],
@@ -156,16 +168,32 @@ def main():
     ]:
         config = AppConfig()
         config.apply_update(field, value)
-        cases.append({"key": field, "input": value, "changes": differences(defaults, config.to_dict())})
+        cases.append({"key": field, "input": value, "changes": differences(py_defaults, config.to_dict())})
     write(ROOT / "tests/fixtures/config-updates.json", cases)
     migrations = [{}, {"api_key": "synthetic-test-key"}, {"audio": {"channels": 2, "gain": 4}},
                   {"asr": {"model": "fun-asr-realtime", "backend": "omni_offline"}},
                   {"ui": {"onboarding_completed": False}}, {"unknown": 1},
                   {"audio": {"sample_rate": 48000, "unknown": 1, "gain_mode": "automatic"}},
-                  {"hotkey": {"custom_keys": [], "custom_key": CUSTOM_HOTKEY_KEYS[0].to_config()}}]
-    write(ROOT / "tests/fixtures/config-migrations.json", [
-        {"input": raw, "expected": AppConfig.from_dict(raw).to_dict()} for raw in migrations
-    ])
+                  {"hotkey": {"custom_keys": [], "custom_key": CUSTOM_HOTKEY_KEYS[0].to_config()}},
+                  {"asr": {"model": "qwen-audio-3.1-asr-flash-message", "backend": "realtime_ws"}, "screen_context_enabled": False},
+                  {"asr": {"model": "qwen-audio-3.1-asr-flash-streaming", "backend": "realtime_ws"}, "screen_context_enabled": False},
+                  {"asr": {"model": "qwen-audio-3.1-asr-flash-message", "backend": "realtime_ws"}, "screen_context_enabled": False, "semantic_memory": {"enabled": True, "model": "qwen3.8-max"}},
+                  {"icloud_sync": {"enabled": True}}]
+    migration_cases = []
+    for raw in migrations:
+        expected = AppConfig.from_dict(raw).to_dict()
+        # Attach Rust-managed default fields to match Config::from_persisted().
+        expected["audio"]["noise_gate"] = defaults["audio"]["noise_gate"]
+        expected["audio"]["noise_gate_threshold_db"] = defaults["audio"]["noise_gate_threshold_db"]
+        expected["audio"]["auto_preset_applied"] = bool(raw) and (
+            not isinstance(raw.get("audio"), dict) or "auto_preset_applied" not in raw["audio"]
+        )
+        if raw:
+            expected["asr"]["model"] = "qwen-audio-3.1-asr-flash-message"
+            expected["asr"]["backend"] = "realtime_ws"
+            expected["llm"]["model"] = "deepseek-v4.1-flash-1214"
+        migration_cases.append({"input": raw, "expected": expected})
+    write(ROOT / "tests/fixtures/config-migrations.json", migration_cases)
     entries = [dictionary.DictEntry("Rust", ["拉斯特", "rustlang"]), dictionary.DictEntry("Vocal More", ["vocalmore"])]
     dictionary_cases = []
     texts = ["", "使用rustlang和拉斯特", "RUSTLANG rustlangx xrustlang _rustlang_", "vocalmore和Vocal More", "拉斯特/vocalmore", "中文ＡＰＩ和3个词。。", "使用`ＡＰＩ中文`和Python脚本", "打开https://example.com/中文3和www.测试中文3", "路径C:\\中文3完整保留", "# Goal\n做一个工具\n# Open questions\n私有控制信息\n# Output\n文件\n当前场景：终端\n", "# Context\n\n# Goal\n完成任务\n", "事项：1. 检查 2. 发布 3. 复盘", "版本 1.2.3 与 Python 3.12", "要点 - 开始 - 结束", "中文！！？？。。，，、、"]

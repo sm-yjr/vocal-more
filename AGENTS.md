@@ -24,8 +24,11 @@
 
 ### Verification
 
-- Run Rust tests with `cargo test --manifest-path rust/Cargo.toml --workspace`.
-- Run Rust lints with `cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings`.
+- `rust/rust-toolchain.toml` pins `1.98.1` and `rust/.cargo/config.toml` sets `MACOSX_DEPLOYMENT_TARGET = "14.0"` so local runs, CI, and `packaging/macos/build_app.sh` share a single Cargo fingerprint cache; `[profile.dev]` sets `debug = 0` to prevent the macOS `split-debuginfo=unpacked` `.rcgu.o` leak (`rust-lang/rust#139453`/`#161824`).
+- Fast inner loop for core/backend changes: `cargo test --manifest-path rust/Cargo.toml && cargo clippy --manifest-path rust/Cargo.toml --no-deps --tests -- -D warnings` (uses `default-members`, skipping `desktop`).
+- Run full workspace Rust tests with `cargo test --manifest-path rust/Cargo.toml --workspace`.
+- Run full workspace Rust lints with `cargo clippy --manifest-path rust/Cargo.toml --workspace --no-deps --all-targets -- -D warnings`.
+- Local fast release build (no LTO): `cargo build --profile release-fast --manifest-path rust/Cargo.toml -p vocal-more-desktop --bin vocal-more-desktop` (never publish `release-fast`; official releases use `--release` with `lto = "thin"`).
 - Install Python development dependencies with `uv sync --group dev` and run Python/packaging tests with `uv run python -m pytest -q`.
 - Do not build a local DMG as part of routine development or feature verification; run the test suite locally instead. When publishing a version, build, sign, notarize, and verify the DMG on the local Apple Silicon Mac, then use GitHub Actions for Sparkle signing and publication.
 - Treat `pyproject.toml` as the version source of truth. The macOS bundle metadata and artifact names derive from it (with `[tool.vocal-more].build`) through `packaging/release/model.py` and `packaging/macos/read_version.py`; keep the editable `vocal-more` entry in `uv.lock` aligned.

@@ -1455,7 +1455,7 @@
   },
   {
     "key": "asr.model",
-    "input": "qwen3.8-omni-flash-realtime",
+    "input": "qwen-audio-3.1-asr-flash-message",
     "changes": {}
   },
   {
@@ -1943,7 +1943,7 @@
   },
   {
     "key": "llm.model",
-    "input": "qwen3.8-flash",
+    "input": "deepseek-v4.1-flash-1214",
     "changes": {}
   },
   {
@@ -3787,10 +3787,8 @@
   },
   {
     "key": "dictionary_learning.enabled",
-    "input": false,
-    "changes": {
-      "dictionary_learning.enabled": false
-    }
+    "input": true,
+    "changes": {}
   },
   {
     "key": "dictionary_learning.enabled",
@@ -4032,6 +4030,350 @@
   },
   {
     "key": "network.proxy_url",
+    "input": {},
+    "changes": {}
+  },
+  {
+    "key": "smart_context.prediction_enabled",
+    "input": true,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.prediction_enabled",
+    "input": null,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.prediction_enabled",
+    "input": true,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.prediction_enabled",
+    "input": false,
+    "changes": {
+      "smart_context.prediction_enabled": false
+    }
+  },
+  {
+    "key": "smart_context.prediction_enabled",
+    "input": 0,
+    "changes": {
+      "smart_context.prediction_enabled": false
+    }
+  },
+  {
+    "key": "smart_context.prediction_enabled",
+    "input": 1,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.prediction_enabled",
+    "input": -10,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.prediction_enabled",
+    "input": 999999,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.prediction_enabled",
+    "input": 0.25,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.prediction_enabled",
+    "input": "",
+    "changes": {
+      "smart_context.prediction_enabled": false
+    }
+  },
+  {
+    "key": "smart_context.prediction_enabled",
+    "input": "invalid",
+    "changes": {}
+  },
+  {
+    "key": "smart_context.prediction_enabled",
+    "input": "false",
+    "changes": {
+      "smart_context.prediction_enabled": false
+    }
+  },
+  {
+    "key": "smart_context.prediction_enabled",
+    "input": "yes",
+    "changes": {}
+  },
+  {
+    "key": "smart_context.prediction_enabled",
+    "input": "42.5",
+    "changes": {}
+  },
+  {
+    "key": "smart_context.prediction_enabled",
+    "input": [],
+    "changes": {}
+  },
+  {
+    "key": "smart_context.prediction_enabled",
+    "input": {},
+    "changes": {}
+  },
+  {
+    "key": "smart_context.dynamic_hotwords_enabled",
+    "input": true,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.dynamic_hotwords_enabled",
+    "input": null,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.dynamic_hotwords_enabled",
+    "input": true,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.dynamic_hotwords_enabled",
+    "input": false,
+    "changes": {
+      "smart_context.dynamic_hotwords_enabled": false
+    }
+  },
+  {
+    "key": "smart_context.dynamic_hotwords_enabled",
+    "input": 0,
+    "changes": {
+      "smart_context.dynamic_hotwords_enabled": false
+    }
+  },
+  {
+    "key": "smart_context.dynamic_hotwords_enabled",
+    "input": 1,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.dynamic_hotwords_enabled",
+    "input": -10,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.dynamic_hotwords_enabled",
+    "input": 999999,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.dynamic_hotwords_enabled",
+    "input": 0.25,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.dynamic_hotwords_enabled",
+    "input": "",
+    "changes": {
+      "smart_context.dynamic_hotwords_enabled": false
+    }
+  },
+  {
+    "key": "smart_context.dynamic_hotwords_enabled",
+    "input": "invalid",
+    "changes": {}
+  },
+  {
+    "key": "smart_context.dynamic_hotwords_enabled",
+    "input": "false",
+    "changes": {
+      "smart_context.dynamic_hotwords_enabled": false
+    }
+  },
+  {
+    "key": "smart_context.dynamic_hotwords_enabled",
+    "input": "yes",
+    "changes": {}
+  },
+  {
+    "key": "smart_context.dynamic_hotwords_enabled",
+    "input": "42.5",
+    "changes": {}
+  },
+  {
+    "key": "smart_context.dynamic_hotwords_enabled",
+    "input": [],
+    "changes": {}
+  },
+  {
+    "key": "smart_context.dynamic_hotwords_enabled",
+    "input": {},
+    "changes": {}
+  },
+  {
+    "key": "smart_context.boundary_adjustment_enabled",
+    "input": true,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.boundary_adjustment_enabled",
+    "input": null,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.boundary_adjustment_enabled",
+    "input": true,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.boundary_adjustment_enabled",
+    "input": false,
+    "changes": {
+      "smart_context.boundary_adjustment_enabled": false
+    }
+  },
+  {
+    "key": "smart_context.boundary_adjustment_enabled",
+    "input": 0,
+    "changes": {
+      "smart_context.boundary_adjustment_enabled": false
+    }
+  },
+  {
+    "key": "smart_context.boundary_adjustment_enabled",
+    "input": 1,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.boundary_adjustment_enabled",
+    "input": -10,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.boundary_adjustment_enabled",
+    "input": 999999,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.boundary_adjustment_enabled",
+    "input": 0.25,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.boundary_adjustment_enabled",
+    "input": "",
+    "changes": {
+      "smart_context.boundary_adjustment_enabled": false
+    }
+  },
+  {
+    "key": "smart_context.boundary_adjustment_enabled",
+    "input": "invalid",
+    "changes": {}
+  },
+  {
+    "key": "smart_context.boundary_adjustment_enabled",
+    "input": "false",
+    "changes": {
+      "smart_context.boundary_adjustment_enabled": false
+    }
+  },
+  {
+    "key": "smart_context.boundary_adjustment_enabled",
+    "input": "yes",
+    "changes": {}
+  },
+  {
+    "key": "smart_context.boundary_adjustment_enabled",
+    "input": "42.5",
+    "changes": {}
+  },
+  {
+    "key": "smart_context.boundary_adjustment_enabled",
+    "input": [],
+    "changes": {}
+  },
+  {
+    "key": "smart_context.boundary_adjustment_enabled",
+    "input": {},
+    "changes": {}
+  },
+  {
+    "key": "smart_context.context_detail",
+    "input": "balanced",
+    "changes": {}
+  },
+  {
+    "key": "smart_context.context_detail",
+    "input": null,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.context_detail",
+    "input": true,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.context_detail",
+    "input": false,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.context_detail",
+    "input": 0,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.context_detail",
+    "input": 1,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.context_detail",
+    "input": -10,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.context_detail",
+    "input": 999999,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.context_detail",
+    "input": 0.25,
+    "changes": {}
+  },
+  {
+    "key": "smart_context.context_detail",
+    "input": "",
+    "changes": {}
+  },
+  {
+    "key": "smart_context.context_detail",
+    "input": "invalid",
+    "changes": {}
+  },
+  {
+    "key": "smart_context.context_detail",
+    "input": "false",
+    "changes": {}
+  },
+  {
+    "key": "smart_context.context_detail",
+    "input": "yes",
+    "changes": {}
+  },
+  {
+    "key": "smart_context.context_detail",
+    "input": "42.5",
+    "changes": {}
+  },
+  {
+    "key": "smart_context.context_detail",
+    "input": [],
+    "changes": {}
+  },
+  {
+    "key": "smart_context.context_detail",
     "input": {},
     "changes": {}
   },
@@ -4200,6 +4542,98 @@
   },
   {
     "key": "semantic_memory.model",
+    "input": {},
+    "changes": {}
+  },
+  {
+    "key": "icloud_sync.enabled",
+    "input": false,
+    "changes": {}
+  },
+  {
+    "key": "icloud_sync.enabled",
+    "input": null,
+    "changes": {}
+  },
+  {
+    "key": "icloud_sync.enabled",
+    "input": true,
+    "changes": {
+      "icloud_sync.enabled": true
+    }
+  },
+  {
+    "key": "icloud_sync.enabled",
+    "input": false,
+    "changes": {}
+  },
+  {
+    "key": "icloud_sync.enabled",
+    "input": 0,
+    "changes": {}
+  },
+  {
+    "key": "icloud_sync.enabled",
+    "input": 1,
+    "changes": {
+      "icloud_sync.enabled": true
+    }
+  },
+  {
+    "key": "icloud_sync.enabled",
+    "input": -10,
+    "changes": {
+      "icloud_sync.enabled": true
+    }
+  },
+  {
+    "key": "icloud_sync.enabled",
+    "input": 999999,
+    "changes": {
+      "icloud_sync.enabled": true
+    }
+  },
+  {
+    "key": "icloud_sync.enabled",
+    "input": 0.25,
+    "changes": {
+      "icloud_sync.enabled": true
+    }
+  },
+  {
+    "key": "icloud_sync.enabled",
+    "input": "",
+    "changes": {}
+  },
+  {
+    "key": "icloud_sync.enabled",
+    "input": "invalid",
+    "changes": {}
+  },
+  {
+    "key": "icloud_sync.enabled",
+    "input": "false",
+    "changes": {}
+  },
+  {
+    "key": "icloud_sync.enabled",
+    "input": "yes",
+    "changes": {
+      "icloud_sync.enabled": true
+    }
+  },
+  {
+    "key": "icloud_sync.enabled",
+    "input": "42.5",
+    "changes": {}
+  },
+  {
+    "key": "icloud_sync.enabled",
+    "input": [],
+    "changes": {}
+  },
+  {
+    "key": "icloud_sync.enabled",
     "input": {},
     "changes": {}
   },
@@ -5002,9 +5436,7 @@
   {
     "key": "asr.model",
     "input": "qwen-audio-3.1-asr-flash-message",
-    "changes": {
-      "asr.model": "qwen-audio-3.1-asr-flash-message"
-    }
+    "changes": {}
   },
   {
     "key": "asr.model",
@@ -5024,7 +5456,9 @@
   {
     "key": "asr.model",
     "input": "qwen3.8-omni-flash-realtime",
-    "changes": {}
+    "changes": {
+      "asr.model": "qwen3.8-omni-flash-realtime"
+    }
   },
   {
     "key": "asr.model",
@@ -5122,60 +5556,6 @@
     }
   },
   {
-    "key": "llm.model",
-    "input": "qwen4-max",
-    "changes": {
-      "llm.model": "qwen4-max"
-    }
-  },
-  {
-    "key": "semantic_memory.model",
-    "input": "qwen3.8-flash",
-    "changes": {
-      "semantic_memory.model": "qwen3.8-flash"
-    }
-  },
-  {
-    "key": "semantic_memory.model",
-    "input": "qwen4-max",
-    "changes": {}
-  },
-  {
-    "key": "semantic_memory.model",
-    "input": "qwen3.8-max",
-    "changes": {
-      "semantic_memory.model": "qwen3.8-max"
-    }
-  },
-  {
-    "key": "semantic_memory.model",
-    "input": "qwen3.7-plus",
-    "changes": {
-      "semantic_memory.model": "qwen3.7-plus"
-    }
-  },
-  {
-    "key": "semantic_memory.model",
-    "input": "qwen3.7-flash",
-    "changes": {
-      "semantic_memory.model": "qwen3.7-flash"
-    }
-  },
-  {
-    "key": "semantic_memory.model",
-    "input": "qwen3.6-plus",
-    "changes": {
-      "semantic_memory.model": "qwen3.6-plus"
-    }
-  },
-  {
-    "key": "semantic_memory.model",
-    "input": "qwen3.5-plus",
-    "changes": {
-      "semantic_memory.model": "qwen3.5-plus"
-    }
-  },
-  {
     "key": "llm.level",
     "input": "structured",
     "changes": {
@@ -5253,182 +5633,6 @@
         "enabled": true,
         "prompt": "测试"
       }
-    }
-  },
-  {
-    "key": "smart_context.prediction_enabled",
-    "input": false,
-    "changes": {
-      "smart_context.prediction_enabled": false
-    }
-  },
-  {
-    "key": "smart_context.prediction_enabled",
-    "input": "off",
-    "changes": {
-      "smart_context.prediction_enabled": false
-    }
-  },
-  {
-    "key": "smart_context.prediction_enabled",
-    "input": 1,
-    "changes": {}
-  },
-  {
-    "key": "smart_context.prediction_enabled",
-    "input": "invalid",
-    "changes": {}
-  },
-  {
-    "key": "smart_context.dynamic_hotwords_enabled",
-    "input": false,
-    "changes": {
-      "smart_context.dynamic_hotwords_enabled": false
-    }
-  },
-  {
-    "key": "smart_context.dynamic_hotwords_enabled",
-    "input": "off",
-    "changes": {
-      "smart_context.dynamic_hotwords_enabled": false
-    }
-  },
-  {
-    "key": "smart_context.dynamic_hotwords_enabled",
-    "input": 1,
-    "changes": {}
-  },
-  {
-    "key": "smart_context.dynamic_hotwords_enabled",
-    "input": "invalid",
-    "changes": {}
-  },
-  {
-    "key": "smart_context.boundary_adjustment_enabled",
-    "input": false,
-    "changes": {
-      "smart_context.boundary_adjustment_enabled": false
-    }
-  },
-  {
-    "key": "smart_context.boundary_adjustment_enabled",
-    "input": "off",
-    "changes": {
-      "smart_context.boundary_adjustment_enabled": false
-    }
-  },
-  {
-    "key": "smart_context.boundary_adjustment_enabled",
-    "input": 1,
-    "changes": {}
-  },
-  {
-    "key": "smart_context.boundary_adjustment_enabled",
-    "input": "invalid",
-    "changes": {}
-  },
-  {
-    "key": "smart_context.context_detail",
-    "input": "minimal",
-    "changes": {
-      "smart_context.context_detail": "minimal"
-    }
-  },
-  {
-    "key": "smart_context.context_detail",
-    "input": "extended",
-    "changes": {
-      "smart_context.context_detail": "extended"
-    }
-  },
-  {
-    "key": "smart_context.context_detail",
-    "input": "balanced",
-    "changes": {}
-  },
-  {
-    "key": "smart_context.context_detail",
-    "input": "Minimal",
-    "changes": {}
-  },
-  {
-    "key": "smart_context.context_detail",
-    "input": null,
-    "changes": {}
-  },
-  {
-    "key": "smart_context.context_detail",
-    "input": 42,
-    "changes": {}
-  },
-  {
-    "key": "smart_context.cursor_enabled",
-    "input": true,
-    "error": true
-  },
-  {
-    "key": "icloud_sync.enabled",
-    "input": false,
-    "changes": {}
-  },
-  {
-    "key": "icloud_sync.enabled",
-    "input": true,
-    "changes": {
-      "icloud_sync.enabled": true
-    }
-  },
-  {
-    "key": "icloud_sync.enabled",
-    "input": null,
-    "changes": {}
-  },
-  {
-    "key": "icloud_sync.enabled",
-    "input": 0,
-    "changes": {}
-  },
-  {
-    "key": "icloud_sync.enabled",
-    "input": 1,
-    "changes": {
-      "icloud_sync.enabled": true
-    }
-  },
-  {
-    "key": "icloud_sync.enabled",
-    "input": "yes",
-    "changes": {
-      "icloud_sync.enabled": true
-    }
-  },
-  {
-    "key": "icloud_sync.enabled",
-    "input": "false",
-    "changes": {}
-  },
-  {
-    "key": "icloud_sync.enabled",
-    "input": "invalid",
-    "changes": {}
-  },
-  {
-    "key": "icloud_sync.unknown",
-    "input": true,
-    "error": true
-  },
-  {
-    "key": "dictionary_learning.excluded_bundle_ids",
-    "input": [
-      " com.example.Vault ",
-      "COM.EXAMPLE.VAULT",
-      "com.other.App"
-    ],
-    "changes": {
-      "dictionary_learning.excluded_bundle_ids": [
-        "com.example.Vault",
-        "com.other.App"
-      ]
     }
   }
 ]

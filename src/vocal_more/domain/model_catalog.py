@@ -8,47 +8,76 @@ ASRBackend = Literal["realtime_ws", "short_file", "omni_offline"]
 
 LLM_MODEL_CATALOG = [
     {
+        "id": "deepseek-v4.1-flash-1214",
+        "display_name": "DeepSeek V4.1 Flash",
+        "api": "compatible_chat",
+        "protocol": "compatible_chat",
+        "supports_thinking": True,
+        "supports_vision": True,
+        "supports_reasoning_effort": False,
+    },
+    {
         "id": "qwen3.8-flash",
         "display_name": "Qwen 3.8 Flash",
         "api": "multimodal_conversation",
+        "protocol": "multimodal_conversation",
         "supports_thinking": True,
+        "supports_vision": True,
+        "supports_reasoning_effort": False,
     },
     {
         "id": "qwen4-max",
         "display_name": "Qwen 4 Max",
         "api": "multimodal_conversation",
+        "protocol": "multimodal_conversation",
         "supports_thinking": True,
+        "supports_vision": False,
         "supports_reasoning_effort": True,
     },
     {
         "id": "qwen3.8-max",
         "display_name": "Qwen 3.8 Max",
         "api": "multimodal_conversation",
+        "protocol": "multimodal_conversation",
         "supports_thinking": True,
+        "supports_vision": False,
+        "supports_reasoning_effort": False,
     },
     {
         "id": "qwen3.7-plus",
         "display_name": "Qwen 3.7 Plus",
         "api": "multimodal_conversation",
+        "protocol": "multimodal_conversation",
         "supports_thinking": True,
+        "supports_vision": False,
+        "supports_reasoning_effort": False,
     },
     {
         "id": "qwen3.7-flash",
         "display_name": "Qwen 3.7 Flash",
         "api": "multimodal_conversation",
+        "protocol": "multimodal_conversation",
         "supports_thinking": True,
+        "supports_vision": False,
+        "supports_reasoning_effort": False,
     },
     {
         "id": "qwen3.6-plus",
         "display_name": "Qwen 3.6 Plus",
         "api": "multimodal_conversation",
+        "protocol": "multimodal_conversation",
         "supports_thinking": True,
+        "supports_vision": False,
+        "supports_reasoning_effort": False,
     },
     {
         "id": "qwen3.5-plus",
         "display_name": "Qwen 3.5 Plus",
         "api": "multimodal_conversation",
+        "protocol": "multimodal_conversation",
         "supports_thinking": True,
+        "supports_vision": False,
+        "supports_reasoning_effort": False,
     },
 ]
 
@@ -270,13 +299,13 @@ for _model in ALL_ASR_MODELS:
         "cascade"
     )
 
-# Dual-track ordering: latest Omni realtime first (multimodal + screen
-# context + inline polish), followed by input-method specialist (hotwords +
-# native disfluency removal + adaptive cascade), 3.1 streaming ASR, 3.5 Omni,
-# and 3.1 realtime.
+# Option B flagship ordering: input-method specialist ASR first (O(1)
+# stop-to-final streaming, low-voice whisper VAD, weight-50 super-hotwords,
+# continue-task context, paired with always-on Stage 2 polish), followed by
+# Omni realtime, 3.1 streaming ASR, 3.5 Omni, and 3.1 realtime.
 _DICTATION_MODEL_ORDER = (
-    "qwen3.8-omni-flash-realtime",
     "qwen-audio-3.1-asr-flash-message",
+    "qwen3.8-omni-flash-realtime",
     "qwen-audio-3.1-asr-flash-streaming",
     "qwen3.5-omni-plus-realtime",
     "qwen3.5-omni-flash-realtime",
@@ -292,7 +321,7 @@ DICTATION_MODEL_IDS = {model["id"] for model in ASR_MODEL_CATALOG}
 LLM_MODEL_IDS = {model["id"] for model in LLM_MODEL_CATALOG}
 ASR_MODEL_IDS = {model["id"] for model in ALL_ASR_MODELS}
 DEFAULT_ASR_MODEL_BY_BACKEND = {
-    "realtime_ws": "qwen3.8-omni-flash-realtime",
+    "realtime_ws": "qwen-audio-3.1-asr-flash-message",
     "short_file": "qwen-audio-3.1-asr-flash",
     "omni_offline": "qwen3.8-omni-flash",
 }
@@ -316,7 +345,7 @@ def asr_model_handles_inline_polish(model_id: str) -> bool:
 
 def default_asr_model_for_backend(backend: ASRBackend) -> str:
     """Return the default model for the provided backend."""
-    return DEFAULT_ASR_MODEL_BY_BACKEND.get(backend, "qwen3.8-omni-flash-realtime")
+    return DEFAULT_ASR_MODEL_BY_BACKEND.get(backend, "qwen-audio-3.1-asr-flash-message")
 
 
 def asr_model_uses_single_pass(model_id: str) -> bool:
