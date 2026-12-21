@@ -67,12 +67,14 @@ pub fn completion_billing(completion: &Completion, seconds: f64) -> Vec<Value> {
 /// This predicate must cover every network branch in `finish`. Eligible calls
 /// only format the already committed realtime transcript locally.
 pub fn finishes_locally(provider: &Provider, status: &Status, streamed: &str) -> bool {
+    let seconds = status.pcm_bytes as f64 / 32000.0;
+    let needs_polish =
+        provider.needs_second_stage_polish() || provider.needs_inline_refinement(seconds);
     provider.model_info()["transport"] == "realtime_ws"
         && status.phase == Phase::Completed
         && status.pcm_bytes >= 3200
         && !status.transcript.trim().is_empty()
-        && !(provider.needs_second_stage_polish()
-            && (streamed.is_empty() || status.audio_discontinuity))
+        && !(needs_polish && (streamed.is_empty() || status.audio_discontinuity))
 }
 
 pub async fn finish(
@@ -189,21 +191,31 @@ pub(crate) async fn finish_until(
     let normalized = provider.compiled_dict.normalize(&raw);
     let mut polished_text = None;
     let mut bills = completion_billing(&completion, seconds);
-    // Dual-track routing: single-pass models (inline Omni, native ASR, or
-    // hybrid_asr in default minimal dictation) skip the second LLM hop.
-    // Cascade models and hybrid_asr with advanced polish/prompt/translation
-    // settings route the accurate ASR transcript through the polish LLM.
+    // Dual-track routing: single-pass models (inline Omni on default short
+    // minimal dictation, native ASR, or hybrid_asr in default minimal dictation)
+    // skip the second LLM hop. Cascade models, hybrid_asr with advanced
+    // settings, and inline_generation models with advanced settings or long
+    // utterances refine the transcript through a text polish LLM.
     let fallback_needs_polish =
         realtime && !realtime_completed && provider.config.get("enable_polish") == true;
-    if !completion.inline_polished
-        && (provider.needs_second_stage_polish() || fallback_needs_polish)
+    let run_second_stage = !completion.inline_polished
+        && (provider.needs_second_stage_polish() || fallback_needs_polish);
+    let run_inline_refine =
+        completion.inline_polished && provider.needs_inline_refinement(seconds);
+    if (run_second_stage || run_inline_refine)
         && (streamed.is_empty() || status.audio_discontinuity)
     {
         let polished = if Instant::now() < deadline {
             stage("polishing");
-            provider
-                .polish_normalized_until(&normalized, cancel, partial, deadline)
-                .await
+            if run_inline_refine {
+                provider
+                    .refine_inline_until(&normalized, cancel, partial, deadline)
+                    .await
+            } else {
+                provider
+                    .polish_normalized_until(&normalized, cancel, partial, deadline)
+                    .await
+            }
         } else {
             Err(anyhow::anyhow!("dictation deadline exceeded"))
         };
@@ -226,11 +238,9 @@ pub(crate) async fn finish_until(
                 } else {
                     polished_text = Some(polished.text);
                 }
-                bills.push(billing::polish(
-                    &polished.model,
-                    provider.config.get("llm.enable_thinking") == true,
-                    &polished.usage,
-                ));
+                let thinking = !run_inline_refine
+                    && provider.config.get("llm.enable_thinking") == true;
+                bills.push(billing::polish(&polished.model, thinking, &polished.usage));
             }
             Err(error) => {
                 ensure!(!cancel.is_cancelled(), "recording cancelled");
@@ -239,10 +249,8 @@ pub(crate) async fn finish_until(
         }
     }
     let mut final_text = text::bilingual(polished_text.as_deref().unwrap_or(&normalized));
-    if provider.config.get("llm.polish_mode") == "prompt"
-        && provider.config.get("enable_polish") == true
-    {
-        final_text = text::sanitize_prompt(&final_text);
+    if provider.config.get("enable_polish") == true {
+        final_text = text::structured(&final_text, &provider.config);
     }
     if status.audio_discontinuity {
         warnings.push("Microphone route changed during recording; pasted recognized text.".into());
@@ -501,6 +509,155 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("No clear speech detected"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn inline_omni_refines_advanced_and_long_audio_via_deepseek_with_local_structured_fallback()
+    -> Result<()> {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+            time::timeout,
+        };
+
+        // 1. Default short minimal dictation stays single-pass local.
+        let default_cfg = Config::default();
+        let default_provider = Provider::new(
+            default_cfg,
+            vec![],
+            "",
+            Endpoints::loopback("http://127.0.0.1:1", "ws://127.0.0.1:1")?,
+            Some("fixture-key"),
+        );
+        let short_status = Status {
+            phase: Phase::Completed,
+            pcm_bytes: 64_000, // 2.0s
+            transcript: "短句测试。".into(),
+            ..Default::default()
+        };
+        assert!(!default_provider.needs_inline_refinement(2.0));
+        assert!(finishes_locally(&default_provider, &short_status, ""));
+
+        // 2. Long minimal audio (>= 15s) routes through inline refinement.
+        let long_status = Status {
+            phase: Phase::Completed,
+            pcm_bytes: 16 * 32_000, // 16.0s
+            transcript: "长句测试。".into(),
+            ..Default::default()
+        };
+        assert!(default_provider.needs_inline_refinement(16.0));
+        assert!(!finishes_locally(&default_provider, &long_status, ""));
+
+        // 3. Balanced + structured triggers fast DeepSeek compatible-mode refinement.
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoints = Endpoints::loopback(
+            &format!("http://{}", listener.local_addr()?),
+            "ws://127.0.0.1:1",
+        )?;
+        let mut config = Config::default();
+        config.apply_update("llm.level", &json!("balanced"))?;
+        config.apply_update("llm.structured", &json!(true))?;
+        let provider = Provider::new(config.clone(), vec![], "", endpoints, Some("fixture-key"));
+        assert!(provider.needs_inline_refinement(2.0));
+        assert!(!finishes_locally(&provider, &short_status, ""));
+
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await?;
+            let mut socket = BufReader::new(socket);
+            let mut first_line = String::new();
+            socket.read_line(&mut first_line).await?;
+            ensure!(
+                first_line.starts_with("POST /compatible-mode/v1/chat/completions "),
+                "unexpected path: {first_line}"
+            );
+            let mut length = None;
+            loop {
+                let mut line = String::new();
+                ensure!(socket.read_line(&mut line).await? > 0, "incomplete headers");
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = Some(value.trim().parse::<usize>()?);
+                }
+            }
+            let mut body_bytes = vec![0; length.unwrap()];
+            socket.read_exact(&mut body_bytes).await?;
+            let req: Value = serde_json::from_slice(&body_bytes)?;
+            assert_eq!(req["model"], crate::http::INLINE_REFINE_MODEL);
+            assert_eq!(req["enable_thinking"], false);
+            assert_eq!(req["stream"], true);
+            assert_eq!(req["messages"][1]["content"], "我有两点建议：1. 第一点 2. 第二点");
+            let resp = json!({
+                "choices": [{
+                    "message": {"content": "我有两点建议：\n1. 第一点\n2. 第二点"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 20}
+            })
+            .to_string();
+            socket
+                .get_mut()
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                        resp.len()
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let status = Status {
+            phase: Phase::Completed,
+            pcm_bytes: 64_000,
+            transcript: "我有两点建议：1. 第一点 2. 第二点".into(),
+            raw_transcript: "嗯我有两点建议第一点第一点第二点第二点".into(),
+            usage: json!({"input_tokens": 100, "output_tokens": 20}),
+            ..Default::default()
+        };
+        let outcome = finish(
+            provider,
+            status.clone(),
+            Path::new("/nonexistent.wav"),
+            "",
+            &CancellationToken::new(),
+            Arc::new(|_| {}),
+            None,
+        )
+        .await?;
+        timeout(std::time::Duration::from_secs(2), peer).await???;
+        assert_eq!(outcome.final_text, "我有两点建议：\n1. 第一点\n2. 第二点");
+        assert!(outcome.warnings.is_empty());
+        assert!(outcome.billing["polish_cost_cny"].as_f64().unwrap_or(0.0) > 0.0);
+
+        // 4. If DeepSeek endpoint fails, fall back gracefully to Omni output and still apply text::structured().
+        let broken_provider = Provider::new(
+            config,
+            vec![],
+            "",
+            Endpoints::loopback("http://127.0.0.1:1", "ws://127.0.0.1:1")?,
+            Some("fixture-key"),
+        );
+        let fallback = finish(
+            broken_provider,
+            status,
+            Path::new("/nonexistent.wav"),
+            "",
+            &CancellationToken::new(),
+            Arc::new(|_| {}),
+            None,
+        )
+        .await?;
+        assert_eq!(fallback.final_text, "我有两点建议：\n1. 第一点\n2. 第二点");
+        assert!(
+            fallback
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("Text polishing failed:"))
+        );
         Ok(())
     }
 }

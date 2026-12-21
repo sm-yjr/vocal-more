@@ -105,6 +105,15 @@ _OMNI_PRICING = {
 }
 
 _TEXT_TIERED_PRICING = {
+    # 2026-12-21 核对自百炼标准峰时参考价（华北 2 北京，不含分时闲时/缓存折扣）。
+    "deepseek-v4.1-flash-1214": [
+        {
+            "max_prompt_tokens": 1_000_000,
+            "input_non_thinking": 2.0,
+            "input_thinking": 2.0,
+            "output": 8.0,
+        },
+    ],
     "qwen3.8-flash": [
         {
             "max_prompt_tokens": 1_000_000,

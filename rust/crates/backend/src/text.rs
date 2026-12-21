@@ -78,6 +78,12 @@ pub fn rules(config: &Config) -> String {
                 .into(),
         );
     }
+    if config.0["llm"]["structured"] == true && custom(config, "structured").is_none() {
+        let example = constant("STRUCTURED_POLISH_EXAMPLE");
+        if !example.is_empty() {
+            blocks.push(example.into());
+        }
+    }
     blocks.join("\n\n")
 }
 
@@ -354,5 +360,35 @@ mod tests {
                 "{input:?}"
             );
         }
+    }
+
+    #[test]
+    fn inline_dictation_places_context_before_rules_and_includes_structured_example() {
+        let mut config = Config::default();
+        config
+            .apply_update("llm.level", &serde_json::json!("balanced"))
+            .unwrap();
+        config
+            .apply_update("llm.structured", &serde_json::json!(true))
+            .unwrap();
+        let inline = build_prompt(&config, PromptKind::Inline, "", "当前窗口：ChatGPT");
+        let ctx_pos = inline.find("当前窗口：ChatGPT").expect("context present");
+        let rules_pos = inline.find("结构化格式要求：").expect("structured rules");
+        let example_pos = inline.find("结构化示例：").expect("structured example");
+        assert!(ctx_pos < rules_pos);
+        assert!(rules_pos < example_pos);
+
+        // System prompt keeps rules at prefix for LLM prompt caching.
+        let system = build_prompt(&config, PromptKind::System, "", "当前窗口：ChatGPT");
+        assert!(system.find("结构化格式要求：").unwrap() < system.find("当前窗口：ChatGPT").unwrap());
+        assert!(system.contains("结构化示例："));
+
+        // Turning structured off drops both the structured rules and example.
+        config
+            .apply_update("llm.structured", &serde_json::json!(false))
+            .unwrap();
+        let off = build_prompt(&config, PromptKind::Inline, "", "");
+        assert!(!off.contains("结构化格式要求："));
+        assert!(!off.contains("结构化示例："));
     }
 }

@@ -217,7 +217,7 @@ impl Fixture {
                                 "retire_focus": []
                             }).to_string()
                         }
-                        else if matches!(payload["model"].as_str(), Some("qwen3.5-plus" | "qwen3.8-flash" | "qwen3.8-max" | "qwen4-max")) {"润色后的Rust文本".into()}else{"文件里的rust文本".into()};
+                        else if matches!(payload["model"].as_str(), Some("qwen3.5-plus" | "qwen3.8-flash" | "qwen3.8-max" | "qwen4-max" | "deepseek-v4.1-flash-1214")) {"润色后的Rust文本".into()}else{"文件里的rust文本".into()};
                     let usage = if is_semantic_memory {
                         json!({"input_tokens":1200,"output_tokens":200})
                     } else {

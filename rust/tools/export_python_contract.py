@@ -50,7 +50,8 @@ def main():
     defaults = AppConfig().to_dict()
     constants = {name: getattr(polish, name) for name in (
         "COMMON_POLISH_RULES", "SPOKEN_TEXT_BASELINE", "POLISH_EXAMPLES",
-        "COMMAND_CONTEXT_INSTRUCTIONS", "PROMPT_OUTPUT_INSTRUCTIONS",
+        "STRUCTURED_POLISH_EXAMPLE", "COMMAND_CONTEXT_INSTRUCTIONS",
+        "PROMPT_OUTPUT_INSTRUCTIONS",
     )}
     with patch.object(polish, "_dictionary_prompt_block", return_value="@DICTIONARY@"), patch.object(polish, "_context_prompt_block", return_value="@CONTEXT@"), patch.object(polish, "_build_polish_rule_block", return_value="@RULES@"):
         templates = {"native": polish.build_native_dictation_instructions()}

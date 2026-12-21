@@ -3769,6 +3769,380 @@
   },
   {
     "stage": "polish",
+    "model": "deepseek-v4.1-flash-1214",
+    "thinking": true,
+    "usage": null,
+    "expected": null
+  },
+  {
+    "stage": "polish",
+    "model": "deepseek-v4.1-flash-1214",
+    "thinking": false,
+    "usage": null,
+    "expected": null
+  },
+  {
+    "stage": "polish",
+    "model": "deepseek-v4.1-flash-1214",
+    "thinking": true,
+    "usage": {},
+    "expected": {
+      "stage": "polish",
+      "model": "deepseek-v4.1-flash-1214",
+      "region": "cn-beijing",
+      "pricing_basis": "token_usage",
+      "cost_cny": 0.0,
+      "estimated": false,
+      "usage": {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "prompt_tokens_details": {},
+        "completion_tokens_details": {}
+      },
+      "thinking_enabled": true,
+      "input_price_cny_per_million": 2.0,
+      "output_price_cny_per_million": 8.0,
+      "cost_breakdown_cny": {
+        "input": 0.0,
+        "output": 0.0
+      }
+    }
+  },
+  {
+    "stage": "polish",
+    "model": "deepseek-v4.1-flash-1214",
+    "thinking": false,
+    "usage": {},
+    "expected": {
+      "stage": "polish",
+      "model": "deepseek-v4.1-flash-1214",
+      "region": "cn-beijing",
+      "pricing_basis": "token_usage",
+      "cost_cny": 0.0,
+      "estimated": false,
+      "usage": {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "prompt_tokens_details": {},
+        "completion_tokens_details": {}
+      },
+      "thinking_enabled": false,
+      "input_price_cny_per_million": 2.0,
+      "output_price_cny_per_million": 8.0,
+      "cost_breakdown_cny": {
+        "input": 0.0,
+        "output": 0.0
+      }
+    }
+  },
+  {
+    "stage": "polish",
+    "model": "deepseek-v4.1-flash-1214",
+    "thinking": true,
+    "usage": {
+      "input_tokens": 100,
+      "output_tokens": 50,
+      "input_tokens_details": {
+        "audio_tokens": 80,
+        "text_tokens": 20
+      },
+      "output_tokens_details": {
+        "text_tokens": 49,
+        "audio_tokens": 1
+      }
+    },
+    "expected": {
+      "stage": "polish",
+      "model": "deepseek-v4.1-flash-1214",
+      "region": "cn-beijing",
+      "pricing_basis": "token_usage",
+      "cost_cny": 0.0006,
+      "estimated": false,
+      "usage": {
+        "prompt_tokens": 100,
+        "completion_tokens": 50,
+        "total_tokens": 150,
+        "prompt_tokens_details": {
+          "audio_tokens": 80,
+          "text_tokens": 20
+        },
+        "completion_tokens_details": {
+          "text_tokens": 49,
+          "audio_tokens": 1
+        },
+        "input_tokens": 100,
+        "output_tokens": 50,
+        "input_tokens_details": {
+          "audio_tokens": 80,
+          "text_tokens": 20
+        },
+        "output_tokens_details": {
+          "text_tokens": 49,
+          "audio_tokens": 1
+        }
+      },
+      "thinking_enabled": true,
+      "input_price_cny_per_million": 2.0,
+      "output_price_cny_per_million": 8.0,
+      "cost_breakdown_cny": {
+        "input": 0.0002,
+        "output": 0.0004
+      }
+    }
+  },
+  {
+    "stage": "polish",
+    "model": "deepseek-v4.1-flash-1214",
+    "thinking": false,
+    "usage": {
+      "input_tokens": 100,
+      "output_tokens": 50,
+      "input_tokens_details": {
+        "audio_tokens": 80,
+        "text_tokens": 20
+      },
+      "output_tokens_details": {
+        "text_tokens": 49,
+        "audio_tokens": 1
+      }
+    },
+    "expected": {
+      "stage": "polish",
+      "model": "deepseek-v4.1-flash-1214",
+      "region": "cn-beijing",
+      "pricing_basis": "token_usage",
+      "cost_cny": 0.0006,
+      "estimated": false,
+      "usage": {
+        "prompt_tokens": 100,
+        "completion_tokens": 50,
+        "total_tokens": 150,
+        "prompt_tokens_details": {
+          "audio_tokens": 80,
+          "text_tokens": 20
+        },
+        "completion_tokens_details": {
+          "text_tokens": 49,
+          "audio_tokens": 1
+        },
+        "input_tokens": 100,
+        "output_tokens": 50,
+        "input_tokens_details": {
+          "audio_tokens": 80,
+          "text_tokens": 20
+        },
+        "output_tokens_details": {
+          "text_tokens": 49,
+          "audio_tokens": 1
+        }
+      },
+      "thinking_enabled": false,
+      "input_price_cny_per_million": 2.0,
+      "output_price_cny_per_million": 8.0,
+      "cost_breakdown_cny": {
+        "input": 0.0002,
+        "output": 0.0004
+      }
+    }
+  },
+  {
+    "stage": "polish",
+    "model": "deepseek-v4.1-flash-1214",
+    "thinking": true,
+    "usage": {
+      "prompt_tokens": 130000,
+      "completion_tokens": 120
+    },
+    "expected": {
+      "stage": "polish",
+      "model": "deepseek-v4.1-flash-1214",
+      "region": "cn-beijing",
+      "pricing_basis": "token_usage",
+      "cost_cny": 0.26096,
+      "estimated": false,
+      "usage": {
+        "prompt_tokens": 130000,
+        "completion_tokens": 120,
+        "total_tokens": 130120,
+        "prompt_tokens_details": {},
+        "completion_tokens_details": {}
+      },
+      "thinking_enabled": true,
+      "input_price_cny_per_million": 2.0,
+      "output_price_cny_per_million": 8.0,
+      "cost_breakdown_cny": {
+        "input": 0.26,
+        "output": 0.00096
+      }
+    }
+  },
+  {
+    "stage": "polish",
+    "model": "deepseek-v4.1-flash-1214",
+    "thinking": false,
+    "usage": {
+      "prompt_tokens": 130000,
+      "completion_tokens": 120
+    },
+    "expected": {
+      "stage": "polish",
+      "model": "deepseek-v4.1-flash-1214",
+      "region": "cn-beijing",
+      "pricing_basis": "token_usage",
+      "cost_cny": 0.26096,
+      "estimated": false,
+      "usage": {
+        "prompt_tokens": 130000,
+        "completion_tokens": 120,
+        "total_tokens": 130120,
+        "prompt_tokens_details": {},
+        "completion_tokens_details": {}
+      },
+      "thinking_enabled": false,
+      "input_price_cny_per_million": 2.0,
+      "output_price_cny_per_million": 8.0,
+      "cost_breakdown_cny": {
+        "input": 0.26,
+        "output": 0.00096
+      }
+    }
+  },
+  {
+    "stage": "polish",
+    "model": "deepseek-v4.1-flash-1214",
+    "thinking": true,
+    "usage": {
+      "prompt_tokens": 900000,
+      "completion_tokens": 1500
+    },
+    "expected": {
+      "stage": "polish",
+      "model": "deepseek-v4.1-flash-1214",
+      "region": "cn-beijing",
+      "pricing_basis": "token_usage",
+      "cost_cny": 1.812,
+      "estimated": false,
+      "usage": {
+        "prompt_tokens": 900000,
+        "completion_tokens": 1500,
+        "total_tokens": 901500,
+        "prompt_tokens_details": {},
+        "completion_tokens_details": {}
+      },
+      "thinking_enabled": true,
+      "input_price_cny_per_million": 2.0,
+      "output_price_cny_per_million": 8.0,
+      "cost_breakdown_cny": {
+        "input": 1.8,
+        "output": 0.012
+      }
+    }
+  },
+  {
+    "stage": "polish",
+    "model": "deepseek-v4.1-flash-1214",
+    "thinking": false,
+    "usage": {
+      "prompt_tokens": 900000,
+      "completion_tokens": 1500
+    },
+    "expected": {
+      "stage": "polish",
+      "model": "deepseek-v4.1-flash-1214",
+      "region": "cn-beijing",
+      "pricing_basis": "token_usage",
+      "cost_cny": 1.812,
+      "estimated": false,
+      "usage": {
+        "prompt_tokens": 900000,
+        "completion_tokens": 1500,
+        "total_tokens": 901500,
+        "prompt_tokens_details": {},
+        "completion_tokens_details": {}
+      },
+      "thinking_enabled": false,
+      "input_price_cny_per_million": 2.0,
+      "output_price_cny_per_million": 8.0,
+      "cost_breakdown_cny": {
+        "input": 1.8,
+        "output": 0.012
+      }
+    }
+  },
+  {
+    "stage": "polish",
+    "model": "deepseek-v4.1-flash-1214",
+    "thinking": true,
+    "usage": {
+      "input_tokens": "7",
+      "output_tokens": -4
+    },
+    "expected": {
+      "stage": "polish",
+      "model": "deepseek-v4.1-flash-1214",
+      "region": "cn-beijing",
+      "pricing_basis": "token_usage",
+      "cost_cny": 1.4e-05,
+      "estimated": false,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 0,
+        "total_tokens": 7,
+        "prompt_tokens_details": {},
+        "completion_tokens_details": {},
+        "input_tokens": 7,
+        "output_tokens": 0,
+        "input_tokens_details": {},
+        "output_tokens_details": {}
+      },
+      "thinking_enabled": true,
+      "input_price_cny_per_million": 2.0,
+      "output_price_cny_per_million": 8.0,
+      "cost_breakdown_cny": {
+        "input": 1.4e-05,
+        "output": 0.0
+      }
+    }
+  },
+  {
+    "stage": "polish",
+    "model": "deepseek-v4.1-flash-1214",
+    "thinking": false,
+    "usage": {
+      "input_tokens": "7",
+      "output_tokens": -4
+    },
+    "expected": {
+      "stage": "polish",
+      "model": "deepseek-v4.1-flash-1214",
+      "region": "cn-beijing",
+      "pricing_basis": "token_usage",
+      "cost_cny": 1.4e-05,
+      "estimated": false,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 0,
+        "total_tokens": 7,
+        "prompt_tokens_details": {},
+        "completion_tokens_details": {},
+        "input_tokens": 7,
+        "output_tokens": 0,
+        "input_tokens_details": {},
+        "output_tokens_details": {}
+      },
+      "thinking_enabled": false,
+      "input_price_cny_per_million": 2.0,
+      "output_price_cny_per_million": 8.0,
+      "cost_breakdown_cny": {
+        "input": 1.4e-05,
+        "output": 0.0
+      }
+    }
+  },
+  {
+    "stage": "polish",
     "model": "qwen3.8-flash",
     "thinking": true,
     "usage": null,
@@ -4137,6 +4511,380 @@
       "output_price_cny_per_million": 2.7,
       "cost_breakdown_cny": {
         "input": 6e-06,
+        "output": 0.0
+      }
+    }
+  },
+  {
+    "stage": "polish",
+    "model": "qwen4-max",
+    "thinking": true,
+    "usage": null,
+    "expected": null
+  },
+  {
+    "stage": "polish",
+    "model": "qwen4-max",
+    "thinking": false,
+    "usage": null,
+    "expected": null
+  },
+  {
+    "stage": "polish",
+    "model": "qwen4-max",
+    "thinking": true,
+    "usage": {},
+    "expected": {
+      "stage": "polish",
+      "model": "qwen4-max",
+      "region": "cn-beijing",
+      "pricing_basis": "token_usage",
+      "cost_cny": 0.0,
+      "estimated": false,
+      "usage": {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "prompt_tokens_details": {},
+        "completion_tokens_details": {}
+      },
+      "thinking_enabled": true,
+      "input_price_cny_per_million": 10.0,
+      "output_price_cny_per_million": 30.0,
+      "cost_breakdown_cny": {
+        "input": 0.0,
+        "output": 0.0
+      }
+    }
+  },
+  {
+    "stage": "polish",
+    "model": "qwen4-max",
+    "thinking": false,
+    "usage": {},
+    "expected": {
+      "stage": "polish",
+      "model": "qwen4-max",
+      "region": "cn-beijing",
+      "pricing_basis": "token_usage",
+      "cost_cny": 0.0,
+      "estimated": false,
+      "usage": {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "prompt_tokens_details": {},
+        "completion_tokens_details": {}
+      },
+      "thinking_enabled": false,
+      "input_price_cny_per_million": 10.0,
+      "output_price_cny_per_million": 30.0,
+      "cost_breakdown_cny": {
+        "input": 0.0,
+        "output": 0.0
+      }
+    }
+  },
+  {
+    "stage": "polish",
+    "model": "qwen4-max",
+    "thinking": true,
+    "usage": {
+      "input_tokens": 100,
+      "output_tokens": 50,
+      "input_tokens_details": {
+        "audio_tokens": 80,
+        "text_tokens": 20
+      },
+      "output_tokens_details": {
+        "text_tokens": 49,
+        "audio_tokens": 1
+      }
+    },
+    "expected": {
+      "stage": "polish",
+      "model": "qwen4-max",
+      "region": "cn-beijing",
+      "pricing_basis": "token_usage",
+      "cost_cny": 0.0025,
+      "estimated": false,
+      "usage": {
+        "prompt_tokens": 100,
+        "completion_tokens": 50,
+        "total_tokens": 150,
+        "prompt_tokens_details": {
+          "audio_tokens": 80,
+          "text_tokens": 20
+        },
+        "completion_tokens_details": {
+          "text_tokens": 49,
+          "audio_tokens": 1
+        },
+        "input_tokens": 100,
+        "output_tokens": 50,
+        "input_tokens_details": {
+          "audio_tokens": 80,
+          "text_tokens": 20
+        },
+        "output_tokens_details": {
+          "text_tokens": 49,
+          "audio_tokens": 1
+        }
+      },
+      "thinking_enabled": true,
+      "input_price_cny_per_million": 10.0,
+      "output_price_cny_per_million": 30.0,
+      "cost_breakdown_cny": {
+        "input": 0.001,
+        "output": 0.0015
+      }
+    }
+  },
+  {
+    "stage": "polish",
+    "model": "qwen4-max",
+    "thinking": false,
+    "usage": {
+      "input_tokens": 100,
+      "output_tokens": 50,
+      "input_tokens_details": {
+        "audio_tokens": 80,
+        "text_tokens": 20
+      },
+      "output_tokens_details": {
+        "text_tokens": 49,
+        "audio_tokens": 1
+      }
+    },
+    "expected": {
+      "stage": "polish",
+      "model": "qwen4-max",
+      "region": "cn-beijing",
+      "pricing_basis": "token_usage",
+      "cost_cny": 0.0025,
+      "estimated": false,
+      "usage": {
+        "prompt_tokens": 100,
+        "completion_tokens": 50,
+        "total_tokens": 150,
+        "prompt_tokens_details": {
+          "audio_tokens": 80,
+          "text_tokens": 20
+        },
+        "completion_tokens_details": {
+          "text_tokens": 49,
+          "audio_tokens": 1
+        },
+        "input_tokens": 100,
+        "output_tokens": 50,
+        "input_tokens_details": {
+          "audio_tokens": 80,
+          "text_tokens": 20
+        },
+        "output_tokens_details": {
+          "text_tokens": 49,
+          "audio_tokens": 1
+        }
+      },
+      "thinking_enabled": false,
+      "input_price_cny_per_million": 10.0,
+      "output_price_cny_per_million": 30.0,
+      "cost_breakdown_cny": {
+        "input": 0.001,
+        "output": 0.0015
+      }
+    }
+  },
+  {
+    "stage": "polish",
+    "model": "qwen4-max",
+    "thinking": true,
+    "usage": {
+      "prompt_tokens": 130000,
+      "completion_tokens": 120
+    },
+    "expected": {
+      "stage": "polish",
+      "model": "qwen4-max",
+      "region": "cn-beijing",
+      "pricing_basis": "token_usage",
+      "cost_cny": 1.3036,
+      "estimated": false,
+      "usage": {
+        "prompt_tokens": 130000,
+        "completion_tokens": 120,
+        "total_tokens": 130120,
+        "prompt_tokens_details": {},
+        "completion_tokens_details": {}
+      },
+      "thinking_enabled": true,
+      "input_price_cny_per_million": 10.0,
+      "output_price_cny_per_million": 30.0,
+      "cost_breakdown_cny": {
+        "input": 1.3,
+        "output": 0.0036
+      }
+    }
+  },
+  {
+    "stage": "polish",
+    "model": "qwen4-max",
+    "thinking": false,
+    "usage": {
+      "prompt_tokens": 130000,
+      "completion_tokens": 120
+    },
+    "expected": {
+      "stage": "polish",
+      "model": "qwen4-max",
+      "region": "cn-beijing",
+      "pricing_basis": "token_usage",
+      "cost_cny": 1.3036,
+      "estimated": false,
+      "usage": {
+        "prompt_tokens": 130000,
+        "completion_tokens": 120,
+        "total_tokens": 130120,
+        "prompt_tokens_details": {},
+        "completion_tokens_details": {}
+      },
+      "thinking_enabled": false,
+      "input_price_cny_per_million": 10.0,
+      "output_price_cny_per_million": 30.0,
+      "cost_breakdown_cny": {
+        "input": 1.3,
+        "output": 0.0036
+      }
+    }
+  },
+  {
+    "stage": "polish",
+    "model": "qwen4-max",
+    "thinking": true,
+    "usage": {
+      "prompt_tokens": 900000,
+      "completion_tokens": 1500
+    },
+    "expected": {
+      "stage": "polish",
+      "model": "qwen4-max",
+      "region": "cn-beijing",
+      "pricing_basis": "token_usage",
+      "cost_cny": 9.045,
+      "estimated": false,
+      "usage": {
+        "prompt_tokens": 900000,
+        "completion_tokens": 1500,
+        "total_tokens": 901500,
+        "prompt_tokens_details": {},
+        "completion_tokens_details": {}
+      },
+      "thinking_enabled": true,
+      "input_price_cny_per_million": 10.0,
+      "output_price_cny_per_million": 30.0,
+      "cost_breakdown_cny": {
+        "input": 9.0,
+        "output": 0.045
+      }
+    }
+  },
+  {
+    "stage": "polish",
+    "model": "qwen4-max",
+    "thinking": false,
+    "usage": {
+      "prompt_tokens": 900000,
+      "completion_tokens": 1500
+    },
+    "expected": {
+      "stage": "polish",
+      "model": "qwen4-max",
+      "region": "cn-beijing",
+      "pricing_basis": "token_usage",
+      "cost_cny": 9.045,
+      "estimated": false,
+      "usage": {
+        "prompt_tokens": 900000,
+        "completion_tokens": 1500,
+        "total_tokens": 901500,
+        "prompt_tokens_details": {},
+        "completion_tokens_details": {}
+      },
+      "thinking_enabled": false,
+      "input_price_cny_per_million": 10.0,
+      "output_price_cny_per_million": 30.0,
+      "cost_breakdown_cny": {
+        "input": 9.0,
+        "output": 0.045
+      }
+    }
+  },
+  {
+    "stage": "polish",
+    "model": "qwen4-max",
+    "thinking": true,
+    "usage": {
+      "input_tokens": "7",
+      "output_tokens": -4
+    },
+    "expected": {
+      "stage": "polish",
+      "model": "qwen4-max",
+      "region": "cn-beijing",
+      "pricing_basis": "token_usage",
+      "cost_cny": 7e-05,
+      "estimated": false,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 0,
+        "total_tokens": 7,
+        "prompt_tokens_details": {},
+        "completion_tokens_details": {},
+        "input_tokens": 7,
+        "output_tokens": 0,
+        "input_tokens_details": {},
+        "output_tokens_details": {}
+      },
+      "thinking_enabled": true,
+      "input_price_cny_per_million": 10.0,
+      "output_price_cny_per_million": 30.0,
+      "cost_breakdown_cny": {
+        "input": 7e-05,
+        "output": 0.0
+      }
+    }
+  },
+  {
+    "stage": "polish",
+    "model": "qwen4-max",
+    "thinking": false,
+    "usage": {
+      "input_tokens": "7",
+      "output_tokens": -4
+    },
+    "expected": {
+      "stage": "polish",
+      "model": "qwen4-max",
+      "region": "cn-beijing",
+      "pricing_basis": "token_usage",
+      "cost_cny": 7e-05,
+      "estimated": false,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 0,
+        "total_tokens": 7,
+        "prompt_tokens_details": {},
+        "completion_tokens_details": {},
+        "input_tokens": 7,
+        "output_tokens": 0,
+        "input_tokens_details": {},
+        "output_tokens_details": {}
+      },
+      "thinking_enabled": false,
+      "input_price_cny_per_million": 10.0,
+      "output_price_cny_per_million": 30.0,
+      "cost_breakdown_cny": {
+        "input": 7e-05,
         "output": 0.0
       }
     }

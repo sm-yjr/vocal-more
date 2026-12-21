@@ -35,6 +35,7 @@ use vocal_more_core::{
 };
 
 pub const MAX_TEXT_BYTES: usize = 256 * 1024;
+pub const INLINE_REFINE_LONG_AUDIO_SECONDS: f64 = 15.0;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const CURSOR_CONTEXT_STARTUP_WAIT: Duration = Duration::from_millis(60);
@@ -199,17 +200,7 @@ impl Provider {
             self.endpoints.http.clone()
         }
     }
-    pub fn needs_second_stage_polish(&self) -> bool {
-        if self.config.get("enable_polish") != true {
-            return false;
-        }
-        let pipeline = self.model_info()["pipeline"].as_str().unwrap_or("");
-        if pipeline == "cascade" {
-            return true;
-        }
-        if pipeline != "hybrid_asr" {
-            return false;
-        }
+    pub fn has_advanced_polish_settings(&self) -> bool {
         let llm = &self.config.0["llm"];
         let has_override = llm["prompt_overrides"].as_object().is_some_and(|map| {
             map.values().any(|item| {
@@ -226,6 +217,33 @@ impl Provider {
             || llm["persona"] != "default"
             || llm["structured"] == true
             || has_override
+    }
+    pub fn needs_second_stage_polish(&self) -> bool {
+        if self.config.get("enable_polish") != true {
+            return false;
+        }
+        let pipeline = self.model_info()["pipeline"].as_str().unwrap_or("");
+        if pipeline == "cascade" {
+            return true;
+        }
+        if pipeline != "hybrid_asr" {
+            return false;
+        }
+        self.has_advanced_polish_settings()
+    }
+    /// Inline audio-generation models (such as Qwen3.8 Omni Flash Realtime) keep
+    /// default short minimal dictation single-pass for lowest latency, but route
+    /// advanced polish settings or long utterances through a fast non-thinking
+    /// text LLM so filler cleanup, phrasing strength, and numbered lists stay reliable.
+    pub fn needs_inline_refinement(&self, audio_seconds: f64) -> bool {
+        if self.config.get("enable_polish") != true {
+            return false;
+        }
+        if self.model_info()["pipeline"].as_str() != Some("inline_generation") {
+            return false;
+        }
+        self.has_advanced_polish_settings()
+            || (audio_seconds.is_finite() && audio_seconds >= INLINE_REFINE_LONG_AUDIO_SECONDS)
     }
     pub fn wants_response(&self) -> bool {
         self.model_info()["always_request_response"] == true

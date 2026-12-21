@@ -109,7 +109,7 @@ pub(super) fn predict(p: &PreparedContext, domain: Domain) -> InputPrediction {
             TechnicalDictation,
             "保留口述的标识符与符号，不自行生成代码或命令。",
         ),
-        Domain::Chat | Domain::Email => (Reply, "保持口述语气，不自行补充称呼或回复。"),
+        Domain::Chat | Domain::Email => (Reply, "不要自行补充称呼或替用户回复。"),
         _ if matches!(
             result.position,
             InputPosition::Append | InputPosition::InsertMiddle | InputPosition::NewLine

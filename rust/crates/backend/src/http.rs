@@ -25,6 +25,8 @@ use vocal_more_core::runtime::FINISH_OPERATION_BUDGET;
 
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
 const MULTIMODAL: &str = "/api/v1/services/aigc/multimodal-generation/generation";
+const COMPATIBLE_CHAT: &str = "/compatible-mode/v1/chat/completions";
+pub const INLINE_REFINE_MODEL: &str = "deepseek-v4.1-flash-1214";
 pub type TextCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub(crate) fn semantic_memory_uses_low_reasoning(model: &str) -> bool {
@@ -488,6 +490,66 @@ impl Provider {
         let system = self.prompt_with_transcript(PromptKind::System, Some(text));
         json!({"model":llm["model"],"input":{"messages":[{"role":"system","content":[{"text":system}]},{"role":"user","content":[{"text":text}]}]},
             "parameters":{"enable_thinking":llm["enable_thinking"],"temperature":llm["temperature"],"max_tokens":llm["max_tokens"],"incremental_output":true}})
+    }
+
+    pub fn inline_refine_request(&self, text: &str) -> Value {
+        let llm = &self.config.0["llm"];
+        let system = self.prompt_with_transcript(PromptKind::System, Some(text));
+        json!({
+            "model": INLINE_REFINE_MODEL,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": text},
+            ],
+            "temperature": 0.0,
+            "max_tokens": llm["max_tokens"],
+            "enable_thinking": false,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+        })
+    }
+
+    pub(crate) async fn refine_inline_until(
+        &self,
+        normalized: &str,
+        cancel: &CancellationToken,
+        partial: Option<TextCallback>,
+        deadline: Instant,
+    ) -> Result<Completion> {
+        if normalized.trim().is_empty() {
+            return Ok(Completion {
+                text: normalized.into(),
+                ..Default::default()
+            });
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "text polishing deadline exceeded"
+        );
+        let body = serde_json::to_vec(&self.inline_refine_request(normalized))?;
+        let mut response = timeout_at(
+            deadline,
+            self.request_body(
+                COMPATIBLE_CHAT,
+                body,
+                ResponseMode {
+                    streaming: true,
+                    compatible: true,
+                },
+                cancel,
+                deadline,
+                partial,
+            ),
+        )
+        .await
+        .context("text polishing deadline exceeded")??;
+        response.text = text::structured(&response.text, &self.config);
+        ensure!(
+            !response.text.trim().is_empty(),
+            "provider returned empty polished text"
+        );
+        response.model = INLINE_REFINE_MODEL.into();
+        Ok(response)
     }
 
     pub async fn polish(

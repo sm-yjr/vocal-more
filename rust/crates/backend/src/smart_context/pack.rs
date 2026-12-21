@@ -63,10 +63,17 @@ fn prior(p: &PreparedContext) -> String {
     {
         return String::new();
     }
-    let mut summary = format!(
-        "领域 {:?}，位置 {:?}，意图 {:?}，语言 {:?}，格式 {:?}",
-        v.domain, v.position, v.intent, v.language, v.format
-    );
+    let mut summary = if v.format == FormatHint::NaturalProse {
+        format!(
+            "领域 {:?}，位置 {:?}，意图 {:?}，语言 {:?}",
+            v.domain, v.position, v.intent, v.language
+        )
+    } else {
+        format!(
+            "领域 {:?}，位置 {:?}，意图 {:?}，语言 {:?}，格式 {:?}",
+            v.domain, v.position, v.intent, v.language, v.format
+        )
+    };
     for guide in &v.guidance {
         summary.push('\n');
         summary.push_str(guide);
