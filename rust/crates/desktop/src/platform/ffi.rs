@@ -82,6 +82,7 @@ unsafe extern "C" {
     pub fn CFStringGetLength(value: Ref) -> isize;
     pub fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
     pub fn CFStringGetCString(value: Ref, buffer: *mut c_char, size: isize, encoding: u32) -> bool;
+    pub fn CFArrayGetTypeID() -> usize;
     pub fn CFArrayCreate(allocator: Ref, values: *const Ref, count: isize, callbacks: Ref) -> Ref;
     pub fn CFArrayGetCount(array: Ref) -> isize;
     pub fn CFArrayGetValueAtIndex(array: Ref, idx: isize) -> Ref;

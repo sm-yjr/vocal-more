@@ -176,8 +176,19 @@ fn compute_focused_roi_rect(
     let center_y = (rel_y + rel_h * 0.5).clamp(0.0, img_hf);
     let min_w = 1200.0_f64.min(img_wf);
     let min_h = 800.0_f64.min(img_hf);
-    let target_w = (rel_w + 480.0).clamp(min_w, img_wf);
-    let target_h = (rel_h + 360.0).clamp(min_h, img_hf);
+    let is_bottom_composer = rel_h < img_hf * 0.30 && center_y > img_hf * 0.62;
+    let (target_w, target_h, y) = if is_bottom_composer {
+        let target_w = (rel_w + 560.0).clamp(min_w, img_wf);
+        let target_h = (img_hf * 0.80).clamp(min_h, img_hf);
+        let bottom = (rel_y + rel_h + 40.0).min(img_hf);
+        let y = (bottom - target_h).clamp(0.0, (img_hf - target_h).max(0.0));
+        (target_w, target_h, y)
+    } else {
+        let target_w = (rel_w + 480.0).clamp(min_w, img_wf);
+        let target_h = (rel_h + 360.0).clamp(min_h, img_hf);
+        let y = (center_y - target_h * 0.5).clamp(0.0, (img_hf - target_h).max(0.0));
+        (target_w, target_h, y)
+    };
 
     // Skip cropping when the focused ROI already spans >=85% of the window area.
     if target_w * target_h >= img_wf * img_hf * 0.85 {
@@ -185,7 +196,6 @@ fn compute_focused_roi_rect(
     }
 
     let x = (center_x - target_w * 0.5).clamp(0.0, (img_wf - target_w).max(0.0));
-    let y = (center_y - target_h * 0.5).clamp(0.0, (img_hf - target_h).max(0.0));
     Some(ffi::Rect {
         origin: ffi::Point {
             x: x.floor(),
@@ -1081,5 +1091,40 @@ mod tests {
         if let Some(r) = tall_narrow {
             assert!(r.size.width <= 900.0 && r.size.height <= 1200.0);
         }
+    }
+
+    #[test]
+    fn focused_roi_anchors_upward_for_bottom_composer_and_centers_tall_editor() {
+        let win = rect(0.0, 0.0, 1600.0, 1000.0);
+
+        // Compact bottom-docked chat composer (e.g. T3 Code / Slack / Claude):
+        // rel_h = 180 (< 600), center_y = 1810 (> 1240).
+        let composer = rect(350.0, 860.0, 850.0, 90.0);
+        let chat_roi = compute_focused_roi_rect(3200, 2000, win, composer)
+            .expect("bottom composer should crop upward");
+        assert_eq!(chat_roi.size.width, 2260.0);
+        assert_eq!(chat_roi.size.height, 1600.0);
+        assert_eq!(chat_roi.origin.y, 340.0);
+        assert_eq!(chat_roi.origin.y + chat_roi.size.height, 1940.0);
+        // Covers both conversation well above the composer and the composer itself.
+        assert!(chat_roi.origin.y < 500.0);
+        assert!(chat_roi.origin.y + chat_roi.size.height >= 1900.0);
+
+        // Tall editor pane (rel_h = 1000 >= 600) keeps centered behavior.
+        let editor = rect(400.0, 250.0, 500.0, 500.0);
+        let editor_roi = compute_focused_roi_rect(3200, 2000, win, editor)
+            .expect("tall editor should keep centered ROI");
+        assert_eq!(editor_roi.size.width, 1480.0);
+        assert_eq!(editor_roi.size.height, 1360.0);
+        // Centered around center_y = 1000 => y = 1000 - 680 = 320.
+        assert_eq!(editor_roi.origin.y, 320.0);
+
+        // Compact top/mid input (center_y = 440 <= 1240) also keeps centered behavior.
+        let top_input = rect(500.0, 200.0, 400.0, 40.0);
+        let top_roi = compute_focused_roi_rect(3200, 2000, win, top_input)
+            .expect("top input should keep centered ROI");
+        assert_eq!(top_roi.size.width, 1280.0);
+        assert_eq!(top_roi.size.height, 800.0);
+        assert_eq!(top_roi.origin.y, 40.0);
     }
 }

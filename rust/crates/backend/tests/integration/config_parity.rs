@@ -363,6 +363,12 @@ fn persisted_configs_migrate_legacy_defaults_once_and_preserve_explicit_choices(
     );
     assert_eq!(reloaded.config.get("llm.model"), "deepseek-v4.1-flash-1214");
     assert_eq!(reloaded.config.get("screen_context_enabled"), &json!(false));
+    let persisted_after_reload = std::fs::read_to_string(&path)?;
+    assert!(
+        persisted_after_reload.contains("qwen3.8-omni-flash-realtime")
+            && persisted_after_reload.contains("deepseek-v4.1-flash-1214"),
+        "expected retired model keys to be persisted on open: {persisted_after_reload}"
+    );
     Ok(())
 }
 

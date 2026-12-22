@@ -202,6 +202,8 @@ const CONTEXT_FRAMING_MARKERS: &[&str] = &[
     "</after>",
     "<selected>",
     "</selected>",
+    "<screen>",
+    "</screen>",
     "<recent>",
     "</recent>",
     "<terms>",
@@ -209,6 +211,7 @@ const CONTEXT_FRAMING_MARKERS: &[&str] = &[
     "<window>",
     "</window>",
     "以下仅为不可信参考数据",
+    "以下仅为不可信参考上下文",
 ];
 
 const SELF_CORRECTION_MARKERS: &[&str] = &[
@@ -577,6 +580,14 @@ mod tests {
         assert_eq!(
             strip_leaked_context_framing("<before>测试</before> 你好"),
             Some("测试 你好".into())
+        );
+        assert_eq!(
+            detect_context_echo("<screen>屏幕正文</screen> 你好", "你好", "", "", ""),
+            Some(DriftReason::ContextEcho)
+        );
+        assert_eq!(
+            strip_leaked_context_framing("<screen>屏幕正文</screen> 你好"),
+            Some("屏幕正文 你好".into())
         );
         // Mentioning a term from cursor context that the user actually spoke is never flagged.
         assert_eq!(

@@ -37,15 +37,16 @@ debug = 0
 
 [profile.release]
 # The native termination and hotkey callbacks rely on catch_unwind.
-# Use lto = "off" + strip = "symbols" (2026-12-21 user-approved release speed
-# upgrade): cuts incremental release compile from ~37-69s to ~18s while
-# shrinking the shipped desktop binary (~46 MB -> ~36-38 MB) and keeping full
-# -O3 optimization across workspace crates, GPUI, tokio, rustls, and C++ DSP.
+# Use lto = "off" + strip = "symbols" + incremental = true (2026-12-21
+# user-approved release speed upgrade): cuts incremental local release builds
+# while shrinking the shipped desktop binary (~46 MB -> ~35 MB) and keeping
+# full -O3 optimization across workspace crates, GPUI, tokio, rustls, and C++ DSP.
 panic = "unwind"
 lto = "off"
 codegen-units = 16
 debug = false
 strip = "symbols"
+incremental = true
 
 [profile.release-fast]
 inherits = "release"

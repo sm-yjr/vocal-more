@@ -109,6 +109,7 @@ pub struct Provider {
     pub endpoints: Arc<Endpoints>,
     screen_context: bool,
     pub(crate) screen_image: Arc<std::sync::Mutex<Option<ScreenImage>>>,
+    stage1_screen_sent: Arc<std::sync::atomic::AtomicBool>,
     key: Arc<str>,
 }
 
@@ -164,6 +165,7 @@ impl Provider {
             endpoints: Arc::new(endpoints),
             screen_context: false,
             screen_image: Arc::new(std::sync::Mutex::new(None)),
+            stage1_screen_sent: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             key: Arc::from(key),
         }
     }
@@ -232,9 +234,7 @@ impl Provider {
         crate::catalog::llm_model(model).is_some_and(|m| m["supports_vision"] == true)
     }
     pub fn supports_stage2_screen_context(&self) -> bool {
-        !self.supports_screen_context()
-            && self.config.get("enable_polish") == true
-            && self.llm_supports_vision()
+        self.config.get("enable_polish") == true && self.llm_supports_vision()
     }
     pub fn supports_any_screen_context(&self) -> bool {
         self.supports_screen_context() || self.supports_stage2_screen_context()
@@ -258,11 +258,21 @@ impl Provider {
     }
     pub fn clear_screen_image(&self) {
         self.set_screen_image(None);
+        self.stage1_screen_sent
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+    pub(crate) fn mark_stage1_screen_sent(&self) {
+        self.stage1_screen_sent
+            .store(true, std::sync::atomic::Ordering::Release);
     }
     pub fn stage2_screen_image(&self) -> Option<ScreenImage> {
         if !self.screen_context
             || !self.supports_stage2_screen_context()
             || self.config.get("screen_context_enabled") != true
+            || (self.supports_screen_context()
+                && self
+                    .stage1_screen_sent
+                    .load(std::sync::atomic::Ordering::Acquire))
             || self
                 .prepared_context
                 .as_ref()
@@ -1503,13 +1513,19 @@ impl Provider {
             let mut pcm_frame = Vec::with_capacity(vocal_more_core::BLOCK_BYTES);
             let mut audio_sent = false;
             let stage1_screen = self.supports_screen_context();
-            let mut pending_image = if self.screen_context && !recognition && stage1_screen {
-                initial_image
-            } else if self.screen_context && self.supports_stage2_screen_context() {
-                if let Some(image) = initial_image {
-                    self.set_screen_image(Some(image));
+            let mut pending_image = if self.screen_context
+                && ((!recognition && stage1_screen) || self.supports_stage2_screen_context())
+            {
+                if self.supports_stage2_screen_context()
+                    && let Some(ref image) = initial_image
+                {
+                    self.set_screen_image(Some(image.clone()));
                 }
-                None
+                if !recognition && stage1_screen {
+                    initial_image
+                } else {
+                    None
+                }
             } else {
                 let _ = updates.take_image();
                 None
@@ -1545,17 +1561,29 @@ impl Provider {
                                 sink.send(Message::Text(update.to_string().into())).await?;
                             }
                         }
-                        if self.screen_context && !recognition && stage1_screen {
-                            if let Some(image) = updates.take_image().or(pending_image.take()) {
-                                if audio_sent {
-                                    sink.send(protocol::image_message(&image.base64())?).await?;
-                                } else {
-                                    pending_image = Some(image);
-                                }
-                            }
-                        } else if self.screen_context && self.supports_stage2_screen_context() {
+                        let stage2_screen = self.supports_stage2_screen_context();
+                        if self.screen_context && ((!recognition && stage1_screen) || stage2_screen)
+                        {
                             if let Some(image) = updates.take_image() {
-                                self.set_screen_image(Some(image));
+                                if stage2_screen {
+                                    self.set_screen_image(Some(image.clone()));
+                                }
+                                if !recognition && stage1_screen {
+                                    if audio_sent {
+                                        sink.send(protocol::image_message(&image.base64())?)
+                                            .await?;
+                                        self.mark_stage1_screen_sent();
+                                    } else {
+                                        pending_image = Some(image);
+                                    }
+                                }
+                            } else if !recognition
+                                && stage1_screen
+                                && audio_sent
+                                && let Some(image) = pending_image.take()
+                            {
+                                sink.send(protocol::image_message(&image.base64())?).await?;
+                                self.mark_stage1_screen_sent();
                             }
                         } else {
                             pending_image = None;
@@ -1610,18 +1638,23 @@ impl Provider {
                                     }
                                 }
                                 if !audio_sent {
-                                    if self.screen_context && !recognition && stage1_screen {
-                                        if let Some(image) =
-                                            updates.take_image().or(pending_image.take())
+                                    let stage2_screen = self.supports_stage2_screen_context();
+                                    if self.screen_context
+                                        && ((!recognition && stage1_screen) || stage2_screen)
+                                    {
+                                        let fresh = updates.take_image();
+                                        if stage2_screen
+                                            && let Some(ref image) = fresh
+                                        {
+                                            self.set_screen_image(Some(image.clone()));
+                                        }
+                                        if !recognition
+                                            && stage1_screen
+                                            && let Some(image) = fresh.or(pending_image.take())
                                         {
                                             sink.send(protocol::image_message(&image.base64())?)
                                                 .await?;
-                                        }
-                                    } else if self.screen_context
-                                        && self.supports_stage2_screen_context()
-                                    {
-                                        if let Some(image) = updates.take_image() {
-                                            self.set_screen_image(Some(image));
+                                            self.mark_stage1_screen_sent();
                                         }
                                     } else {
                                         pending_image = None;
@@ -1633,10 +1666,13 @@ impl Provider {
                         }
                     }
                     Some(NetworkInput::Image(image)) => {
-                        if self.screen_context && !recognition && stage1_screen {
-                            pending_image = Some(image);
-                        } else if self.screen_context && self.supports_stage2_screen_context() {
-                            self.set_screen_image(Some(image));
+                        if self.screen_context {
+                            if self.supports_stage2_screen_context() {
+                                self.set_screen_image(Some(image.clone()));
+                            }
+                            if !recognition && stage1_screen {
+                                pending_image = Some(image);
+                            }
                         }
                     }
                     Some(NetworkInput::Context(ctx)) => {
@@ -1683,28 +1719,30 @@ impl Provider {
                             sink.send(pcm_message(&pcm_frame, recognition)).await?;
                             audio_sent = true;
                         }
-                        if self.screen_context && !recognition && stage1_screen && audio_sent {
-                            if let Some(ctx) = updates.take_context() {
-                                self.apply_context_update(&ctx);
-                            }
-                            if self.screen_context
-                                && let Some(image) = updates.take_image().or(pending_image.take())
-                            {
-                                sink.send(protocol::image_message(&image.base64())?).await?;
-                            } else if !self.screen_context {
-                                pending_image = None;
-                                self.clear_screen_image();
-                                let _ = updates.take_image();
-                            }
-                        } else if self.screen_context && self.supports_stage2_screen_context() {
+                        let stage2_screen = self.supports_stage2_screen_context();
+                        if self.screen_context
+                            && ((!recognition && stage1_screen && audio_sent) || stage2_screen)
+                        {
                             if let Some(ctx) = updates.take_context() {
                                 self.apply_context_update(&ctx);
                             }
                             if self.screen_context {
-                                if let Some(image) = updates.take_image() {
-                                    self.set_screen_image(Some(image));
+                                let fresh = updates.take_image();
+                                if stage2_screen
+                                    && let Some(ref image) = fresh
+                                {
+                                    self.set_screen_image(Some(image.clone()));
+                                }
+                                if !recognition
+                                    && stage1_screen
+                                    && audio_sent
+                                    && let Some(image) = fresh.or(pending_image.take())
+                                {
+                                    sink.send(protocol::image_message(&image.base64())?).await?;
+                                    self.mark_stage1_screen_sent();
                                 }
                             } else {
+                                pending_image = None;
                                 self.clear_screen_image();
                                 let _ = updates.take_image();
                             }
@@ -2238,6 +2276,33 @@ mod tests {
                 .get("speech_noise_threshold")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn omni_stage1_and_stage2_vision_screen_context_are_not_mutually_exclusive()
+    -> anyhow::Result<()> {
+        use super::{Config, Endpoints, Provider};
+
+        let mut cfg = Config::default();
+        cfg.apply_update("asr.model", &json!("qwen3.8-omni-flash-realtime"))?;
+        cfg.apply_update("enable_polish", &json!(true))?;
+        cfg.apply_update("llm.model", &json!("deepseek-v4.1-flash-1214"))?;
+        cfg.apply_update("screen_context_enabled", &json!(true))?;
+
+        let mut provider = Provider::new(cfg, vec![], "", Endpoints::default(), None);
+        assert!(provider.supports_screen_context());
+        assert!(provider.supports_stage2_screen_context());
+        assert!(provider.supports_any_screen_context());
+
+        provider.enable_screen_context()?;
+        let jpeg = vocal_more_core::runtime::ScreenImage::from_jpeg(bytes::Bytes::from_static(&[
+            0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10,
+        ]))?;
+        provider.set_screen_image(Some(jpeg));
+        assert!(provider.stage2_screen_image().is_some());
+        provider.mark_stage1_screen_sent();
+        assert!(provider.stage2_screen_image().is_none());
+        Ok(())
     }
 }
 

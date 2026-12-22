@@ -33,6 +33,7 @@ pub struct ContextDiagnostics {
     pub hotword_count: usize,
     pub super_hotword_count: usize,
     pub recent_turn_count: usize,
+    pub visible_text_chars: usize,
     pub redacted_count: usize,
     pub ax_elapsed_ms: u64,
     pub inference_elapsed_us: u64,
@@ -57,6 +58,7 @@ impl PreparedContext {
                     &c.after_cursor,
                     &c.selected_text,
                     &c.window_title,
+                    &c.visible_text,
                 ]
                 .iter()
                 .any(|v| v.trim().eq_ignore_ascii_case(term))
@@ -98,6 +100,7 @@ impl PreparedContext {
             hotword_count: 0,
             super_hotword_count: 0,
             recent_turn_count: self.recent_turns.len(),
+            visible_text_chars: snapshot.map_or(0, |s| s.cursor.visible_text.chars().count()),
             redacted_count: self.redacted_count,
             ax_elapsed_ms: snapshot.map_or(0, |s| s.capture_elapsed_ms),
             inference_elapsed_us: self.inference_elapsed_us,
@@ -130,7 +133,8 @@ impl ContextDiagnostics {
             "domain":self.domain,"position":self.position,"intent":self.intent,"language":self.language,"format":self.format,
             "confidence":self.confidence,"predicted_terms":self.predicted_terms,
             "hotword_count":self.hotword_count,"super_hotword_count":self.super_hotword_count,
-            "recent_turn_count":self.recent_turn_count,"redacted_count":self.redacted_count,
+            "recent_turn_count":self.recent_turn_count,"visible_text_chars":self.visible_text_chars,
+            "redacted_count":self.redacted_count,
             "ax_elapsed_ms":self.ax_elapsed_ms,"inference_elapsed_us":self.inference_elapsed_us,
             "injection":self.injection,"boundary_adjusted":self.boundary_adjusted
         })
@@ -179,5 +183,47 @@ mod tests {
         ] {
             assert!(!j.to_string().contains(text), "{j}");
         }
+    }
+
+    #[test]
+    fn visible_text_exposes_char_count_only_and_never_leaks_raw_content() {
+        let raw = json!({
+            "app_name": "T3 Code",
+            "visible_text": "OnlyRawVisibleText"
+        });
+        let config = Config::default();
+        let p = SmartContextEngine::prepare(
+            &config,
+            ContextInput {
+                snapshot: Some(&raw),
+                ..Default::default()
+            },
+        );
+        let j = p
+            .diagnostics(1, 2, InjectionStatus::IncludedInStart)
+            .to_public_json();
+        assert_eq!(j["visible_text_chars"], "OnlyRawVisibleText".chars().count());
+        assert!(!j.to_string().contains("OnlyRawVisibleText"), "{j}");
+
+        let multiline = json!({
+            "app_name": "T3 Code",
+            "visible_text": "界面机密正文段落\n检查 `ScreenContextCache` 和 sk-live999999"
+        });
+        let p2 = SmartContextEngine::prepare(
+            &config,
+            ContextInput {
+                snapshot: Some(&multiline),
+                ..Default::default()
+            },
+        );
+        let j2 = p2
+            .diagnostics(1, 3, InjectionStatus::IncludedInStart)
+            .to_public_json();
+        assert!(j2["visible_text_chars"].as_u64().unwrap() > 10);
+        assert_eq!(j2["redacted_count"], 1);
+        let serialized = j2.to_string();
+        assert!(!serialized.contains("界面机密正文段落"), "{j2}");
+        assert!(!serialized.contains("sk-live999999"), "{j2}");
+        assert!(!serialized.contains("\"visible_text\":"), "{j2}");
     }
 }

@@ -612,17 +612,20 @@ impl Provider {
         if use_compatible {
             let user_content = if let Some(image) = stage2_image {
                 let data_url = format!("data:image/jpeg;base64,{}", image.base64());
+                let vision_user_text = format!(
+                    "屏幕截图仅用于对齐界面上可见的专有名词、代码标识符与原文拼写；若口述与截图无关则完全忽略，绝不复述或描述截图。\n\n{user_text}"
+                );
                 json!([
                     {
                         "type": "image_url",
                         "image_url": {
                             "url": data_url,
-                            "detail": "low"
+                            "detail": "high"
                         }
                     },
                     {
                         "type": "text",
-                        "text": user_text
+                        "text": vision_user_text
                     }
                 ])
             } else {
@@ -1167,7 +1170,7 @@ mod tests {
         assert!(user.contains("代码编辑"));
         assert!(user.ends_with("<transcript>\n嗯测试一下\n</transcript>"));
 
-        // Attaching an ROI image produces an OpenAI-compatible multimodal array with detail="low".
+        // Attaching an ROI image produces an OpenAI-compatible multimodal array with detail="high".
         provider.enable_screen_context()?;
         let jpeg = vocal_more_core::runtime::ScreenImage::from_jpeg(bytes::Bytes::from_static(&[
             0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10,
@@ -1178,7 +1181,7 @@ mod tests {
         assert!(compatible_img);
         let parts = payload_img["messages"][1]["content"].as_array().unwrap();
         assert_eq!(parts[0]["type"], "image_url");
-        assert_eq!(parts[0]["image_url"]["detail"], "low");
+        assert_eq!(parts[0]["image_url"]["detail"], "high");
         assert!(
             parts[0]["image_url"]["url"]
                 .as_str()

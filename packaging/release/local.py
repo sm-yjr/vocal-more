@@ -723,7 +723,7 @@ def run_local_release(
             done("sparkle_feed", t0)
 
     t0 = step("Stage and verify GitHub Release assets")
-    publish.stage(
+    _, staged_release = publish.stage(
         api,
         candidate_dir,
         context,
@@ -731,6 +731,7 @@ def run_local_release(
         require_tag=False,
         prechecked_baseline=baseline_result,
         existing_release=prestaged_draft,
+        return_release=True,
     )
     done("stage", t0)
 
@@ -741,6 +742,7 @@ def run_local_release(
         context,
         read_public=read_public,
         require_tag=False,
+        staged_release=staged_release,
         prechecked_baseline=baseline_result,
     )
     done("commit", t0)

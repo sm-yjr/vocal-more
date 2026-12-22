@@ -39,6 +39,7 @@ CURSOR_CONTEXT_FIELDS = (
     "after_cursor",
     "selected_text",
 )
+OPTIONAL_CURSOR_CONTEXT_FIELDS = ("visible_text",)
 
 
 class ManifestError(ValueError):
@@ -57,9 +58,10 @@ class CursorContextSnapshot:
     before_cursor: str
     after_cursor: str
     selected_text: str
+    visible_text: str = ""
 
     def to_dict(self) -> dict[str, str]:
-        return {
+        payload = {
             "app_name": self.app_name,
             "app_bundle_id": self.app_bundle_id,
             "window_title": self.window_title,
@@ -67,6 +69,9 @@ class CursorContextSnapshot:
             "after_cursor": self.after_cursor,
             "selected_text": self.selected_text,
         }
+        if self.visible_text:
+            payload["visible_text"] = self.visible_text
+        return payload
 
     def has_content(self) -> bool:
         return any(
@@ -75,6 +80,7 @@ class CursorContextSnapshot:
                 self.before_cursor,
                 self.after_cursor,
                 self.selected_text,
+                self.visible_text,
             )
         )
 
@@ -255,6 +261,15 @@ def load_context_manifest(path: str | Path) -> EvalManifest:
                 ctx_values[field] = ""
             elif isinstance(val, str):
                 ctx_values[field] = val
+            else:
+                raise ManifestError(
+                    f"Sample {sample_id} cursor_context.{field} must be a string"
+                )
+        for field in OPTIONAL_CURSOR_CONTEXT_FIELDS:
+            if field not in raw_ctx or raw_ctx[field] is None:
+                ctx_values[field] = ""
+            elif isinstance(raw_ctx[field], str):
+                ctx_values[field] = raw_ctx[field]
             else:
                 raise ManifestError(
                     f"Sample {sample_id} cursor_context.{field} must be a string"
@@ -881,6 +896,7 @@ def evaluate_sample(
             "raw_text": "",
             "expected_terms": list(sample.expected_terms),
             "tags": list(sample.tags),
+            "has_visible_text": bool(sample.cursor_context.visible_text),
             "stop_to_final_ms": None,
             "context_accepted": None,
             "error": "",
@@ -900,6 +916,7 @@ def evaluate_sample(
             "raw_text": "",
             "expected_terms": list(sample.expected_terms),
             "tags": list(sample.tags),
+            "has_visible_text": bool(sample.cursor_context.visible_text),
             "stop_to_final_ms": None,
             "context_accepted": None,
             "error": f"{type(exc).__name__}: {exc}",
@@ -921,6 +938,7 @@ def evaluate_sample(
                 "raw_text": "",
                 "expected_terms": list(sample.expected_terms),
                 "tags": list(sample.tags),
+                "has_visible_text": bool(sample.cursor_context.visible_text),
                 "stop_to_final_ms": None,
                 "context_accepted": None,
                 "error": f"Failed reading screen_image {screen_path}: {exc}",
@@ -1021,6 +1039,7 @@ def evaluate_sample(
             "expected_terms": list(sample.expected_terms),
             "forbidden_terms": list(sample.forbidden_terms),
             "tags": list(sample.tags),
+            "has_visible_text": bool(sample.cursor_context.visible_text),
             "stop_to_final_ms": round(stop_to_final_ms, 2),
             "context_accepted": context_accepted,
             "metrics": metrics,
@@ -1041,6 +1060,7 @@ def evaluate_sample(
             "raw_text": "",
             "expected_terms": list(sample.expected_terms),
             "tags": list(sample.tags),
+            "has_visible_text": bool(sample.cursor_context.visible_text),
             "stop_to_final_ms": None,
             "context_accepted": context_accepted,
             "error": f"{type(exc).__name__}: {exc}",
@@ -1164,6 +1184,31 @@ def compute_deltas(
     return deltas
 
 
+def _is_visible_ui_row(row: Mapping[str, Any]) -> bool:
+    return bool(row.get("has_visible_text")) or "visible_ui" in (row.get("tags") or ())
+
+
+def compute_slice_summaries(
+    profile_results: Mapping[str, Sequence[dict[str, Any]]],
+    *,
+    baseline: str = "off",
+) -> dict[str, dict[str, Any]]:
+    slices: dict[str, dict[str, Any]] = {}
+    visible_results = {
+        name: [row for row in rows if _is_visible_ui_row(row)]
+        for name, rows in profile_results.items()
+    }
+    if any(visible_results.values()):
+        slices["visible_ui"] = {
+            "summaries": {
+                name: aggregate_profile(name, rows)
+                for name, rows in visible_results.items()
+            },
+            "deltas_vs_off": compute_deltas(visible_results, baseline=baseline),
+        }
+    return slices
+
+
 def evaluate_profiles(
     manifest: EvalManifest,
     profiles: Sequence[ProfileSpec],
@@ -1212,6 +1257,7 @@ def evaluate_profiles(
             profile_summaries[profile.name] = aggregate_profile(profile.name, rows)
 
     deltas = compute_deltas(profile_results, baseline="off")
+    slices = compute_slice_summaries(profile_results, baseline="off")
     return {
         "schema_version": 1,
         "suite_id": manifest.suite_id,
@@ -1230,6 +1276,7 @@ def evaluate_profiles(
         },
         "summaries": profile_summaries,
         "deltas_vs_off": deltas,
+        "slices": slices,
         "results": profile_results,
     }
 
@@ -1339,6 +1386,52 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
             )
 
     results = report.get("results") or {}
+    slices = report.get("slices")
+    if slices is None and results:
+        slices = compute_slice_summaries(results, baseline="off")
+    visible_slice = (slices or {}).get("visible_ui")
+    if visible_slice and visible_slice.get("summaries"):
+        lines.append("")
+        lines.append("## Visible UI Slice (`visible_text`)")
+        lines.append("")
+        lines.append(
+            "| Profile | Ok / Fail / Skip | Norm CER | U-CER | Raw CER | Term Hit (Exact) | Term Hit (CI) | Over-Bias FA | Stop→Final p50 | Stop→Final p95 |"
+        )
+        lines.append(
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        )
+        slice_summaries = visible_slice["summaries"]
+        for name in profiles:
+            if name not in slice_summaries:
+                continue
+            summary = slice_summaries[name]
+            counts = f"{summary['success_count']} / {summary['failed_count']} / {summary['skipped_count']}"
+            exact_str = (
+                f"{summary['term_hit_exact_hits']}/{summary['term_total']} "
+                f"({_fmt_pct(summary['term_hit_exact_rate'])})"
+                if summary["term_total"]
+                else "n/a"
+            )
+            ci_str = (
+                f"{summary['term_hit_ci_hits']}/{summary['term_total']} "
+                f"({_fmt_pct(summary['term_hit_ci_rate'])})"
+                if summary["term_total"]
+                else "n/a"
+            )
+            fa_total = summary.get("false_alarm_total", 0)
+            fa_str = (
+                f"{summary.get('false_alarm_hits', 0)}/{fa_total} "
+                f"({_fmt_pct(summary.get('false_alarm_rate'))})"
+                if fa_total
+                else "n/a"
+            )
+            lines.append(
+                f"| `{name}` | {counts} | {_fmt_pct(summary['normalized_cer'])} | "
+                f"{_fmt_pct(summary.get('unbiased_cer'))} | "
+                f"{_fmt_pct(summary['raw_cer'])} | {exact_str} | {ci_str} | {fa_str} | "
+                f"{_fmt_ms(summary['stop_to_final_ms_p50'])} | {_fmt_ms(summary['stop_to_final_ms_p95'])} |"
+            )
+
     if profiles and results:
         lines.append("")
         lines.append("## Per-Sample Breakdown")

@@ -298,9 +298,9 @@ class GitHub:
                 return items
         raise ReleaseError("GitHub pagination exceeded supported limit")
 
-    def release(self, tag: str):
+    def release(self, tag: str, *, include_drafts: bool = True):
         release = self.optional("releases/tags/" + quote(tag, safe=""))
-        if release is not None:
+        if release is not None or not include_drafts:
             return release
         # The tag endpoint only returns published releases. Drafts are visible
         # to the authenticated publisher in the release listing instead.

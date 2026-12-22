@@ -60,6 +60,12 @@ pub fn classify(s: &CursorSnapshot) -> Domain {
         "zed.dev",
         "dev.zed",
         "sublime",
+        "t3code",
+        "t3 code",
+        "t3tools",
+        "antigravity",
+        "claude",
+        "codex",
     ]) {
         Code
     } else if has(&[
@@ -127,6 +133,13 @@ mod tests {
             (json!({"app_name":"Notes"}), Domain::Notes),
             (json!({"app_name":"Safari"}), Domain::Browser),
             (json!({"app_name":"Finder"}), Domain::General),
+            (
+                json!({"bundle_id":"dev.t3tools.t3code","app_name":"T3 Code"}),
+                Domain::Code,
+            ),
+            (json!({"app_name":"Antigravity"}), Domain::Code),
+            (json!({"app_name":"Claude"}), Domain::Code),
+            (json!({"app_name":"Codex"}), Domain::Code),
         ] {
             assert_eq!(classify(&parse_snapshot(&v, &[]).unwrap()), d);
         }

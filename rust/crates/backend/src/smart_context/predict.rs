@@ -70,10 +70,16 @@ pub(super) fn predict(p: &PreparedContext, domain: Domain) -> InputPrediction {
         return result;
     };
     result.position = position(s);
-    result.language = language(&format!(
+    let composer_text = format!(
         "{} {} {}",
         s.cursor.before_cursor, s.cursor.selected_text, s.cursor.after_cursor
-    ));
+    );
+    result.language = if composer_text.trim().is_empty() {
+        let visible_head = super::snapshot::head(&s.cursor.visible_text, 300);
+        language(&format!("{visible_head} {}", s.cursor.window_title))
+    } else {
+        language(&composer_text)
+    };
     let list = s.boundary.list_marker.is_some();
     let comment = domain == Domain::Code
         && ["//", "/*", "* ", "# "]
@@ -158,16 +164,81 @@ fn close(a: &str, b: &str) -> bool {
     a.clone().skip(1).eq(b.clone()) || a.clone().eq(b.clone().skip(1)) || a.skip(1).eq(b.skip(1))
 }
 
+fn split_transcript_words(transcript: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut prev_is_ascii = None;
+    for ch in transcript.chars() {
+        if !ch.is_alphanumeric() {
+            if !current.is_empty() {
+                words.push(compact(&current));
+                current.clear();
+            }
+            prev_is_ascii = None;
+            continue;
+        }
+        let is_ascii = ch.is_ascii_alphanumeric();
+        if prev_is_ascii.is_some_and(|prev| prev != is_ascii) && !current.is_empty() {
+            words.push(compact(&current));
+            current.clear();
+        }
+        current.push(ch);
+        prev_is_ascii = Some(is_ascii);
+    }
+    if !current.is_empty() {
+        words.push(compact(&current));
+    }
+    words.retain(|w| !w.is_empty());
+    words
+}
+
+fn split_identifier_parts(term: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    for segment in term.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if segment.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = segment.chars().collect();
+        let mut start = 0;
+        for i in 1..chars.len() {
+            let prev = chars[i - 1];
+            let curr = chars[i];
+            let next = chars.get(i + 1).copied();
+            let boundary = (prev.is_ascii_lowercase() && curr.is_ascii_uppercase())
+                || (prev.is_ascii_digit() && curr.is_ascii_alphabetic())
+                || (prev.is_ascii_alphabetic() && curr.is_ascii_digit())
+                || (prev.is_ascii_uppercase()
+                    && curr.is_ascii_uppercase()
+                    && next.is_some_and(|n| n.is_ascii_lowercase()));
+            if boundary {
+                let part: String = chars[start..i]
+                    .iter()
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                if !part.is_empty() {
+                    parts.push(part);
+                }
+                start = i;
+            }
+        }
+        let tail: String = chars[start..]
+            .iter()
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if !tail.is_empty() {
+            parts.push(tail);
+        }
+    }
+    parts
+}
+
 pub fn refine_for_transcript(prediction: &InputPrediction, transcript: &str) -> Vec<String> {
     let plain = compact(transcript);
     if plain.is_empty() {
         return vec![];
     }
-    let words: Vec<_> = transcript
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(compact)
-        .collect();
+    let plain_chars: Vec<char> = plain.chars().collect();
+    let words = split_transcript_words(transcript);
     let relevance = |term: &str| {
         let key = compact(term);
         if key.is_empty() {
@@ -182,11 +253,49 @@ pub fn refine_for_transcript(prediction: &InputPrediction, transcript: &str) -> 
             .map(|c| c.to_ascii_lowercase())
             .collect();
         if (initials.len() >= 2 && words.contains(&initials))
-            || (plain.chars().count() >= 3 && key.contains(&plain))
+            || (plain_chars.len() >= 3 && key.contains(&plain))
         {
             return 2;
         }
-        if key.chars().count() >= 4 && words.iter().any(|w| close(&key, w)) {
+        let parts = split_identifier_parts(term);
+        if parts.len() >= 2 {
+            let mut matched = 0usize;
+            let mut seen_parts = std::collections::HashSet::new();
+            for part in &parts {
+                if part.len() < 4 || !seen_parts.insert(part.as_str()) {
+                    continue;
+                }
+                if plain.contains(part.as_str())
+                    || (part.len() >= 5 && words.iter().any(|w| close(part, w)))
+                {
+                    matched += 1;
+                }
+            }
+            if matched >= 2 {
+                return 2;
+            }
+            if matched == 1 {
+                return 1;
+            }
+        }
+        let key_chars: Vec<char> = key.chars().collect();
+        if key_chars.iter().any(|&c| is_cjk(c)) {
+            if key_chars.len() >= 3
+                && plain_chars.len() >= key_chars.len()
+                && plain_chars.windows(key_chars.len()).any(|window| {
+                    key_chars
+                        .iter()
+                        .zip(window.iter())
+                        .filter(|(a, b)| a != b)
+                        .count()
+                        <= 1
+                })
+            {
+                return 1;
+            }
+            return 0;
+        }
+        if key_chars.len() >= 4 && words.iter().any(|w| close(&key, w)) {
             return 1;
         }
         0
@@ -297,6 +406,57 @@ mod tests {
         );
         let hits = refine_for_transcript(&p.prediction, "百炼 SA Tokjo");
         assert_eq!(hits, ["DashScope", "SpeechAnalyzer", "Tokio"]);
+        assert!(refine_for_transcript(&p.prediction, "无关内容").is_empty());
+    }
+
+    #[test]
+    fn empty_composer_infers_language_from_visible_text_and_window_title() {
+        let zh = infer(json!({
+            "app_name": "T3 Code",
+            "window_title": "声学模型设计",
+            "before_cursor": "",
+            "visible_text": "请检查低声耳语模式下的降噪链路和缓冲延迟"
+        }));
+        assert_eq!(zh.language, LanguageHint::Chinese);
+
+        let en = infer(json!({
+            "app_name": "T3 Code",
+            "window_title": "Session Overview",
+            "before_cursor": "",
+            "visible_text": "Review the latency benchmark before shipping the release."
+        }));
+        assert_eq!(en.language, LanguageHint::English);
+    }
+
+    #[test]
+    fn refine_recalls_cjk_homophones_and_split_identifiers_without_false_positives() {
+        let p = SmartContextEngine::prepare(
+            &Config::default(),
+            ContextInput {
+                snapshot: Some(&json!({
+                    "app_name": "T3 Code",
+                    "before_cursor": "",
+                    "visible_text": "模块：ButterworthHighpass、ScreenContextCache、《声学模型》、《语义记忆》、「百炼」"
+                })),
+                ..Default::default()
+            },
+        );
+        // CJK 1-char homophone substitutions (>= 3 chars)
+        let hits = refine_for_transcript(&p.prediction, "请检查一下升学模型的参数");
+        assert!(hits.contains(&"声学模型".to_string()), "{hits:?}");
+        let hits = refine_for_transcript(&p.prediction, "把语意记忆打开");
+        assert!(hits.contains(&"语义记忆".to_string()), "{hits:?}");
+        // 2-char CJK word does NOT match on 1-char mismatch (50% difference is too noisy)
+        let hits = refine_for_transcript(&p.prediction, "打开百练控制台");
+        assert!(!hits.contains(&"百炼".to_string()), "{hits:?}");
+        // Split-identifier component matches
+        let hits = refine_for_transcript(&p.prediction, "把 butter worth high pass 调低");
+        assert!(hits.contains(&"ButterworthHighpass".to_string()), "{hits:?}");
+        let hits = refine_for_transcript(&p.prediction, "清理一下 screen context 缓存");
+        assert!(hits.contains(&"ScreenContextCache".to_string()), "{hits:?}");
+        let hits = refine_for_transcript(&p.prediction, "调一下 high pass 参数");
+        assert!(hits.contains(&"ButterworthHighpass".to_string()), "{hits:?}");
+        // Unrelated transcript MUST stay empty
         assert!(refine_for_transcript(&p.prediction, "无关内容").is_empty());
     }
 }

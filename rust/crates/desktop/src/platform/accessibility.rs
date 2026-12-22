@@ -9,10 +9,11 @@ use anyhow::{Context, Result, bail};
 use objc2::{msg_send, rc::autoreleasepool, runtime::AnyObject};
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
     ptr,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
     },
@@ -25,6 +26,16 @@ use std::{
 pub const AX_CAPTURE_BUDGET: Duration = Duration::from_millis(150);
 /// Pre-dictation cursor context runs concurrently with audio/network startup.
 pub const AX_CONTEXT_BUDGET: Duration = Duration::from_millis(80);
+const AX_VISIBLE_UI_BUDGET: Duration = Duration::from_millis(220);
+const AX_ELECTRON_WAKE_WAIT_STEPS: usize = 6;
+const AX_ELECTRON_WAKE_STEP: Duration = Duration::from_millis(20);
+const MAX_VISIBLE_UI_NODES: usize = 220;
+const MAX_VISIBLE_UI_DEPTH: usize = 18;
+const MAX_VISIBLE_UI_ABS_DEPTH: usize = 36;
+const MAX_VISIBLE_UI_TEXT_CHARS: usize = 2400;
+const MAX_NODE_AX_VALUE_UNITS: isize = 4000;
+const MAX_NODE_VISIBLE_RANGE_UNITS: isize = 2000;
+const MAX_CURSOR_VISIBLE_RANGE_UNITS: isize = 1200;
 fn remaining_timeout(deadline: Instant, now: Instant) -> Option<f32> {
     let remaining = deadline.checked_duration_since(now)?;
     (!remaining.is_zero()).then(|| remaining.min(Duration::from_millis(80)).as_secs_f32())
@@ -301,50 +312,149 @@ fn url_or_text_attribute(element: ffi::Ref, name: &str, deadline: Instant) -> Op
     }
 }
 
-fn is_chromium_or_electron_bundle(bundle: &str) -> bool {
+fn is_known_electron_bundle_id(bundle: &str) -> bool {
     let lower = bundle.trim().to_ascii_lowercase();
-    lower.starts_with("com.todesktop.")
-        || lower.starts_with("com.microsoft.vscode")
-        || lower.starts_with("com.google.chrome")
-        || lower.starts_with("com.electron.")
-        || matches!(
-            lower.as_str(),
-            "company.thebrowser.browser"
-                | "com.tinyspeck.slackmacgap"
-                | "com.hnc.discord"
-                | "notion.id"
-                | "com.brave.browser"
-                | "com.microsoft.edgemac"
-        )
+    const KNOWN_PREFIXES: [&str; 10] = [
+        "com.todesktop.",
+        "com.microsoft.vscode",
+        "com.electron.",
+        "com.t3tools.t3code",
+        "dev.t3tools.t3code",
+        "com.anthropic.claudefordesktop",
+        "md.obsidian",
+        "com.tinyspeck.slackmacgap",
+        "com.hnc.discord",
+        "notion.id",
+    ];
+    KNOWN_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
 }
 
-fn ensure_chromium_manual_accessibility(pid: i32, bundle: &str, app_el: ffi::Ref) {
-    if pid <= 0 || !is_chromium_or_electron_bundle(bundle) {
-        return;
-    }
-    static NUDGED_PIDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<i32>>> =
-        std::sync::OnceLock::new();
-    let set = NUDGED_PIDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-    let Ok(mut guard) = set.lock() else {
-        return;
+fn plist_indicates_electron(plist_path: &Path) -> bool {
+    let Some(path_str) = plist_path.to_str() else {
+        return false;
     };
-    if guard.contains(&pid) {
-        return;
+    if !plist_path.is_file() {
+        return false;
     }
-    if guard.len() >= 64 {
-        guard.clear();
+    autoreleasepool(|_| unsafe {
+        let ns_path = ns(path_str);
+        let dict: Option<objc2::rc::Retained<AnyObject>> =
+            msg_send![class(c"NSDictionary"), dictionaryWithContentsOfFile: &*ns_path];
+        let Some(dict) = dict else {
+            return false;
+        };
+        let principal_key = ns("NSPrincipalClass");
+        let principal: Option<objc2::rc::Retained<AnyObject>> =
+            msg_send![&*dict, objectForKey: &*principal_key];
+        if let Some(principal) = principal
+            && ffi::cf_string(objc2::rc::Retained::as_ptr(&principal).cast())
+                .is_some_and(|value| value == "AtomApplication")
+        {
+            return true;
+        }
+        let asar_key = ns("ElectronAsarIntegrity");
+        let asar: Option<objc2::rc::Retained<AnyObject>> =
+            msg_send![&*dict, objectForKey: &*asar_key];
+        asar.is_some()
+    })
+}
+
+fn is_electron_or_cef_bundle_path(bundle_path: &Path) -> bool {
+    let contents = bundle_path.join("Contents");
+    let frameworks = contents.join("Frameworks");
+    frameworks.join("Electron Framework.framework").exists()
+        || frameworks
+            .join("Chromium Embedded Framework.framework")
+            .exists()
+        || plist_indicates_electron(&contents.join("Info.plist"))
+}
+
+fn detect_electron_or_cef(bundle_path: Option<&Path>, bundle: &str) -> bool {
+    bundle_path.is_some_and(is_electron_or_cef_bundle_path) || is_known_electron_bundle_id(bundle)
+}
+
+fn app_bundle_path(pid: i32) -> Option<PathBuf> {
+    if pid <= 0 {
+        return None;
     }
-    guard.insert(pid);
-    drop(guard);
+    unsafe {
+        let app: Option<objc2::rc::Retained<AnyObject>> =
+            msg_send![class(c"NSRunningApplication"), runningApplicationWithProcessIdentifier:pid];
+        let app = app?;
+        let url: Option<objc2::rc::Retained<AnyObject>> = msg_send![&*app, bundleURL];
+        let url = url?;
+        let path: Option<objc2::rc::Retained<objc2_foundation::NSString>> = msg_send![&*url, path];
+        path.map(|value| PathBuf::from(value.to_string()))
+    }
+}
+
+fn is_electron_or_cef_app(pid: i32, bundle: &str) -> bool {
+    static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let bundle_path = app_bundle_path(pid);
+    let cache_key = bundle_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| bundle.trim().to_ascii_lowercase());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if !cache_key.is_empty()
+        && let Ok(guard) = cache.lock()
+        && let Some(&cached) = guard.get(&cache_key)
+    {
+        return cached;
+    }
+    let detected = detect_electron_or_cef(bundle_path.as_deref(), bundle);
+    if !cache_key.is_empty()
+        && let Ok(mut guard) = cache.lock()
+    {
+        if guard.len() >= 128 {
+            guard.clear();
+        }
+        guard.insert(cache_key, detected);
+    }
+    detected
+}
+
+fn ensure_electron_manual_accessibility(
+    pid: i32,
+    bundle: &str,
+    app_el: ffi::Ref,
+    deadline: Instant,
+) -> bool {
+    if pid <= 0 || !is_electron_or_cef_app(pid, bundle) {
+        return false;
+    }
+    static NUDGED_PIDS: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
+    let set = NUDGED_PIDS.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(guard) = set.lock()
+        && guard.contains(&pid)
+    {
+        return false;
+    }
+    if set_timeout(app_el, deadline).is_err() {
+        return false;
+    }
 
     let attr = ns("AXManualAccessibility");
-    unsafe {
-        let _ = ffi::AXUIElementSetAttributeValue(
+    let err = unsafe {
+        ffi::AXUIElementSetAttributeValue(
             app_el,
             objc2::rc::Retained::as_ptr(&attr).cast(),
             ffi::kCFBooleanTrue,
-        );
+        )
+    };
+    if err != 0 {
+        return false;
     }
+    if let Ok(mut guard) = set.lock() {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(pid);
+    }
+    true
 }
 
 fn page_url_from_ancestors(element: ffi::Ref, deadline: Instant) -> String {
@@ -354,7 +464,7 @@ fn page_url_from_ancestors(element: ffi::Ref, deadline: Instant) -> String {
         return url;
     }
     let mut current = attribute(element, "AXParent", deadline);
-    for _ in 0..4 {
+    for _ in 0..3 {
         let Some(node) = current else {
             break;
         };
@@ -485,7 +595,7 @@ impl Field {
         }
         match self.role.as_str() {
             "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" => FieldAccess::Text,
-            "AXWebArea" => match web_is_editable() {
+            "AXWebArea" | "AXGroup" => match web_is_editable() {
                 Ok(true) => FieldAccess::Text,
                 _ => FieldAccess::NonText,
             },
@@ -797,13 +907,48 @@ fn frontmost_app_identity() -> Option<(String, String)> {
     }
 }
 
-fn cursor_context_snapshot(deadline: Instant, excluded: &[String], privacy_only: bool) -> Value {
+fn frontmost_app_pid() -> Option<i32> {
+    unsafe {
+        let workspace: Option<objc2::rc::Retained<AnyObject>> =
+            msg_send![class(c"NSWorkspace"), sharedWorkspace];
+        let app: Option<objc2::rc::Retained<AnyObject>> =
+            workspace.and_then(|ws| msg_send![&*ws, frontmostApplication]);
+        let app = app?;
+        let pid: i32 = msg_send![&*app, processIdentifier];
+        (pid > 0).then_some(pid)
+    }
+}
+
+struct PhaseBState {
+    pid: i32,
+    app: ffi::Owned,
+    window: Option<ffi::Owned>,
+    focused_el: Option<ffi::Owned>,
+    just_woke: bool,
+    bundle: String,
+    app_name: String,
+}
+
+struct PhaseAResult {
+    snapshot: Value,
+    followup: Option<PhaseBState>,
+}
+
+fn cursor_context_phase_a(
+    deadline: Instant,
+    excluded: &[String],
+    privacy_only: bool,
+) -> PhaseAResult {
     let started = Instant::now();
+    let fast_only = |snapshot| PhaseAResult {
+        snapshot,
+        followup: None,
+    };
     if remaining_timeout(deadline, Instant::now()).is_none() {
-        return Value::Null;
+        return fast_only(Value::Null);
     }
     if !unsafe { ffi::AXIsProcessTrusted() } {
-        return frontmost_app_identity()
+        let snapshot = frontmost_app_identity()
             .filter(|(bundle, _)| !bundle.trim().is_empty())
             .map(|(bundle, app_name)| {
                 let is_excluded = is_excluded_bundle(&bundle, excluded);
@@ -815,33 +960,50 @@ fn cursor_context_snapshot(deadline: Instant, excluded: &[String], privacy_only:
                 })
             })
             .unwrap_or(Value::Null);
+        return fast_only(snapshot);
     }
     let Some(system) = (unsafe { ffi::Owned::from_create(ffi::AXUIElementCreateSystemWide()) })
     else {
-        return Value::Null;
+        return fast_only(Value::Null);
     };
     let Ok(focused_app) = attribute_checked(system.as_ptr(), "AXFocusedApplication", deadline)
     else {
-        return Value::Null;
+        return fast_only(Value::Null);
     };
     let focused_element = || attribute_checked(system.as_ptr(), "AXFocusedUIElement", deadline);
-    let (pid, preloaded_element) = if let Some(pid) = focused_app.as_ref().and_then(element_pid) {
-        (pid, None)
+    let (pid, app_owned, preloaded_element) = if let Some((app, pid)) =
+        focused_app.and_then(|app| {
+            let pid = element_pid(&app)?;
+            Some((app, pid))
+        }) {
+        (pid, Some(app), None)
     } else {
         let Ok(Some(element)) = focused_element() else {
-            return Value::Null;
+            return fast_only(Value::Null);
         };
         let Some(pid) = element_pid(&element) else {
-            return Value::Null;
+            return fast_only(Value::Null);
         };
-        (pid, Some(element))
+        let app = unsafe { ffi::Owned::from_create(ffi::AXUIElementCreateApplication(pid)) };
+        (pid, app, Some(element))
     };
     let (bundle, app_name) = app_identity(pid);
-    cursor_context_if_allowed(&bundle, &app_name, excluded, || {
+    let mut followup = None;
+    let snapshot = cursor_context_if_allowed(&bundle, &app_name, excluded, || {
+        // Wake Electron/CEF manual accessibility BEFORE querying AXFocusedUIElement.
+        let just_woke = app_owned.as_ref().is_some_and(|app_el| {
+            ensure_electron_manual_accessibility(pid, &bundle, app_el.as_ptr(), deadline)
+        });
+
         let focused_el = match preloaded_element {
             Some(element) => Some(element),
             None => match focused_element() {
                 Ok(element) => element,
+                // Electron/Chromium frequently returns kAXErrorCannotComplete (-25204)
+                // right after waking AXManualAccessibility; degrade to focused_el=None
+                // so Phase A still emits app/window metadata and Phase B can retry after
+                // the renderer tree hydrates.
+                Err(()) if remaining_timeout(deadline, Instant::now()).is_some() => None,
                 Err(()) => return Value::Null,
             },
         };
@@ -888,17 +1050,9 @@ fn cursor_context_snapshot(deadline: Instant, excluded: &[String], privacy_only:
                 FieldAccess::Secure => unreachable!("blocked access already returned"),
             })
             .unwrap_or_else(|| CursorCapture::non_text(CursorText::default()));
-        let fallback_app = if focused_app.is_none() {
-            unsafe { ffi::Owned::from_create(ffi::AXUIElementCreateApplication(pid)) }
-        } else {
-            None
-        };
-        let app_ref = focused_app.as_ref().or(fallback_app.as_ref());
-        if let Some(app_el) = app_ref {
-            ensure_chromium_manual_accessibility(pid, &bundle, app_el.as_ptr());
-        }
-        let focused_win =
-            app_ref.and_then(|app_el| attribute(app_el.as_ptr(), "AXFocusedWindow", deadline));
+        let focused_win = app_owned
+            .as_ref()
+            .and_then(|app_el| attribute(app_el.as_ptr(), "AXFocusedWindow", deadline));
         let window_title = focused_win
             .as_ref()
             .and_then(|win| text_attribute(win.as_ptr(), "AXTitle", deadline))
@@ -912,7 +1066,7 @@ fn cursor_context_snapshot(deadline: Instant, excluded: &[String], privacy_only:
             .as_ref()
             .map(|el| page_url_from_ancestors(el.as_ptr(), deadline))
             .unwrap_or_default();
-        json!({
+        let snapshot = json!({
             "is_secure": false,
             "app_bundle_id": bundle,
             "app_name": app_name,
@@ -932,8 +1086,738 @@ fn cursor_context_snapshot(deadline: Instant, excluded: &[String], privacy_only:
             "single_line": single_line,
             "range_quality": capture.range_quality,
             "capture_elapsed_ms": capture_elapsed_ms,
+        });
+        followup = app_owned.map(|app| PhaseBState {
+            pid,
+            app,
+            window: focused_win,
+            focused_el,
+            just_woke,
+            bundle: bundle.clone(),
+            app_name: app_name.clone(),
+        });
+        snapshot
+    });
+    PhaseAResult { snapshot, followup }
+}
+
+fn cursor_context_phase_b(
+    mut state: PhaseBState,
+    mut snapshot: Value,
+    current_epoch: &impl Fn() -> bool,
+) -> Option<Value> {
+    if !current_epoch() || frontmost_app_pid() != Some(state.pid) {
+        return None;
+    }
+    let caret_empty = snapshot["before_cursor"].as_str().unwrap_or("").is_empty()
+        && snapshot["selected_text"].as_str().unwrap_or("").is_empty();
+    if state.just_woke && caret_empty {
+        for _ in 0..AX_ELECTRON_WAKE_WAIT_STEPS {
+            if !current_epoch() || frontmost_app_pid() != Some(state.pid) {
+                return None;
+            }
+            thread::sleep(AX_ELECTRON_WAKE_STEP);
+        }
+        if !current_epoch() || frontmost_app_pid() != Some(state.pid) {
+            return None;
+        }
+    }
+
+    let deadline = Instant::now() + AX_VISIBLE_UI_BUDGET;
+    if state.just_woke && caret_empty {
+        let refreshed_el = attribute(state.app.as_ptr(), "AXFocusedUIElement", deadline)
+            .filter(|el| element_pid(el) == Some(state.pid));
+        if let Some(el) = refreshed_el {
+            let field = Field::classify(el.as_ptr(), deadline);
+            let access = field.access_on(el.as_ptr(), deadline);
+            if access.is_blocked() {
+                if !current_epoch() || frontmost_app_pid() != Some(state.pid) {
+                    return None;
+                }
+                return Some(json!({
+                    "is_secure": true,
+                    "app_bundle_id": state.bundle,
+                    "app_name": state.app_name,
+                }));
+            }
+            let (field_role, field_subrole, field_kind, single_line) =
+                classify_field_metadata(Some(&field), access);
+            let capture = match access {
+                FieldAccess::Text => cursor_capture(el.as_ptr(), deadline),
+                FieldAccess::NonText => non_text_cursor_capture(el.as_ptr(), deadline),
+                FieldAccess::Secure => unreachable!("blocked access already returned"),
+            };
+            snapshot["before_cursor"] = json!(capture.text.before);
+            snapshot["after_cursor"] = json!(capture.text.after);
+            snapshot["selected_text"] = json!(capture.text.selected);
+            snapshot["field_role"] = json!(field_role);
+            snapshot["field_subrole"] = json!(field_subrole);
+            snapshot["field_kind"] = json!(field_kind);
+            snapshot["has_selection"] = json!(capture.has_selection);
+            snapshot["selection_length"] = json!(capture.selection_length);
+            snapshot["at_document_start"] = json!(capture.at_document_start);
+            snapshot["at_document_end"] = json!(capture.at_document_end);
+            snapshot["single_line"] = json!(single_line);
+            snapshot["range_quality"] = json!(capture.range_quality);
+            if snapshot["page_url"].as_str().unwrap_or("").is_empty() {
+                let page_url = page_url_from_ancestors(el.as_ptr(), deadline);
+                if !page_url.is_empty() {
+                    snapshot["page_url"] = json!(page_url);
+                }
+            }
+            state.focused_el = Some(el);
+        }
+    }
+
+    if state.window.is_none() {
+        state.window = attribute(state.app.as_ptr(), "AXFocusedWindow", deadline);
+        if let Some(win) = state.window.as_ref() {
+            if snapshot["window_title"].as_str().unwrap_or("").is_empty()
+                && let Some(title) = text_attribute(win.as_ptr(), "AXTitle", deadline)
+            {
+                snapshot["window_title"] = json!(title);
+            }
+            if snapshot["document_path"].as_str().unwrap_or("").is_empty()
+                && let Some(doc) = url_or_text_attribute(win.as_ptr(), "AXDocument", deadline)
+            {
+                snapshot["document_path"] = json!(doc);
+            }
+        }
+    }
+
+    let before = snapshot["before_cursor"].as_str().unwrap_or("").to_owned();
+    let after = snapshot["after_cursor"].as_str().unwrap_or("").to_owned();
+    let selected = snapshot["selected_text"].as_str().unwrap_or("").to_owned();
+    let win_title = snapshot["window_title"].as_str().unwrap_or("").to_owned();
+    let excluded_texts = [
+        before.as_str(),
+        after.as_str(),
+        selected.as_str(),
+        win_title.as_str(),
+    ];
+
+    let visible_text = state
+        .window
+        .as_ref()
+        .map(|win| {
+            harvest_visible_ui_text(
+                win.as_ptr(),
+                state.focused_el.as_ref().map(|el| el.as_ptr()),
+                deadline,
+                current_epoch,
+                &excluded_texts,
+            )
         })
-    })
+        .unwrap_or_default();
+
+    if !current_epoch() || frontmost_app_pid() != Some(state.pid) {
+        return None;
+    }
+    snapshot["visible_text"] = json!(visible_text);
+    Some(snapshot)
+}
+
+#[derive(Clone, Debug)]
+struct VisibleTextBlock {
+    rect: Option<ffi::Rect>,
+    role: String,
+    text: String,
+    order: usize,
+}
+
+fn is_noise_role(role: &str, abs_depth: usize) -> bool {
+    matches!(
+        role,
+        "AXScrollBar"
+            | "AXSplitter"
+            | "AXMenuBar"
+            | "AXMenu"
+            | "AXMenuItem"
+            | "AXToolbar"
+            | "AXBusyIndicator"
+            | "AXProgressIndicator"
+            | "AXRuler"
+            | "AXGrowArea"
+            | "AXSheet"
+            | "AXDrawer"
+    ) || (abs_depth > 0 && role == "AXWindow")
+}
+
+fn is_primary_text_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXStaticText" | "AXTextArea" | "AXHeading" | "AXLink" | "AXCell" | "AXTextField"
+    )
+}
+
+fn is_valid_non_zero_rect(r: ffi::Rect) -> bool {
+    r.origin.x.is_finite()
+        && r.origin.y.is_finite()
+        && r.size.width.is_finite()
+        && r.size.height.is_finite()
+        && r.size.width > 0.0
+        && r.size.height > 0.0
+}
+
+fn rects_intersect(a: ffi::Rect, b: ffi::Rect) -> bool {
+    let a_right = a.origin.x + a.size.width;
+    let a_bottom = a.origin.y + a.size.height;
+    let b_right = b.origin.x + b.size.width;
+    let b_bottom = b.origin.y + b.size.height;
+    a.origin.x < b_right && a_right > b.origin.x && a.origin.y < b_bottom && a_bottom > b.origin.y
+}
+
+fn horizontal_overlap_ratio(a: ffi::Rect, b: ffi::Rect) -> f64 {
+    let left = a.origin.x.max(b.origin.x);
+    let right = (a.origin.x + a.size.width).min(b.origin.x + b.size.width);
+    let overlap = (right - left).max(0.0);
+    let denom = a.size.width.min(b.size.width).max(1.0);
+    overlap / denom
+}
+
+fn ax_point_slot(raw: Attribute) -> Option<ffi::Point> {
+    let raw = raw.ok()?;
+    let mut value = ffi::Point::default();
+    unsafe {
+        (ffi::CFGetTypeID(raw.as_ptr()) == ffi::AXValueGetTypeID()
+            && ffi::AXValueGetValue(raw.as_ptr(), 1, (&mut value as *mut ffi::Point).cast()))
+        .then_some(value)
+    }
+}
+
+fn ax_size_slot(raw: Attribute) -> Option<ffi::Size> {
+    let raw = raw.ok()?;
+    let mut value = ffi::Size::default();
+    unsafe {
+        (ffi::CFGetTypeID(raw.as_ptr()) == ffi::AXValueGetTypeID()
+            && ffi::AXValueGetValue(raw.as_ptr(), 2, (&mut value as *mut ffi::Size).cast()))
+        .then_some(value)
+    }
+}
+
+fn ax_children_from_slot(slot: Attribute) -> Vec<ffi::Owned> {
+    let Ok(arr) = slot else {
+        return Vec::new();
+    };
+    let ptr = arr.as_ptr();
+    unsafe {
+        if ffi::CFGetTypeID(ptr) != ffi::CFArrayGetTypeID() {
+            return Vec::new();
+        }
+        let count = ffi::CFArrayGetCount(ptr);
+        if count <= 0 {
+            return Vec::new();
+        }
+        let count = count as usize;
+        let mut out = Vec::with_capacity(count.min(60));
+        let mut push_idx = |idx: usize| {
+            let child = ffi::CFArrayGetValueAtIndex(ptr, idx as isize);
+            if !child.is_null()
+                && ffi::CFGetTypeID(child) == AXUIElementGetTypeID()
+                && let Some(owned) = ffi::Owned::retain(child)
+            {
+                out.push(owned);
+            }
+        };
+        if count <= 60 {
+            for idx in 0..count {
+                push_idx(idx);
+            }
+        } else {
+            for idx in 0..20 {
+                push_idx(idx);
+            }
+            for idx in (count - 40)..count {
+                push_idx(idx);
+            }
+        }
+        out
+    }
+}
+
+fn bounded_ax_value_str(element: ffi::Ref, limit: isize, deadline: Instant) -> Option<String> {
+    let value = attribute_checked(element, "AXValue", deadline).ok()??;
+    let ptr = value.as_ptr();
+    unsafe {
+        if ffi::CFGetTypeID(ptr) != ffi::CFStringGetTypeID() {
+            return None;
+        }
+        let len = ffi::CFStringGetLength(ptr);
+        if len <= 0 || len > limit {
+            return None;
+        }
+        ffi::cf_string(ptr)
+    }
+}
+
+fn string_for_range_bounded(
+    element: ffi::Ref,
+    start: isize,
+    end: isize,
+    max_units: isize,
+    deadline: Instant,
+) -> Option<String> {
+    if start < 0 || end <= start || max_units <= 0 {
+        return None;
+    }
+    let range = ffi::Range {
+        location: start,
+        length: (end - start).min(max_units),
+    };
+    let parameter = unsafe {
+        ffi::Owned::from_create(ffi::AXValueCreate(
+            AX_VALUE_RANGE,
+            (&range as *const ffi::Range).cast(),
+        ))
+    }?;
+    let name = ns("AXStringForRange");
+    set_timeout(element, deadline).ok()?;
+    let mut out = ptr::null();
+    let error = unsafe {
+        ffi::AXUIElementCopyParameterizedAttributeValue(
+            element,
+            objc2::rc::Retained::as_ptr(&name).cast(),
+            parameter.as_ptr(),
+            &mut out,
+        )
+    };
+    let value = unsafe { ffi::Owned::from_create(out) };
+    if error != 0 || Instant::now() >= deadline {
+        return None;
+    }
+    let ptr = value?.as_ptr();
+    unsafe {
+        if ffi::CFGetTypeID(ptr) != ffi::CFStringGetTypeID() {
+            return None;
+        }
+        let total = ffi::CFStringGetLength(ptr);
+        if total <= 0 {
+            return None;
+        }
+        let take = total.min(max_units);
+        let mut units = vec![0_u16; take as usize];
+        ffi::CFStringGetCharacters(
+            ptr,
+            ffi::Range {
+                location: 0,
+                length: take,
+            },
+            units.as_mut_ptr(),
+        );
+        let decoded = decode_window(&units);
+        (!decoded.is_empty()).then_some(decoded)
+    }
+}
+
+fn visible_character_text(
+    element: ffi::Ref,
+    max_units: isize,
+    deadline: Instant,
+) -> Option<String> {
+    let range = range_slot(attribute_slot(element, "AXVisibleCharacterRange", deadline)).ok()??;
+    if range.location < 0 || range.length <= 0 {
+        return None;
+    }
+    let clamped_len = range.length.min(max_units);
+    let end = range.location.checked_add(range.length)?;
+    let start = end.saturating_sub(clamped_len);
+    string_for_range_bounded(element, start, end, max_units, deadline)
+}
+
+fn harvest_visible_ui_text(
+    window: ffi::Ref,
+    focused_el: Option<ffi::Ref>,
+    deadline: Instant,
+    current_epoch: &impl Fn() -> bool,
+    excluded_texts: &[&str],
+) -> String {
+    let Some(root) = (unsafe { ffi::Owned::retain(window) }) else {
+        return String::new();
+    };
+    let window_bounds = element_bounds(window, deadline).filter(|r| is_valid_non_zero_rect(*r));
+    let focused_bounds = focused_el
+        .and_then(|el| element_bounds(el, deadline))
+        .filter(|r| is_valid_non_zero_rect(*r));
+
+    let mut queue: VecDeque<(ffi::Owned, usize, usize)> = VecDeque::new();
+    queue.push_back((root, 0, 0));
+
+    let mut blocks = Vec::new();
+    let mut visited = 0_usize;
+
+    while let Some((node, local_depth, abs_depth)) = queue.pop_front() {
+        if visited >= MAX_VISIBLE_UI_NODES
+            || remaining_timeout(deadline, Instant::now()).is_none()
+            || !current_epoch()
+        {
+            break;
+        }
+        visited += 1;
+
+        let Ok(
+            [
+                role_slot,
+                subrole_slot,
+                title_slot,
+                desc_slot,
+                pos_slot,
+                size_slot,
+                num_chars_slot,
+                vis_children_slot,
+                children_slot,
+            ],
+        ) = batch(
+            node.as_ptr(),
+            [
+                "AXRole",
+                "AXSubrole",
+                "AXTitle",
+                "AXDescription",
+                "AXPosition",
+                "AXSize",
+                "AXNumberOfCharacters",
+                "AXVisibleChildren",
+                "AXChildren",
+            ],
+            deadline,
+        )
+        else {
+            continue;
+        };
+
+        let role = string_slot(role_slot).unwrap_or_default();
+        let subrole_needs_recheck = matches!(subrole_slot, Err(SlotError::Null));
+        let mut subrole = string_slot(subrole_slot).unwrap_or_default();
+        if subrole_needs_recheck
+            && matches!(
+                role.as_str(),
+                "AXTextField"
+                    | "AXTextArea"
+                    | "AXComboBox"
+                    | "AXSearchField"
+                    | "AXGroup"
+                    | "AXWebArea"
+            )
+            && let Ok(resolved) = string_slot(attribute_slot(node.as_ptr(), "AXSubrole", deadline))
+        {
+            subrole = resolved;
+        }
+
+        // Strict security pruning: never read value or children of a secure node.
+        if is_secure_marker(&role) || is_secure_marker(&subrole) {
+            continue;
+        }
+        if is_noise_role(&role, abs_depth) {
+            continue;
+        }
+
+        let node_rect = ax_point_slot(pos_slot)
+            .zip(ax_size_slot(size_slot))
+            .map(|(origin, size)| ffi::Rect { origin, size })
+            .filter(|r| is_valid_non_zero_rect(*r));
+        if let (Some(wb), Some(nr)) = (window_bounds, node_rect)
+            && !rects_intersect(wb, nr)
+        {
+            continue;
+        }
+
+        let vis_children = ax_children_from_slot(vis_children_slot);
+        let children = if !vis_children.is_empty() {
+            vis_children
+        } else {
+            ax_children_from_slot(children_slot)
+        };
+        let has_children = !children.is_empty();
+
+        let next_local_depth = if role == "AXWebArea" {
+            0
+        } else {
+            local_depth + 1
+        };
+        let next_abs_depth = abs_depth + 1;
+        if next_local_depth <= MAX_VISIBLE_UI_DEPTH && next_abs_depth <= MAX_VISIBLE_UI_ABS_DEPTH {
+            for child in children {
+                if queue.len() + visited >= MAX_VISIBLE_UI_NODES * 2 {
+                    break;
+                }
+                queue.push_back((child, next_local_depth, next_abs_depth));
+            }
+        }
+
+        if abs_depth == 0 {
+            continue;
+        }
+        if focused_el.is_some_and(|focused| unsafe { ffi::CFEqual(node.as_ptr(), focused) }) {
+            continue;
+        }
+
+        let title = string_slot(title_slot).unwrap_or_default();
+        let desc = string_slot(desc_slot).unwrap_or_default();
+        let num_chars = length_slot(num_chars_slot).ok().flatten();
+
+        let text = match role.as_str() {
+            "AXTextArea" => if num_chars.is_none_or(|n| n > MAX_NODE_AX_VALUE_UNITS) {
+                visible_character_text(node.as_ptr(), MAX_NODE_VISIBLE_RANGE_UNITS, deadline)
+                    .or_else(|| {
+                        num_chars
+                            .is_none()
+                            .then(|| {
+                                bounded_ax_value_str(
+                                    node.as_ptr(),
+                                    MAX_NODE_AX_VALUE_UNITS,
+                                    deadline,
+                                )
+                            })
+                            .flatten()
+                    })
+            } else {
+                bounded_ax_value_str(node.as_ptr(), MAX_NODE_AX_VALUE_UNITS, deadline)
+            }
+            .unwrap_or_default(),
+            "AXStaticText" | "AXTextField" | "AXComboBox" | "AXSearchField" => {
+                let value = if num_chars.is_some_and(|n| n > MAX_NODE_AX_VALUE_UNITS) {
+                    visible_character_text(node.as_ptr(), MAX_NODE_VISIBLE_RANGE_UNITS, deadline)
+                } else {
+                    bounded_ax_value_str(node.as_ptr(), MAX_NODE_AX_VALUE_UNITS, deadline)
+                };
+                value
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| (!title.trim().is_empty()).then_some(title))
+                    .or_else(|| (!desc.trim().is_empty()).then_some(desc))
+                    .unwrap_or_default()
+            }
+            "AXHeading" | "AXLink" | "AXCell" => {
+                if !title.trim().is_empty() {
+                    title
+                } else if num_chars.is_none_or(|n| n <= MAX_NODE_AX_VALUE_UNITS)
+                    && let Some(val) =
+                        bounded_ax_value_str(node.as_ptr(), MAX_NODE_AX_VALUE_UNITS, deadline)
+                    && !val.trim().is_empty()
+                {
+                    val
+                } else if !desc.trim().is_empty() {
+                    desc
+                } else {
+                    String::new()
+                }
+            }
+            "AXButton" | "AXRadioButton" | "AXTabButton" | "AXCheckBox" | "AXPopUpButton"
+            | "AXMenuButton" => {
+                if !title.trim().is_empty() {
+                    title
+                } else {
+                    desc
+                }
+            }
+            _ if !has_children => {
+                if !title.trim().is_empty() {
+                    title
+                } else {
+                    desc
+                }
+            }
+            _ => String::new(),
+        };
+
+        if !text.trim().is_empty() {
+            let order = blocks.len();
+            blocks.push(VisibleTextBlock {
+                rect: node_rect,
+                role,
+                text,
+                order,
+            });
+        }
+    }
+
+    assemble_visible_ui_text(
+        blocks,
+        window_bounds,
+        focused_bounds,
+        excluded_texts,
+        MAX_VISIBLE_UI_TEXT_CHARS,
+    )
+}
+
+fn normalize_block_text(raw: &str) -> String {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    lines.join("\n")
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    text.chars().skip(count - max_chars).collect()
+}
+
+fn head_chars(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+fn reading_order_key(block: &VisibleTextBlock) -> (i64, i64, usize) {
+    match block.rect {
+        Some(r) => (
+            (r.origin.y / 4.0).round() as i64,
+            r.origin.x.round() as i64,
+            block.order,
+        ),
+        None => (i64::MAX / 2, i64::MAX / 2, block.order),
+    }
+}
+
+fn assemble_visible_ui_text(
+    blocks: Vec<VisibleTextBlock>,
+    window_bounds: Option<ffi::Rect>,
+    focused_bounds: Option<ffi::Rect>,
+    excluded_texts: &[&str],
+    max_chars: usize,
+) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let excluded_set: HashSet<String> = excluded_texts
+        .iter()
+        .map(|text| normalize_block_text(text))
+        .filter(|text| !text.is_empty())
+        .collect();
+
+    let mut tier0 = Vec::new();
+    let mut tier1 = Vec::new();
+    let mut tier2 = Vec::new();
+
+    for mut block in blocks {
+        let normalized = normalize_block_text(&block.text);
+        if normalized.chars().count() <= 1 || excluded_set.contains(&normalized) {
+            continue;
+        }
+        block.text = normalized;
+
+        let primary = is_primary_text_role(&block.role);
+        let in_left_sidebar = match (block.rect, window_bounds, focused_bounds) {
+            (Some(r), Some(win), Some(f))
+                if win.size.width >= 600.0
+                    && f.origin.x >= win.origin.x + win.size.width * 0.15 =>
+            {
+                r.origin.x + r.size.width <= f.origin.x + 12.0
+            }
+            (Some(r), Some(win), None) if win.size.width >= 700.0 => {
+                r.origin.x + r.size.width <= win.origin.x + win.size.width * 0.25
+            }
+            _ => false,
+        };
+
+        let is_tier0 = primary
+            && !in_left_sidebar
+            && match (block.rect, focused_bounds) {
+                (Some(r), Some(f)) => {
+                    let center_y = r.origin.y + r.size.height * 0.5;
+                    r.origin.y < f.origin.y
+                        && center_y <= f.origin.y + 8.0
+                        && horizontal_overlap_ratio(r, f) >= 0.30
+                }
+                _ => false,
+            };
+
+        if is_tier0 {
+            tier0.push(block);
+        } else if primary && !in_left_sidebar {
+            tier1.push(block);
+        } else {
+            tier2.push(block);
+        }
+    }
+
+    // Tier 0: closest to focused_bounds first so trimming preserves the most recent context.
+    if let Some(f) = focused_bounds {
+        tier0.sort_by(|a, b| {
+            let dist = |blk: &VisibleTextBlock| {
+                blk.rect
+                    .map(|r| (f.origin.y - (r.origin.y + r.size.height)).max(0.0))
+                    .unwrap_or(f64::INFINITY)
+            };
+            dist(a)
+                .total_cmp(&dist(b))
+                .then_with(|| b.order.cmp(&a.order))
+        });
+    }
+    tier1.sort_by_key(reading_order_key);
+    tier2.sort_by_key(reading_order_key);
+
+    let mut seen = HashSet::new();
+    let mut remaining = max_chars;
+    let mut selected_t0: Vec<VisibleTextBlock> = Vec::new();
+
+    for mut block in tier0 {
+        if !seen.insert(block.text.clone()) {
+            continue;
+        }
+        let sep = usize::from(!selected_t0.is_empty());
+        let len = block.text.chars().count();
+        if sep + len <= remaining {
+            remaining -= sep + len;
+            selected_t0.push(block);
+        } else if selected_t0.is_empty() && remaining > 0 {
+            block.text = tail_chars(&block.text, remaining);
+            remaining = 0;
+            selected_t0.push(block);
+            break;
+        } else if remaining >= sep + 48 {
+            block.text = tail_chars(&block.text, remaining - sep);
+            remaining = 0;
+            selected_t0.push(block);
+            break;
+        } else {
+            break;
+        }
+    }
+
+    // Restore natural top-to-bottom reading order for selected Tier 0 blocks.
+    selected_t0.sort_by_key(reading_order_key);
+
+    let mut output = String::new();
+    for block in selected_t0 {
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        output.push_str(&block.text);
+    }
+
+    for tier in [tier1, tier2] {
+        if remaining == 0 {
+            break;
+        }
+        for block in tier {
+            if !seen.insert(block.text.clone()) {
+                continue;
+            }
+            let sep = usize::from(!output.is_empty());
+            let len = block.text.chars().count();
+            if sep + len <= remaining {
+                if sep == 1 {
+                    output.push('\n');
+                }
+                output.push_str(&block.text);
+                remaining -= sep + len;
+            } else if remaining >= sep + 48 {
+                if sep == 1 {
+                    output.push('\n');
+                }
+                output.push_str(&head_chars(&block.text, remaining - sep));
+                remaining = 0;
+                break;
+            } else {
+                break;
+            }
+        }
+    }
+
+    output
 }
 
 fn classify_field_metadata(
@@ -1095,6 +1979,7 @@ fn read_cursor_context_capture(
     read_window: impl FnOnce(ffi::Range, isize) -> Result<Option<CursorText>, ()>,
     read_full_value: impl FnOnce(Option<isize>) -> Option<String>,
     read_selected: impl FnOnce() -> Option<String>,
+    read_visible: impl FnOnce() -> Option<String>,
 ) -> Option<CursorCapture> {
     if access.is_blocked() {
         return None;
@@ -1124,7 +2009,16 @@ fn read_cursor_context_capture(
             .unwrap_or_default(),
         None => CursorText::default(),
     };
-    let text = fill_selected_text(text, range, read_selected);
+    let mut text = fill_selected_text(text, range, read_selected);
+    if text.before.is_empty()
+        && text.after.is_empty()
+        && text.selected.is_empty()
+        && let Some(visible) = read_visible()
+        && !visible.trim().is_empty()
+    {
+        text = cursor_text_from_value(&visible, None);
+        exact = false;
+    }
     let selection_length = if let Some(r) = range {
         usize::try_from(r.length).unwrap_or(0)
     } else {
@@ -1172,6 +2066,7 @@ fn read_cursor_context_text(
         read_window,
         read_full_value,
         read_selected,
+        || None,
     )
     .map(|capture| capture.text)
 }
@@ -1183,6 +2078,7 @@ fn cursor_capture(element: ffi::Ref, deadline: Instant) -> CursorCapture {
         |range, length| cursor_window(element, range, length, deadline),
         |length| full_value(element, length, 32_000, deadline),
         || selected_text_attribute(element, deadline),
+        || visible_character_text(element, MAX_CURSOR_VISIBLE_RANGE_UNITS, deadline),
     )
     .unwrap_or_else(|| CursorCapture::non_text(CursorText::default()))
 }
@@ -1194,6 +2090,7 @@ fn non_text_cursor_capture(element: ffi::Ref, deadline: Instant) -> CursorCaptur
         |range, length| cursor_window(element, range, length, deadline),
         |_| unreachable!("non-text cursor context never reads AXValue"),
         || selected_text_attribute(element, deadline),
+        || visible_character_text(element, MAX_CURSOR_VISIBLE_RANGE_UNITS, deadline),
     )
     .unwrap_or_else(|| CursorCapture::non_text(CursorText::default()))
 }
@@ -1435,7 +2332,7 @@ enum LeasedTarget {
 
 enum Command {
     Capture(Value, Instant, Option<AxIdentity>),
-    CaptureContext(Value, Instant),
+    CaptureContext(Value, Instant, u64),
     Retain(String, Value),
     RetainIdentity(String, AxIdentity),
     Poll(String, Option<u64>),
@@ -1447,6 +2344,7 @@ pub struct AccessibilityWorker {
     sender: Option<SyncSender<(u64, Command)>>,
     closed: Arc<AtomicBool>,
     lease_epoch: Arc<AtomicU64>,
+    context_generation: Arc<AtomicU64>,
     excluded_bundles: Arc<Mutex<Vec<String>>>,
     worker: Option<JoinHandle<()>>,
     exited: mpsc::Receiver<()>,
@@ -1459,6 +2357,8 @@ impl AccessibilityWorker {
         let stopping = closed.clone();
         let lease_epoch = Arc::new(AtomicU64::new(0));
         let worker_epoch = lease_epoch.clone();
+        let context_generation = Arc::new(AtomicU64::new(0));
+        let worker_context_gen = context_generation.clone();
         let excluded_bundles = Arc::new(Mutex::new(Vec::new()));
         let worker_excluded = excluded_bundles.clone();
         let (exit, exited) = mpsc::channel();
@@ -1499,6 +2399,9 @@ impl AccessibilityWorker {
                                         worker_epoch.load(Ordering::Acquire) == epoch
                                             && !stopping.load(Ordering::Acquire)
                                     },
+                                    |ctx_gen| {
+                                        worker_context_gen.load(Ordering::Acquire) == ctx_gen
+                                    },
                                 )
                             });
                         }
@@ -1512,6 +2415,7 @@ impl AccessibilityWorker {
             sender: Some(sender),
             closed,
             lease_epoch,
+            context_generation,
             excluded_bundles,
             worker: Some(worker),
             exited,
@@ -1535,6 +2439,9 @@ impl AccessibilityWorker {
     }
 
     pub fn capture(&self, id: Value, expected: Option<AxIdentity>) -> Result<()> {
+        // Preempt any in-flight Phase B visible-UI harvest so post-paste capture
+        // does not starve its 150ms submission deadline behind an earlier session.
+        self.context_generation.fetch_add(1, Ordering::AcqRel);
         self.submit(Command::Capture(
             id,
             Instant::now() + AX_CAPTURE_BUDGET,
@@ -1543,9 +2450,11 @@ impl AccessibilityWorker {
     }
 
     pub fn capture_context(&self, id: Value) -> Result<()> {
+        let ctx_gen = self.context_generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.submit(Command::CaptureContext(
             id,
             Instant::now() + AX_CONTEXT_BUDGET,
+            ctx_gen,
         ))
     }
 
@@ -1558,6 +2467,7 @@ impl AccessibilityWorker {
     }
 
     pub fn observe(&self, id: &str, poll_seq: Option<u64>) -> Result<()> {
+        self.context_generation.fetch_add(1, Ordering::AcqRel);
         self.submit(Command::Poll(id.into(), poll_seq))
     }
 
@@ -1571,6 +2481,7 @@ impl AccessibilityWorker {
 
     pub fn invalidate(&self) {
         self.lease_epoch.fetch_add(1, Ordering::AcqRel);
+        self.context_generation.fetch_add(1, Ordering::AcqRel);
         // A full queue already guarantees a wake, and old commands carry the
         // revoked epoch. In-flight IPC is discarded at its bounded return.
         let _ = self.submit(Command::Invalidate);
@@ -1583,6 +2494,7 @@ fn handle_ax_command(
     command: Command,
     excluded: &[String],
     current_epoch: impl Fn() -> bool,
+    current_context_gen: impl Fn(u64) -> bool,
 ) {
     match command {
         Command::Capture(request_id, deadline, expected) => {
@@ -1606,11 +2518,49 @@ fn handle_ax_command(
                 commands.request("platform_event", json!({"method":"platform_focused_snapshot","params":{"request_id":request_id,"snapshot":value}}));
             }
         }
-        Command::CaptureContext(request_id, deadline) => {
+        Command::CaptureContext(request_id, deadline, ctx_gen) => {
             let privacy_only = request_id["privacy_only"] == true;
-            let value = cursor_context_snapshot(deadline, excluded, privacy_only);
-            if current_epoch() {
-                commands.request("platform_event", json!({"method":"platform_cursor_context","params":{"request_id":request_id,"snapshot":value}}));
+            let phase_a = cursor_context_phase_a(deadline, excluded, privacy_only);
+            if !current_epoch() {
+                return;
+            }
+            let phase_b_allowed = || current_epoch() && current_context_gen(ctx_gen);
+            let has_followup = phase_a.followup.is_some() && phase_b_allowed();
+            let phase_a_snapshot = if has_followup {
+                phase_a.snapshot.clone()
+            } else {
+                Value::Null
+            };
+            commands.request(
+                "platform_event",
+                json!({
+                    "method": "platform_cursor_context",
+                    "params": {
+                        "request_id": request_id,
+                        "snapshot": phase_a.snapshot,
+                        "phase": "fast",
+                        "has_followup": has_followup,
+                    }
+                }),
+            );
+            if has_followup
+                && let Some(state) = phase_a.followup
+                && let Some(enriched) =
+                    cursor_context_phase_b(state, phase_a_snapshot, &phase_b_allowed)
+                && phase_b_allowed()
+            {
+                commands.request(
+                    "platform_event",
+                    json!({
+                        "method": "platform_cursor_context",
+                        "params": {
+                            "request_id": request_id,
+                            "snapshot": enriched,
+                            "phase": "visible_ui",
+                            "has_followup": false,
+                        }
+                    }),
+                );
             }
         }
         Command::Retain(id, value) => {
@@ -2253,5 +3203,274 @@ mod tests {
         ));
         assert!(!should_fast_path_own_sandbox(9999, self_pid, true, true));
         assert!(!should_fast_path_own_sandbox(0, 0, true, true));
+    }
+
+    #[test]
+    fn editable_ax_group_is_text_while_secure_ax_group_stays_blocked() {
+        let editable_group = Field {
+            role: "AXGroup".into(),
+            subrole: Err(SlotError::Unsupported),
+            identifier: String::new(),
+        };
+        assert_eq!(editable_group.access(|| Ok(true)), FieldAccess::Text);
+        assert_eq!(editable_group.access(|| Ok(false)), FieldAccess::NonText);
+        assert_eq!(editable_group.access(|| Err(())), FieldAccess::NonText);
+
+        let secure_group = Field {
+            role: "AXGroup".into(),
+            subrole: Ok("AXSecureTextField".into()),
+            identifier: String::new(),
+        };
+        assert_eq!(
+            secure_group.access(|| panic!("secure check must run before editability")),
+            FieldAccess::Secure
+        );
+    }
+
+    #[test]
+    fn cursor_context_falls_back_to_bounded_visible_character_range_when_empty() {
+        let capture = read_cursor_context_capture(
+            FieldAccess::Text,
+            || Some((None, None)),
+            |_, _| panic!("window should not run without range/length"),
+            |_| None,
+            || None,
+            || Some("draft in lexical composer".into()),
+        )
+        .unwrap();
+        assert_eq!(capture.text.before, "draft in lexical composer");
+        assert!(capture.text.after.is_empty());
+        assert!(capture.text.selected.is_empty());
+        assert_eq!(capture.range_quality, "inferred");
+
+        // Secure field never invokes visible fallback.
+        let blocked = read_cursor_context_capture(
+            FieldAccess::Secure,
+            || panic!("secure must not read metadata"),
+            |_, _| panic!("secure must not read window"),
+            |_| panic!("secure must not read AXValue"),
+            || panic!("secure must not read selected"),
+            || panic!("secure must not read visible fallback"),
+        );
+        assert!(blocked.is_none());
+    }
+
+    #[test]
+    fn dynamic_electron_and_cef_detection_excludes_chrome_and_native_apps() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Electron Framework.framework inside an unknown bundle ID.
+        let electron_app = tmp.path().join("CustomElectron.app");
+        std::fs::create_dir_all(
+            electron_app.join("Contents/Frameworks/Electron Framework.framework"),
+        )
+        .unwrap();
+        assert!(detect_electron_or_cef(
+            Some(&electron_app),
+            "com.example.unknown"
+        ));
+
+        // 2. Chromium Embedded Framework.framework.
+        let cef_app = tmp.path().join("CustomCef.app");
+        std::fs::create_dir_all(
+            cef_app.join("Contents/Frameworks/Chromium Embedded Framework.framework"),
+        )
+        .unwrap();
+        assert!(detect_electron_or_cef(Some(&cef_app), "com.example.cef"));
+
+        // 3. Info.plist with NSPrincipalClass == AtomApplication.
+        let atom_app = tmp.path().join("AtomPrincipal.app");
+        std::fs::create_dir_all(atom_app.join("Contents")).unwrap();
+        std::fs::write(
+            atom_app.join("Contents/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>NSPrincipalClass</key><string>AtomApplication</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        assert!(detect_electron_or_cef(Some(&atom_app), "com.example.atom"));
+
+        // 4. Info.plist with ElectronAsarIntegrity.
+        let asar_app = tmp.path().join("AsarApp.app");
+        std::fs::create_dir_all(asar_app.join("Contents")).unwrap();
+        std::fs::write(
+            asar_app.join("Contents/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>ElectronAsarIntegrity</key><dict><key>Resources/app.asar</key><dict/></dict>
+</dict></plist>"#,
+        )
+        .unwrap();
+        assert!(detect_electron_or_cef(Some(&asar_app), "com.example.asar"));
+
+        // 5. Upstream Google Chrome (BrowserCrApplication, no Electron/CEF framework) MUST NOT match!
+        let chrome_app = tmp.path().join("Google Chrome.app");
+        std::fs::create_dir_all(
+            chrome_app.join("Contents/Frameworks/Google Chrome Framework.framework"),
+        )
+        .unwrap();
+        std::fs::write(
+            chrome_app.join("Contents/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>NSPrincipalClass</key><string>BrowserCrApplication</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        assert!(!detect_electron_or_cef(
+            Some(&chrome_app),
+            "com.google.Chrome"
+        ));
+
+        // 6. Native macOS app must not match.
+        let notes_app = tmp.path().join("Notes.app");
+        std::fs::create_dir_all(notes_app.join("Contents")).unwrap();
+        assert!(!detect_electron_or_cef(Some(&notes_app), "com.apple.Notes"));
+
+        // 7. Fallback bundle ID heuristic for unbundled/test processes.
+        assert!(detect_electron_or_cef(None, "com.t3tools.t3code"));
+        assert!(detect_electron_or_cef(
+            None,
+            "com.todesktop.230313mzl4w4u92"
+        ));
+        assert!(detect_electron_or_cef(
+            None,
+            "com.anthropic.claudefordesktop"
+        ));
+        assert!(!detect_electron_or_cef(None, "com.google.Chrome"));
+        assert!(!detect_electron_or_cef(None, "com.apple.Safari"));
+    }
+
+    #[test]
+    fn assemble_visible_ui_text_prioritizes_above_composer_reading_order_and_respects_budget() {
+        let rect = |x: f64, y: f64, width: f64, height: f64| ffi::Rect {
+            origin: ffi::Point { x, y },
+            size: ffi::Size { width, height },
+        };
+        let win = rect(0.0, 0.0, 1400.0, 900.0);
+        let composer = rect(300.0, 760.0, 900.0, 90.0);
+
+        let blocks = vec![
+            // Sidebar items (left of composer) -> Tier 2.
+            VisibleTextBlock {
+                rect: Some(rect(16.0, 100.0, 220.0, 28.0)),
+                role: "AXStaticText".into(),
+                text: "Sidebar thread alpha".into(),
+                order: 0,
+            },
+            VisibleTextBlock {
+                rect: Some(rect(16.0, 140.0, 220.0, 28.0)),
+                role: "AXStaticText".into(),
+                text: "Sidebar thread beta".into(),
+                order: 1,
+            },
+            // 1-char icon noise -> dropped.
+            VisibleTextBlock {
+                rect: Some(rect(320.0, 700.0, 20.0, 20.0)),
+                role: "AXButton".into(),
+                text: "+".into(),
+                order: 2,
+            },
+            // Matches focused composer text -> excluded.
+            VisibleTextBlock {
+                rect: Some(rect(310.0, 770.0, 400.0, 30.0)),
+                role: "AXStaticText".into(),
+                text: "current draft".into(),
+                order: 3,
+            },
+            // Matches window title -> excluded.
+            VisibleTextBlock {
+                rect: Some(rect(400.0, 10.0, 300.0, 24.0)),
+                role: "AXStaticText".into(),
+                text: "T3 Code - vocal-more".into(),
+                order: 4,
+            },
+            // Main pane messages above composer (given out of order to verify top-to-bottom sort).
+            VisibleTextBlock {
+                rect: Some(rect(320.0, 560.0, 820.0, 80.0)),
+                role: "AXStaticText".into(),
+                text: "Latest assistant reply right above composer".into(),
+                order: 5,
+            },
+            VisibleTextBlock {
+                rect: Some(rect(320.0, 220.0, 820.0, 80.0)),
+                role: "AXStaticText".into(),
+                text: "Earlier user message near top".into(),
+                order: 6,
+            },
+            // Duplicate of latest reply -> deduped.
+            VisibleTextBlock {
+                rect: Some(rect(320.0, 560.0, 820.0, 80.0)),
+                role: "AXStaticText".into(),
+                text: "Latest assistant reply right above composer".into(),
+                order: 7,
+            },
+            // Button in footer -> Tier 2.
+            VisibleTextBlock {
+                rect: Some(rect(1120.0, 800.0, 60.0, 28.0)),
+                role: "AXButton".into(),
+                text: "Send".into(),
+                order: 8,
+            },
+        ];
+
+        let assembled = assemble_visible_ui_text(
+            blocks,
+            Some(win),
+            Some(composer),
+            &["current draft", "", "", "T3 Code - vocal-more"],
+            MAX_VISIBLE_UI_TEXT_CHARS,
+        );
+        let lines: Vec<&str> = assembled.lines().collect();
+        // Tier 0 comes first in top-to-bottom reading order, followed by Tier 2 sidebar/button.
+        assert_eq!(
+            lines,
+            vec![
+                "Earlier user message near top",
+                "Latest assistant reply right above composer",
+                "Sidebar thread alpha",
+                "Sidebar thread beta",
+                "Send",
+            ]
+        );
+
+        // Tight budget trims oldest Tier 0 & drops sidebar so text closest to composer survives!
+        let mut long_blocks = vec![VisibleTextBlock {
+            rect: Some(rect(16.0, 100.0, 220.0, 28.0)),
+            role: "AXStaticText".into(),
+            text: "SIDEBAR_SHOULD_NOT_WIN".into(),
+            order: 0,
+        }];
+        for idx in 0..10 {
+            let y = 60.0 + (idx as f64) * 65.0;
+            long_blocks.push(VisibleTextBlock {
+                rect: Some(rect(320.0, y, 800.0, 55.0)),
+                role: "AXStaticText".into(),
+                text: format!("MSG_{idx:02}: {}", "x".repeat(380)),
+                order: idx + 1,
+            });
+        }
+        let trimmed = assemble_visible_ui_text(
+            long_blocks,
+            Some(win),
+            Some(composer),
+            &[],
+            MAX_VISIBLE_UI_TEXT_CHARS,
+        );
+        assert!(trimmed.chars().count() <= MAX_VISIBLE_UI_TEXT_CHARS);
+        assert!(trimmed.contains("MSG_09:"), "closest message must be kept");
+        assert!(trimmed.contains("MSG_08:"), "second-closest must be kept");
+        assert!(
+            !trimmed.contains("SIDEBAR_SHOULD_NOT_WIN"),
+            "sidebar must not crowd out Tier 0 conversation"
+        );
+        // Natural top-to-bottom reading order preserved among retained messages.
+        let pos_08 = trimmed.find("MSG_08:").unwrap();
+        let pos_09 = trimmed.find("MSG_09:").unwrap();
+        assert!(pos_08 < pos_09);
     }
 }

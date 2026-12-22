@@ -240,6 +240,7 @@ struct CursorContextSession {
     mode: ContextCaptureMode,
     generation: Option<u64>,
     snapshot: Option<Value>,
+    awaiting_followup: bool,
 }
 impl CursorContextSession {
     fn reserve(
@@ -262,6 +263,7 @@ impl CursorContextSession {
             mode,
             generation: None,
             snapshot: None,
+            awaiting_followup: false,
         });
         true
     }
@@ -282,6 +284,12 @@ impl CursorContextSession {
             return false;
         }
         let snapshot = &params["snapshot"];
+        let keep_for_followup = ctx.mode == ContextCaptureMode::Full
+            && params["has_followup"] == true
+            && snapshot.is_object()
+            && snapshot["is_secure"] != true
+            && snapshot["excluded"] != true;
+        ctx.awaiting_followup = keep_for_followup;
         ctx.snapshot = Some(if snapshot.is_object() {
             match ctx.mode {
                 ContextCaptureMode::Full => snapshot.clone(),
@@ -297,6 +305,7 @@ impl CursorContextSession {
             && ctx.request == request
             && ctx.epoch == epoch
         {
+            ctx.awaiting_followup = false;
             ctx.snapshot = Some(Value::Null);
         }
     }
@@ -307,8 +316,11 @@ impl CursorContextSession {
             return None;
         }
         let mode = ctx.mode;
+        let keep_for_followup = ctx.awaiting_followup;
         let ready = ctx.take_ready()?;
-        *slot = None;
+        if !keep_for_followup {
+            *slot = None;
+        }
         if mode == ContextCaptureMode::PrivacyOnly && ready.1.is_null() {
             return None;
         }
@@ -4382,6 +4394,161 @@ mod tests {
             None
         );
         assert!(cursor.is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_context_two_phase_delivers_fast_then_enriched_and_drops_followup_on_cancel()
+    -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let (_driver, commands, ui) = BackendDriver::start(Options::new(data.path().into()))?;
+        assert!(matches!(
+            ui.events.recv_blocking()?,
+            UiEvent::Backend { method, .. } if method == "initialized"
+        ));
+        while !matches!(ui.events.recv_blocking()?, UiEvent::Backend { method, .. } if method == "environment_changed")
+        {
+        }
+        let start = || -> Result<Request> {
+            let id = commands.request("start", json!({}));
+            let UiEvent::Request(request) = ui.events.try_recv()? else {
+                panic!("missing start request");
+            };
+            assert_eq!(request.id, id);
+            Ok(request)
+        };
+
+        let mut cursor = None;
+        let mut req = start()?;
+        assert!(CursorContextSession::reserve(
+            &mut cursor,
+            &mut req,
+            &commands,
+            ContextCaptureMode::Full,
+        ));
+        CursorContextSession::complete_start(&mut cursor, req.id, Some(41));
+
+        // Phase A fast capture delivers immediately while keeping the slot open for Phase B.
+        assert!(CursorContextSession::capture(
+            &mut cursor,
+            &json!({
+                "request_id": {"request": req.id, "epoch": req.epoch},
+                "phase": "fast",
+                "has_followup": true,
+                "snapshot": {"is_secure": false, "app_name": "T3 Code", "before_cursor": "fix "},
+            }),
+            commands.paste_epoch()
+        ));
+        assert_eq!(
+            CursorContextSession::take_if_ready(&mut cursor, commands.paste_epoch()),
+            Some((
+                41,
+                json!({"is_secure": false, "app_name": "T3 Code", "before_cursor": "fix "})
+            ))
+        );
+        assert!(cursor.is_some());
+        assert_eq!(
+            CursorContextSession::take_if_ready(&mut cursor, commands.paste_epoch()),
+            None
+        );
+
+        // Phase B enriched capture delivers second update and clears the slot.
+        assert!(CursorContextSession::capture(
+            &mut cursor,
+            &json!({
+                "request_id": {"request": req.id, "epoch": req.epoch},
+                "phase": "visible_ui",
+                "has_followup": false,
+                "snapshot": {
+                    "is_secure": false,
+                    "app_name": "T3 Code",
+                    "before_cursor": "fix ",
+                    "visible_text": "Assistant reply above composer",
+                },
+            }),
+            commands.paste_epoch()
+        ));
+        assert_eq!(
+            CursorContextSession::take_if_ready(&mut cursor, commands.paste_epoch()),
+            Some((
+                41,
+                json!({
+                    "is_secure": false,
+                    "app_name": "T3 Code",
+                    "before_cursor": "fix ",
+                    "visible_text": "Assistant reply above composer",
+                })
+            ))
+        );
+        assert!(cursor.is_none());
+
+        // Cancel between Phase A and Phase B drops Phase B and clears the slot.
+        let mut req = start()?;
+        assert!(CursorContextSession::reserve(
+            &mut cursor,
+            &mut req,
+            &commands,
+            ContextCaptureMode::Full,
+        ));
+        CursorContextSession::complete_start(&mut cursor, req.id, Some(42));
+        assert!(CursorContextSession::capture(
+            &mut cursor,
+            &json!({
+                "request_id": {"request": req.id, "epoch": req.epoch},
+                "phase": "fast",
+                "has_followup": true,
+                "snapshot": {"is_secure": false, "app_name": "T3 Code"},
+            }),
+            commands.paste_epoch()
+        ));
+        assert!(CursorContextSession::take_if_ready(&mut cursor, commands.paste_epoch()).is_some());
+        assert!(cursor.is_some());
+
+        commands.request("cancel", json!({}));
+        assert!(!CursorContextSession::capture(
+            &mut cursor,
+            &json!({
+                "request_id": {"request": req.id, "epoch": req.epoch},
+                "phase": "visible_ui",
+                "has_followup": false,
+                "snapshot": {"is_secure": false, "app_name": "T3 Code", "visible_text": "stale"},
+            }),
+            commands.paste_epoch()
+        ));
+        assert_eq!(
+            CursorContextSession::take_if_ready(&mut cursor, commands.paste_epoch()),
+            None
+        );
+        assert!(cursor.is_none());
+
+        // Secure or excluded Phase A never keeps the slot open even if has_followup is set.
+        for snapshot in [
+            json!({"is_secure": true, "app_name": "T3 Code"}),
+            json!({"is_secure": false, "excluded": true, "app_name": "1Password"}),
+        ] {
+            let mut req = start()?;
+            assert!(CursorContextSession::reserve(
+                &mut cursor,
+                &mut req,
+                &commands,
+                ContextCaptureMode::Full,
+            ));
+            CursorContextSession::complete_start(&mut cursor, req.id, Some(43));
+            assert!(CursorContextSession::capture(
+                &mut cursor,
+                &json!({
+                    "request_id": {"request": req.id, "epoch": req.epoch},
+                    "has_followup": true,
+                    "snapshot": snapshot,
+                }),
+                commands.paste_epoch()
+            ));
+            assert!(
+                CursorContextSession::take_if_ready(&mut cursor, commands.paste_epoch()).is_some()
+            );
+            assert!(cursor.is_none());
+        }
 
         Ok(())
     }

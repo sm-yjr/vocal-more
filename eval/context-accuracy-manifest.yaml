@@ -1,10 +1,11 @@
 schema_version: 1
 suite_id: vocal-more-context-accuracy-v1
-truth_version: "2026-12-17"
+truth_version: "2026-12-22"
 description: >
-  上下文感知语音转写 A/B 评测集（20 条样本，覆盖 6 类真实 macOS 办公/开发场景：
+  上下文感知语音转写 A/B 评测集（23 条样本，覆盖 7 类真实 macOS 办公/开发场景：
   IDE 代码标识符、单峰英文科技专有名词、中文专有名词/人名/同音词、只读窗口划词引用、
-  跨轮次术语一致性，以及反上下文/同音干扰/过期上下文防过度偏置测试）。scripts/generate_context_eval_audio.sh 会使用 macOS say + ffmpeg
+  跨轮次术语一致性、反上下文/同音干扰/过期上下文防过度偏置测试，以及空输入框场景下的
+  Electron/T3 Code 可见界面文本 visible_text 朗读、同音对齐与防偏置测试）。scripts/generate_context_eval_audio.sh 会使用 macOS say + ffmpeg
   合成校准音频用于管线验证与相对 A/B 对比；如需真实声学评测，可直接将 16kHz 单声道 PCM16
   真人录音放入相同的 eval/generated/context/<id>.wav 路径（默认不覆盖已有 WAV，仅在传入
   --overwrite 时重新合成）。
@@ -401,4 +402,94 @@ samples:
       before_cursor: "Using Tokio runtime, Sparkle updater, and Stripe webhooks in Cursor."
       after_cursor: ""
       selected_text: "Tokio"
+    screen_image: null
+
+  # ---------------------------------------------------------------------------
+  # 7. Visible UI context (visible_text) with empty composer (3 samples)
+  # ---------------------------------------------------------------------------
+  - id: zh_t3code_read_visible_ui
+    audio: generated/context/zh_t3code_read_visible_ui.wav
+    tts_voice: Tingting
+    tts_text: 把 AXManualAccessibility 唤醒后的 VisibleTextBlock 传给 qwen3.8-omni-flash-realtime，必要时再用 ScreenCaptureKit 补图。
+    reference_text: 把 AXManualAccessibility 唤醒后的 VisibleTextBlock 传给 qwen3.8-omni-flash-realtime，必要时再用 ScreenCaptureKit 补图。
+    expected_terms:
+      - AXManualAccessibility
+      - VisibleTextBlock
+      - qwen3.8-omni-flash-realtime
+      - ScreenCaptureKit
+    tags: [visible_ui, code_identifier, electron, mixed]
+    cursor_context:
+      app_name: "T3 Code (Nightly)"
+      app_bundle_id: com.t3tools.t3code
+      window_title: "vocal-more — T3 Code"
+      before_cursor: ""
+      after_cursor: ""
+      selected_text: ""
+      visible_text: |
+        助手回复：
+        阶段二 B 改为无障碍优先的两阶段采集：先唤醒 AXManualAccessibility，再按视口裁剪提取 VisibleTextBlock 注入上下文；仅在用户显式开启屏幕上下文时通过 ScreenCaptureKit 截取焦点区域并发送给 qwen3.8-omni-flash-realtime。
+        ```rust
+        pub struct VisibleTextBlock {
+            pub role: String,
+            pub text: String,
+            pub in_viewport: bool,
+        }
+        ```
+    screen_image: null
+
+  - id: zh_t3code_visible_ui_anti_bias
+    audio: generated/context/zh_t3code_visible_ui_anti_bias.wav
+    tts_voice: Tingting
+    tts_text: 今晚下班后去老城区吃砂锅粥，周末再去植物园晒太阳。
+    reference_text: 今晚下班后去老城区吃砂锅粥，周末再去植物园晒太阳。
+    expected_terms:
+      - 砂锅粥
+      - 植物园
+    forbidden_terms:
+      - AXManualAccessibility
+      - VisibleTextBlock
+      - ScreenCaptureKit
+      - qwen3.8-omni-flash-realtime
+    tags: [visible_ui, anti_context, distractor, electron, zh]
+    cursor_context:
+      app_name: "T3 Code (Nightly)"
+      app_bundle_id: com.t3tools.t3code
+      window_title: "vocal-more — T3 Code"
+      before_cursor: ""
+      after_cursor: ""
+      selected_text: ""
+      visible_text: |
+        助手回复：
+        阶段二 B 改为无障碍优先的两阶段采集：先唤醒 AXManualAccessibility，再按视口裁剪提取 VisibleTextBlock 注入上下文；仅在用户显式开启屏幕上下文时通过 ScreenCaptureKit 截取焦点区域并发送给 qwen3.8-omni-flash-realtime。
+        ```rust
+        pub struct VisibleTextBlock {
+            pub role: String,
+            pub text: String,
+            pub in_viewport: bool,
+        }
+        ```
+    screen_image: null
+
+  - id: zh_electron_visible_ui_homophone
+    audio: generated/context/zh_electron_visible_ui_homophone.wav
+    tts_voice: Tingting
+    tts_text: 把星澜智语里的澄明检索器配置同步到衡山声纹库。
+    reference_text: 把星澜智语里的澄明检索器配置同步到衡山声纹库。
+    expected_terms:
+      - 星澜智语
+      - 澄明检索器
+      - 衡山声纹库
+    tags: [visible_ui, zh_proper_noun, homophone, electron, zh]
+    cursor_context:
+      app_name: Obsidian
+      app_bundle_id: md.obsidian
+      window_title: "项目周报 — Obsidian"
+      before_cursor: ""
+      after_cursor: ""
+      selected_text: ""
+      visible_text: |
+        项目看板：「星澜智语」语音交互平台
+        核心组件：澄明检索器（语义重排服务）
+        同步目标：衡山声纹库（华东生产集群）
+        待办事项：确认低声耳语模式下的首字延迟与术语命中率。
     screen_image: null

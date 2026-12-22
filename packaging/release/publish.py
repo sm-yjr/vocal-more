@@ -214,6 +214,15 @@ def prestage_draft_assets(api, context: dict, notes_path: Path, asset_paths: lis
     return _fetch_release(api, context["release_tag"], release_id) or draft
 
 
+def _asset_matches_hash(api, asset: dict | None, expected_hash: str) -> bool:
+    if not asset:
+        return False
+    digest = asset.get("digest") or ""
+    if digest.startswith("sha256:"):
+        return digest == f"sha256:{expected_hash}"
+    return sha256(api.asset_bytes(asset)) == expected_hash
+
+
 def stage(
     api,
     directory: Path,
@@ -223,7 +232,8 @@ def stage(
     require_tag: bool = True,
     prechecked_baseline: tuple[dict, bytes, dict[str, str]] | None = None,
     existing_release: dict | None = None,
-) -> dict:
+    return_release: bool = False,
+) -> dict | tuple[dict, dict]:
     existing = existing_release if existing_release is not None else api.release(context["release_tag"])
     manifest = validate(directory, context, allow_expired=bool(existing and not existing["draft"]))
     if manifest["release_tag"] != context["release_tag"]:
@@ -273,11 +283,11 @@ def stage(
     manifest_asset = ensure_asset(api, context["release_tag"], directory / "manifest.json", release=remote)
     if remote is not None and named_asset(remote, "manifest.json") is None:
         remote = {**remote, "assets": [*remote.get("assets", []), manifest_asset]}
-    verify_remote_payload(api, directory, context, manifest, release=remote)
+    remote = verify_remote_payload(api, directory, context, manifest, release=remote)
     backup.mkdir(parents=True, exist_ok=True)
     shutil.copy2(directory / "baseline-appcast.xml", backup / "appcast.xml")
     write_json(backup / "recovery.json", {**context, "baseline": manifest["baseline"], "prepared_at": timestamp()})
-    return manifest
+    return (manifest, remote) if return_release else manifest
 
 
 def mirror_legacy_feed(api, directory: Path, context: dict, tag: str, expected_hash: str, *, read_public=public_read) -> None:
@@ -286,13 +296,13 @@ def mirror_legacy_feed(api, directory: Path, context: dict, tag: str, expected_h
     Those builds ignore <sparkle:channel> items, so alpha and old beta installs
     see only stable releases and upgrade straight to the newest one.
     """
-    release = api.release(tag)
+    release = api.release(tag, include_drafts=False)
     if release is None:
         return  # No installed build ever polled this feed.
     if release["draft"] or not release["prerelease"]:
         raise ReleaseError("Feed container must be a published prerelease")
     live = named_asset(release, "appcast.xml")
-    if live and sha256(api.asset_bytes(live)) == expected_hash:
+    if _asset_matches_hash(api, live, expected_hash):
         return
     staged_path = directory.parent / f"appcast-{tag}-{expected_hash}.xml"
     shutil.copy2(directory / "appcast.xml", staged_path)
@@ -321,16 +331,17 @@ def commit(
     manifest = validate(directory, context, allow_expired=bool(release and not release["draft"]))
     if manifest["release_tag"] != context["release_tag"]:
         raise ReleaseError("Candidate was signed for a different tag URL")
-    assert_tag(api, context, allow_missing=not require_tag)
+    tag_verified = False
+    if require_tag or staged_release is None or not (release and release["draft"]):
+        tag_verified = assert_tag(api, context, allow_missing=not require_tag)
     release = verify_remote_payload(api, directory, context, manifest, release=release)
     already_current = check_baseline(api, directory, context, manifest, prechecked_baseline=prechecked_baseline)
-    if release["draft"]:
+    just_published_draft = bool(release["draft"])
+    if just_published_draft:
         release = api.api(f"releases/{release['id']}", method="PATCH", data={
             "draft": False, "prerelease": context["channel"] != "stable",
             "make_latest": "true" if context["channel"] == "stable" else "false",
         })
-        if not require_tag:
-            assert_tag(api, context, retry_missing=True)
     public_urls = [
         f"https://github.com/{api.repository}/releases/download/{context['release_tag']}/{name}"
         for name in manifest["files"]
@@ -347,8 +358,28 @@ def commit(
             for url in public_urls:
                 read_public(url)
 
+    renamed_verified = False
     if not already_current:
-        feed_release, old_asset_pre, old_data_pre = channel_feed(api, context)
+        feed_release = api.release(context["feed_tag"])
+        if feed_release and (feed_release["draft"] or not feed_release["prerelease"]):
+            raise ReleaseError("Feed container must be a published prerelease")
+        old_asset_pre = named_asset(feed_release, "appcast.xml")
+        prechecked_data = prechecked_baseline[1] if prechecked_baseline is not None else None
+        if prechecked_data is not None and (
+            (old_asset_pre is None and prechecked_data == b"")
+            or (
+                old_asset_pre is not None
+                and (old_asset_pre.get("digest") or "") == f"sha256:{sha256(prechecked_data)}"
+            )
+        ):
+            old_data_pre = prechecked_data
+            baseline_unchanged = True
+        else:
+            old_data_pre = api.asset_bytes(old_asset_pre) if old_asset_pre else b""
+            baseline_unchanged = (
+                prechecked_data is not None
+                and sha256(old_data_pre) == sha256(prechecked_data)
+            )
         if feed_release is None:
             feed_release = api.api("releases", method="POST", data={
                 "tag_name": context["feed_tag"], "target_commitish": context["source_sha"],
@@ -357,19 +388,25 @@ def commit(
             })
         staged_path = directory.parent / f"appcast-{expected_hash}.xml"
         shutil.copy2(directory / "appcast.xml", staged_path)
-        # Overlap public download readiness checks with staging the new appcast XML!
-        with ThreadPoolExecutor(max_workers=2) as executor:
+        # Overlap public download readiness checks, tag verification (when newly
+        # published), and staging the uniquely named appcast XML!
+        with ThreadPoolExecutor(max_workers=3) as executor:
             pub_future = executor.submit(_verify_public_downloads)
             staged_future = executor.submit(ensure_asset, api, context["feed_tag"], staged_path, release=feed_release)
+            tag_future = (
+                executor.submit(assert_tag, api, context, retry_missing=just_published_draft and not require_tag)
+                if not tag_verified
+                else None
+            )
             pub_future.result()
             staged = staged_future.result()
+            if tag_future is not None:
+                tag_verified = tag_future.result()
 
-        assert_tag(api, context)
-        # Zero-extra-latency TOCTOU check: verify live feed bytes fetched right before upload still match baseline.
-        baseline_unchanged = (
-            prechecked_baseline is not None
-            and sha256(old_data_pre) == sha256(prechecked_baseline[1])
-        )
+        if not tag_verified:
+            tag_verified = assert_tag(api, context)
+        # Live TOCTOU guard: if the live feed digest/bytes changed since baseline,
+        # re-run full baseline validation before touching the live feed asset.
         if not baseline_unchanged:
             check_baseline(api, directory, context, manifest)
             feed_release, old_asset, old_data = channel_feed(api, context)
@@ -383,7 +420,13 @@ def commit(
         try:
             if old_asset:
                 api.api(f"releases/assets/{old_asset['id']}", method="DELETE")
-            api.api(f"releases/assets/{staged['id']}", method="PATCH", data={"name": "appcast.xml"})
+            renamed = api.api(f"releases/assets/{staged['id']}", method="PATCH", data={"name": "appcast.xml"})
+            renamed_verified = (
+                isinstance(renamed, dict)
+                and renamed.get("name") == "appcast.xml"
+                and renamed.get("state", "uploaded") == "uploaded"
+                and renamed.get("digest") == f"sha256:{expected_hash}"
+            )
         except Exception:
             _, live, live_data = channel_feed(api, context)
             if live_data and sha256(live_data) == expected_hash:
@@ -399,11 +442,14 @@ def commit(
             else:
                 raise ReleaseError("Feed changed externally; refused to overwrite it")
     else:
+        if just_published_draft and not require_tag and not tag_verified:
+            tag_verified = assert_tag(api, context, retry_missing=True)
         _verify_public_downloads()
 
-    _, _, final = channel_feed(api, context)
-    if sha256(final) != expected_hash:
-        raise ReleaseError("RELEASE_PUBLISHED_FEED_PENDING")
+    if not renamed_verified:
+        _, _, final = channel_feed(api, context)
+        if sha256(final) != expected_hash:
+            raise ReleaseError("RELEASE_PUBLISHED_FEED_PENDING")
 
     # Verify public main feed URL concurrently with mirroring legacy feeds.
     tasks = [lambda: read_public(Version.parse(context["version"]).feed_url, expected_hash)]

@@ -25,7 +25,7 @@ pub fn is_valid_hotword(term: &str) -> bool {
 
 static BACKTICK_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`([^\n`]{2,40})`").unwrap());
 static TECH_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?-u:\b(?:Objective-C\+\+|C\+\+|C#|[a-zA-Z_][a-zA-Z0-9_]*(?:(?:::|[.-])[a-zA-Z0-9_]+)+\b|[a-zA-Z][a-zA-Z0-9]*_[a-zA-Z0-9_]+\b|[A-Z]{2,12}[0-9]*\b|[a-zA-Z]+[A-Z][a-zA-Z0-9]*\b))")
+    Regex::new(r"(?-u:\b(?:Objective-C\+\+|C\+\+|C#|[a-zA-Z_][a-zA-Z0-9_]*(?:(?:::|[.-])[a-zA-Z0-9_]+)+\b|[a-zA-Z][a-zA-Z0-9]*_[a-zA-Z0-9_]+\b|[A-Z]{2,12}[0-9]*\b|[A-Z][0-9]{1,4}[a-zA-Z0-9]{0,4}\b|[a-zA-Z]+[A-Z][a-zA-Z0-9]*\b))")
         .unwrap()
 });
 static CJK_QUOTED_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -250,12 +250,13 @@ fn extract(ctx: &CursorContext, limit: usize) -> Vec<String> {
     let mut result = Vec::new();
     let mut seen = HashSet::new();
 
-    // Priority order within each tier: selected text > window title > before cursor > after cursor
+    // Priority order within each tier: selected text > window title > before cursor > after cursor > visible text
     let sources = [
         ctx.selected_text.as_str(),
         ctx.window_title.as_str(),
         ctx.before_cursor.as_str(),
         ctx.after_cursor.as_str(),
+        ctx.visible_text.as_str(),
     ];
 
     // Priority 1: Backtick symbols and technical identifiers always take the earliest slots.
@@ -427,6 +428,7 @@ pub(super) fn rank(p: &PreparedContext, domain: Domain, entries: &[Entry]) -> Ve
             ),
             (&c.after_cursor[s.line_suffix.len()..], 35, 4),
             (c.window_title.as_str(), 48, 8),
+            (c.visible_text.as_str(), 56, 128),
         ]);
     }
     sources.extend([
@@ -443,6 +445,7 @@ pub(super) fn rank(p: &PreparedContext, domain: Domain, entries: &[Entry]) -> Ve
         match source {
             1 => c.selected_text = text.into(),
             8 => c.window_title = text.into(),
+            128 => c.visible_text = text.into(),
             _ => c.before_cursor = text.into(),
         }
         let mut terms = extract(&c, 64);
@@ -798,5 +801,54 @@ mod tests {
             .apply_update("smart_context.dynamic_hotwords_enabled", &json!(false))
             .unwrap();
         assert!(build_vocabulary(&p, &config, &entries, true).is_empty());
+    }
+
+    #[test]
+    fn extracts_short_product_tokens_and_visible_text_terms_on_empty_composer() {
+        let config = Config::default();
+        let raw = json!({
+            "app_name": "T3 Code",
+            "app_bundle_id": "dev.t3tools.t3code",
+            "window_title": "T3 Code — vocal-more",
+            "before_cursor": "",
+            "visible_text": "使用 T3 和 M4 在 S3 部署 V2 模型\n检查 `ScreenContextCache` 与 tokio::sync::watch 的 tail_padding_ms\n参考 《声学模型》 和 「语义记忆」 以及 Antigravity"
+        });
+        let p = SmartContextEngine::prepare(
+            &config,
+            ContextInput {
+                snapshot: Some(&raw),
+                ..Default::default()
+            },
+        );
+        let ranked: Vec<&str> = p.ranked_terms.iter().map(|t| t.term.as_str()).collect();
+        for expected in [
+            "T3",
+            "M4",
+            "S3",
+            "V2",
+            "ScreenContextCache",
+            "tokio::sync::watch",
+            "tail_padding_ms",
+            "声学模型",
+            "语义记忆",
+            "Antigravity",
+        ] {
+            assert!(
+                ranked.contains(&expected),
+                "missing {expected} in ranked_terms: {ranked:?}"
+            );
+        }
+        let predicted: Vec<&str> = p
+            .prediction
+            .predicted_terms
+            .iter()
+            .map(|t| t.term.as_str())
+            .collect();
+        assert!(predicted.contains(&"ScreenContextCache"));
+        assert!(predicted.contains(&"T3"));
+        let vocab = build_vocabulary(&p, &config, &[], true);
+        assert_eq!(vocab["ScreenContextCache"], 50);
+        assert_eq!(vocab["T3"], 50);
+        assert_eq!(vocab["声学模型"], 50);
     }
 }

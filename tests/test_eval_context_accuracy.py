@@ -32,26 +32,32 @@ def test_real_context_manifest_schema_and_coverage() -> None:
 
     assert manifest.schema_version == 1
     assert manifest.suite_id == "vocal-more-context-accuracy-v1"
-    assert len(manifest.samples) == 20
+    assert len(manifest.samples) == 23
 
     ids = [sample.id for sample in manifest.samples]
-    assert len(set(ids)) == 20
+    assert len(set(ids)) == 23
 
     ide_samples = [s for s in manifest.samples if "ide" in s.tags]
     single_hump_samples = [s for s in manifest.samples if "single_hump_en" in s.tags]
     zh_proper_samples = [
-        s for s in manifest.samples if "zh_proper_noun" in s.tags and "cross_turn" not in s.tags
+        s
+        for s in manifest.samples
+        if "zh_proper_noun" in s.tags
+        and "cross_turn" not in s.tags
+        and "visible_ui" not in s.tags
     ]
     selected_samples = [s for s in manifest.samples if "selected_text" in s.tags]
     cross_turn_samples = [s for s in manifest.samples if "cross_turn" in s.tags]
     anti_context_samples = [s for s in manifest.samples if "anti_context" in s.tags]
+    visible_ui_samples = [s for s in manifest.samples if "visible_ui" in s.tags]
 
     assert len(ide_samples) == 4
     assert len(single_hump_samples) == 3
     assert len(zh_proper_samples) == 4
     assert len(selected_samples) == 3
     assert len(cross_turn_samples) == 2
-    assert len(anti_context_samples) == 4
+    assert len(anti_context_samples) == 5
+    assert len(visible_ui_samples) == 3
 
     for sample in manifest.samples:
         assert sample.audio.startswith("generated/context/")
@@ -73,6 +79,26 @@ def test_real_context_manifest_schema_and_coverage() -> None:
     for sample in selected_samples:
         assert sample.cursor_context.selected_text
         assert not sample.cursor_context.before_cursor
+
+    # Visible UI samples must use empty composer + populated visible_text
+    visible_ui_ids = {sample.id for sample in visible_ui_samples}
+    assert visible_ui_ids == {
+        "zh_t3code_read_visible_ui",
+        "zh_t3code_visible_ui_anti_bias",
+        "zh_electron_visible_ui_homophone",
+    }
+    for sample in visible_ui_samples:
+        assert sample.cursor_context.before_cursor == ""
+        assert sample.cursor_context.after_cursor == ""
+        assert sample.cursor_context.selected_text == ""
+        assert sample.cursor_context.visible_text.strip()
+        if "anti_context" in sample.tags:
+            for term in sample.forbidden_terms:
+                assert term in sample.cursor_context.visible_text
+        else:
+            for term in sample.expected_terms:
+                assert term in sample.cursor_context.visible_text
+                assert term not in sample.cursor_context.window_title
 
     # Cross-turn pair must share turn_group & app_bundle_id, and turn 2 relies on recent_turns
     turn1, turn2 = sorted(cross_turn_samples, key=lambda s: s.turn_index or 0)
@@ -115,6 +141,37 @@ def test_manifest_validation_rejects_malformed_entries(tmp_path: Path) -> None:
     )
     with pytest.raises(ev.ManifestError, match="expected_terms"):
         ev.load_context_manifest(bad_manifest)
+
+    bad_visible = tmp_path / "bad_visible.yaml"
+    bad_visible.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "suite_id": "bad-visible",
+                "samples": [
+                    {
+                        "id": "v1",
+                        "audio": "a.wav",
+                        "reference_text": "hello VisibleTextBlock",
+                        "expected_terms": ["VisibleTextBlock"],
+                        "tags": ["visible_ui"],
+                        "cursor_context": {
+                            "app_name": "T3 Code",
+                            "app_bundle_id": "com.t3tools.t3code",
+                            "window_title": "T3 Code",
+                            "before_cursor": "",
+                            "after_cursor": "",
+                            "selected_text": "",
+                            "visible_text": ["not", "a", "string"],
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ev.ManifestError, match="visible_text"):
+        ev.load_context_manifest(bad_visible)
 
 
 def test_cer_and_term_hit_scoring() -> None:
@@ -376,6 +433,7 @@ for raw_line in sys.stdin:
                 ctx.get("window_title", ""),
                 ctx.get("before_cursor", ""),
                 ctx.get("selected_text", ""),
+                ctx.get("visible_text", ""),
                 *recent_turns.get(bundle, []),
             ]
         )
@@ -386,6 +444,13 @@ for raw_line in sys.stdin:
         if active["screen_frames"] > 0:
             raw_text = "检查 ButterworthHighpass4 参数"
             final_text = "检查 ButterworthHighpass4 参数。"
+        elif "VisibleTextBlock" in ctx.get("visible_text", ""):
+            if active["pcm_bytes"] == 8960:
+                raw_text = "今晚去老城区吃砂锅粥。"
+                final_text = raw_text
+            else:
+                raw_text = "把 VisibleTextBlock 传给模型。"
+                final_text = raw_text
         elif "ButterworthHighpass4" in blob:
             raw_text = "检查 butterworthhighpass4 参数"
             final_text = "检查 ButterworthHighpass4 参数。" if polish else "检查 ButterworthHighpass4 参数"
@@ -402,11 +467,15 @@ for raw_line in sys.stdin:
             raw_text = "让陈知秋核对启明引擎延迟"
             final_text = raw_text
         else:
-            # Sample 1 or Turn 1 with context disabled (`off`)
+            # Sample 1, Turn 1, or visible_text samples with context disabled (`off`)
             if active["pcm_bytes"] == 3840:
                 raw_text = "检查 butterworth highpass 4 参数"
             elif active["pcm_bytes"] == 5120:
                 raw_text = "陈知秋发布了起名声学引擎"
+            elif active["pcm_bytes"] == 7680:
+                raw_text = "把 visible text block 传给模型。"
+            elif active["pcm_bytes"] == 8960:
+                raw_text = "今晚去老城区吃砂锅粥。"
             else:
                 raw_text = "让陈知秋核对起名引擎延迟"
             final_text = raw_text
@@ -590,3 +659,120 @@ def test_end_to_end_jsonrpc_evaluation_and_cross_turn_profiles(tmp_path: Path) -
     assert "`cursor_async`" in md_text
     assert "`cursor_polish`" in md_text
     assert "skipped 2 sample(s)" in md_text
+
+
+def test_visible_text_forwarding_and_slice_report(tmp_path: Path) -> None:
+    snap_without = ev.CursorContextSnapshot(
+        app_name="T3 Code",
+        app_bundle_id="com.t3tools.t3code",
+        window_title="",
+        before_cursor="",
+        after_cursor="",
+        selected_text="",
+    )
+    assert not snap_without.has_content()
+    assert "visible_text" not in snap_without.to_dict()
+
+    snap_with = ev.CursorContextSnapshot(
+        app_name="T3 Code",
+        app_bundle_id="com.t3tools.t3code",
+        window_title="",
+        before_cursor="",
+        after_cursor="",
+        selected_text="",
+        visible_text="VisibleTextBlock payload",
+    )
+    assert snap_with.has_content()
+    assert snap_with.to_dict()["visible_text"] == "VisibleTextBlock payload"
+
+    mock_backend = tmp_path / "mock_backend.py"
+    mock_backend.write_text(MOCK_BACKEND_SCRIPT, encoding="utf-8")
+
+    # 240ms = 7680 bytes (target visible_ui), 280ms = 8960 bytes (anti_bias visible_ui)
+    _write_pcm16_wav(tmp_path / "audio" / "s_vis_target.wav", duration_ms=240)
+    _write_pcm16_wav(tmp_path / "audio" / "s_vis_anti.wav", duration_ms=280)
+
+    manifest_file = tmp_path / "visible_manifest.yaml"
+    manifest_file.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "suite_id": "mock-visible-ui-suite",
+                "truth_version": "2026-12-22",
+                "samples": [
+                    {
+                        "id": "s_vis_target",
+                        "audio": "audio/s_vis_target.wav",
+                        "tts_voice": "Tingting",
+                        "tts_text": "把 VisibleTextBlock 传给模型。",
+                        "reference_text": "把 VisibleTextBlock 传给模型。",
+                        "expected_terms": ["VisibleTextBlock"],
+                        "tags": ["visible_ui", "electron"],
+                        "cursor_context": {
+                            "app_name": "T3 Code (Nightly)",
+                            "app_bundle_id": "com.t3tools.t3code",
+                            "window_title": "vocal-more — T3 Code",
+                            "before_cursor": "",
+                            "after_cursor": "",
+                            "selected_text": "",
+                            "visible_text": "pub struct VisibleTextBlock { pub text: String }",
+                        },
+                        "screen_image": None,
+                    },
+                    {
+                        "id": "s_vis_anti",
+                        "audio": "audio/s_vis_anti.wav",
+                        "tts_voice": "Tingting",
+                        "tts_text": "今晚去老城区吃砂锅粥。",
+                        "reference_text": "今晚去老城区吃砂锅粥。",
+                        "expected_terms": ["砂锅粥"],
+                        "forbidden_terms": ["VisibleTextBlock"],
+                        "tags": ["visible_ui", "anti_context", "electron"],
+                        "cursor_context": {
+                            "app_name": "T3 Code (Nightly)",
+                            "app_bundle_id": "com.t3tools.t3code",
+                            "window_title": "vocal-more — T3 Code",
+                            "before_cursor": "",
+                            "after_cursor": "",
+                            "selected_text": "",
+                            "visible_text": "pub struct VisibleTextBlock { pub text: String }",
+                        },
+                        "screen_image": None,
+                    },
+                ],
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+
+    manifest = ev.load_context_manifest(manifest_file)
+    profiles = ev.parse_profiles("off,cursor_sync,cursor_async")
+
+    def client_factory(_profile: ev.ProfileSpec, _data_dir: Path) -> ev.JsonRpcBackendClient:
+        return ev.JsonRpcBackendClient([sys.executable, "-u", str(mock_backend)])
+
+    report = ev.evaluate_profiles(
+        manifest,
+        profiles,
+        client_factory=client_factory,
+        context_delay_ms=5.0,
+        chunk_interval_ms=0.0,
+        pace_realtime=False,
+        sample_timeout_s=10.0,
+        mode="fixture",
+    )
+
+    visible_slice = report["slices"]["visible_ui"]
+    assert visible_slice["summaries"]["off"]["term_hit_exact_hits"] == 1
+    assert visible_slice["summaries"]["off"]["term_total"] == 2
+    assert visible_slice["summaries"]["cursor_sync"]["term_hit_exact_rate"] == 1.0
+    assert visible_slice["summaries"]["cursor_async"]["term_hit_exact_rate"] == 1.0
+    assert visible_slice["summaries"]["cursor_async"]["false_alarm_rate"] == 0.0
+    assert visible_slice["summaries"]["cursor_async"]["unbiased_cer"] == 0.0
+    assert visible_slice["deltas_vs_off"]["cursor_async"]["term_hit_exact_rate_delta"] == pytest.approx(0.5)
+
+    md = ev.render_markdown_report(report)
+    assert "## Visible UI Slice (`visible_text`)" in md
+    assert "`s_vis_target`" in md
+    assert "`s_vis_anti`" in md

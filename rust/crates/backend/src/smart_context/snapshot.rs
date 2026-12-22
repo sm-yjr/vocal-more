@@ -2,7 +2,7 @@
 use super::{privacy, types::*};
 use crate::context::{
     CursorContext, MAX_AFTER_CURSOR_CHARS, MAX_BEFORE_CURSOR_CHARS, MAX_SELECTED_CHARS,
-    MAX_WINDOW_TITLE_CHARS,
+    MAX_VISIBLE_TEXT_CHARS, MAX_WINDOW_TITLE_CHARS,
 };
 use serde_json::Value;
 
@@ -76,6 +76,7 @@ pub fn parse_snapshot(s: &Value, excluded: &[String]) -> Option<CursorSnapshot> 
         before_cursor: tail(&before, MAX_BEFORE_CURSOR_CHARS).into(),
         selected_text: head(&selected, MAX_SELECTED_CHARS).into(),
         after_cursor: head(&after, MAX_AFTER_CURSOR_CHARS).into(),
+        visible_text: clean(field("visible_text").trim(), MAX_VISIBLE_TEXT_CHARS),
     };
     let mut lines = cursor.before_cursor.rsplit('\n');
     let prefix = lines.next().unwrap_or_default();
@@ -144,6 +145,7 @@ pub fn sanitized_snapshot_json(snapshot: &CursorSnapshot) -> Value {
         "before_cursor": c.before_cursor,
         "after_cursor": c.after_cursor,
         "selected_text": c.selected_text,
+        "visible_text": c.visible_text,
         "field_role": snapshot.field_role,
         "field_subrole": snapshot.field_subrole,
         "field_kind": snapshot.field_kind,
@@ -165,6 +167,7 @@ pub fn parse_cursor_context(s: &Value, excluded: &[String]) -> Option<CursorCont
         &mut cursor.before_cursor,
         &mut cursor.after_cursor,
         &mut cursor.selected_text,
+        &mut cursor.visible_text,
     ] {
         *field = field.split_whitespace().collect::<Vec<_>>().join(" ");
     }
@@ -213,5 +216,38 @@ mod tests {
         assert_eq!(v.cursor.before_cursor.chars().count(), 200);
         assert_eq!(v.cursor.after_cursor.chars().count(), 100);
         assert_eq!(v.cursor.selected_text.chars().count(), 200);
+    }
+
+    #[test]
+    fn visible_text_is_redacted_bounded_and_included_in_semantic_query() {
+        let raw = json!({
+            "app_name": "T3 Code",
+            "visible_text": format!(
+                "第一行 ScreenContextCache\n第二行 ghp_SecretToken999\n{}",
+                "字".repeat(3000)
+            )
+        });
+        let snap = parse_snapshot(&raw, &[]).unwrap();
+        assert_eq!(snap.redacted_count, 1);
+        assert_eq!(
+            snap.cursor.visible_text.chars().count(),
+            MAX_VISIBLE_TEXT_CHARS
+        );
+        assert!(snap.cursor.visible_text.contains('\n'));
+        assert!(snap.cursor.visible_text.contains("ScreenContextCache"));
+        assert!(!snap.cursor.visible_text.contains("SecretToken999"));
+        assert!(!snap.cursor.is_empty());
+
+        let sanitized = sanitized_snapshot_json(&snap);
+        assert_eq!(sanitized["visible_text"], snap.cursor.visible_text);
+
+        let parsed = parse_cursor_context(&raw, &[]).unwrap();
+        assert!(!parsed.visible_text.contains('\n'));
+        let query = parsed.semantic_query();
+        assert!(query.contains("T3 Code"));
+        assert!(query.contains("ScreenContextCache"));
+        assert!(!query.contains("SecretToken999"));
+        // Bounded snippet (app_name + up to 240 chars of visible_text)
+        assert!(query.chars().count() < 300);
     }
 }

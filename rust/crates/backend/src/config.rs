@@ -651,7 +651,10 @@ impl ConfigRepository {
         let config = raw.as_ref().map(Config::from_persisted).unwrap_or_default();
         if let Some(raw_value) = &raw
             && raw_value.as_object().is_some_and(|m| !m.is_empty())
-            && raw_value.get("semantic_memory").is_none()
+            && (raw_value.get("semantic_memory").is_none()
+                || raw_value["asr"]["model"] != config.0["asr"]["model"]
+                || raw_value["asr"]["backend"] != config.0["asr"]["backend"]
+                || raw_value["llm"]["model"] != config.0["llm"]["model"])
             && config.0 != *raw_value
             && let Ok(durability) = persistence::write_yaml_with_sync_hook(path, &config.0, None)
         {

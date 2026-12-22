@@ -116,7 +116,9 @@ pub fn build_polish_user_message_with_whisper_hint(
     }
     let ctx = context.trim();
     if !ctx.is_empty() {
-        parts.push(format!("当前使用场景（仅为本地映射出的抽象类别）：\n{ctx}"));
+        parts.push(format!(
+            "当前上下文参考（窗口、光标周边、界面可见文字与语境线索）：\n{ctx}"
+        ));
     }
     let scene = scene.trim();
     if !scene.is_empty() {
@@ -160,7 +162,7 @@ pub(crate) fn build_prompt_with_scene(
         String::new()
     } else {
         format!(
-            "\n\n当前使用场景（仅为本地映射出的抽象类别）：\n{}",
+            "\n\n当前上下文参考（窗口、光标周边、界面可见文字与语境线索）：\n{}",
             context.trim()
         )
     };
@@ -187,7 +189,7 @@ static INTERNAL_LINE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static INTERNAL_TEXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"用户定义的专有名词词典|当前使用场景（仅为本地映射出的抽象类别）|严格执行以下映射修正",
+        r"用户定义的专有名词词典|当前使用场景（仅为本地映射出的抽象类别）|当前上下文参考（窗口、光标周边、界面可见文字与语境线索）|严格执行以下映射修正",
     )
     .unwrap()
 });
@@ -468,5 +470,10 @@ mod tests {
         let off = build_prompt(&config, PromptKind::Inline, "", "");
         assert!(!off.contains("结构化格式要求："));
         assert!(!off.contains("结构化示例："));
+
+        // Both the updated and legacy context headers are stripped by sanitize_prompt.
+        assert!(user.contains("当前上下文参考（窗口、光标周边、界面可见文字与语境线索）："));
+        let leaked = "正文第一行\n当前使用场景（仅为本地映射出的抽象类别）：\n当前上下文参考（窗口、光标周边、界面可见文字与语境线索）：\n正文第二行";
+        assert_eq!(sanitize_prompt(leaked), "正文第一行\n正文第二行");
     }
 }

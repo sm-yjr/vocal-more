@@ -610,3 +610,122 @@ def test_verify_local_overlaps_notarization_and_blocks_publish_on_test_failure(t
     assert receipt["status"] == "PUBLISHED"
     assert receipt["local_verification"]["status"] == "passed"
     assert not api.release(val.tag)["draft"]
+
+
+def test_commit_fast_path_reuses_staged_release_and_skips_redundant_downloads(tmp_path, monkeypatch):
+    from release import publish
+    from release.state import baseline
+
+    api = LocalFakeGitHub()
+    previous, old_feed = previous_release(api, "0.6.1-beta.1+2")
+    api.add_release("sparkle-feed-alpha", prerelease=True)
+    api.add_asset("sparkle-feed-alpha", "appcast.xml", b"<rss/>")
+    context, directory, _ = make_candidate(tmp_path, monkeypatch, "0.6.1-beta.2+3", previous=previous, old_feed=old_feed)
+    prechecked = baseline(api, context)
+
+    _, staged_release = publish.stage(
+        api,
+        directory,
+        context,
+        tmp_path / "backup",
+        require_tag=False,
+        prechecked_baseline=prechecked,
+        return_release=True,
+    )
+    assert staged_release["draft"] is True
+
+    # Instrument commit() network reads to verify all redundant roundtrips are gone.
+    pages_calls = []
+    tag_calls = []
+    asset_downloads = []
+    public_reads = []
+    orig_pages = api.pages
+    orig_tag_sha = api.tag_sha
+    orig_asset_bytes = api.asset_bytes
+
+    def spy_pages(path, key=None):
+        pages_calls.append(path)
+        return orig_pages(path, key=key)
+
+    def spy_tag_sha(tag):
+        tag_calls.append(tag)
+        return orig_tag_sha(tag)
+
+    def spy_asset_bytes(asset):
+        asset_downloads.append(asset["name"])
+        return orig_asset_bytes(asset)
+
+    monkeypatch.setattr(api, "pages", spy_pages)
+    monkeypatch.setattr(api, "tag_sha", spy_tag_sha)
+    monkeypatch.setattr(api, "asset_bytes", spy_asset_bytes)
+
+    receipt = publish.commit(
+        api,
+        directory,
+        context,
+        read_public=lambda url, expected=None: public_reads.append((url, expected)),
+        require_tag=False,
+        staged_release=staged_release,
+        prechecked_baseline=prechecked,
+    )
+    assert receipt["status"] == "PUBLISHED"
+    # No paginated release listing scan for draft lookup.
+    assert pages_calls == []
+    # Exactly one post-publish tag SHA verification (zero pre-publish 404 or 3rd re-check).
+    assert tag_calls == [context["release_tag"]]
+    # Zero redundant appcast.xml byte downloads when live digests verify cleanly.
+    assert asset_downloads == []
+    # Public CDN checks still ran for DMG, delta, main feed, and legacy alpha feed.
+    assert any(url.endswith(context["dmg_name"]) for url, _ in public_reads)
+    assert any(url.endswith("update.delta") for url, _ in public_reads)
+    expected_feed_hash = sha256((directory / "appcast.xml").read_bytes())
+    assert sum(expected == expected_feed_hash for _, expected in public_reads) == 2
+
+
+def test_commit_falls_back_to_channel_feed_readback_when_patch_omits_digest(tmp_path, monkeypatch):
+    from release import publish
+    from release.state import baseline
+
+    api = LocalFakeGitHub()
+    previous, old_feed = previous_release(api, "0.6.1-beta.1+2")
+    context, directory, _ = make_candidate(tmp_path, monkeypatch, "0.6.1-beta.2+3", previous=previous, old_feed=old_feed)
+    prechecked = baseline(api, context)
+    _, staged_release = publish.stage(
+        api,
+        directory,
+        context,
+        tmp_path / "backup",
+        require_tag=False,
+        prechecked_baseline=prechecked,
+        return_release=True,
+    )
+
+    orig_api = api.api
+    asset_downloads = []
+    orig_asset_bytes = api.asset_bytes
+
+    def api_without_patch_digest(path, *, method="GET", data=None, binary=False):
+        result = orig_api(path, method=method, data=data, binary=binary)
+        if path.startswith("releases/assets/") and method == "PATCH" and isinstance(result, dict):
+            result.pop("digest", None)
+        return result
+
+    def spy_asset_bytes(asset):
+        asset_downloads.append(asset["name"])
+        return orig_asset_bytes(asset)
+
+    monkeypatch.setattr(api, "api", api_without_patch_digest)
+    monkeypatch.setattr(api, "asset_bytes", spy_asset_bytes)
+
+    receipt = publish.commit(
+        api,
+        directory,
+        context,
+        read_public=lambda *a: None,
+        require_tag=False,
+        staged_release=staged_release,
+        prechecked_baseline=prechecked,
+    )
+    assert receipt["status"] == "PUBLISHED"
+    # Because PATCH omitted digest, commit MUST fall back to channel_feed() byte verification.
+    assert "appcast.xml" in asset_downloads

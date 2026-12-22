@@ -18,6 +18,7 @@ pub const MAX_SELECTED_CHARS: usize = 200;
 pub const MAX_WINDOW_TITLE_CHARS: usize = 120;
 pub const MAX_DOCUMENT_PATH_CHARS: usize = 100;
 pub const MAX_PAGE_URL_CHARS: usize = 120;
+pub const MAX_VISIBLE_TEXT_CHARS: usize = 2400;
 pub const MAX_CONTEXT_TURN_CHARS: usize = 400;
 pub const MAX_CONTEXT_TURNS: usize = 5;
 
@@ -39,6 +40,8 @@ pub struct CursorContext {
     pub after_cursor: String,
     #[serde(default)]
     pub selected_text: String,
+    #[serde(default)]
+    pub visible_text: String,
 }
 
 impl CursorContext {
@@ -49,6 +52,7 @@ impl CursorContext {
             && self.before_cursor.is_empty()
             && self.after_cursor.is_empty()
             && self.selected_text.is_empty()
+            && self.visible_text.is_empty()
     }
 
     /// Build a compact semantic query string describing the current desktop
@@ -56,6 +60,7 @@ impl CursorContext {
     pub fn semantic_query(&self) -> String {
         let before_tail = take_tail_chars(&self.before_cursor, 120);
         let selected_head = take_head_chars(&self.selected_text, 100);
+        let visible_head = take_head_chars(&self.visible_text, 240);
         [
             self.app_name.as_str(),
             self.window_title.as_str(),
@@ -63,6 +68,7 @@ impl CursorContext {
             self.page_url.as_str(),
             selected_head.as_str(),
             before_tail.as_str(),
+            visible_head.as_str(),
         ]
         .into_iter()
         .map(str::trim)

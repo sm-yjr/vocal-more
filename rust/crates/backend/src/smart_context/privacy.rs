@@ -78,6 +78,7 @@ pub(super) fn redact_cursor(c: &CursorContext) -> CursorContext {
         before_cursor,
         selected_text,
         after_cursor,
+        visible_text: redact(&c.visible_text).0,
     }
 }
 
